@@ -3844,3 +3844,158 @@ test "Sprint 5 parameter TDZ, hashbang, super assignment, direct eval, and lexic
     let out = vm.eval(src)?
     assert out == .Str("true|true|15|true|333333333333333333333:1:false:true")
 }
+
+test "Sprint 6 RegExp /v set operations and inline modifier groups" {
+    let vm = Vm.new()
+    let out = vm.eval("""
+        // /v set subtraction (--) and intersection (&&)
+        const noVowels = new RegExp("[[a-z]--[aeiou]]", "v");
+        const hexLower = new RegExp("[[0-9a-z]&&[0-9a-f]]", "v");
+        const qSub = new RegExp("[\\\\q{ab|cd|ef}--\\\\q{cd}]", "v");
+
+        // Inline modifier groups (?i:...), (?-i:...), (?s:...), (?m:...)
+        const modI = /^(?i:abc)def$/;
+        const modNoI = /^(?-i:a)b$/i;
+        const modS = /^(?s:.)$/;
+        const modM = /(?m:^bar$)/;
+
+        [
+            noVowels.test("b"),
+            noVowels.test("e"),
+            hexLower.test("f"),
+            hexLower.test("g"),
+            qSub.test("ab"),
+            qSub.test("cd"),
+            modI.test("ABCdef"),
+            modI.test("ABCDEF"),
+            modNoI.test("aB"),
+            modNoI.test("AB"),
+            modS.test("\\n"),
+            modM.test("foo\\nbar\\nbaz"),
+        ].join("|");
+    """)?
+    assert out == .Str("true|false|true|false|true|false|true|false|true|false|true|true")
+}
+
+test "Sprint 6 VM superinstructions, CallFrame pooling, and leaf array callbacks" {
+    let vm = Vm.new()
+    let out = vm.eval("""
+        // Superinstructions: IncLocalJump, AddAssignLocal, AddAssignVarLocal,
+        // LocalAddConst/Sub/Mul/AddLocal, LocalLt*/Le*JumpIfFalse, LocalGetProp,
+        // VarGetProp, VarSetPropLocal, ReturnLocal, and CallFrame pooling
+        function fib(n) {
+            if (n < 2) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+
+        let outerAcc = 0;
+        let box = { v: 0 };
+        function runLoops(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                let d = i * 2 + 1;
+                sum += d;
+                outerAcc += i;
+                box.v = sum;
+            }
+            const o = { a: 10, b: 32 };
+            return sum + box.v + o.a + o.b;
+        }
+
+        // Leaf array callbacks (map / filter / reduce) + deopt to non-numeric fallback
+        const nums = [1, 2, 3, 4, 5, 6];
+        const leafVal = nums
+            .map(x => x * 3 + 1)
+            .filter(x => x > 7)
+            .reduce((a, b) => a + b, 0);
+        const deoptVal = [1, "x", 2].map(x => x + 1).join(",");
+
+        [fib(16), runLoops(20), outerAcc, box.v, leafVal, deoptVal].join("|");
+    """)?
+    assert out == .Str("987|842|190|400|58|2,x1,3")
+
+    // Throwing inside a superinstruction preserves accurate source line diagnostics
+    let err_src = "function failProp(o) {\n    return o.missing;\n}\nfailProp(null);\n"
+    let err_res = try vm.eval_named("super.js", err_src)
+    assert err_res is .Err(.Runtime(_))
+    let .Some(diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert diag.source_name == "super.js"
+    assert diag.line == 2
+    assert diag.stack.len() == 2
+    assert diag.stack[0].function_name == "failProp"
+}
+
+test "Sprint 6 cross-realm intrinsics, Unicode 17 properties, and NFD localeCompare" {
+    let vm = Vm.new()
+    // Isolated realm intrinsics via Vm.create_realm + ShadowRealm
+    let _ = vm.create_realm()
+    let out = vm.eval("""
+        const sr = new ShadowRealm();
+        const sameObj = sr.evaluate("Object.prototype") === undefined ? false : true;
+        const realmChecks = sr.evaluate(`
+            const biObj = Object(1n);
+            const symObj = Object(Symbol("k"));
+            const u8 = new Uint8Array([7, 8]);
+            [
+                Object.getPrototypeOf(biObj) === BigInt.prototype,
+                Object.getPrototypeOf(symObj) === Symbol.prototype,
+                u8 instanceof Uint8Array,
+                new Function("a", "return a + 1")(41),
+                Array.isArray(new Array(1, 2)),
+            ].join(",");
+        `);
+
+        // Unicode 17 string properties (/v) + UTF-16 charAt + canonical NFD localeCompare
+        const rgi = new RegExp("\\\\p{RGI_Emoji}", "v");
+        const keycap = new RegExp("\\\\p{Emoji_Keycap_Sequence}", "v");
+        const nfdEq = "\\u00E9".localeCompare("e\\u0301") === 0;
+        const pair = "\\uD83D" + "\\uDE00";
+        const charAtCode = pair.charAt(0).charCodeAt(0) === 0xD83D && pair.charAt(1).charCodeAt(0) === 0xDE00;
+
+        [sameObj, realmChecks, rgi.test("\\u{1F600}"), keycap.test("1\\uFE0F\\u20E3"), nfdEq, charAtCode].join("|");
+    """)?
+    assert out == .Str("true|true,true,true,42,true|true|true|true|true")
+}
+
+test "Sprint 6 Proxy private fields, groupBy iterator close, and non-module import rejection" {
+    let vm = Vm.new()
+    let out = vm.eval("""
+        // Proxy target private field access throws TypeError per ECMA-262
+        class Secret {
+            #x = 42;
+            read(o) { return o.#x; }
+        }
+        const s = new Secret();
+        const p = new Proxy(s, {});
+        let privProxyErr = false;
+        try { s.read(p); } catch (e) { privProxyErr = e.name === "TypeError"; }
+
+        // Object.groupBy closes iterator when callback throws
+        let closed = false;
+        const iterable = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() { return i++ < 3 ? { value: i, done: false } : { value: undefined, done: true }; },
+                    return() { closed = true; return { value: undefined, done: true }; }
+                };
+            }
+        };
+        let groupErr = false;
+        try {
+            Object.groupBy(iterable, () => { throw new Error("stop"); });
+        } catch (e) {
+            groupErr = e.message === "stop";
+        }
+
+        // import/export rejected in eval/script context
+        let evalImportErr = false;
+        try { eval("import x from 'y';"); } catch (e) { evalImportErr = e.name === "SyntaxError"; }
+
+        [s.read(s), privProxyErr, closed, groupErr, evalImportErr].join("|");
+    """)?
+    assert out == .Str("42|true|true|true|true")
+}
