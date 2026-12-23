@@ -75,8 +75,6 @@ pub layer HostCall.None: HostCall {
     }
 }
 
-priv const MAX_CALL_DEPTH: u32 = 80
-
 priv const NAT_CONSOLE_LOG: u32 = 1
 priv const NAT_PARSE_INT: u32 = 2
 priv const NAT_PARSE_FLOAT: u32 = 3
@@ -158,6 +156,36 @@ priv const NAT_ARRAY_BUFFER_CTOR: u32 = 170
 priv const NAT_UINT8_ARRAY_CTOR: u32 = 171
 priv const NAT_BOUND_FN: u32 = 195
 priv const NAT_HOST_CALL: u32 = 196
+priv const NAT_ASYNC_HOST_CALL: u32 = 197
+
+/// Pending host call surfaced to the embedder when JS awaits an async host function.
+@derive(Eq, Show)
+pub struct HostRequest {
+    pub id: u64
+    pub name: str
+    pub args: Vec<JsVal>
+}
+
+/// Outcome of starting, stepping, or resuming a suspendable sandboxed JS execution.
+@derive(Eq, Show)
+pub enum RunStatus {
+    Completed(JsVal)
+    Suspended(HostRequest)
+    Failed(JsDiagnostic)
+}
+
+@derive(Copy)
+priv struct ActiveFrame {
+    chunk_id: u32
+    pc: u64
+}
+
+priv struct PendingHostCall {
+    id: u64
+    name: str
+    args: Vec<JsVal>
+    promise: PromiseId
+}
 
 @derive(Copy)
 priv enum Microtask {
@@ -226,12 +254,24 @@ pub struct Vm {
     pub console_logs: Vec<str> = []
     pub instructions: u64 = 0
     pub max_instructions: u64 = 20_000_000
+    pub max_call_depth: u32 = 80
+    pub max_heap_objects: u64 = 0
     pub ic_hits: u64 = 0
     pub ic_misses: u64 = 0
     pub epoch_ms: f64 = 1_766_448_000_000.0
     pub tz_name: str = "UTC"
     pub tz_offset_minutes: i32 = 0
     pub modules: Map<str, ObjId> = Map.new()
+    priv base_heap_objects: u64 = 0
+    priv aborted: bool = false
+    priv abort_reason: str = ""
+    priv call_stack: Vec<ActiveFrame> = []
+    priv pending_stack: Vec<StackFrame> = []
+    priv last_diag: Option<JsDiagnostic> = .None
+    priv next_host_call_id: u64 = 1
+    priv pending_host_calls: Vec<PendingHostCall> = []
+    priv active_result: Option<Value> = .None
+    priv active_source_name: str = "<script>"
     priv module_sources: Map<str, str> = Map.new()
     priv next_anon_mod_id: u64 = 0
     priv realm_envs: Map<u32, EnvId> = Map.new()
@@ -1427,6 +1467,7 @@ pub fn Vm.new() -> Vm {
         sym_is_concat_spreadable
         sym_dispose
         sym_async_dispose
+        base_heap_objects: heap.live_object_count()
     }
 }
 
@@ -1448,6 +1489,132 @@ priv fn format_uncaught(heap: Heap, thrown: Value) -> str {
     "Uncaught ${thrown.to_display(heap)}"
 }
 
+priv fn make_stack_frame(vm: Vm, chunk_id: u32, pc: u64) -> Option<StackFrame> {
+    let cid = chunk_id.to_u64()
+    if cid >= vm.chunks.len() { return .None }
+    let fn_name = if vm.chunks[cid].name.is_empty() {
+        "<anonymous>"
+    } else {
+        vm.chunks[cid].name.clone()
+    }
+    let src_name = if vm.chunks[cid].source_name.is_empty() {
+        "<script>"
+    } else {
+        vm.chunks[cid].source_name.clone()
+    }
+    let loc = if pc < vm.chunks[cid].op_locs.len() {
+        vm.chunks[cid].op_locs[pc]
+    } else if !vm.chunks[cid].op_locs.is_empty() {
+        vm.chunks[cid].op_locs[vm.chunks[cid].op_locs.len() - 1]
+    } else {
+        SourceLoc {}
+    }
+    .Some(StackFrame {
+        function_name: move fn_name
+        source_name: move src_name
+        line: loc.line
+        column: loc.column
+    })
+}
+
+priv fn snapshot_call_stack(mut vm: Vm) {
+    let frames: Vec<StackFrame> = []
+    loop (i: u64 = vm.call_stack.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        let af = vm.call_stack[idx]
+        if make_stack_frame(vm, af.chunk_id, af.pc) is .Some(frame) {
+            frames.push(move frame)
+        }
+        continue(idx)
+    }
+    vm.pending_stack = move frames
+}
+
+priv fn make_diagnostic_from_stack(
+    kind: ErrorKind,
+    message: str,
+    default_source_name: str,
+    stack: Vec<StackFrame>,
+) -> JsDiagnostic {
+    let source_name = default_source_name.clone()
+    let line: u32 = 0
+    let column: u32 = 0
+    if !stack.is_empty() {
+        source_name = stack[0].source_name.clone()
+        line = stack[0].line
+        column = stack[0].column
+    }
+    JsDiagnostic {
+        kind
+        message: message.clone()
+        source_name
+        line
+        column
+        stack: stack.clone()
+    }
+}
+
+priv fn diagnostic_from_js_error(
+    vm: Vm,
+    e: JsError,
+    default_source_name: str,
+    syntax_loc: SourceLoc,
+) -> JsDiagnostic {
+    match e {
+        .Syntax(msg) => JsDiagnostic {
+            kind: .SyntaxError
+            message: msg.clone()
+            source_name: default_source_name.clone()
+            line: syntax_loc.line
+            column: syntax_loc.column
+            stack: []
+        }
+        .Runtime(msg) => make_diagnostic_from_stack(.RuntimeError, msg, default_source_name, vm.pending_stack)
+        .FuelExhausted => make_diagnostic_from_stack(
+            .FuelExhausted,
+            "script exceeded instruction budget",
+            default_source_name,
+            vm.pending_stack,
+        )
+        .MemoryLimit => make_diagnostic_from_stack(
+            .MemoryLimit,
+            "script exceeded heap object limit",
+            default_source_name,
+            vm.pending_stack,
+        )
+        .Aborted(reason) => {
+            let msg = if reason.is_empty() { "execution aborted" } else { reason.clone() }
+            make_diagnostic_from_stack(.Aborted, msg, default_source_name, vm.pending_stack)
+        }
+    }
+}
+
+priv fn check_vm_limits(mut vm: Vm) -> () fails { JsError } {
+    if vm.aborted {
+        if vm.pending_stack.is_empty() && !vm.call_stack.is_empty() {
+            snapshot_call_stack(mut vm)
+        }
+        fail JsError.Aborted(vm.abort_reason.clone())
+    }
+    vm.instructions += 1
+    if vm.instructions > vm.max_instructions {
+        if vm.pending_stack.is_empty() && !vm.call_stack.is_empty() {
+            snapshot_call_stack(mut vm)
+        }
+        fail JsError.FuelExhausted
+    }
+    if vm.max_heap_objects > 0 {
+        let live = vm.heap.live_object_count()
+        if live > vm.base_heap_objects && (live - vm.base_heap_objects) > vm.max_heap_objects {
+            if vm.pending_stack.is_empty() && !vm.call_stack.is_empty() {
+                snapshot_call_stack(mut vm)
+            }
+            fail JsError.MemoryLimit
+        }
+    }
+}
+
 /// Evaluate a JavaScript script and return its completion value as `JsVal`.
 pub fn Vm.eval(mut vm: Vm, src: str) -> JsVal fails { JsError } {
     provide { HostCall.None } {
@@ -1455,9 +1622,25 @@ pub fn Vm.eval(mut vm: Vm, src: str) -> JsVal fails { JsError } {
     }
 }
 
+/// Evaluate a named JavaScript script (for source locations in diagnostics) and return `JsVal`.
+pub fn Vm.eval_named(mut vm: Vm, source_name: str, src: str) -> JsVal fails { JsError } {
+    provide { HostCall.None } {
+        vm.eval_named_with_host(source_name, src)?
+    }
+}
+
 /// Evaluate a JavaScript script with a live `HostCall` service layer.
 pub fn Vm.eval_with_host(mut vm: Vm, src: str) -> JsVal needs { HostCall } fails { JsError } {
-    let val = vm.eval_raw(src)?
+    vm.eval_named_with_host("<script>", src)?
+}
+
+/// Evaluate a named JavaScript script with a live `HostCall` service layer.
+pub fn Vm.eval_named_with_host(
+    mut vm: Vm,
+    source_name: str,
+    src: str,
+) -> JsVal needs { HostCall } fails { JsError } {
+    let val = vm.eval_raw_named(source_name, src)?
     value_to_js_val(vm.heap, val)
 }
 
@@ -1470,20 +1653,292 @@ pub fn Vm.eval_to_string(mut vm: Vm, src: str) -> str fails { JsError } {
 
 /// Evaluate a JavaScript script with a live `HostCall` layer and format its completion value.
 pub fn Vm.eval_to_string_with_host(mut vm: Vm, src: str) -> str needs { HostCall } fails { JsError } {
-    let val = vm.eval_raw(src)?
+    let val = vm.eval_raw_named("<script>", src)?
     val.to_display(vm.heap)
 }
 
-priv fn Vm.eval_raw(mut vm: Vm, source: str) -> Value needs { HostCall } fails { JsError } {
-    let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+priv fn Vm.eval_raw_named(mut vm: Vm, source_name: str, source: str) -> Value needs { HostCall } fails { JsError } {
+    vm.last_diag = .None
+    vm.pending_stack.clear()
+    if vm.aborted {
+        let err = JsError.Aborted(vm.abort_reason.clone())
+        vm.last_diag = .Some(diagnostic_from_js_error(vm, err, source_name, SourceLoc {}))
+        fail err
+    }
+    let err_loc = SourceLoc {}
+    let comp_res = try compile_source_detailed(source_name, source, false, mut vm.ast, mut vm.chunks, mut vm.heap, mut err_loc)
+    let chunk_id = match move comp_res {
+        .Ok(cid) => cid
+        .Err(e) => {
+            vm.last_diag = .Some(diagnostic_from_js_error(vm, e, source_name, err_loc))
+            fail e
+        }
+    }
     let res = try run_chunk(mut vm, chunk_id, vm.global_env, vm.global_env)
     let val = match move res {
         .Ok(v) => v
-        .Err(.VmError(e)) => fail e
-        .Err(.JsThrow(thrown)) => fail JsError.Runtime(format_uncaught(vm.heap, thrown))
+        .Err(.VmError(e)) => {
+            vm.last_diag = .Some(diagnostic_from_js_error(vm, e, source_name, SourceLoc {}))
+            fail e
+        }
+        .Err(.JsThrow(thrown)) => {
+            let msg = format_uncaught(vm.heap, thrown)
+            vm.last_diag = .Some(make_diagnostic_from_stack(.RuntimeError, msg, source_name, vm.pending_stack))
+            fail JsError.Runtime(msg)
+        }
     }
-    drain_event_loop(mut vm)?
-    val
+    let drain_res = try drain_event_loop(mut vm)
+    match move drain_res {
+        .Ok(_) => val
+        .Err(e) => {
+            vm.last_diag = .Some(diagnostic_from_js_error(vm, e, source_name, SourceLoc {}))
+            fail e
+        }
+    }
+}
+
+/// Return the rich structured diagnostic captured from the most recent error, if any.
+pub fn Vm.last_diagnostic(vm: Vm) -> Option<JsDiagnostic> {
+    vm.last_diag.clone()
+}
+
+/// Return the number of live script-allocated heap objects above the VM's bootstrap baseline.
+pub fn Vm.script_heap_objects(vm: Vm) -> u64 {
+    let live = vm.heap.live_object_count()
+    if live > vm.base_heap_objects { live - vm.base_heap_objects } else { 0 }
+}
+
+/// Cooperatively abort VM execution with `reason`, cancelling any pending suspended host calls.
+pub fn Vm.abort(mut vm: Vm, reason: str) {
+    vm.aborted = true
+    vm.abort_reason = reason.clone()
+    vm.pending_host_calls.clear()
+    vm.microtasks.clear()
+    vm.timers.clear()
+    vm.active_result = .None
+}
+
+/// Return whether this VM has been aborted via `Vm.abort`.
+pub fn Vm.is_aborted(vm: Vm) -> bool {
+    vm.aborted
+}
+
+/// Clear the cooperative abort flag so the VM can execute new scripts.
+pub fn Vm.reset_abort(mut vm: Vm) {
+    vm.aborted = false
+    vm.abort_reason = ""
+}
+
+/// Register a global async (suspendable) host function named `name`.
+/// Calling `name(...args)` in JS returns a pending `Promise` and records a `HostRequest`
+/// surfaced by `Vm.start` / `Vm.step` until settled via `Vm.resume_ok` or `Vm.resume_err`.
+pub fn Vm.register_async_host_fn(mut vm: Vm, name: str) {
+    let nsid = vm.heap.alloc_str(name)
+    let fid = vm.heap.alloc_bound_native_fn(NAT_ASYNC_HOST_CALL, name, .Some(.Str(nsid)))
+    vm.heap.env_define(vm.global_env, name, .Function(fid))
+}
+
+/// Inspect all currently pending async host requests (useful for batching concurrent `Promise.all` calls).
+pub fn Vm.pending_host_requests(vm: Vm) -> Vec<HostRequest> {
+    let out: Vec<HostRequest> = Vec.with_capacity(vm.pending_host_calls.len())
+    for c in vm.pending_host_calls {
+        out.push(HostRequest {
+            id: c.id
+            name: c.name.clone()
+            args: c.args.clone()
+        })
+    }
+    out
+}
+
+/// Fulfill pending async host request `call_id` with `val` without stepping yet.
+/// Returns `true` if `call_id` was found and settled.
+pub fn Vm.settle_ok(mut vm: Vm, call_id: u64, val: JsVal) -> bool {
+    for i in 0..vm.pending_host_calls.len() {
+        if vm.pending_host_calls[i].id == call_id {
+            let .Some(entry) = vm.pending_host_calls.try_remove(i) else { return false }
+            let raw = js_val_to_value(mut vm.heap, val)
+            fulfill_promise(mut vm, entry.promise, raw)
+            return true
+        }
+    }
+    false
+}
+
+/// Reject pending async host request `call_id` with an `Error(msg)` without stepping yet.
+/// Returns `true` if `call_id` was found and rejected.
+pub fn Vm.settle_err(mut vm: Vm, call_id: u64, msg: str) -> bool {
+    for i in 0..vm.pending_host_calls.len() {
+        if vm.pending_host_calls[i].id == call_id {
+            let .Some(entry) = vm.pending_host_calls.try_remove(i) else { return false }
+            let err = make_js_error(mut vm.heap, "Error", msg)
+            reject_promise(mut vm, entry.promise, err)
+            return true
+        }
+    }
+    false
+}
+
+/// Start executing `src` under the suspend/resume API (returns `.Completed`, `.Suspended`, or `.Failed`).
+pub fn Vm.start(mut vm: Vm, src: str) -> RunStatus {
+    vm.start_named("<script>", src)
+}
+
+/// Start executing a named script under the suspend/resume API.
+pub fn Vm.start_named(mut vm: Vm, source_name: str, src: str) -> RunStatus {
+    provide { HostCall.None } {
+        vm.start_named_with_host(source_name, src)
+    }
+}
+
+/// Start executing `src` with both sync `HostCall` and suspendable async host functions.
+pub fn Vm.start_with_host(mut vm: Vm, src: str) -> RunStatus needs { HostCall } {
+    vm.start_named_with_host("<script>", src)
+}
+
+/// Start executing a named script with both sync `HostCall` and suspendable async host functions.
+pub fn Vm.start_named_with_host(mut vm: Vm, source_name: str, src: str) -> RunStatus needs { HostCall } {
+    vm.last_diag = .None
+    vm.pending_stack.clear()
+    vm.active_source_name = source_name.clone()
+    vm.active_result = .None
+    if vm.aborted {
+        let diag = diagnostic_from_js_error(vm, .Aborted(vm.abort_reason.clone()), source_name, SourceLoc {})
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    let err_loc = SourceLoc {}
+    let comp_res = try compile_source_detailed(source_name, src, false, mut vm.ast, mut vm.chunks, mut vm.heap, mut err_loc)
+    let chunk_id = match move comp_res {
+        .Ok(cid) => cid
+        .Err(e) => {
+            let diag = diagnostic_from_js_error(vm, e, source_name, err_loc)
+            vm.last_diag = .Some(diag.clone())
+            return .Failed(diag)
+        }
+    }
+    let res = try run_chunk(mut vm, chunk_id, vm.global_env, vm.global_env)
+    let val = match move res {
+        .Ok(v) => v
+        .Err(.VmError(e)) => {
+            let diag = diagnostic_from_js_error(vm, e, source_name, SourceLoc {})
+            vm.last_diag = .Some(diag.clone())
+            return .Failed(diag)
+        }
+        .Err(.JsThrow(thrown)) => {
+            let msg = format_uncaught(vm.heap, thrown)
+            let diag = make_diagnostic_from_stack(.RuntimeError, msg, source_name, vm.pending_stack)
+            vm.last_diag = .Some(diag.clone())
+            return .Failed(diag)
+        }
+    }
+    vm.active_result = .Some(val)
+    vm.step_with_host()
+}
+
+/// Advance microtasks and timers until execution completes, suspends on a `HostRequest`, or fails.
+pub fn Vm.step(mut vm: Vm) -> RunStatus {
+    provide { HostCall.None } {
+        vm.step_with_host()
+    }
+}
+
+/// Advance microtasks and timers with a live `HostCall` layer.
+pub fn Vm.step_with_host(mut vm: Vm) -> RunStatus needs { HostCall } {
+    let source_name = vm.active_source_name.clone()
+    if vm.aborted {
+        let diag = diagnostic_from_js_error(vm, .Aborted(vm.abort_reason.clone()), source_name, SourceLoc {})
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    let drain_res = try drain_event_loop_step(mut vm)
+    match move drain_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let diag = diagnostic_from_js_error(vm, e, source_name, SourceLoc {})
+            vm.last_diag = .Some(diag.clone())
+            vm.active_result = .None
+            return .Failed(diag)
+        }
+    }
+    if !vm.pending_host_calls.is_empty() {
+        let req = HostRequest {
+            id: vm.pending_host_calls[0].id
+            name: vm.pending_host_calls[0].name.clone()
+            args: vm.pending_host_calls[0].args.clone()
+        }
+        return .Suspended(req)
+    }
+    let res_val = vm.active_result ?? .Undefined
+    vm.active_result = .None
+    if res_val is .Promise(pid) {
+        let pidx = pid.raw.to_u64()
+        if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].alive {
+            match vm.heap.promises[pidx].state {
+                .Fulfilled => return .Completed(value_to_js_val(vm.heap, vm.heap.promises[pidx].value))
+                .Rejected => {
+                    let msg = format_uncaught(vm.heap, vm.heap.promises[pidx].value)
+                    let diag = make_diagnostic_from_stack(.RuntimeError, msg, source_name, vm.pending_stack)
+                    vm.last_diag = .Some(diag.clone())
+                    return .Failed(diag)
+                }
+                .Pending => return .Completed(value_to_js_val(vm.heap, res_val))
+            }
+        }
+    }
+    .Completed(value_to_js_val(vm.heap, res_val))
+}
+
+/// Fulfill pending async host request `call_id` with `val` and step execution.
+pub fn Vm.resume_ok(mut vm: Vm, call_id: u64, val: JsVal) -> RunStatus {
+    provide { HostCall.None } {
+        vm.resume_ok_with_host(call_id, val)
+    }
+}
+
+/// Fulfill pending async host request `call_id` with `val` and step execution with a live `HostCall` layer.
+pub fn Vm.resume_ok_with_host(mut vm: Vm, call_id: u64, val: JsVal) -> RunStatus needs { HostCall } {
+    if vm.aborted {
+        let diag = diagnostic_from_js_error(vm, .Aborted(vm.abort_reason.clone()), vm.active_source_name, SourceLoc {})
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    if !vm.settle_ok(call_id, val) {
+        let diag = JsDiagnostic {
+            kind: .RuntimeError
+            message: "unknown or already-settled host call id $call_id"
+            source_name: vm.active_source_name.clone()
+        }
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    vm.step_with_host()
+}
+
+/// Reject pending async host request `call_id` with `Error(msg)` and step execution.
+pub fn Vm.resume_err(mut vm: Vm, call_id: u64, msg: str) -> RunStatus {
+    provide { HostCall.None } {
+        vm.resume_err_with_host(call_id, msg)
+    }
+}
+
+/// Reject pending async host request `call_id` with `Error(msg)` and step execution with a live `HostCall` layer.
+pub fn Vm.resume_err_with_host(mut vm: Vm, call_id: u64, msg: str) -> RunStatus needs { HostCall } {
+    if vm.aborted {
+        let diag = diagnostic_from_js_error(vm, .Aborted(vm.abort_reason.clone()), vm.active_source_name, SourceLoc {})
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    if !vm.settle_err(call_id, msg) {
+        let diag = JsDiagnostic {
+            kind: .RuntimeError
+            message: "unknown or already-settled host call id $call_id"
+            source_name: vm.active_source_name.clone()
+        }
+        vm.last_diag = .Some(diag.clone())
+        return .Failed(diag)
+    }
+    vm.step_with_host()
 }
 
 /// Register an ES module's source code under `specifier` for `import`/`export` resolution.
@@ -1501,16 +1956,36 @@ pub fn Vm.eval_module(mut vm: Vm, src: str) -> JsVal fails { JsError } {
 
 /// Evaluate an ES module source registered under `specifier` and return its namespace object.
 pub fn Vm.eval_module_named(mut vm: Vm, specifier: str, src: str) -> JsVal fails { JsError } {
+    vm.last_diag = .None
+    vm.pending_stack.clear()
+    if vm.aborted {
+        let err = JsError.Aborted(vm.abort_reason.clone())
+        vm.last_diag = .Some(diagnostic_from_js_error(vm, err, specifier, SourceLoc {}))
+        fail err
+    }
     vm.register_module(specifier, src)
     provide { HostCall.None } {
         let res = try load_or_eval_module(mut vm, specifier)
         let ns = match move res {
             .Ok(oid) => oid
-            .Err(.VmError(e)) => fail e
-            .Err(.JsThrow(thrown)) => fail JsError.Runtime(format_uncaught(vm.heap, thrown))
+            .Err(.VmError(e)) => {
+                vm.last_diag = .Some(diagnostic_from_js_error(vm, e, specifier, SourceLoc {}))
+                fail e
+            }
+            .Err(.JsThrow(thrown)) => {
+                let msg = format_uncaught(vm.heap, thrown)
+                vm.last_diag = .Some(make_diagnostic_from_stack(.RuntimeError, msg, specifier, vm.pending_stack))
+                fail JsError.Runtime(msg)
+            }
         }
-        drain_event_loop(mut vm)?
-        .Object(ns)
+        let drain_res = try drain_event_loop(mut vm)
+        match move drain_res {
+            .Ok(_) => .Object(ns)
+            .Err(e) => {
+                vm.last_diag = .Some(diagnostic_from_js_error(vm, e, specifier, SourceLoc {}))
+                fail e
+            }
+        }
     }
 }
 
@@ -1716,6 +2191,18 @@ pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats {
     for buf in vm.spread_buf {
         for v in buf { roots.push(v) }
     }
+    for phc in vm.pending_host_calls {
+        roots.push(.Promise(phc.promise))
+        for a in phc.args {
+            match a {
+                .Object(oid) => roots.push(.Object(oid))
+                .Array(aid) => roots.push(.Array(aid))
+                .Function(fid) => roots.push(.Function(fid))
+                _ => {}
+            }
+        }
+    }
+    if vm.active_result is .Some(av) { roots.push(av) }
     vm.heap.collect_garbage_with_envs(roots, env_roots)
 }
 
@@ -1869,9 +2356,9 @@ priv fn make_js_error(mut heap: Heap, kind: str, msg: str) -> Value {
 }
 
 priv fn tick(mut vm: Vm) -> () fails { ExecError } {
-    vm.instructions += 1
-    if vm.instructions > vm.max_instructions {
-        fail ExecError.VmError(.FuelExhausted)
+    let res = try check_vm_limits(mut vm)
+    if res is .Err(e) {
+        fail ExecError.VmError(e)
     }
 }
 
@@ -3861,7 +4348,10 @@ priv fn run_chunk_from(
     allow_await: bool,
     allow_yield: bool,
 ) -> RunOutcome needs { HostCall } fails { ExecError } {
-    if vm.call_depth >= MAX_CALL_DEPTH {
+    if vm.call_depth >= vm.max_call_depth {
+        if vm.pending_stack.is_empty() && !vm.call_stack.is_empty() {
+            snapshot_call_stack(mut vm)
+        }
         let err = make_js_error(mut vm.heap, "RangeError", "Maximum call stack size exceeded")
         fail ExecError.JsThrow(err)
     }
@@ -3871,6 +4361,44 @@ priv fn run_chunk_from(
     vm.current_realm_global = realm_global_of_env(vm, init_fn_env)
     defer { vm.current_realm_global = prev_realm }
 
+    vm.call_stack.push(ActiveFrame { chunk_id, pc: start_pc })
+    let res = try run_chunk_from_inner(
+        mut vm,
+        chunk_id,
+        start_pc,
+        move init_stack,
+        move init_handlers,
+        start_env,
+        init_fn_env,
+        allow_await,
+        allow_yield,
+    )
+    match move res {
+        .Ok(outcome) => {
+            let _ = vm.call_stack.try_pop()
+            outcome
+        }
+        .Err(e) => {
+            if vm.pending_stack.is_empty() {
+                snapshot_call_stack(mut vm)
+            }
+            let _ = vm.call_stack.try_pop()
+            fail e
+        }
+    }
+}
+
+priv fn run_chunk_from_inner(
+    mut vm: Vm,
+    chunk_id: u32,
+    start_pc: u64,
+    move init_stack: Vec<Value>,
+    move init_handlers: Vec<TryHandler>,
+    start_env: EnvId,
+    init_fn_env: EnvId,
+    allow_await: bool,
+    allow_yield: bool,
+) -> RunOutcome needs { HostCall } fails { ExecError } {
     let fn_env = init_fn_env
     let cid = chunk_id.to_u64()
     let stack = move init_stack
@@ -3878,8 +4406,10 @@ priv fn run_chunk_from(
     let cur_env = start_env
     let result_slot: Value = .Undefined
     let pc = start_pc
+    let frame_idx = vm.call_stack.len() - 1
 
     while pc < vm.chunks[cid].ops.len() {
+        vm.call_stack[frame_idx] = ActiveFrame { chunk_id: cid.to_u32(), pc }
         tick(mut vm)?
         let op_pc = pc
         let op = vm.chunks[cid].ops[op_pc]
@@ -3931,6 +4461,7 @@ priv fn run_chunk_from(
                     }
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -3969,6 +4500,7 @@ priv fn run_chunk_from(
                         if !gm.writable && val is .Function(_) {
                             let thrown = make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $name")
                             if handlers.try_pop() is .Some(h) {
+                                vm.pending_stack.clear()
                                 stack.truncate(h.stack_len)
                                 cur_env = h.env
                                 stack.push(thrown)
@@ -4164,6 +4696,7 @@ priv fn run_chunk_from(
                     .Ok(v) => stack.push(v)
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4228,6 +4761,7 @@ priv fn run_chunk_from(
                         if vm.chunks[cid].is_strict {
                             let thrown = make_js_error(mut vm.heap, "TypeError", "Cannot assign to property '$prop'")
                             if handlers.try_pop() is .Some(h) {
+                                vm.pending_stack.clear()
                                 stack.truncate(h.stack_len)
                                 cur_env = h.env
                                 stack.push(thrown)
@@ -4240,6 +4774,7 @@ priv fn run_chunk_from(
                     }
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4278,6 +4813,7 @@ priv fn run_chunk_from(
                     .Err(.JsThrow(thrown)) => {
                         if w_val is .Object(w) { vm.heap.set_prop(w, "\0done", .Bool(true)) }
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4301,6 +4837,7 @@ priv fn run_chunk_from(
                     .Err(.JsThrow(thrown)) => {
                         if w_val is .Object(w) { vm.heap.set_prop(w, "\0done", .Bool(true)) }
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4344,6 +4881,7 @@ priv fn run_chunk_from(
                     .Err(.JsThrow(thrown)) => {
                         if w_val is .Object(w) { vm.heap.set_prop(w, "\0done", .Bool(true)) }
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4374,6 +4912,7 @@ priv fn run_chunk_from(
                     .Ok(.None) => {}
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4469,6 +5008,7 @@ priv fn run_chunk_from(
                     .Ok(parts) => parts
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4616,6 +5156,7 @@ priv fn run_chunk_from(
                     .Ok(.None) => {}
                     .Err(.JsThrow(thrown)) => {
                         if handlers.try_pop() is .Some(h) {
+                            vm.pending_stack.clear()
                             stack.truncate(h.stack_len)
                             cur_env = h.env
                             stack.push(thrown)
@@ -4715,6 +5256,7 @@ priv fn run_chunk_from(
                     return .Returned(ret_val)
                 }
                 if handlers.try_pop() is .Some(h) {
+                    vm.pending_stack.clear()
                     stack.truncate(h.stack_len)
                     cur_env = h.env
                     stack.push(thrown)
@@ -6547,6 +7089,26 @@ priv fn call_native(
             .Err(.Runtime(msg)) => fail ExecError.JsThrow(make_js_error(mut vm.heap, "Error", msg))
             .Err(other) => fail ExecError.VmError(other)
         }
+    }
+    if native_id == NAT_ASYNC_HOST_CALL {
+        let fidx = fid.raw.to_u64()
+        let host_name = if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].bound_data is .Some(.Str(nsid)) {
+            vm.heap.get_str(nsid)
+        } else {
+            ""
+        }
+        let js_args: Vec<JsVal> = Vec.with_capacity(args.len())
+        for a in args { js_args.push(value_to_js_val(vm.heap, a)) }
+        let pid = vm.heap.alloc_promise()
+        let call_id = vm.next_host_call_id
+        vm.next_host_call_id += 1
+        vm.pending_host_calls.push(PendingHostCall {
+            id: call_id
+            name: move host_name
+            args: move js_args
+            promise: pid
+        })
+        return .Promise(pid)
     }
     if native_id == NAT_CONSOLE_LOG {
         let parts: Vec<str> = []

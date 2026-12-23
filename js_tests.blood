@@ -3263,3 +3263,314 @@ test "ShadowRealm and TypedArrays including Float16Array and DataView" {
     """
     assert eval_display(src) == "42|3|1.5|-2.25|20|-100|1.5|-42"
 }
+
+// =========================================================================
+// Sandboxed Embedding: Structured Diagnostics, Resource Limits, Abort, Suspend/Resume
+// =========================================================================
+
+pub layer HostCall.AbortHost: HostCall {
+    fn call(name: str, args: Vec<JsVal>) -> JsVal fails { JsError } {
+        let _ = args
+        if name == "abort_now" {
+            fail JsError.Aborted("host halted execution")
+        }
+        if name == "sync_double" {
+            let n = if args.is_empty() { 0.0 } else { args[0].as_f64() ?? 0.0 }
+            return .Number(n * 2.0)
+        }
+        fail JsError.Runtime("unknown host function: $name")
+    }
+}
+
+test "structured diagnostics for syntax errors include line, column, and caret snippet" {
+    // 1. Parser syntax error on line 2
+    let vm = Vm.new()
+    let bad_parse = "const a = 1;\nconst b = (2 + 3;\n"
+    let res = try vm.eval_named("parse.js", bad_parse)
+    assert res is .Err(.Syntax(_))
+    let .Some(diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert diag.kind == .SyntaxError
+    assert diag.source_name == "parse.js"
+    assert diag.line == 2
+    assert diag.column == 17
+    let rendered = diag.format_diagnostic(bad_parse)
+    assert rendered.contains("SyntaxError:")
+    assert rendered.contains("--> parse.js:2:17")
+    assert rendered.contains("2 | const b = (2 + 3;")
+    assert rendered.contains("  |                 ^")
+
+    // 2. Lexer syntax error (unterminated string)
+    let bad_lex = "let x = 1;\nlet s = \"unterminated\n"
+    let lex_res = try vm.eval_named("lex.js", bad_lex)
+    assert lex_res is .Err(.Syntax(_))
+    let .Some(lex_diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert lex_diag.kind == .SyntaxError
+    assert lex_diag.line == 2
+    assert lex_diag.column == 9
+    let lex_rendered = lex_diag.format_diagnostic(bad_lex)
+    assert lex_rendered.contains("--> lex.js:2:9")
+    assert lex_rendered.contains("  |         ^")
+
+    // 3. Compiler-phase syntax error (illegal break outside loop)
+    let bad_comp = "let x = 1;\nbreak;\n"
+    let comp_res = try vm.eval_named("comp.js", bad_comp)
+    assert comp_res is .Err(.Syntax(_))
+    let .Some(comp_diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert comp_diag.kind == .SyntaxError
+    assert comp_diag.line == 2
+    assert comp_diag.column == 1
+    assert comp_diag.format_diagnostic(bad_comp).contains("2 | break;\n  | ^")
+}
+
+test "structured diagnostics for runtime errors capture multi-frame stack and caret" {
+    let vm = Vm.new()
+    let src = "function inner() {\n    const x = null;\n    return x.boom;\n}\nfunction outer() {\n    try { throw new Error('ignored'); } catch (e) {}\n    return inner();\n}\nouter();\n"
+    let res = try vm.eval_named("app.js", src)
+    assert res is .Err(.Runtime(_))
+    let .Some(diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert diag.kind == .RuntimeError
+    assert diag.source_name == "app.js"
+    assert diag.line == 3
+    assert diag.column == 14
+    assert diag.stack.len() == 3
+    assert diag.stack[0].function_name == "inner"
+    assert diag.stack[0].line == 3
+    assert diag.stack[0].column == 14
+    assert diag.stack[1].function_name == "outer"
+    assert diag.stack[1].line == 7
+    assert diag.stack[2].function_name == "<script>"
+    assert diag.stack[2].line == 9
+
+    let rendered = diag.format_diagnostic(src)
+    assert rendered.contains("RuntimeError: TypeError:")
+    assert rendered.contains("--> app.js:3:14")
+    assert rendered.contains("3 |     return x.boom;")
+    assert rendered.contains("  |              ^")
+    assert rendered.contains("at inner (app.js:3:14)")
+    assert rendered.contains("at outer (app.js:7:")
+    assert rendered.contains("at app.js:9:1")
+}
+
+test "structured diagnostics for FuelExhausted report loop location and stack" {
+    let vm = Vm.new()
+    vm.max_instructions = 200
+    let src = "function spin() {\n    while (true) {}\n}\nspin();\n"
+    let res = try vm.eval_named("spin.js", src)
+    assert res == .Err(.FuelExhausted)
+    let .Some(diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert diag.kind == .FuelExhausted
+    assert diag.source_name == "spin.js"
+    assert diag.line == 2
+    assert diag.stack.len() >= 2
+    assert diag.stack[0].function_name == "spin"
+    let rendered = diag.format_diagnostic(src)
+    assert rendered.contains("FuelExhausted:")
+    assert rendered.contains("--> spin.js:2:")
+    assert rendered.contains("at spin (spin.js:2:")
+}
+
+test "resource limits enforce max_heap_objects (with GC recovery) and configurable max_call_depth" {
+    // 1. max_heap_objects prevents allocation bombs and is uncatchable by JS try/catch
+    let vm = Vm.new()
+    vm.max_heap_objects = 120
+    assert (try vm.eval("1 + 2 * 3")) == .Ok(.Number(7.0))
+
+    let bomb_src = "try {\n    const arr = [];\n    for (let i = 0; i < 500; i++) arr.push({ v: i });\n    'survived';\n} catch (e) {\n    'caught';\n}\n"
+    let bomb_res = try vm.eval_named("bomb.js", bomb_src)
+    assert bomb_res == .Err(.MemoryLimit)
+    let .Some(mem_diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert mem_diag.kind == .MemoryLimit
+    assert mem_diag.line == 3
+    assert mem_diag.format_diagnostic(bomb_src).contains("MemoryLimit:")
+
+    // 2. GC reclaims unreachable objects so subsequent bounded allocations succeed
+    let vm2 = Vm.new()
+    vm2.max_heap_objects = 150
+    let _ = try vm2.eval("(() => { const tmp = []; for (let i = 0; i < 60; i++) tmp.push({ k: i }); })();")
+    assert vm2.script_heap_objects() >= 60
+    let _ = vm2.collect_garbage()
+    let after_gc = vm2.script_heap_objects()
+    assert after_gc < 60
+    let ok2 = try vm2.eval("(() => { const tmp = []; for (let i = 0; i < 60; i++) tmp.push({ k: i }); return tmp.length; })();")
+    assert ok2 == .Ok(.Number(60.0))
+
+    // 3. Configurable max_call_depth
+    let vm3 = Vm.new()
+    vm3.max_call_depth = 6
+    let rec_res = try vm3.eval("function f(n) { return n <= 0 ? 0 : 1 + f(n - 1); } f(10);")
+    assert rec_res is .Err(.Runtime(_))
+    let .Some(rec_diag) = vm3.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert rec_diag.message.contains("Maximum call stack size exceeded")
+    assert (try vm3.eval("f(2)")) == .Ok(.Number(2.0))
+}
+
+test "cooperative abort cancels execution, bypasses JS try/catch, and supports reset_abort" {
+    // 1. Direct vm.abort prevents eval and start
+    let vm = Vm.new()
+    assert !vm.is_aborted()
+    vm.abort("user cancelled")
+    assert vm.is_aborted()
+    let eval_res = try vm.eval("1 + 1")
+    assert eval_res == .Err(.Aborted("user cancelled"))
+    let .Some(abort_diag) = vm.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert abort_diag.kind == .Aborted
+    assert abort_diag.message == "user cancelled"
+
+    // Resetting abort allows reuse
+    vm.reset_abort()
+    assert !vm.is_aborted()
+    assert (try vm.eval("20 + 22")) == .Ok(.Number(42.0))
+
+    // 2. HostCall returning JsError.Aborted is uncatchable by JS try/catch
+    let vm2 = Vm.new()
+    vm2.register_host_fn("abort_now")
+    provide { HostCall.AbortHost } {
+        let res = try vm2.eval_with_host("try { abort_now(); } catch (e) { 'caught'; }")
+        assert res == .Err(.Aborted("host halted execution"))
+    }
+    let .Some(host_diag) = vm2.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert host_diag.kind == .Aborted
+    assert host_diag.message == "host halted execution"
+}
+
+test "async host-call suspend/resume supports sequential awaits, try/catch rejection, and mid-flight abort" {
+    let vm = Vm.new()
+    vm.register_async_host_fn("fetch_item")
+    vm.register_async_host_fn("risky_op")
+
+    let src = """
+        async function workflow() {
+            const first = await fetch_item("alpha");
+            const second = await fetch_item("beta");
+            let recovered = "";
+            try {
+                await risky_op("boom");
+            } catch (e) {
+                recovered = e.message;
+            }
+            return first + "+" + second + ":" + recovered;
+        }
+        workflow();
+    """
+
+    let status = vm.start_named("workflow.js", src)
+    let .Suspended(req1) = move status else {
+        assert false
+        return
+    }
+    assert req1.name == "fetch_item"
+    assert req1.args == [.Str("alpha")]
+
+    // GC while suspended must preserve pending Promise and AsyncFrame
+    let _ = vm.collect_garbage()
+
+    let status2 = vm.resume_ok(req1.id, .Str("A"))
+    let .Suspended(req2) = move status2 else {
+        assert false
+        return
+    }
+    assert req2.name == "fetch_item"
+    assert req2.args == [.Str("beta")]
+
+    let status3 = vm.resume_ok(req2.id, .Str("B"))
+    let .Suspended(req3) = move status3 else {
+        assert false
+        return
+    }
+    assert req3.name == "risky_op"
+    assert req3.args == [.Str("boom")]
+
+    let status4 = vm.resume_err(req3.id, "upstream failed")
+    assert status4 == .Completed(.Str("A+B:upstream failed"))
+
+    // Uncaught async host rejection returns .Failed(JsDiagnostic) with stack frame
+    let fail_src = "async function load() {\n    return await risky_op('x');\n}\nload();\n"
+    let f1 = vm.start_named("load.js", fail_src)
+    let .Suspended(freq) = move f1 else {
+        assert false
+        return
+    }
+    let f2 = vm.resume_err(freq.id, "network down")
+    let .Failed(fdiag) = move f2 else {
+        assert false
+        return
+    }
+    assert fdiag.kind == .RuntimeError
+    assert fdiag.message.contains("network down")
+    assert !fdiag.stack.is_empty()
+    assert fdiag.stack[0].function_name == "load"
+    assert fdiag.stack[0].line == 2
+
+    // Aborting while suspended cancels pending work cleanly
+    let a1 = vm.start("async function wait() { return await fetch_item('hold'); } wait();")
+    let .Suspended(areq) = move a1 else {
+        assert false
+        return
+    }
+    vm.abort("deadline exceeded")
+    let a2 = vm.resume_ok(areq.id, .Str("too late"))
+    let .Failed(adiag) = move a2 else {
+        assert false
+        return
+    }
+    assert adiag.kind == .Aborted
+    assert adiag.message == "deadline exceeded"
+}
+
+test "async host-call suspend/resume handles concurrent Promise.all, out-of-order settlement, and sync HostCall mix" {
+    let vm = Vm.new()
+    vm.register_async_host_fn("fetch_num")
+    vm.register_host_fn("sync_double")
+
+    let src = """
+        async function compute() {
+            const [a, b] = await Promise.all([fetch_num("x"), fetch_num("y")]);
+            return sync_double(a + b);
+        }
+        compute();
+    """
+
+    provide { HostCall.AbortHost } {
+        let s1 = vm.start_with_host(src)
+        assert s1 is .Suspended(_)
+        let pending = vm.pending_host_requests()
+        assert pending.len() == 2
+        assert pending[0].name == "fetch_num"
+        assert pending[0].args == [.Str("x")]
+        assert pending[1].name == "fetch_num"
+        assert pending[1].args == [.Str("y")]
+
+        // Settle second request FIRST, then first request (out-of-order batching)
+        assert vm.settle_ok(pending[1].id, .Number(15.0))
+        assert vm.settle_ok(pending[0].id, .Number(6.0))
+        let done = vm.step_with_host()
+        assert done == .Completed(.Number(42.0))
+    }
+}

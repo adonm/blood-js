@@ -14815,11 +14815,18 @@ priv fn run_async_frame(
     if is_throw {
         let thrown = resumed_val ?? .Undefined
         if f.handlers.try_pop() is .Some(h) {
+            vm.pending_stack.clear()
             f.stack.truncate(h.stack_len)
             f.cur_env = h.env
             f.stack.push(thrown)
             f.pc = h.catch_pc.to_u64()
         } else {
+            if vm.pending_stack.is_empty() {
+                let err_pc = if f.pc > 0 { f.pc - 1 } else { 0 }
+                if make_stack_frame(vm, f.chunk_id, err_pc) is .Some(sf) {
+                    vm.pending_stack.push(move sf)
+                }
+            }
             reject_promise(mut vm, f.promise, thrown)
             return
         }
@@ -14902,10 +14909,7 @@ priv fn drain_microtasks_host(
     mut vm: Vm,
 ) -> () needs { HostCall } fails { JsError } {
     while !vm.microtasks.is_empty() {
-        vm.instructions += 1
-        if vm.instructions > vm.max_instructions {
-            fail JsError.FuelExhausted
-        }
+        check_vm_limits(mut vm)?
         let .Some(task) = vm.microtasks.try_remove(0) else { break }
         match move task {
             .Callback(cb) => {
@@ -15011,10 +15015,40 @@ priv fn drain_event_loop(mut vm: Vm) -> () needs { HostCall } fails { JsError } 
             prune_cancelled_timers(mut vm)
             break
         }
-        vm.instructions += 1
-        if vm.instructions > vm.max_instructions {
-            fail JsError.FuelExhausted
+        check_vm_limits(mut vm)?
+        let .Some(task) = vm.timers.try_remove(idx) else { break }
+        let res = try invoke_value(mut vm, task.callback, .Undefined, [])
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail JsError.Runtime(format_uncaught(vm.heap, thrown))
         }
+        drain_microtasks_host(mut vm)?
+    }
+}
+
+priv fn drain_event_loop_step(mut vm: Vm) -> () needs { HostCall } fails { JsError } {
+    drain_microtasks_host(mut vm)?
+    while vm.pending_host_calls.is_empty() {
+        let best_idx: Option<u64> = .None
+        for i in 0..vm.timers.len() {
+            if vm.timers[i].cancelled || vm.timers[i].interval_ms.is_some() { continue }
+            match best_idx {
+                .None => best_idx = .Some(i)
+                .Some(bi) => {
+                    if vm.timers[i].delay_ms < vm.timers[bi].delay_ms
+                        || (vm.timers[i].delay_ms == vm.timers[bi].delay_ms && vm.timers[i].order < vm.timers[bi].order)
+                    {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(idx) = best_idx else {
+            prune_cancelled_timers(mut vm)
+            break
+        }
+        check_vm_limits(mut vm)?
         let .Some(task) = vm.timers.try_remove(idx) else { break }
         let res = try invoke_value(mut vm, task.callback, .Undefined, [])
         match move res {
@@ -15864,7 +15898,8 @@ priv fn load_or_eval_module(
     vm.modules.insert(specifier.clone(), ns_oid)
     let mod_env = vm.heap.alloc_env(.Some(vm.global_env))
     vm.heap.env_define(mod_env, "\0module_exports", .Object(ns_oid))
-    let cid = try { compile_source_with_strict(src, true, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
+    let err_loc = SourceLoc {}
+    let cid = try { compile_source_detailed(specifier, src, true, mut vm.ast, mut vm.chunks, mut vm.heap, mut err_loc)? } catch {
         e => {
             let _ = vm.modules.remove(specifier)
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", e.message()))

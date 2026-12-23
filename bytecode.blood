@@ -5,6 +5,8 @@ pub enum JsError {
     Syntax(str)
     Runtime(str)
     FuelExhausted
+    MemoryLimit
+    Aborted(str)
 }
 
 pub fn JsError.message(e: JsError) -> str {
@@ -12,7 +14,179 @@ pub fn JsError.message(e: JsError) -> str {
         .Syntax(s) => "SyntaxError: $s"
         .Runtime(s) => "RuntimeError: $s"
         .FuelExhausted => "RangeError: script exceeded instruction budget"
+        .MemoryLimit => "RangeError: script exceeded heap object limit"
+        .Aborted(reason) => {
+            if reason.is_empty() {
+                "AbortError: execution aborted"
+            } else {
+                "AbortError: $reason"
+            }
+        }
     }
+}
+
+/// 1-indexed line and column location in JS source text.
+@derive(Copy, Eq, Show)
+pub struct SourceLoc {
+    pub line: u32 = 0
+    pub column: u32 = 0
+}
+
+/// Structured error category for sandboxed JS execution diagnostics.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    SyntaxError
+    RuntimeError
+    FuelExhausted
+    MemoryLimit
+    Aborted
+}
+
+pub fn ErrorKind.label(k: ErrorKind) -> str {
+    match k {
+        .SyntaxError => "SyntaxError"
+        .RuntimeError => "RuntimeError"
+        .FuelExhausted => "FuelExhausted"
+        .MemoryLimit => "MemoryLimit"
+        .Aborted => "Aborted"
+    }
+}
+
+/// Single JS call-stack frame captured on error.
+@derive(Eq, Show)
+pub struct StackFrame {
+    pub function_name: str
+    pub source_name: str
+    pub line: u32
+    pub column: u32
+}
+
+/// Rich structured diagnostic produced for syntax, runtime, resource-limit, and abort errors.
+@derive(Eq, Show)
+pub struct JsDiagnostic {
+    pub kind: ErrorKind
+    pub message: str
+    pub source_name: str = ""
+    pub line: u32 = 0
+    pub column: u32 = 0
+    pub stack: Vec<StackFrame> = []
+}
+
+priv fn extract_source_line(src: str, target_line: u32) -> Option<str> {
+    if target_line == 0 { return .None }
+    let n = src.len()
+    let cur_line: u32 = 1
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            if cur_line == target_line {
+                let v: view str = src[line_start..i]
+                return .Some(v.to_owned())
+            }
+            cur_line += 1
+            if b == '\r' && i + 1 < n && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+    if cur_line == target_line {
+        let v: view str = src[line_start..n]
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// Render a human-readable diagnostic with source location, offending source line, `^` caret,
+/// and JS call stack frames (when available).
+pub fn JsDiagnostic.format_diagnostic(d: JsDiagnostic, src: str) -> str {
+    let label = d.kind.label()
+    let out = if d.message.is_empty() {
+        label.clone()
+    } else if d.message.starts_with("$label:") {
+        d.message.clone()
+    } else {
+        "$label: ${d.message}"
+    }
+    let loc_name = if d.source_name.is_empty() { "<script>" } else { d.source_name.clone() }
+    if d.line > 0 {
+        let col = if d.column > 0 { d.column } else { 1u32 }
+        out.push("\n  --> $loc_name:${d.line}:$col")
+        if extract_source_line(src, d.line) is .Some(line_text) {
+            let num_str = "${d.line}"
+            let pad = std.text.repeat(" ", num_str.len())
+            out.push("\n$pad |")
+            out.push("\n$num_str | $line_text")
+            let caret_pad = ""
+            let target_idx = (col - 1).to_u64()
+            let k: u64 = 0
+            while k < target_idx {
+                if k < line_text.len() && line_text.byte(k) == '\t' {
+                    caret_pad.push("\t")
+                } else {
+                    caret_pad.push(" ")
+                }
+                k += 1
+            }
+            out.push("\n$pad | $caret_pad^")
+        }
+    }
+    for f in d.stack {
+        let fname = if f.source_name.is_empty() { "<script>" } else { f.source_name.clone() }
+        if f.function_name.is_empty() || f.function_name == "<script>" {
+            out.push("\n  at $fname:${f.line}:${f.column}")
+        } else {
+            out.push("\n  at ${f.function_name} ($fname:${f.line}:${f.column})")
+        }
+    }
+    out
+}
+
+priv fn build_line_starts(src: str) -> Vec<u32> {
+    let starts: Vec<u32> = [0]
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' {
+            starts.push((i + 1).to_u32())
+            i += 1
+        } else if b == '\r' {
+            if i + 1 < n && src.byte(i + 1) == '\n' {
+                starts.push((i + 2).to_u32())
+                i += 2
+            } else {
+                starts.push((i + 1).to_u32())
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    starts
+}
+
+priv fn offset_to_loc(line_starts: Vec<u32>, offset: u32) -> SourceLoc {
+    if line_starts.is_empty() { return SourceLoc { line: 1, column: 1 } }
+    let lo: u64 = 0
+    let hi: u64 = line_starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = line_starts[lo]
+    let col = if offset >= line_start { offset - line_start + 1 } else { 1 }
+    SourceLoc { line: (lo + 1).to_u32(), column: col }
 }
 
 /// Compact value-type bytecode instruction for the stack VM.
@@ -200,6 +374,7 @@ pub const IC_UNINIT: u32 = 4294967295
 pub struct Chunk {
     pub name: str = ""
     pub self_name: str = ""
+    pub source_name: str = "<script>"
     pub source_text: str = ""
     pub is_arrow: bool = false
     pub is_async: bool = false
@@ -211,16 +386,19 @@ pub struct Chunk {
     pub params: Vec<str> = []
     pub rest_param: str = ""
     pub ops: Vec<Op> = []
+    pub op_locs: Vec<SourceLoc> = []
     pub consts: Vec<Value> = []
     pub names: Vec<str> = []
     pub ic_shape: Vec<u32> = []
     pub ic_slot: Vec<u32> = []
     pub ic_target_shape: Vec<u32> = []
+    priv cur_loc: SourceLoc = SourceLoc {}
 }
 
 pub fn Chunk.emit(mut c: Chunk, op: Op) -> u32 {
     let idx = c.ops.len().to_u32()
     c.ops.push(op)
+    c.op_locs.push(c.cur_loc)
     c.ic_shape.push(IC_UNINIT)
     c.ic_slot.push(0)
     c.ic_target_shape.push(IC_UNINIT)
@@ -533,19 +711,36 @@ pub struct AstArena {
     priv exprs: Vec<Expr> = []
     priv stmts: Vec<Stmt> = []
     priv pats: Vec<Pattern> = []
+    priv expr_spans: Vec<u32> = []
+    priv stmt_spans: Vec<u32> = []
+    priv cur_span: u32 = 0
+    priv cur_source_name: str = "<script>"
+    priv cur_line_starts: Vec<u32> = []
     priv next_class_id: u32 = 1
 }
 
 priv fn AstArena.add_expr(mut a: AstArena, move e: Expr) -> ExprId {
     let id = ExprId { raw: a.exprs.len().to_u32() }
     a.exprs.push(move e)
+    a.expr_spans.push(a.cur_span)
     id
 }
 
 priv fn AstArena.add_stmt(mut a: AstArena, move s: Stmt) -> StmtId {
     let id = StmtId { raw: a.stmts.len().to_u32() }
     a.stmts.push(move s)
+    a.stmt_spans.push(a.cur_span)
     id
+}
+
+priv fn AstArena.expr_span(a: AstArena, id: ExprId) -> u32 {
+    let idx = id.raw.to_u64()
+    if idx < a.expr_spans.len() { a.expr_spans[idx] } else { 0 }
+}
+
+priv fn AstArena.stmt_span(a: AstArena, id: StmtId) -> u32 {
+    let idx = id.raw.to_u64()
+    if idx < a.stmt_spans.len() { a.stmt_spans[idx] } else { 0 }
 }
 
 priv fn AstArena.add_pat(mut a: AstArena, move p: Pattern) -> PatId {
@@ -1454,6 +1649,11 @@ priv fn parse_radix_f64(digits: str, radix: u32) -> f64 {
 }
 
 priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
+    let err_off: u32 = 0
+    tokenize_with_cursor(src, mut err_off)?
+}
+
+priv fn tokenize_with_cursor(src: str, mut err_offset: u32) -> Vec<Tok> fails { JsError } {
     let tokens: Vec<Tok> = []
     let paren_kind_stack: Vec<u8> = []
     let brace_is_expr_stack: Vec<bool> = []
@@ -1465,6 +1665,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
     let line: u32 = 1
 
     while i < n {
+        err_offset = i.to_u32()
         let b = src.byte(i)
         if is_ws(b) {
             if b == '\n' || b == '\r' { line += 1 }
@@ -1515,6 +1716,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
             continue
         }
         if b == '/' && can_start_regex(tokens, last_rparen_kind, last_rbrace_is_expr) {
+            let tok_start = i
             let start_line = line
             i += 1
             let pat = ""
@@ -1569,10 +1771,13 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 kind: .RegExp { pattern: move pat, flags: move flags_s }
                 line: start_line
                 end_line: line
+                start: tok_start.to_u32()
+                end: i.to_u32()
             })
             continue
         }
         if b == '"' || b == '\'' {
+            let tok_start = i
             let q = b
             let start_line = line
             i += 1
@@ -1582,11 +1787,13 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
             while i < n && src.byte(i) != q {
                 let c = src.byte(i)
                 if c == '\n' || c == '\r' {
+                    err_offset = tok_start.to_u32()
                     fail JsError.Syntax("unterminated string")
                 }
                 if c == '\\' {
-                    if i + 1 >= n { fail JsError.Syntax("unterminated string") }
+                    if i + 1 >= n { err_offset = i.to_u32(); fail JsError.Syntax("unterminated string") }
                     had_esc = true
+                    err_offset = i.to_u32()
                     let (next_i, oct) = decode_escape_checked(src, i + 1, false, mut out, mut line)?
                     if oct { has_oct = true }
                     i = next_i
@@ -1596,18 +1803,21 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                     i += dec.len
                 }
             }
-            if i >= n { fail JsError.Syntax("unterminated string") }
+            if i >= n { err_offset = tok_start.to_u32(); fail JsError.Syntax("unterminated string") }
             i += 1
             tokens.push(Tok {
                 kind: .Str(move out)
                 line: start_line
                 end_line: line
+                start: tok_start.to_u32()
+                end: i.to_u32()
                 had_escape: had_esc
                 has_legacy_octal: has_oct
             })
             continue
         }
         if b == '`' {
+            let tok_start = i
             let start_line = line
             i += 1
             let seg = ""
@@ -1654,6 +1864,8 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                             kind: .TplHead { cooked: move seg, raw: move raw_seg }
                             line: start_line
                             end_line: line
+                            start: tok_start.to_u32()
+                            end: (i + 2).to_u32()
                             was_template: true
                         })
                     } else {
@@ -1661,6 +1873,8 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                             kind: .TplMid { cooked: move seg, raw: move raw_seg }
                             line
                             end_line: line
+                            start: tok_start.to_u32()
+                            end: (i + 2).to_u32()
                         })
                     }
                     seg = ""
@@ -1739,13 +1953,23 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                     }
                     if depth != 0 { fail JsError.Syntax("unterminated template expression") }
                     let ev: view str = src[expr_start..i]
-                    let inner_toks = tokenize(ev.to_owned())?
+                    let inner_err: u32 = 0
+                    let inner_res = try tokenize_with_cursor(ev.to_owned(), mut inner_err)
+                    let inner_toks = match move inner_res {
+                        .Ok(ts) => ts
+                        .Err(e) => {
+                            err_offset = (expr_start + inner_err.to_u64()).to_u32()
+                            fail e
+                        }
+                    }
                     for it in inner_toks {
                         if it.kind != .Eof {
                             tokens.push(Tok {
                                 kind: move it.kind
                                 line
                                 end_line: line
+                                start: (expr_start + it.start.to_u64()).to_u32()
+                                end: (expr_start + it.end.to_u64()).to_u32()
                                 was_template: it.was_template
                                 had_escape: it.had_escape
                                 has_legacy_octal: it.has_legacy_octal
@@ -1767,12 +1991,16 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                     kind: .TplTail { cooked: move seg, raw: move raw_seg }
                     line
                     end_line: line
+                    start: tok_start.to_u32()
+                    end: i.to_u32()
                 })
             } else {
                 tokens.push(Tok {
                     kind: .TplNoSub { cooked: move seg, raw: move raw_seg }
                     line: start_line
                     end_line: line
+                    start: tok_start.to_u32()
+                    end: i.to_u32()
                     was_template: true
                 })
             }
@@ -1790,11 +2018,11 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 if i < n && src.byte(i) == 'n' {
                     i += 1
                     check_no_ident_after_num(src, i)?
-                    tokens.push(Tok { kind: .BigInt("0x$hex"), line })
+                    tokens.push(Tok { kind: .BigInt("0x$hex"), line, start: s.to_u32(), end: i.to_u32() })
                 } else {
                     check_no_ident_after_num(src, i)?
                     let num = parse_radix_f64(hex, 16)
-                    tokens.push(Tok { kind: .Number(num), line })
+                    tokens.push(Tok { kind: .Number(num), line, start: s.to_u32(), end: i.to_u32() })
                 }
                 continue
             }
@@ -1808,11 +2036,11 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 if i < n && src.byte(i) == 'n' {
                     i += 1
                     check_no_ident_after_num(src, i)?
-                    tokens.push(Tok { kind: .BigInt("0b$bits"), line })
+                    tokens.push(Tok { kind: .BigInt("0b$bits"), line, start: s.to_u32(), end: i.to_u32() })
                 } else {
                     check_no_ident_after_num(src, i)?
                     let num = parse_radix_f64(bits, 2)
-                    tokens.push(Tok { kind: .Number(num), line })
+                    tokens.push(Tok { kind: .Number(num), line, start: s.to_u32(), end: i.to_u32() })
                 }
                 continue
             }
@@ -1826,11 +2054,11 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 if i < n && src.byte(i) == 'n' {
                     i += 1
                     check_no_ident_after_num(src, i)?
-                    tokens.push(Tok { kind: .BigInt("0o$oct"), line })
+                    tokens.push(Tok { kind: .BigInt("0o$oct"), line, start: s.to_u32(), end: i.to_u32() })
                 } else {
                     check_no_ident_after_num(src, i)?
                     let num = parse_radix_f64(oct, 8)
-                    tokens.push(Tok { kind: .Number(num), line })
+                    tokens.push(Tok { kind: .Number(num), line, start: s.to_u32(), end: i.to_u32() })
                 }
                 continue
             }
@@ -1851,7 +2079,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 }
                 i += 1
                 check_no_ident_after_num(src, i)?
-                tokens.push(Tok { kind: .BigInt(move int_part), line })
+                tokens.push(Tok { kind: .BigInt(move int_part), line, start: s.to_u32(), end: i.to_u32() })
                 continue
             }
             let has_dot = false
@@ -1897,7 +2125,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                     std.Malformed { .. } => fail JsError.Syntax("invalid number `$raw`")
                 }
             }
-            tokens.push(Tok { kind: .Number(num), line, has_legacy_octal: is_legacy_octal })
+            tokens.push(Tok { kind: .Number(num), line, start: s.to_u32(), end: i.to_u32(), has_legacy_octal: is_legacy_octal })
             continue
         }
         if b == '#' && i + 1 < n {
@@ -2003,88 +2231,90 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
         }
 
         if i + 3 < n && b == '>' && src.byte(i + 1) == '>' && src.byte(i + 2) == '>' && src.byte(i + 3) == '=' {
-            tokens.push(Tok { kind: .GtGtGtEq, line })
+            tokens.push(Tok { kind: .GtGtGtEq, line, start: i.to_u32(), end: (i + 4).to_u32() })
             i += 4
             continue
         }
         if i + 2 < n && b == '?' && src.byte(i + 1) == '?' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .QuestionQuestionEq, line })
+            tokens.push(Tok { kind: .QuestionQuestionEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '&' && src.byte(i + 1) == '&' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .AndAndEq, line })
+            tokens.push(Tok { kind: .AndAndEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '|' && src.byte(i + 1) == '|' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .OrOrEq, line })
+            tokens.push(Tok { kind: .OrOrEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '.' && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
-            tokens.push(Tok { kind: .DotDotDot, line })
+            tokens.push(Tok { kind: .DotDotDot, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '=' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .EqEqEq, line })
+            tokens.push(Tok { kind: .EqEqEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '!' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .BangEqEq, line })
+            tokens.push(Tok { kind: .BangEqEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '*' && src.byte(i + 1) == '*' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .StarStarEq, line })
+            tokens.push(Tok { kind: .StarStarEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '<' && src.byte(i + 1) == '<' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .LtLtEq, line })
+            tokens.push(Tok { kind: .LtLtEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '>' && src.byte(i + 1) == '>' && src.byte(i + 2) == '=' {
-            tokens.push(Tok { kind: .GtGtEq, line })
+            tokens.push(Tok { kind: .GtGtEq, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 2 < n && b == '>' && src.byte(i + 1) == '>' && src.byte(i + 2) == '>' {
-            tokens.push(Tok { kind: .GtGtGt, line })
+            tokens.push(Tok { kind: .GtGtGt, line, start: i.to_u32(), end: (i + 3).to_u32() })
             i += 3
             continue
         }
         if i + 1 < n {
             let b2 = src.byte(i + 1)
-            if b == '?' && b2 == '?' { tokens.push(Tok { kind: .QuestionQuestion, line }); i += 2; continue }
+            let s2 = i.to_u32()
+            let e2 = (i + 2).to_u32()
+            if b == '?' && b2 == '?' { tokens.push(Tok { kind: .QuestionQuestion, line, start: s2, end: e2 }); i += 2; continue }
             if b == '?' && b2 == '.' && !(i + 2 < n && is_digit(src.byte(i + 2))) {
-                tokens.push(Tok { kind: .QuestionDot, line })
+                tokens.push(Tok { kind: .QuestionDot, line, start: s2, end: e2 })
                 i += 2
                 continue
             }
-            if b == '=' && b2 == '>' { tokens.push(Tok { kind: .Arrow, line }); i += 2; continue }
-            if b == '=' && b2 == '=' { tokens.push(Tok { kind: .EqEq, line }); i += 2; continue }
-            if b == '!' && b2 == '=' { tokens.push(Tok { kind: .BangEq, line }); i += 2; continue }
-            if b == '<' && b2 == '=' { tokens.push(Tok { kind: .Le, line }); i += 2; continue }
-            if b == '>' && b2 == '=' { tokens.push(Tok { kind: .Ge, line }); i += 2; continue }
-            if b == '<' && b2 == '<' { tokens.push(Tok { kind: .LtLt, line }); i += 2; continue }
-            if b == '>' && b2 == '>' { tokens.push(Tok { kind: .GtGt, line }); i += 2; continue }
-            if b == '*' && b2 == '*' { tokens.push(Tok { kind: .StarStar, line }); i += 2; continue }
-            if b == '&' && b2 == '&' { tokens.push(Tok { kind: .AndAnd, line }); i += 2; continue }
-            if b == '|' && b2 == '|' { tokens.push(Tok { kind: .OrOr, line }); i += 2; continue }
-            if b == '&' && b2 == '=' { tokens.push(Tok { kind: .AmpEq, line }); i += 2; continue }
-            if b == '|' && b2 == '=' { tokens.push(Tok { kind: .PipeEq, line }); i += 2; continue }
-            if b == '^' && b2 == '=' { tokens.push(Tok { kind: .CaretEq, line }); i += 2; continue }
-            if b == '+' && b2 == '+' { tokens.push(Tok { kind: .PlusPlus, line }); i += 2; continue }
-            if b == '-' && b2 == '-' { tokens.push(Tok { kind: .MinusMinus, line }); i += 2; continue }
-            if b == '+' && b2 == '=' { tokens.push(Tok { kind: .PlusEq, line }); i += 2; continue }
-            if b == '-' && b2 == '=' { tokens.push(Tok { kind: .MinusEq, line }); i += 2; continue }
-            if b == '*' && b2 == '=' { tokens.push(Tok { kind: .StarEq, line }); i += 2; continue }
-            if b == '/' && b2 == '=' { tokens.push(Tok { kind: .SlashEq, line }); i += 2; continue }
-            if b == '%' && b2 == '=' { tokens.push(Tok { kind: .PercentEq, line }); i += 2; continue }
+            if b == '=' && b2 == '>' { tokens.push(Tok { kind: .Arrow, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '=' && b2 == '=' { tokens.push(Tok { kind: .EqEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '!' && b2 == '=' { tokens.push(Tok { kind: .BangEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '<' && b2 == '=' { tokens.push(Tok { kind: .Le, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '>' && b2 == '=' { tokens.push(Tok { kind: .Ge, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '<' && b2 == '<' { tokens.push(Tok { kind: .LtLt, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '>' && b2 == '>' { tokens.push(Tok { kind: .GtGt, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '*' && b2 == '*' { tokens.push(Tok { kind: .StarStar, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '&' && b2 == '&' { tokens.push(Tok { kind: .AndAnd, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '|' && b2 == '|' { tokens.push(Tok { kind: .OrOr, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '&' && b2 == '=' { tokens.push(Tok { kind: .AmpEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '|' && b2 == '=' { tokens.push(Tok { kind: .PipeEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '^' && b2 == '=' { tokens.push(Tok { kind: .CaretEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '+' && b2 == '+' { tokens.push(Tok { kind: .PlusPlus, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '-' && b2 == '-' { tokens.push(Tok { kind: .MinusMinus, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '+' && b2 == '=' { tokens.push(Tok { kind: .PlusEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '-' && b2 == '=' { tokens.push(Tok { kind: .MinusEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '*' && b2 == '=' { tokens.push(Tok { kind: .StarEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '/' && b2 == '=' { tokens.push(Tok { kind: .SlashEq, line, start: s2, end: e2 }); i += 2; continue }
+            if b == '%' && b2 == '=' { tokens.push(Tok { kind: .PercentEq, line, start: s2, end: e2 }); i += 2; continue }
         }
 
         if b == '(' {
@@ -2101,20 +2331,20 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
                 0u8
             }
             paren_kind_stack.push(pkind)
-            tokens.push(Tok { kind: .LParen, line })
+            tokens.push(Tok { kind: .LParen, line, start: i.to_u32(), end: (i + 1).to_u32() })
             i += 1
             continue
         }
         if b == ')' {
             last_rparen_kind = paren_kind_stack.try_pop() ?? 0u8
-            tokens.push(Tok { kind: .RParen, line })
+            tokens.push(Tok { kind: .RParen, line, start: i.to_u32(), end: (i + 1).to_u32() })
             i += 1
             continue
         }
         if b == '{' {
             pending_fn_expr_params = false
             brace_is_expr_stack.push(is_expr_before_brace(tokens, last_rparen_kind))
-            tokens.push(Tok { kind: .LBrace, line })
+            tokens.push(Tok { kind: .LBrace, line, start: i.to_u32(), end: (i + 1).to_u32() })
             i += 1
             continue
         }
@@ -2151,7 +2381,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { JsError } {
         i += 1
     }
 
-    tokens.push(Tok { kind: .Eof, line })
+    tokens.push(Tok { kind: .Eof, line, start: n.to_u32(), end: n.to_u32() })
     tokens
 }
 
@@ -2161,6 +2391,8 @@ priv struct Parser {
     src: str = ""
     tokens: Vec<Tok>
     pos: u64
+    last_tok_start: u32 = 0
+    err_offset: Option<u32> = .None
     in_function: bool = false
     in_async: bool = false
     disallow_await_expr: bool = false
@@ -2247,6 +2479,9 @@ priv fn prev_end_line(p: Parser) -> u32 {
 }
 
 priv fn bump(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.last_tok_start = p.tokens[p.pos].start
+    }
     let t = peek(p)
     if p.pos < p.tokens.len() { p.pos += 1 }
     t
@@ -2265,12 +2500,17 @@ priv fn expect_semi(mut p: Parser) -> () fails { JsError } {
     if nxt == .RBrace || nxt == .Eof || peek_line(p) > prev_end_line(p) {
         return
     }
+    p.err_offset = .Some(peek_start(p))
     fail JsError.Syntax("Expected `;`")
 }
 
 priv fn expect(mut p: Parser, wanted: Token) -> () fails { JsError } {
+    let tok_start = peek_start(p)
     let got = bump(mut p)
-    if got != wanted { fail JsError.Syntax("unexpected token") }
+    if got != wanted {
+        p.err_offset = .Some(tok_start)
+        fail JsError.Syntax("unexpected token")
+    }
 }
 
 priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
@@ -3285,6 +3525,7 @@ priv fn parse_export_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Js
 }
 
 priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { JsError } {
+    ast.cur_span = peek_start(p)
     let tok = peek(p)
     if tok == .Semi {
         let _ = bump(mut p)
@@ -4017,6 +4258,7 @@ priv fn parse_comma_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsE
 }
 
 priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsError } {
+    ast.cur_span = peek_start(p)
     if p.in_generator && peek_kw(p, "yield") {
         if p.disallow_yield_expr {
             fail JsError.Syntax("Yield expression not allowed in formal parameters")
@@ -4484,12 +4726,15 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsErro
     loop {
         if peek(p) == .Dot {
             let _ = bump(mut p)
+            let prop_start = peek_start(p)
             let property: str = match bump(mut p) {
                 .Ident(nm) | .PrivateIdent(nm) => nm
                 _ => fail JsError.Syntax("expected property name")
             }
+            ast.cur_span = prop_start
             expr = ast.add_expr(.Member { object: expr, property: move property })
         } else if peek(p) == .QuestionDot {
+            let qd_start = peek_start(p)
             let _ = bump(mut p)
             if peek_was_template(p) {
                 fail JsError.Syntax("Tagged template literals are not permitted in an optional chain")
@@ -4498,15 +4743,19 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsErro
                 let _ = bump(mut p)
                 let index = parse_comma_expr(mut p, mut ast)?
                 expect(mut p, .RBracket)?
+                ast.cur_span = qd_start
                 expr = ast.add_expr(.OptIndex { object: expr, index })
             } else if peek(p) == .LParen {
                 let args = parse_call_args(mut p, mut ast)?
+                ast.cur_span = qd_start
                 expr = ast.add_expr(.OptCall { callee: expr, args: move args })
             } else {
+                let prop_start = peek_start(p)
                 let property: str = match bump(mut p) {
                     .Ident(nm) | .PrivateIdent(nm) => nm
                     _ => fail JsError.Syntax("expected property name after `?.`")
                 }
+                ast.cur_span = prop_start
                 expr = ast.add_expr(.OptMember { object: expr, property: move property })
             }
         } else if peek_was_template(p) && is_opt_chain_expr(ast, expr) {
@@ -4552,12 +4801,16 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsErro
                 exprs: move exprs
             })
         } else if peek(p) == .LBracket {
+            let br_start = peek_start(p)
             let _ = bump(mut p)
             let index = parse_comma_expr(mut p, mut ast)?
             expect(mut p, .RBracket)?
+            ast.cur_span = br_start
             expr = ast.add_expr(.Index { object: expr, index })
         } else if peek(p) == .LParen {
+            let call_start = ast.expr_span(expr)
             let args = parse_call_args(mut p, mut ast)?
+            ast.cur_span = call_start
             expr = ast.add_expr(.Call { callee: expr, args: move args })
         } else if (peek(p) == .PlusPlus || peek(p) == .MinusMinus) && peek_line(p) == prev_end_line(p) {
             let uop: UpdateOp = if bump(mut p) == .PlusPlus { .Inc } else { .Dec }
@@ -4624,6 +4877,7 @@ priv fn parse_fn_expr_after_kw(mut p: Parser, mut ast: AstArena, is_async: bool,
 
 priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { JsError } {
     let tok_start = peek_start(p)
+    ast.cur_span = tok_start
     let had_esc = peek_had_escape(p)
     let has_oct = peek_has_legacy_octal(p)
     match bump(mut p) {
@@ -5134,6 +5388,7 @@ priv struct Compiler {
     try_depth: u32 = 0
     with_depth: u32 = 0
     temp_seq: u32 = 0
+    err_loc: SourceLoc = SourceLoc {}
     loops: Vec<LoopContext> = []
     finally_stack: Vec<FinallyContext> = []
     dispose_scope_stack: Vec<u32> = []
@@ -5177,7 +5432,8 @@ pub fn compile_source(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { JsError } {
-    compile_source_with_strict(source, false, mut ast, mut chunks, mut heap)?
+    let err_loc = SourceLoc {}
+    compile_source_detailed("<script>", source, false, mut ast, mut chunks, mut heap, mut err_loc)?
 }
 
 priv fn compile_source_with_strict(
@@ -5187,9 +5443,52 @@ priv fn compile_source_with_strict(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { JsError } {
-    let tokens = tokenize(source)?
+    let err_loc = SourceLoc {}
+    compile_source_detailed("<script>", source, outer_strict, mut ast, mut chunks, mut heap, mut err_loc)?
+}
+
+/// Parse and compile named JS source while populating `err_loc` with the 1-indexed `(line, column)`
+/// if lexing, parsing, or compilation fails.
+pub fn compile_source_detailed(
+    source_name: str,
+    source: str,
+    outer_strict: bool,
+    mut ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+    mut err_loc: SourceLoc,
+) -> u32 fails { JsError } {
+    let line_starts = build_line_starts(source)
+    let lex_off: u32 = 0
+    let tok_res = try tokenize_with_cursor(source, mut lex_off)
+    let tokens = match move tok_res {
+        .Ok(ts) => ts
+        .Err(e) => {
+            err_loc = offset_to_loc(line_starts, lex_off)
+            fail e
+        }
+    }
     let p = Parser { src: source.clone(), tokens: move tokens, pos: 0, in_strict: outer_strict }
-    let roots = parse_program(mut p, mut ast)?
+    let parse_res = try parse_program(mut p, mut ast)
+    let roots = match move parse_res {
+        .Ok(rs) => rs
+        .Err(e) => {
+            let off = match p.err_offset {
+                .Some(o) => o
+                .None => {
+                    if p.pos > 0 { p.last_tok_start } else { peek_start(p) }
+                }
+            }
+            err_loc = offset_to_loc(line_starts, off)
+            fail e
+        }
+    }
+    let prev_src_name = std.mem.replace(mut ast.cur_source_name, source_name.clone())
+    let prev_line_starts = std.mem.replace(mut ast.cur_line_starts, move line_starts)
+    defer {
+        ast.cur_source_name = move prev_src_name
+        ast.cur_line_starts = move prev_line_starts
+    }
     compile_stmts_to_chunk(
         "<script>",
         "",
@@ -5204,6 +5503,7 @@ priv fn compile_source_with_strict(
         ast,
         mut chunks,
         mut heap,
+        mut err_loc,
     )?
 }
 
@@ -5265,6 +5565,7 @@ priv fn compile_default_expr(
             ast,
             mut chunks,
             mut heap,
+            mut comp.err_loc,
         )?
         chunks[cid.to_u64()].source_text = source_text.clone()
         let _ = comp.chunk.emit(.MakeClosure(cid))
@@ -5917,11 +6218,21 @@ priv fn compile_stmts_to_chunk(
     ast: AstArena,
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
+    mut err_loc: SourceLoc,
 ) -> u32 fails { JsError } {
     let is_strict = outer_strict || has_use_strict_directive(ast, stmts)
     let all_param_bound: Vec<str> = []
     for pr in params { collect_pat_names(ast, pr.pat, mut all_param_bound) }
-    validate_scope_decls(ast, stmts, is_strict, true, false, all_param_bound, false)?
+    let decl_check = try validate_scope_decls(ast, stmts, is_strict, true, false, all_param_bound, false)
+    match move decl_check {
+        .Ok(_) => {}
+        .Err(e) => {
+            if err_loc.line == 0 && !stmts.is_empty() {
+                err_loc = offset_to_loc(ast.cur_line_starts, ast.stmt_span(stmts[0]))
+            }
+            fail e
+        }
+    }
     let param_names: Vec<str> = []
     let rest_param = ""
     let rest_pat_opt: Option<PatId> = .None
@@ -5954,6 +6265,7 @@ priv fn compile_stmts_to_chunk(
         chunk: Chunk {
             name: name.clone()
             self_name: self_name.clone()
+            source_name: ast.cur_source_name.clone()
             is_arrow
             is_async
             is_generator
@@ -6014,7 +6326,18 @@ priv fn compile_stmts_to_chunk(
         let _ = comp.chunk.emit(.DefineVarIfAbsent(ni))
     }
 
-    compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)?
+    let list_res = try compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)
+    match move list_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if comp.err_loc.line != 0 {
+                err_loc = comp.err_loc
+            } else if comp.chunk.cur_loc.line != 0 {
+                err_loc = comp.chunk.cur_loc
+            }
+            fail e
+        }
+    }
     if has_param_exprs {
         let _ = comp.chunk.emit(.PopEnv)
         comp.env_depth -= 1
@@ -6158,6 +6481,7 @@ priv fn compile_class_common(
             ast,
             mut chunks,
             mut heap,
+            mut comp.err_loc,
         )?
     } else if super_expr.is_some() {
         // Default subclass constructor: constructor(...\0args) { super(...\0args); }
@@ -6227,6 +6551,7 @@ priv fn compile_class_common(
             ast,
             mut chunks,
             mut heap,
+            mut comp.err_loc,
         )?
         if !m.source_text.is_empty() {
             chunks[mcid.to_u64()].source_text = m.source_text.clone()
@@ -6279,6 +6604,7 @@ priv fn compile_class_common(
             ast,
             mut chunks,
             mut heap,
+            mut comp.err_loc,
         )?
         let _ = comp.chunk.emit(.RunStaticFields(sbcid))
     }
@@ -6560,6 +6886,19 @@ priv fn compile_stmt_labeled(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { JsError } {
+    let prev_loc = comp.chunk.cur_loc
+    let this_loc = if !ast.cur_line_starts.is_empty() {
+        offset_to_loc(ast.cur_line_starts, ast.stmt_span(sid))
+    } else {
+        prev_loc
+    }
+    comp.chunk.cur_loc = this_loc
+    defer { comp.chunk.cur_loc = prev_loc }
+    errdefer {
+        if comp.err_loc.line == 0 && this_loc.line != 0 {
+            comp.err_loc = this_loc
+        }
+    }
     let stmt = ast.stmts[sid.raw.to_u64()].clone()
     if stmt is .Labeled { label, body } {
         let next_labels = labels.clone()
@@ -6698,6 +7037,7 @@ priv fn compile_stmt_labeled(
                                 ast,
                                 mut chunks,
                                 mut heap,
+                                mut comp.err_loc,
                             )?
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
@@ -6747,6 +7087,7 @@ priv fn compile_stmt_labeled(
                 ast,
                 mut chunks,
                 mut heap,
+                mut comp.err_loc,
             )?
             chunks[cid.to_u64()].source_text = source_text.clone()
             let _ = comp.chunk.emit(.MakeClosure(cid))
@@ -8099,6 +8440,19 @@ priv fn compile_expr(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { JsError } {
+    let prev_loc = comp.chunk.cur_loc
+    let this_loc = if !ast.cur_line_starts.is_empty() {
+        offset_to_loc(ast.cur_line_starts, ast.expr_span(eid))
+    } else {
+        prev_loc
+    }
+    comp.chunk.cur_loc = this_loc
+    defer { comp.chunk.cur_loc = prev_loc }
+    errdefer {
+        if comp.err_loc.line == 0 && this_loc.line != 0 {
+            comp.err_loc = this_loc
+        }
+    }
     if is_opt_chain_expr(ast, eid) {
         compile_opt_chain(mut comp, eid, ast, mut chunks, mut heap)?
         return
@@ -8238,6 +8592,7 @@ priv fn compile_expr(
                 ast,
                 mut chunks,
                 mut heap,
+                mut comp.err_loc,
             )?
             chunks[cid.to_u64()].source_text = source_text.clone()
             if is_arrow && chunks[cid.to_u64()].uses_arguments {
@@ -8572,7 +8927,7 @@ priv fn compile_expr(
                             comp.chunk.emit(.JumpIfTrueKeep(0))
                         }
                         if ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, source_text } && fn_nm.is_empty() {
-                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
+                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap, mut comp.err_loc)?
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
                         } else if ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && cls_nm.is_empty() {
@@ -8588,7 +8943,7 @@ priv fn compile_expr(
                             let _ = comp.chunk.emit(.ResolveWithRef(ni))
                         }
                         if ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, source_text } && fn_nm.is_empty() {
-                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
+                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap, mut comp.err_loc)?
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
                         } else if ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && cls_nm.is_empty() {
