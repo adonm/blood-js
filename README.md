@@ -19,13 +19,13 @@ Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`
 Add `js` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name js github:adonm/blood-js@v0.1.0
+blood pkg add --name js github:adonm/blood-js@v0.2.0
 ```
 
 Or declare it directly in `package.blood`:
 
 ```blood
-deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.1.0" } }]
+deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.2.0" } }]
 ```
 
 ## Quickstart
