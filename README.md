@@ -58,7 +58,7 @@ let logs = vm.take_console() // ["subtotal: 60"]
 ### Expose Blood functions to JS via `service HostCall`
 
 ```blood
-pub layer js.HostCall.MyHost: js.HostCall {
+pub layer MyHost: js.HostCall {
     fn call(name: str, args: Vec<js.JsVal>) -> js.JsVal fails { js.JsError } {
         if name == "double" {
             let n = if args.is_empty() { 0.0 } else { args[0].as_f64() ?? 0.0 }
@@ -70,7 +70,7 @@ pub layer js.HostCall.MyHost: js.HostCall {
 
 let vm = js.Vm.new()
 vm.register_host_fn("double")
-provide { js.HostCall.MyHost } {
+provide { MyHost } {
     let out = vm.eval_to_string_with_host("[1, 2, 3].map(double).join(',')")?
     // out == "2,4,6"
 }
