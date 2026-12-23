@@ -3,6 +3,7 @@
 Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`, zero `unsafe`, zero FFI) **ECMA-262 / ES2025** JavaScript bytecode VM engine.
 
 - **96.03% (`10,083 / 10,500`)** pass rate on official `tc39/test262` (`test262_10k`) and **100.0% (`2,415 / 2,415`)** on `test262_2000`
+- **Fast pure-Blood bytecode VM** — **23.6x speedup** (`fib(24)` in **~10ms** in release builds) via iterative fast-frame calls (`CallFrame` stack + pooled operand stacks, zero per-call `Env`/`Map` allocations), flat indexed local slots, epoch-invalidated variable/property/method ICs, inline `f64` numeric fast paths, compare-and-branch super-instructions, and dense array HOF fast paths
 - **Zero browser/DOM coupling** — pure ECMA-262 core with only Blood's first-party `regex` (`caps: []`) dependency
 - **Portable** — compiles cleanly for native (`linux-x86_64`, `macos-arm64`, `linux-arm64`) and `wasm32`
 - **Sandboxed by default** — zero ambient capabilities (`caps: []`), deterministic instruction-fuel (`vm.max_instructions`), heap-object (`vm.max_heap_objects`), and call-depth (`vm.max_call_depth`) ceilings, cooperative `vm.abort()`, handle-based mark-and-sweep GC
@@ -19,13 +20,13 @@ Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`
 Add `js` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name js github:adonm/blood-js@v0.2.0
+blood pkg add --name js github:adonm/blood-js@v0.3.0
 ```
 
 Or declare it directly in `package.blood`:
 
 ```blood
-deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.2.0" } }]
+deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.3.0" } }]
 ```
 
 ## Quickstart

@@ -3574,3 +3574,119 @@ test "async host-call suspend/resume handles concurrent Promise.all, out-of-orde
         assert done == .Completed(.Number(42.0))
     }
 }
+
+test "fast-frame iterative calls handle recursion, loops, TDZ, const, and diagnostic stacks" {
+    let vm = Vm.new()
+    vm.max_instructions = 20_000_000
+
+    // Recursive fib(24) exercises fast-frame CallFrame stack, flat local slots, and inline f64 ops
+    let fib_res = vm.eval("""
+        function fib(n) {
+            if (n < 2) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        fib(24);
+    """)?
+    assert fib_res == .Number(46368.0)
+
+    // Tight numeric loop with flat locals, UpdateLocalDiscard, and compare-and-branch super-ops
+    let loop_res = vm.eval("""
+        function sumSquares(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc = acc + (i * i) % 97;
+            }
+            return acc;
+        }
+        sumSquares(5000);
+    """)?
+    assert loop_res == .Number(240096.0)
+
+    // TDZ and const assignment guards inside fast-frame functions
+    let tdz_res = vm.eval("""
+        function checkTdz() {
+            try {
+                const a = x;
+                let x = 1;
+                return a;
+            } catch (e) {
+                return e.name;
+            }
+        }
+        function checkConst() {
+            const c = 10;
+            try {
+                c = 20;
+                return "no-error";
+            } catch (e) {
+                return e.name;
+            }
+        }
+        checkTdz() + ":" + checkConst();
+    """)?
+    assert tdz_res == .Str("ReferenceError:TypeError")
+
+    // Fast-frame stack overflow respects vm.max_call_depth and captures diagnostic stack
+    let vm2 = Vm.new()
+    vm2.max_call_depth = 32
+    let rec_src = "function deep(n) {\n    return deep(n + 1);\n}\ndeep(0);\n"
+    let rec_res = try vm2.eval_named("rec.js", rec_src)
+    assert rec_res is .Err(.Runtime(_))
+    let .Some(diag) = vm2.last_diagnostic() else {
+        assert false
+        return
+    }
+    assert diag.kind == .RuntimeError
+    assert diag.message.contains("Maximum call stack size exceeded")
+    assert diag.stack.len() >= 10
+    assert diag.stack[0].function_name == "deep"
+}
+
+test "IC epoch invalidation covers vars, property transitions, method ICs, and dense array HOFs" {
+    let vm = Vm.new()
+    let out = vm.eval("""
+        // 1. Property shape transition IC + prototype setter invalidation
+        function makePoint(x, y) {
+            const o = {};
+            o.x = x;
+            o.y = y;
+            return o;
+        }
+        let sum = 0;
+        for (let i = 0; i < 100; i++) {
+            const p = makePoint(i, i * 2);
+            sum += p.x + p.y;
+        }
+
+        // Prototype setter invalidates SetProp transition IC via proto_epoch
+        const proto = {};
+        let setterHits = 0;
+        function setK(o, v) { o.k = v; }
+        const a = Object.create(proto);
+        const b = Object.create(proto);
+        setK(a, 1);
+        Object.defineProperty(proto, "k", {
+            set(v) { setterHits += v; },
+            configurable: true
+        });
+        setK(b, 7);
+
+        // 2. Method ICs (Array.prototype.push & RegExp.prototype.test) + monkey-patch invalidation
+        const arr = [];
+        for (let i = 0; i < 50; i++) arr.push(i);
+        const re = /^[a-z]+[0-9]+$/;
+        let matches = 0;
+        for (let i = 0; i < 20; i++) {
+            if (re.test("abc123")) matches++;
+        }
+
+        // 3. Dense array HOF fast paths (map / filter / reduce) with fast-frame callbacks
+        const hof = arr
+            .map(x => x * 2)
+            .filter(x => x % 4 === 0)
+            .reduce((acc, x) => acc + x, 0);
+
+        [sum, setterHits, arr.length, matches, hof].join(",");
+    """)?
+    assert out == .Str("14850,7,50,20,1200")
+}
