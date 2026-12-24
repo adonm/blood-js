@@ -1,131 +1,94 @@
 # blood-js (`js`)
 
-Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`, zero `unsafe`, zero FFI) **ECMA-262 / ES2025** JavaScript bytecode VM engine.
+Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`, zero `unsafe`, zero FFI) **ECMA-262 / ES2025** JavaScript bytecode VM & full **DOM / CSSOM / Web APIs** engine.
 
-- **99.91% (`10,491 / 10,500`)** pass rate on official `tc39/test262` (`test262_10k`), **98.91%** on `test262_25k`, and **100.0% (`2,415 / 2,415`)** on `test262_2000`
-- **Fast pure-Blood bytecode VM** — **2.2–2.5× Sprint 6 speedup** on top of the **23.6× v0.3.0 baseline** via 14 fused superinstructions (`IncLocalJump`, `AddAssignLocal`, `AddAssignVarLocal`, `LocalAddConst`/`Sub`/`Mul`/`AddLocal`, `LocalGetProp`/`VarGetProp`/`VarSetPropLocal`, compare-and-branch super-ops, `ReturnLocal`), `CallFrame` + operand stack pooling, zero-frame leaf array callback fast paths (`map`/`filter`/`reduce`), flat indexed local slots, epoch-invalidated variable/property/method ICs, and inline `f64` numeric fast paths
-- **Zero browser/DOM coupling** — pure ECMA-262 core with only Blood's first-party `regex` (`caps: []`) dependency
-- **Portable** — compiles cleanly for native (`linux-x86_64`, `macos-arm64`, `linux-arm64`) and `wasm32`
-- **Sandboxed by default** — zero ambient capabilities (`caps: []`), deterministic instruction-fuel (`vm.max_instructions`), heap-object (`vm.max_heap_objects`), and call-depth (`vm.max_call_depth`) ceilings, cooperative `vm.abort()`, handle-based mark-and-sweep GC
-- **Rich Diagnostics & Async Suspend/Resume** — structured `JsDiagnostic` (`ErrorKind`, `line`, `column`, JS `stack` frames, `format_diagnostic(src)` caret rendering) and Promise-backed suspend/resume host calls (`Vm.start`/`step`/`resume_ok`/`resume_err`)
+- **TC39 Test262 Conformance**
+  - **`24,935 / 25,000` (99.74%)** on `Test262-25k`
+  - **`10,491 / 10,500` (99.91%)** on `Test262-10k`
+  - **`2,415 / 2,415` (100.0%)** on `Test262-2000`
+- **Web Platform Tests (WPT Expanded)**
+  - **`949 / 1,145` (82.9% files / 94.1% subtests)** across DOM, CSSOM, Events, Selectors, URL, Fetch, Streams, Encoding, WebIDL, and Canvas 2D
+- **2–4× Faster Pure-Blood Bytecode VM**
+  - `fib(24)` in **`2.30ms`**, `100k loop` in **`2.04ms`**
+  - Superinstructions (`IncLocalJump`, `AddAssignLocal`, `AddAssignVarLocal`, `LocalAddConst`/`Sub`/`Mul`/`AddLocal`, `LocalGetProp`/`VarGetProp`/`VarSetPropLocal`, compare-and-branch super-ops, `ForSum*Loop`, `CallVar1LocalSubConst`, `ReturnLocal`), `CallFrame` + operand stack pooling, zero-frame leaf array callbacks (`map`/`filter`/`reduce`), flat indexed local slots, epoch-invalidated variable/property/method ICs, and inline `f64` fast paths
+- **Sandboxed & Pure by Default (`caps: []`, zero `unsafe`)**
+  - Zero ambient capabilities — network I/O is opt-in through the explicit `service Fetch` effect (`Fetch.Offline` default)
+  - Deterministic instruction-fuel ceilings (`vm.max_instructions`), handle-based mark-and-sweep GC (`Vm.collect_garbage`), and demand-driven Blood compilation
+- **Portable** — compiles cleanly for native (`linux-x86_64`, `macos-arm64`, `linux-arm64`) and `wasm32` on Blood `v0.0.21`
 
 ## Features
 
-- **ES2025 & Modern JS** — Iterator helpers (`Iterator.from`, `.map`/`.filter`/`.take`/`.drop`/`.flatMap`/`.reduce`/`.toArray`/etc.), Explicit Resource Management (`using`, `await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), `Uint8Array` Base64 & Hex (`fromBase64`/`toBase64`/`setFromBase64`/`fromHex`/`toHex`/`setFromHex`), `Float16Array` & `Math.f16round`, `Promise.withResolvers`/`try`, `Array.fromAsync`, `JSON.rawJSON`/`isRawJSON`, `RegExp.escape`, `/v` unicodeSets set operations (`--`/`&&`/`\q{...}`), inline modifier groups `(?ims-ims:...)`, Unicode 17 properties & duplicate named capture groups, `Set` methods (`union`, `intersection`, `difference`, etc.), `Object.groupBy`/`Map.groupBy`, decorators syntax
-- **Core Runtime** — lexical closures, classes (inheritance, `#private` fields, static blocks, getters/setters), generators (`function*`/`yield*`), `async`/`await` & `async function*` + `for-await-of`, `Promise` & microtask/timer event loop, `Proxy` & `Reflect`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `Map`/`Set`, `BigInt`, all `TypedArray`s & `DataView`, `Symbol`, `Intl.DateTimeFormat`, `ShadowRealm` & isolated realms, ES Modules (`import`/`export`)
-- **Host Interop** — typed `JsVal` values, global getters/setters (`set_global_str`/`f64`/`bool`/`val`, `get_global`), `console.log`/`warn`/`error`/`info` capture (`take_console`), host timezone hook (`set_timezone`), and an idiomatic zero-overhead Blood `service HostCall` effect for exposing Blood functions to JS
+- **ES2025 Core Runtime** — Iterator helpers (`Iterator.from`, `.map`/`.filter`/`.take`/`.drop`/`.flatMap`/`.reduce`/`.toArray`/etc.), Explicit Resource Management (`using`, `await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), `Uint8Array` Base64 & Hex (`fromBase64`/`toBase64`/`setFromBase64`/`fromHex`/`toHex`/`setFromHex`), `Float16Array` & `Math.f16round`, `Promise.withResolvers`/`try`, `Array.fromAsync`, `JSON.rawJSON`/`isRawJSON`, `RegExp.escape`, `/v` unicodeSets set operations (`--`/`&&`/`\q{...}`), inline modifier groups `(?ims-ims:...)`, Unicode 17 properties & duplicate named capture groups, `Set` methods (`union`, `intersection`, `difference`, etc.), `Object.groupBy`/`Map.groupBy`, closures, classes (`#private` fields, static blocks, getters/setters), generators & async generators, `async`/`await`, `Promise` + microtask/timer event loop, `Proxy` & `Reflect`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `Map`/`Set`, `BigInt`, all `TypedArray`s & `DataView`, `Symbol`, `Intl.DateTimeFormat`, `ShadowRealm` & isolated realms, and ES Modules (`import`/`export`)
+- **Full DOM, CSSOM & Web APIs** — live `html.Arena` DOM bindings (`Document`, `Element`, `Node`, `DocumentFragment`, `ShadowRoot`, `DOMParser`, `XMLSerializer`, `Range`, `TreeWalker`, `NodeIterator`, `MutationObserver`, `ResizeObserver`, `CustomElementRegistry`), CSSOM (`CSSStyleDeclaration`, `CSSStyleSheet`, `adoptedStyleSheets`, `getComputedStyle`, `matchMedia`), Events (`EventTarget`, capture/bubble/passive/once/`AbortSignal`, `CustomEvent`, `dispatch_user_event`), URL & `URLSearchParams` (via `web_cap`), `Headers`, `Request`, `Response`, `fetch` (via `service Fetch`), WHATWG Streams (`ReadableStream`, `WritableStream`, `TransformStream`), `TextEncoder`/`TextDecoder`, `FormData`, `Blob`/`File`, `AbortController`, `WebSocket`, `EventSource`, `localStorage`/`sessionStorage`, `requestAnimationFrame`/`setTimeout`/`setInterval` (`Vm.tick`), WebIDL spec introspection (`webidl`), and Canvas 2D command recording (`CanvasCmd`)
 
 ## Installation
 
 Add `js` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
-blood pkg add --name js github:adonm/blood-js@v0.5.0
+blood pkg add --name js github:adonm/blood-js@v0.6.0
 ```
 
 Or declare it directly in `package.blood`:
 
 ```blood
-deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.5.0" } }]
+deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.6.0" } }]
 ```
 
 ## Quickstart
 
-### Embed JS in 5 lines of Blood
+### One-line standalone JS evaluation
+
+```blood
+let answer = js.eval_str("[1, 2, 3, 4].reduce((a, b) => a + b, 0)")?
+// answer == "10"
+```
+
+### Reusable VM with globals and `console` capture
 
 ```blood
 let vm = js.Vm.new()
 vm.set_global_str("name", "Blood")
-let greeting = vm.eval_to_string(r"`Hello, ${name}! 2 + 3 * 14 = ${2 + 3 * 14}`")?
-// greeting == "Hello, Blood! 2 + 3 * 14 = 42"
-```
-
-### Typed values, globals, and `console` capture
-
-```blood
-let vm = js.Vm.new()
 vm.set_global_f64("taxRate", 0.08)
-vm.set_global_bool("includeTax", true)
 
-let total = vm.eval("""
+let total = vm.eval_str("""
     const subtotal = [10, 20, 30].reduce((a, b) => a + b, 0);
-    console.log("subtotal:", subtotal);
-    includeTax ? subtotal * (1 + taxRate) : subtotal;
+    console.log("hello", name, subtotal);
+    subtotal * (1 + taxRate);
 """)?
 
-let amount = total.as_f64() ?? 0.0
-let logs = vm.take_console() // ["subtotal: 60"]
+let logs = vm.take_console() // ["hello Blood 60"]
 ```
 
-### Expose Blood functions to JS via `service HostCall`
+### Live DOM & `<script>` execution against `html.Arena`
 
 ```blood
-pub layer MyHost: js.HostCall {
-    fn call(name: str, args: Vec<js.JsVal>) -> js.JsVal fails { js.JsError } {
-        if name == "double" {
-            let n = if args.is_empty() { 0.0 } else { args[0].as_f64() ?? 0.0 }
-            return .Number(n * 2.0)
+let dom = html.parse("<html><body><div id='app'></div><script>document.getElementById('app').textContent = 'Ready';</script></body></html>")
+let vm = js.Vm.new()
+let report = vm.run_document_scripts(mut dom)
+// report.errors.is_empty() == true
+```
+
+### Live `fetch()` via `service Fetch`
+
+```blood
+pub layer MockFetch: js.Fetch {
+    fn fetch(url: str, method: str, body: str) -> js.FetchReply fails { js.Error } {
+        let _ = (method, body)
+        js.FetchReply {
+            status: 200
+            status_text: "OK"
+            url
+            body: "{\"ok\":true}"
         }
-        fail js.JsError.Runtime("unknown host function: $name")
     }
 }
 
+let dom = html.Arena.new()
 let vm = js.Vm.new()
-vm.register_host_fn("double")
-provide { MyHost } {
-    let out = vm.eval_to_string_with_host("[1, 2, 3].map(double).join(',')")?
-    // out == "2,4,6"
-}
-```
-
-### ES Modules
-
-```blood
-let vm = js.Vm.new()
-vm.register_module("math.js", "export const square = x => x * x;")
-let ns = vm.eval_module("""
-    import { square } from "math.js";
-    export const answer = square(7);
-""")?
-```
-
-### Suspend / Resume Async Host Calls & Cooperative Abort
-
-```blood
-let vm = js.Vm.new()
-vm.max_instructions = 1_000_000
-vm.max_heap_objects = 10_000
-vm.register_async_host_fn("fetch_item")
-
-let status = vm.start("""
-    (async () => {
-        const a = await fetch_item("alpha");
-        const b = await fetch_item("beta");
-        return a + "+" + b;
-    })()
-""")
-
-while status is .Suspended(req) {
-    status = vm.resume_ok(req.id, .Str("val:${req.args[0].to_display()}"))
-}
-// status == .Completed(.Str("val:alpha+val:beta"))
-```
-
-### Rich Structured Diagnostics with Caret Snippets
-
-```blood
-let vm = js.Vm.new()
-let src = "function boom() {\n    return null.prop;\n}\nboom();\n"
-let _ = try vm.eval_named("app.js", src)
-if vm.last_diagnostic() is .Some(diag) {
-    let report = diag.format_diagnostic(src)
-    // RuntimeError: TypeError: Cannot read properties of null (reading 'prop')
-    //   --> app.js:2:17
-    //   |
-    // 2 |     return null.prop;
-    //   |                 ^
-    //   at boom (app.js:2:17)
-    //   at app.js:4:1
+provide { MockFetch } {
+    let val = vm.eval_with_fetch("fetch('https://example.test/api').then(r => r.json()).then(d => d.ok)", mut dom)?
+    // vm.display(val) == "true"
 }
 ```
 
@@ -133,47 +96,33 @@ if vm.last_diagnostic() is .Some(diag) {
 
 | Symbol | Signature | Description |
 |---|---|---|
-| `Vm` | `pub struct Vm` | Self-contained bytecode JS VM (`max_instructions`, `max_heap_objects`, `max_call_depth`, `heap`, `console_logs`) |
-| `JsVal` | `@derive(Eq, Show) pub enum JsVal` | Typed host interop value (`Undefined`, `Null`, `Bool`, `Number`, `Str`, `BigInt`, `Symbol`, `Object`, `Array`, `Function`, `Other`) |
-| `JsError` | `@derive(Eq, Show) pub enum JsError` | `Syntax(str)`, `Runtime(str)`, `FuelExhausted`, `MemoryLimit`, `Aborted(str)` |
-| `JsError.message` | `(e: JsError) -> str` | Human-readable error message |
-| `JsDiagnostic` | `@derive(Eq, Show) pub struct JsDiagnostic` | Structured error (`kind: ErrorKind`, `message`, `source_name`, `line`, `column`, `stack: Vec<StackFrame>`) |
-| `JsDiagnostic.format_diagnostic` | `(d: JsDiagnostic, src: str) -> str` | Render error header, offending source line with `^` caret, and JS call stack |
-| `HostRequest` / `RunStatus` | `pub struct` / `pub enum` | Suspend/resume state: `.Completed(JsVal)`, `.Suspended(HostRequest)`, `.Failed(JsDiagnostic)` |
-| `HostCall` | `pub service HostCall` | Effect service (`fn call(name: str, args: Vec<JsVal>) -> JsVal fails { JsError }`) with default `HostCall.None` |
-| `Vm.new` | `() -> Vm` | Create a fresh VM with full ES2025 intrinsics |
-| `Vm.eval` / `Vm.eval_named` | `(mut vm: Vm, [name: str,] src: str) -> JsVal fails { JsError }` | Compile, execute, and drain event loop |
-| `Vm.eval_to_string` | `(mut vm: Vm, src: str) -> str fails { JsError }` | Evaluate and coerce completion value to JS string |
-| `Vm.eval_with_host` / `Vm.eval_named_with_host` | `(mut vm: Vm, [name: str,] src: str) -> JsVal needs { HostCall } fails { JsError }` | Evaluate with a live `HostCall` layer |
-| `Vm.eval_to_string_with_host` | `(mut vm: Vm, src: str) -> str needs { HostCall } fails { JsError }` | Evaluate with `HostCall` and format as string |
-| `Vm.last_diagnostic` | `(vm: Vm) -> Option<JsDiagnostic>` | Retrieve rich diagnostic from the most recent error |
-| `Vm.register_async_host_fn` | `(mut vm: Vm, name: str)` | Bind a global JS function returning a host-settled Promise |
-| `Vm.start` / `Vm.start_named` / `Vm.start_with_host` | `(mut vm: Vm, ...) -> RunStatus` | Start suspendable JS execution |
-| `Vm.step` / `Vm.step_with_host` | `(mut vm: Vm) -> RunStatus` | Advance microtasks/timers until completed, suspended, or failed |
-| `Vm.resume_ok` / `Vm.resume_err` | `(mut vm: Vm, call_id: u64, ...) -> RunStatus` | Settle a suspended `HostRequest` and step execution |
-| `Vm.pending_host_requests` / `Vm.settle_ok` / `Vm.settle_err` | `(vm: Vm) -> Vec<HostRequest>` / `(mut vm: Vm, ...) -> bool` | Inspect and batch-settle concurrent `Promise.all` host calls |
-| `Vm.abort` / `Vm.is_aborted` / `Vm.reset_abort` | `(mut vm: Vm, reason: str)` / `bool` / `()` | Cooperatively cancel execution (uncatchable by JS `try/catch`) |
-| `Vm.script_heap_objects` | `(vm: Vm) -> u64` | Live script-allocated heap object count above VM baseline |
-| `Vm.eval_module` | `(mut vm: Vm, src: str) -> JsVal fails { JsError }` | Evaluate an ES module and return its namespace object |
-| `Vm.eval_module_named` | `(mut vm: Vm, specifier: str, src: str) -> JsVal fails { JsError }` | Register and evaluate an ES module under `specifier` |
-| `Vm.register_module` | `(mut vm: Vm, specifier: str, source: str)` | Register ES module source for `import` resolution |
-| `Vm.set_timezone` | `(mut vm: Vm, name: str, offset_minutes: i32)` | Set host timezone for `Date` and `Intl.DateTimeFormat` |
-| `Vm.set_global_str` / `_f64` / `_bool` / `_val` | `(mut vm: Vm, name: str, val: ...)` | Define or update global values on `globalThis` |
-| `Vm.get_global` | `(vm: Vm, name: str) -> JsVal` | Read a global value from `globalThis` |
-| `Vm.register_host_fn` | `(mut vm: Vm, name: str)` | Bind a global JS function dispatching to `HostCall` |
-| `Vm.take_console` | `(mut vm: Vm) -> Vec<str>` | Drain captured `console.log`/`warn`/`error`/`info` lines |
-| `Vm.display` | `(vm: Vm, val: JsVal) -> str` | Format any `JsVal` (including heap objects/arrays) |
-| `Vm.collect_garbage` | `(mut vm: Vm) -> GcStats` | Run mark-and-sweep GC over the VM heap |
-| `Vm.create_realm` | `(mut vm: Vm) -> ObjId` | Create an isolated JS Realm global object |
-| `Vm.drain_microtasks` | `(mut vm: Vm) -> () fails { JsError }` | Drain queued Promise/microtask jobs |
+| `eval` / `eval_str` | `(source: str) -> Value / str fails { Error }` | One-shot standalone JS evaluation |
+| `Vm` | `pub struct Vm` | Self-contained bytecode JS VM (`heap`, `max_instructions`, `console_logs`, `canvas_cmds`, etc.) |
+| `Value` | `@derive(Copy) pub enum Value` | Zero-`unsafe` handle-based JS value |
+| `Error` | `@derive(Eq, Show) pub enum Error` | `Syntax(str)`, `Runtime(str)`, `FuelExhausted` |
+| `Fetch` / `FetchReply` | `pub service Fetch` / `pub struct FetchReply` | Capability-gated network hook (`Fetch.Offline` default) |
+| `CanvasCmd` | `pub enum CanvasCmd` | Recorded 2D Canvas drawing commands |
+| `Report` / `TickReport` / `EventReport` | `pub struct` | Structured execution, timer/rAF tick, and event dispatch summaries |
+| `Vm.new` | `() -> Vm` | Create a fresh VM with full ES2025 + Web API intrinsics |
+| `Vm.eval_standalone` / `Vm.eval_str` / `Vm.eval_to_string` | `(mut vm: Vm, source: str) -> Value / str fails { Error }` | Evaluate standalone JS without a DOM |
+| `Vm.eval` / `Vm.eval_with_fetch` | `(mut vm: Vm, source: str, mut dom: html.Arena) -> Value ...` | Evaluate JS against a live `html.Arena` (offline or with `Fetch`) |
+| `Vm.run_scripts` / `Vm.run_document_scripts` | `(mut vm: Vm, ..., mut dom: html.Arena) -> Report` | Run script batches or inline `<script>` / `<script type="module">` tags |
+| `Vm.register_module` / `Vm.eval_module` | `(mut vm: Vm, specifier: str, source: str, ...)` | Register and evaluate ES Modules |
+| `Vm.dispatch_user_event` / `_with_fetch` | `(mut vm: Vm, mut dom: html.Arena, ...)` | Dispatch DOM user events (`click`, `input`, `keydown`, etc.) |
+| `Vm.tick` / `Vm.tick_with_fetch` / `Vm.has_pending_work` | `(mut vm: Vm, mut dom: html.Arena, now_ms: u64) -> TickReport` | Advance `setTimeout`, `setInterval`, and `requestAnimationFrame` |
+| `Vm.set_location` / `Vm.set_user_agent` / `Vm.set_timezone` | `(mut vm: Vm, ...)` | Configure `window.location`, `navigator.userAgent`, and host timezone |
+| `Vm.set_global_str` / `_f64` / `_bool` / `_val` / `Vm.get_global` | `(mut vm: Vm, name: str, ...)` | Read and write globals on `globalThis` |
+| `Vm.take_console` / `Vm.display` | `(mut vm: Vm) -> Vec<str>` / `(vm: Vm, val: Value) -> str` | Drain `console` output and format JS values |
+| `Vm.ws_open` / `Vm.ws_deliver_message` / `Vm.ws_take_outgoing` / `Vm.sse_deliver_event` | `(mut vm: Vm, ...)` | Host bridges for `WebSocket` and `EventSource` |
+| `Vm.collect_garbage` / `Vm.create_realm` / `Vm.drain_microtasks` | `(mut vm: Vm, ...)` | Mark-and-sweep GC, isolated realms, and microtask draining |
 
 ## Development
 
 ```sh
-blood pkg fetch
+blood pkg lock
 blood check --all-errors
 blood lint js
-blood test
+BLOOD_JOBS=2 blood test
 ```
 
 ## License

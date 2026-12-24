@@ -46,6 +46,11 @@ pub struct SetId {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub struct UrlParamsId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub struct ShapeId {
     pub raw: u32
 }
@@ -137,6 +142,11 @@ pub struct GeneratorId {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub struct HeadersId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub struct BigIntId {
     pub raw: u32
 }
@@ -172,6 +182,10 @@ pub enum Value {
     Object(ObjId)
     Array(ArrId)
     Function(FnId)
+    DomNode(html.NodeId)
+    DomClassList(html.NodeId)
+    DomStyle(html.NodeId)
+    DomDataset(html.NodeId)
     Promise(PromiseId)
     RegExp(RegExpId)
     Map(MapId)
@@ -266,12 +280,17 @@ pub struct Object {
     pub is_proto: bool = false
     pub is_exotic: bool = false
     pub exotic_proto: bool = false
+    pub has_meta: bool = false
     pub proto: Option<ObjId> = .None
     pub proto_proxy: Option<ProxyId> = .None
     pub proto_arr: Option<ArrId> = .None
+    pub proto_val: Option<Value> = .None
     pub shape: ShapeId = ShapeId { raw: 0 }
     pub slots: Vec<Value> = []
+    pub slot_flags: Vec<u8> = []
+    pub url_params: Option<UrlParamsId> = .None
     pub date_ms: Option<f64> = .None
+    pub headers_id: Option<HeadersId> = .None
     pub data_view: Option<DataViewId> = .None
     pub is_raw_json: bool = false
     pub prop_meta: Option<Map<str, PropMeta>> = .None
@@ -291,6 +310,7 @@ pub struct Array {
 pub struct Env {
     pub alive: bool = true
     pub is_param_scope: bool = false
+    pub is_var_env: bool = false
     pub with_val: Option<Value> = .None
     pub parent: Option<EnvId> = .None
     pub bindings: Map<str, Value> = Map.new()
@@ -322,6 +342,7 @@ pub struct Function {
     pub field_init_chunk: Option<u32> = .None
     pub length_deleted: bool = false
     pub name_deleted: bool = false
+    pub promise_gen: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -349,6 +370,7 @@ pub struct PromiseReaction {
 pub struct Promise {
     pub alive: bool = true
     pub state: PromiseState = .Pending
+    pub resolve_gen: u32 = 0
     pub value: Value = .Undefined
     pub reactions: Vec<PromiseReaction> = []
     pub extra_props: Option<ObjId> = .None
@@ -398,6 +420,17 @@ pub struct ValueSet {
     pub alive: bool = true
     pub items: Vec<Value> = []
     pub custom_proto: Option<ObjId> = .None
+}
+
+pub struct UrlParamPair {
+    pub key: str
+    pub value: str
+}
+
+pub struct UrlParams {
+    pub alive: bool = true
+    pub pairs: Vec<UrlParamPair> = []
+    pub owner_url: Option<ObjId> = .None
 }
 
 @derive(Copy)
@@ -459,6 +492,16 @@ pub struct WeakSetData {
     pub custom_proto: Option<ObjId> = .None
 }
 
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+pub struct HeadersData {
+    pub alive: bool = true
+    pub entries: Vec<HeaderEntry> = []
+}
+
 pub struct BigIntData {
     pub alive: bool = true
     pub neg: bool = false
@@ -487,6 +530,7 @@ pub struct Heap {
     pub regexps: Vec<RegExp> = []
     pub maps: Vec<ValueMap> = []
     pub sets: Vec<ValueSet> = []
+    pub url_params: Vec<UrlParams> = []
     pub symbols: Vec<SymbolData> = []
     pub array_buffers: Vec<ArrayBufferData> = []
     pub uint8_arrays: Vec<Uint8ArrayData> = []
@@ -494,6 +538,7 @@ pub struct Heap {
     pub weak_maps: Vec<WeakMapData> = []
     pub weak_sets: Vec<WeakSetData> = []
     pub generators: Vec<GeneratorData> = []
+    pub headers_list: Vec<HeadersData> = []
     pub bigints: Vec<BigIntData> = []
     pub proxies: Vec<ProxyData> = []
     pub default_object_proto: Option<ObjId> = .None
@@ -513,6 +558,7 @@ pub struct Heap {
     pub proto_epoch: u32 = 1
     pub next_class_id: u32 = 1
     pub building_builtins: bool = false
+    pub array_proto_has_indices: bool = false
     priv str_index: Map<str, StrId> = Map.new()
     pub str_real_unicode: Set<u32> = Set.new()
     priv sym_registry: Map<str, SymId> = Map.new()
@@ -524,45 +570,79 @@ pub struct Heap {
     priv free_regexps: Vec<u32> = []
     priv free_maps: Vec<u32> = []
     priv free_sets: Vec<u32> = []
+    priv free_url_params: Vec<u32> = []
     priv free_array_buffers: Vec<u32> = []
     priv free_uint8_arrays: Vec<u32> = []
     priv free_data_views: Vec<u32> = []
     priv free_weak_maps: Vec<u32> = []
     priv free_weak_sets: Vec<u32> = []
     priv free_generators: Vec<u32> = []
+    priv free_headers: Vec<u32> = []
     priv free_bigints: Vec<u32> = []
     priv free_proxies: Vec<u32> = []
 }
 
 pub fn Heap.new() -> Heap {
-    let shapes: Vec<Shape> = Vec.with_capacity(256)
+    let shapes: Vec<Shape> = Vec.with_capacity(512)
     shapes.push(Shape {})
     Heap {
-        strings: Vec.with_capacity(1024)
+        strings: Vec.with_capacity(384)
         shapes: move shapes
-        objects: Vec.with_capacity(512)
-        functions: Vec.with_capacity(1024)
+        objects: Vec.with_capacity(768)
+        envs: Vec.with_capacity(16)
+        functions: Vec.with_capacity(1800)
+        str_index: Map.with_capacity(384)
     }
 }
 
-/// Return the current number of live heap-allocated JS handles across all arenas.
-pub fn Heap.live_object_count(h: Heap) -> u64 {
-    (h.objects.len() - h.free_objects.len())
-        + (h.arrays.len() - h.free_arrays.len())
-        + (h.envs.len() - h.free_envs.len())
-        + (h.functions.len() - h.free_functions.len())
-        + (h.promises.len() - h.free_promises.len())
-        + (h.regexps.len() - h.free_regexps.len())
-        + (h.maps.len() - h.free_maps.len())
-        + (h.sets.len() - h.free_sets.len())
-        + (h.array_buffers.len() - h.free_array_buffers.len())
-        + (h.uint8_arrays.len() - h.free_uint8_arrays.len())
-        + (h.data_views.len() - h.free_data_views.len())
-        + (h.weak_maps.len() - h.free_weak_maps.len())
-        + (h.weak_sets.len() - h.free_weak_sets.len())
-        + (h.generators.len() - h.free_generators.len())
-        + (h.bigints.len() - h.free_bigints.len())
-        + (h.proxies.len() - h.free_proxies.len())
+pub fn Heap.alloc_env_with_cap(mut h: Heap, parent: Option<EnvId>, cap: u64) -> EnvId {
+    let id = EnvId { raw: h.envs.len().to_u32() }
+    h.envs.push(Env { parent, bindings: Map.with_capacity(cap) })
+    id
+}
+
+pub fn Heap.alloc_shared_shape(mut h: Heap, keys: Vec<str>) -> ShapeId {
+    h.ensure_root_shape()
+    let indices: Map<str, u32> = Map.with_capacity(keys.len() + 2)
+    for i in 0..keys.len() {
+        indices.insert(keys[i].clone(), i.to_u32())
+    }
+    let id = ShapeId { raw: h.shapes.len().to_u32() }
+    h.shapes.push(Shape {
+        prop_indices: move indices
+        prop_names: keys.clone()
+        transitions: Map.new()
+        owned_shape: false
+    })
+    id
+}
+
+pub fn Heap.alloc_object_with_shape(
+    mut h: Heap,
+    proto: Option<ObjId>,
+    shape: ShapeId,
+    move slots: Vec<Value>,
+    move slot_flags: Vec<u8>,
+    has_meta: bool,
+) -> ObjId {
+    let inherit_exotic = false
+    if proto is .Some(poid) {
+        let pidx = poid.raw.to_u64()
+        if pidx < h.objects.len() {
+            h.objects[pidx].is_proto = true
+            if h.objects[pidx].exotic_proto { inherit_exotic = true }
+        }
+    }
+    let id = ObjId { raw: h.objects.len().to_u32() }
+    h.objects.push(Object {
+        is_exotic: inherit_exotic
+        has_meta
+        proto
+        shape
+        slots: move slots
+        slot_flags: move slot_flags
+    })
+    id
 }
 
 priv fn Heap.ensure_root_shape(mut h: Heap) {
@@ -669,12 +749,17 @@ pub fn Heap.alloc_object_with_proto(mut h: Heap, proto: Option<ObjId>) -> ObjId 
         h.objects[i].is_proto = false
         h.objects[i].is_exotic = inherit_exotic
         h.objects[i].exotic_proto = false
+        h.objects[i].has_meta = false
         h.objects[i].proto = proto
         h.objects[i].proto_proxy = .None
         h.objects[i].proto_arr = .None
+        h.objects[i].proto_val = .None
         h.objects[i].shape = ROOT_SHAPE
         h.objects[i].slots.clear()
+        h.objects[i].slot_flags.clear()
+        h.objects[i].url_params = .None
         h.objects[i].date_ms = .None
+        h.objects[i].headers_id = .None
         h.objects[i].data_view = .None
         h.objects[i].is_raw_json = false
         h.objects[i].prop_meta = .None
@@ -726,6 +811,23 @@ pub fn Heap.set_prop_with_slot(mut h: Heap, obj: ObjId, key: str, val: Value) ->
     }
     let sid = h.objects[idx].shape
     let sidx = sid.raw.to_u64()
+    if sidx == 0 && h.building_builtins {
+        let init_cap = if h.objects[idx].is_proto { 16u64 } else { 4u64 }
+        let next_indices: Map<str, u32> = Map.with_capacity(init_cap)
+        next_indices.insert(key.clone(), 0u32)
+        let next_names: Vec<str> = Vec.with_capacity(init_cap)
+        next_names.push(key.clone())
+        let next_id = ShapeId { raw: h.shapes.len().to_u32() }
+        h.shapes.push(Shape {
+            prop_indices: move next_indices
+            prop_names: move next_names
+            transitions: Map.new()
+            owned_shape: true
+        })
+        h.objects[idx].shape = next_id
+        h.objects[idx].slots.push(val)
+        return (next_id, 0u32)
+    }
     if sidx < h.shapes.len() {
         if h.shapes[sidx].prop_indices.lookup(key) is .Some(slot) {
             let su = slot.to_u64()
@@ -743,7 +845,9 @@ pub fn Heap.set_prop_with_slot(mut h: Heap, obj: ObjId, key: str, val: Value) ->
                 return (sid, slot)
             }
             let next_names = h.shapes[sidx].prop_names.clone()
-            let next_indices: Map<str, u32> = Map.with_capacity(next_names.len() + 8)
+            let init_cap = if h.objects[idx].is_proto { 16u64 } else { 4u64 }
+            let cap = if next_names.len() + 4 > init_cap { next_names.len() + 4 } else { init_cap }
+            let next_indices: Map<str, u32> = Map.with_capacity(cap)
             for i in 0..next_names.len() {
                 next_indices.insert(next_names[i].clone(), i.to_u32())
             }
@@ -834,16 +938,23 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
     }
     let old_names = h.shapes[sidx].prop_names.clone()
     let old_slots = h.objects[idx].slots.clone()
+    let old_flags = h.objects[idx].slot_flags.clone()
+    let has_flags = !old_flags.is_empty()
     let new_sid = ROOT_SHAPE
     let new_slots: Vec<Value> = Vec.with_capacity(old_slots.len())
+    let new_flags: Vec<u8> = if has_flags { Vec.with_capacity(old_flags.len()) } else { [] }
     for i in 0..old_names.len() {
         if old_names[i] != key && i < old_slots.len() {
             new_sid = h.transition_shape(new_sid, old_names[i])
             new_slots.push(old_slots[i])
+            if has_flags {
+                new_flags.push(if i < old_flags.len() { old_flags[i] } else { 0u8 })
+            }
         }
     }
     h.objects[idx].shape = new_sid
     h.objects[idx].slots = move new_slots
+    h.objects[idx].slot_flags = move new_flags
     if h.objects[idx].prop_meta.is_some() {
         let .Some(pm) = std.mem.take(mut h.objects[idx].prop_meta) else { return true }
         let _ = pm.remove(key)
@@ -852,18 +963,128 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
     true
 }
 
+/// Fast builtin getter registration during VM initialization.
+pub fn Heap.bind_builtin_getter(mut h: Heap, obj: ObjId, key: str, getter: Value) {
+    let idx = obj.raw.to_u64()
+    if idx >= h.objects.len() || !h.objects[idx].alive { return }
+    let _ = h.set_prop_with_slot(obj, key, .Undefined)
+    let pm = match std.mem.take(mut h.objects[idx].prop_meta) {
+        .Some(existing) => existing
+        .None => Map.with_capacity(8)
+    }
+    let meta = match pm.lookup(key) {
+        .Some(existing) if existing.is_accessor => PropMeta {
+            getter: .Some(getter)
+            setter: existing.setter
+            writable: false
+            enumerable: existing.enumerable
+            configurable: existing.configurable
+            is_accessor: true
+        }
+        _ => PropMeta {
+            getter: .Some(getter)
+            setter: .None
+            writable: false
+            enumerable: false
+            configurable: true
+            is_accessor: true
+        }
+    }
+    pm.insert(key.clone(), meta)
+    h.objects[idx].prop_meta = .Some(move pm)
+    h.objects[idx].has_meta = true
+}
+
+/// Fast single-lookup builtin property + data descriptor flags setter (avoids allocating PropMeta Map).
+pub fn Heap.bind_builtin_prop(mut h: Heap, obj: ObjId, key: str, val: Value, flags: u8) {
+    let idx = obj.raw.to_u64()
+    if idx >= h.objects.len() || !h.objects[idx].alive { return }
+    if h.building_builtins {
+        let sidx = h.objects[idx].shape.raw.to_u64()
+        if sidx < h.shapes.len() && h.shapes[sidx].owned_shape && h.shapes[sidx].prop_indices.lookup(key).is_none() {
+            let slot = h.objects[idx].slots.len().to_u32()
+            let su = slot.to_u64()
+            h.shapes[sidx].prop_names.push(key.clone())
+            h.shapes[sidx].prop_indices.insert(key.clone(), slot)
+            h.objects[idx].slots.push(val)
+            while h.objects[idx].slot_flags.len() < su {
+                h.objects[idx].slot_flags.push(0u8)
+            }
+            h.objects[idx].slot_flags.push(flags)
+            h.objects[idx].has_meta = true
+            return
+        }
+    }
+    let (_, slot) = h.set_prop_with_slot(obj, key, val)
+    let su = slot.to_u64()
+    while h.objects[idx].slot_flags.len() <= su {
+        h.objects[idx].slot_flags.push(0u8)
+    }
+    h.objects[idx].slot_flags[su] = flags
+    h.objects[idx].has_meta = true
+}
+
 pub fn Heap.get_prop_meta(h: Heap, obj: ObjId, key: str) -> Option<PropMeta> {
     let idx = obj.raw.to_u64()
-    if idx >= h.objects.len() || !h.objects[idx].alive { return .None }
-    match h.objects[idx].prop_meta {
-        .Some(pm) => pm.lookup(key)
-        .None => .None
+    if idx >= h.objects.len() || !h.objects[idx].alive || !h.objects[idx].has_meta { return .None }
+    if h.objects[idx].prop_meta is .Some(pm) {
+        if pm.lookup(key) is .Some(m) {
+            return .Some(m)
+        }
     }
+    if !h.objects[idx].slot_flags.is_empty() {
+        if h.shape_slot(h.objects[idx].shape, key) is .Some(slot) {
+            let su = slot.to_u64()
+            if su < h.objects[idx].slot_flags.len() {
+                let f = h.objects[idx].slot_flags[su]
+                if (f & 8u8) != 0u8 {
+                    return .Some(PropMeta {
+                        writable: (f & 1u8) != 0u8
+                        enumerable: (f & 2u8) != 0u8
+                        configurable: (f & 4u8) != 0u8
+                        is_accessor: false
+                    })
+                }
+            }
+        }
+    }
+    .None
 }
 
 pub fn Heap.set_prop_meta(mut h: Heap, obj: ObjId, key: str, meta: PropMeta) {
     let idx = obj.raw.to_u64()
     if idx >= h.objects.len() || !h.objects[idx].alive { return }
+    h.objects[idx].has_meta = true
+    if !meta.is_accessor && meta.getter.is_none() && meta.setter.is_none() {
+        if h.shape_slot(h.objects[idx].shape, key) is .Some(slot) {
+            let su = slot.to_u64()
+            while h.objects[idx].slot_flags.len() <= su {
+                h.objects[idx].slot_flags.push(0u8)
+            }
+            let f: u8 = 8u8
+                | (if meta.writable { 1u8 } else { 0u8 })
+                | (if meta.enumerable { 2u8 } else { 0u8 })
+                | (if meta.configurable { 4u8 } else { 0u8 })
+            h.objects[idx].slot_flags[su] = f
+            if h.objects[idx].prop_meta.is_some() {
+                let .Some(pm) = std.mem.take(mut h.objects[idx].prop_meta) else { return }
+                let _ = pm.remove(key)
+                h.objects[idx].prop_meta = .Some(move pm)
+            }
+            if !h.building_builtins {
+                h.env_epoch = h.env_epoch.wrapping_add(1u32)
+                h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+            }
+            return
+        }
+    } else if !h.objects[idx].slot_flags.is_empty() {
+        if h.shape_slot(h.objects[idx].shape, key) is .Some(slot) {
+            let su = slot.to_u64()
+            if su < h.objects[idx].slot_flags.len() {
+                h.objects[idx].slot_flags[su] = 0u8
+            }
+        }
+    }
     let pm = match std.mem.take(mut h.objects[idx].prop_meta) {
         .Some(existing) => existing
         .None => Map.new()
@@ -912,9 +1133,10 @@ pub fn Heap.proto_chain_has_meta(h: Heap, obj: ObjId) -> bool {
     while cur is .Some(oid) && steps < 64 {
         let idx = oid.raw.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive { return false }
-        if h.objects[idx].prop_meta.is_some()
+        if h.objects[idx].has_meta
             || h.objects[idx].proto_proxy.is_some()
             || h.objects[idx].proto_arr.is_some()
+            || h.objects[idx].proto_val.is_some()
         {
             return true
         }
@@ -928,7 +1150,10 @@ pub fn Heap.proto_chain_has_meta(h: Heap, obj: ObjId) -> bool {
 pub fn Heap.proto_chain_prop_blocks_set(h: Heap, obj: ObjId, key: str) -> bool {
     let self_idx = obj.raw.to_u64()
     if self_idx >= h.objects.len() || !h.objects[self_idx].alive { return true }
-    if h.objects[self_idx].proto_proxy.is_some() || h.objects[self_idx].proto_arr.is_some() {
+    if h.objects[self_idx].proto_proxy.is_some()
+        || h.objects[self_idx].proto_arr.is_some()
+        || h.objects[self_idx].proto_val.is_some()
+    {
         return true
     }
     let cur = h.objects[self_idx].proto
@@ -936,11 +1161,14 @@ pub fn Heap.proto_chain_prop_blocks_set(h: Heap, obj: ObjId, key: str) -> bool {
     while cur is .Some(oid) && steps < 64 {
         let idx = oid.raw.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive { return false }
-        if h.objects[idx].proto_proxy.is_some() || h.objects[idx].proto_arr.is_some() {
+        if h.objects[idx].proto_proxy.is_some()
+            || h.objects[idx].proto_arr.is_some()
+            || h.objects[idx].proto_val.is_some()
+        {
             return true
         }
-        if h.objects[idx].prop_meta is .Some(pm) {
-            if pm.lookup(key) is .Some(m) && (m.is_accessor || !m.writable) {
+        if h.objects[idx].has_meta {
+            if h.get_prop_meta(oid, key) is .Some(m) && (m.is_accessor || !m.writable) {
                 return true
             }
         }
@@ -993,14 +1221,20 @@ pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {
     if idx < h.objects.len() && h.objects[idx].alive {
         let sidx = h.objects[idx].shape.raw.to_u64()
         if sidx < h.shapes.len() {
-            for k in h.shapes[sidx].prop_names {
+            let has_meta = h.objects[idx].has_meta
+            let flen = h.objects[idx].slot_flags.len()
+            for si in 0..h.shapes[sidx].prop_names.len() {
+                let k = h.shapes[sidx].prop_names[si]
                 if k.starts_with("\0") { continue }
-                let is_enum = match h.objects[idx].prop_meta {
-                    .Some(pm) => match pm.lookup(k) {
-                        .Some(m) => m.enumerable
-                        .None => true
-                    }
-                    .None => true
+                let is_enum = if !has_meta {
+                    true
+                } else if h.objects[idx].prop_meta is .Some(pm) && pm.lookup(k) is .Some(m) {
+                    m.enumerable
+                } else if si < flen {
+                    let f = h.objects[idx].slot_flags[si]
+                    if (f & 8u8) != 0u8 { (f & 2u8) != 0u8 } else { true }
+                } else {
+                    true
                 }
                 if is_enum {
                     raw.push(k.clone())
@@ -1633,12 +1867,18 @@ pub fn Heap.alloc_bound_native_fn(
     bound_data: Option<Value>,
 ) -> FnId {
     let is_ctor = bound_data.is_none()
+    let pgen: u32 = if bound_data is .Some(.Promise(pid)) && pid.raw.to_u64() < h.promises.len() {
+        h.promises[pid.raw.to_u64()].resolve_gen
+    } else {
+        0u32
+    }
     if h.free_functions.try_pop() is .Some(raw) {
         h.functions[raw.to_u64()] = Function {
             native_id
             name: name.clone()
             bound_data
             is_constructor: is_ctor
+            promise_gen: pgen
         }
         return FnId { raw }
     }
@@ -1648,6 +1888,7 @@ pub fn Heap.alloc_bound_native_fn(
         name: name.clone()
         bound_data
         is_constructor: is_ctor
+        promise_gen: pgen
     })
     id
 }
@@ -1815,6 +2056,23 @@ pub fn Heap.alloc_set(mut h: Heap) -> SetId {
     id
 }
 
+pub fn Heap.alloc_url_params(
+    mut h: Heap,
+    move pairs: Vec<UrlParamPair>,
+    owner_url: Option<ObjId>,
+) -> UrlParamsId {
+    if h.free_url_params.try_pop() is .Some(raw) {
+        let i = raw.to_u64()
+        h.url_params[i].alive = true
+        h.url_params[i].pairs = move pairs
+        h.url_params[i].owner_url = owner_url
+        return UrlParamsId { raw }
+    }
+    let id = UrlParamsId { raw: h.url_params.len().to_u32() }
+    h.url_params.push(UrlParams { pairs: move pairs, owner_url })
+    id
+}
+
 pub fn Heap.alloc_weak_map(mut h: Heap) -> WeakMapId {
     if h.free_weak_maps.try_pop() is .Some(raw) {
         let i = raw.to_u64()
@@ -1866,6 +2124,18 @@ pub fn Heap.alloc_generator(
         cur_env
         fn_env
     })
+    id
+}
+
+pub fn Heap.alloc_headers(mut h: Heap, move entries: Vec<HeaderEntry>) -> HeadersId {
+    if h.free_headers.try_pop() is .Some(raw) {
+        let i = raw.to_u64()
+        h.headers_list[i].alive = true
+        h.headers_list[i].entries = move entries
+        return HeadersId { raw }
+    }
+    let id = HeadersId { raw: h.headers_list.len().to_u32() }
+    h.headers_list.push(HeadersData { entries: move entries })
     id
 }
 
@@ -2058,6 +2328,8 @@ pub fn Heap.collect_garbage_with_envs(
     let marked_sets: Vec<bool> = Vec.with_capacity(h.sets.len())
     for _ in 0..h.sets.len() { marked_sets.push(false) }
 
+    let marked_url_params: Vec<bool> = Vec.with_capacity(h.url_params.len())
+    for _ in 0..h.url_params.len() { marked_url_params.push(false) }
 
     let marked_bufs: Vec<bool> = Vec.with_capacity(h.array_buffers.len())
     for _ in 0..h.array_buffers.len() { marked_bufs.push(false) }
@@ -2074,6 +2346,8 @@ pub fn Heap.collect_garbage_with_envs(
     let marked_gens: Vec<bool> = Vec.with_capacity(h.generators.len())
     for _ in 0..h.generators.len() { marked_gens.push(false) }
 
+    let marked_headers: Vec<bool> = Vec.with_capacity(h.headers_list.len())
+    for _ in 0..h.headers_list.len() { marked_headers.push(false) }
 
     let marked_bigints: Vec<bool> = Vec.with_capacity(h.bigints.len())
     for _ in 0..h.bigints.len() { marked_bigints.push(false) }
@@ -2100,8 +2374,26 @@ pub fn Heap.collect_garbage_with_envs(
                         if h.objects[idx].proto is .Some(pid) {
                             val_work.push(.Object(pid))
                         }
+                        if h.objects[idx].url_params is .Some(upid) {
+                            let uidx = upid.raw.to_u64()
+                            if uidx < h.url_params.len() && h.url_params[uidx].alive && !marked_url_params[uidx] {
+                                marked_url_params[uidx] = true
+                                if h.url_params[uidx].owner_url is .Some(owner) {
+                                    val_work.push(.Object(owner))
+                                }
+                            }
+                        }
                         if h.objects[idx].proto_arr is .Some(pa) {
                             val_work.push(.Array(pa))
+                        }
+                        if h.objects[idx].proto_val is .Some(pv) {
+                            val_work.push(pv)
+                        }
+                        if h.objects[idx].headers_id is .Some(hid) {
+                            let hidx = hid.raw.to_u64()
+                            if hidx < h.headers_list.len() && h.headers_list[hidx].alive {
+                                marked_headers[hidx] = true
+                            }
                         }
                         if h.objects[idx].data_view is .Some(dvid) {
                             let dvidx = dvid.raw.to_u64()
@@ -2355,10 +2647,17 @@ pub fn Heap.collect_garbage_with_envs(
                 h.objects[i].is_proto = false
                 h.objects[i].is_exotic = false
                 h.objects[i].exotic_proto = false
+                h.objects[i].has_meta = false
                 h.objects[i].proto = .None
+                h.objects[i].proto_proxy = .None
+                h.objects[i].proto_arr = .None
+                h.objects[i].proto_val = .None
                 h.objects[i].shape = ROOT_SHAPE
                 h.objects[i].slots.clear()
+                h.objects[i].slot_flags.clear()
+                h.objects[i].url_params = .None
                 h.objects[i].date_ms = .None
+                h.objects[i].headers_id = .None
                 h.objects[i].prop_meta = .None
                 h.free_objects.push(i.to_u32())
                 reclaimed_objs += 1
@@ -2521,6 +2820,20 @@ pub fn Heap.collect_garbage_with_envs(
         }
     }
 
+    h.free_url_params.clear()
+    for i in 0..h.url_params.len() {
+        if h.url_params[i].alive {
+            if !marked_url_params[i] {
+                h.url_params[i].alive = false
+                h.url_params[i].pairs = []
+                h.url_params[i].owner_url = .None
+                h.free_url_params.push(i.to_u32())
+            }
+        } else {
+            h.free_url_params.push(i.to_u32())
+        }
+    }
+
     let live_bufs: u64 = 0
     let reclaimed_bufs: u64 = 0
     h.free_array_buffers.clear()
@@ -2656,6 +2969,19 @@ pub fn Heap.collect_garbage_with_envs(
         }
     }
 
+    h.free_headers.clear()
+    for i in 0..h.headers_list.len() {
+        if h.headers_list[i].alive {
+            if !marked_headers[i] {
+                h.headers_list[i].alive = false
+                h.headers_list[i].entries = []
+                h.free_headers.push(i.to_u32())
+            }
+        } else {
+            h.free_headers.push(i.to_u32())
+        }
+    }
+
     h.free_bigints.clear()
     for i in 0..h.bigints.len() {
         if h.bigints[i].alive {
@@ -2731,6 +3057,7 @@ priv fn is_value_marked(
         .WeakMap(id) => { let i = id.raw.to_u64(); i < marked_wmaps.len() && marked_wmaps[i] }
         .WeakSet(id) => { let i = id.raw.to_u64(); i < marked_wsets.len() && marked_wsets[i] }
         .Generator(id) => { let i = id.raw.to_u64(); i < marked_gens.len() && marked_gens[i] }
+        .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_) => true
         _ => false
     }
 }
@@ -2774,7 +3101,7 @@ pub fn Value.is_truthy(v: Value, heap: Heap) -> bool {
         .Number(n) => n != 0.0 && !std.f64.is_nan(n)
         .Str(id) => !heap.get_str(id).is_empty()
         .BigInt(id) => !heap.bigint_is_zero(id)
-        .Object(_) | .Array(_) | .Function(_)
+        .Object(_) | .Array(_) | .Function(_) | .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_)
         | .Promise(_) | .RegExp(_) | .Map(_) | .Set(_) | .Symbol(_) | .ArrayBuffer(_) | .Uint8Array(_)
         | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) => true
     }
@@ -2861,7 +3188,7 @@ pub fn Value.to_number(v: Value, heap: Heap) -> f64 {
                 std.f64.NAN
             }
         }
-        .Object(_) | .Function(_)
+        .Object(_) | .Function(_) | .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_)
         | .Promise(_) | .RegExp(_) | .Map(_) | .Set(_) | .Symbol(_) | .ArrayBuffer(_) | .Uint8Array(_)
         | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .BigInt(_) | .Proxy(_) | .Uninitialized => std.f64.NAN
     }
@@ -2876,7 +3203,7 @@ pub fn Value.type_of(v: Value) -> str {
         .Str(_) => "string"
         .Symbol(_) => "symbol"
         .BigInt(_) => "bigint"
-        .Object(_) | .Array(_)
+        .Object(_) | .Array(_) | .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_)
         | .Promise(_) | .RegExp(_) | .Map(_) | .Set(_) | .ArrayBuffer(_) | .Uint8Array(_)
         | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) => "object"
         .Function(_) => "function"
@@ -2909,6 +3236,22 @@ pub fn Value.strict_eq(l: Value, r: Value, heap: Heap) -> bool {
         }
         .Function(a) => match r {
             .Function(b) => a == b
+            _ => false
+        }
+        .DomNode(a) => match r {
+            .DomNode(b) => a == b
+            _ => false
+        }
+        .DomClassList(a) => match r {
+            .DomClassList(b) => a == b
+            _ => false
+        }
+        .DomStyle(a) => match r {
+            .DomStyle(b) => a == b
+            _ => false
+        }
+        .DomDataset(a) => match r {
+            .DomDataset(b) => a == b
             _ => false
         }
         .Promise(a) => match r {
@@ -3112,6 +3455,10 @@ priv fn to_display_depth(v: Value, heap: Heap, depth: u32) -> str {
                 "function () { [native code] }"
             }
         }
+        .DomNode(id) => "[DomNode #${id.raw}]"
+        .DomClassList(_) => "[object DOMTokenList]"
+        .DomStyle(_) => "[object CSSStyleDeclaration]"
+        .DomDataset(_) => "[object DOMStringMap]"
         .Promise(id) => "[object Promise #${id.raw}]"
         .RegExp(id) => {
             let idx = id.raw.to_u64()

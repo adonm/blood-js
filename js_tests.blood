@@ -2,54 +2,58 @@ namespace js
 
 priv fn eval_display(source: str) -> str {
     let vm = Vm.new()
-    let res = try vm.eval_to_string(source)
+    let res = try vm.eval_standalone(source)
     match move res {
-        .Ok(s) => s
+        .Ok(val) => val.to_display(vm.heap)
         .Err(e) => "ERROR: ${e.message()}"
     }
 }
 
-priv fn gen_malformed_js_program(mut t: std.Tape) -> str {
-    let mode = t.pick(3)
-    if mode == 0 {
-        return t.ascii(48)
+test "mutates arena dom and collects unreachable handle objects" {
+    let markup = """
+        <html><head><title>Before</title></head><body>
+            <p id="status">Initial</p>
+            <script>
+                function bump(n) { return n + 1; }
+                let garbage = { a: 1, b: 2 };
+                garbage = null;
+                let target = document.getElementById("status");
+                target.textContent = "Updated #" + bump(41);
+                document.title = "After";
+                console.log("done", target.textContent);
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert dom.title() == .Some("After")
+    let .Some(status) = dom.get_element_by_id("status") else {
+        assert false
+        return
     }
-    if mode == 1 {
-        return t.utf8(36)
-    }
-    let toks: Vec<str> = [
-        "function", "class", "async", "await", "let", "const", "var", "return",
-        "throw", "try", "catch", "finally", "if", "else", "for", "while",
-        "switch", "case", "new", "typeof", "delete", "in", "of", "yield",
-        "=>", "?.", "??", "...", "===", "!==", "&&", "||", "+", "-", "*", "/",
-        "(", ")", "{", "}", "[", "]", ";", ",", ".", ":", "?", "=",
-        "`", "'", "\"", "/a/", "0", "1", "x", "y", "null", "true", " ", "\n",
-    ]
-    let count = t.uint_span(1, 16)
-    let out = ""
-    for _ in 0..count {
-        let idx = t.pick(toks.len())
-        out.push(toks[idx])
-        if t.bool() { out.push(" ") }
-    }
-    out
+    assert dom.text_content(status) == "Updated #42"
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "done Updated #42"
+    assert report.gc_stats.reclaimed_objects == 1
 }
 
 test "bytecode compiler emits chunks and enforces fuel budget" {
     let vm = Vm.new()
-    let res = try vm.eval("let a = 6; let b = 7; a * b;")
+    let res = try vm.eval_standalone("let a = 6; let b = 7; a * b;")
     let .Ok(val) = move res else {
         assert false
         return
     }
-    assert vm.display(val) == "42"
+    assert val.to_display(vm.heap) == "42"
     assert vm.chunks.len() == 1
     assert !vm.chunks[0].ops.is_empty()
     assert vm.instructions > 0
 
     let vm2 = Vm.new()
     vm2.max_instructions = 200
-    let loop_res = try vm2.eval("try { while (true) {} } catch (e) { 99; }")
+    let loop_res = try vm2.eval_standalone("try { while (true) {} } catch (e) { 99; }")
     assert loop_res == .Err(.FuelExhausted)
 }
 
@@ -270,7 +274,7 @@ test "break and continue unwind active try blocks inside loops" {
 
 test "uncaught throw surfaces as Runtime error" {
     let vm = Vm.new()
-    let res = try vm.eval("throw 'kaboom';")
+    let res = try vm.eval_standalone("throw 'kaboom';")
     assert res is .Err(.Runtime(_))
 }
 
@@ -572,7 +576,7 @@ test "JSON.stringify handles nested structures, omissions, and cycles" {
 
 test "JSON.parse parses valid JSON and throws SyntaxError on invalid input" {
     let src = """
-        let parsed = JSON.parse("{\\"name\\":\\"engine\\",\\"nums\\":[1,-2.5,1e2],\\"ok\\":true,\\"nil\\":null,\\"u\\":\\"\\\\u0041\\"}");
+        let parsed = JSON.parse("{\\"name\\":\\"blood\\",\\"nums\\":[1,-2.5,1e2],\\"ok\\":true,\\"nil\\":null,\\"u\\":\\"\\\\u0041\\"}");
         let summary = [parsed.name, parsed.nums.length, parsed.nums[1], parsed.nums[2], parsed.ok, parsed.nil === null, parsed.u].join(",");
         let bad = ["{bad}", "[1,]", "01", "1 2", "\\"unterminated"];
         let errs = 0;
@@ -585,7 +589,7 @@ test "JSON.parse parses valid JSON and throws SyntaxError on invalid input" {
         }
         summary + "|" + errs;
         """
-    assert eval_display(src) == "engine,3,-2.5,100,true,true,A|5"
+    assert eval_display(src) == "blood,3,-2.5,100,true,true,A|5"
 }
 
 test "global parseInt, parseFloat, Number, String, Boolean" {
@@ -618,9 +622,76 @@ test "global parseInt, parseFloat, Number, String, Boolean" {
     assert eval_display(src) == "42,-31,255,10,true,true,3.14,-250,true,true,0,16,1,0,true,123,null,false,false,false,true,true"
 }
 
+test "DOM bridge: querySelectorAll, createElement, appendChild, tagName, id" {
+    let markup = """
+        <html><head><title>List</title></head><body>
+            <ul id="items">
+                <li class="item">One</li>
+                <li class="item">Two</li>
+            </ul>
+            <script>
+                let before = document.querySelectorAll("li.item");
+                let list = document.getElementById("items");
+                let li = document.createElement("li");
+                li.id = "third";
+                li.setAttribute("class", "item");
+                li.textContent = "Three";
+                let appended = list.appendChild(li);
+                let after = document.querySelectorAll("li.item");
+                let texts = Array.from(after).map(el => el.textContent).join(",");
+                console.log(
+                    before instanceof NodeList,
+                    before.length,
+                    after.length,
+                    appended.tagName,
+                    appended.id,
+                    list.tagName,
+                    texts
+                );
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true 2 3 LI third UL One,Two,Three"
+    let .Some(third) = dom.get_element_by_id("third") else {
+        assert false
+        return
+    }
+    assert dom.text_content(third) == "Three"
+    assert dom.get_element_attr(third, "class") == .Some("item")
+}
+
+test "DOM bridge: querySelector, getAttribute, setAttribute, document.title" {
+    let markup = """
+        <html><head><title>Old</title></head><body>
+            <div id="box" data-role="card">Hi</div>
+            <script>
+                let box = document.querySelector("#box");
+                let r1 = box.getAttribute("data-role");
+                let r2 = box.getAttribute("missing");
+                box.setAttribute("data-state", "active");
+                let r3 = box.getAttribute("data-state");
+                let t0 = document.title;
+                document.title = "New";
+                console.log(r1, r2 === null, r3, t0, document.title, box.tagName, box.id);
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "card true active Old New DIV box"
+}
+
 test "GC reclaims unreachable cyclic objects and arrays while keeping live graphs" {
     let vm = Vm.new()
-    let _ = try { vm.eval("""
+    let _ = try { vm.eval_standalone("""
         let live = { tag: "keep", list: [10, 20, 30] };
         let a = { name: "deadA" };
         let b = { name: "deadB", ref: a };
@@ -640,17 +711,17 @@ test "GC reclaims unreachable cyclic objects and arrays while keeping live graph
     assert stats.reclaimed_arrays == 1
     assert stats.live_arrays == 1
 
-    let check = try vm.eval("live.tag + ':' + live.list.join(',')")
+    let check = try vm.eval_standalone("live.tag + ':' + live.list.join(',')")
     let .Ok(val) = move check else {
         assert false
         return
     }
-    assert vm.display(val) == "keep:10,20,30"
+    assert val.to_display(vm.heap) == "keep:10,20,30"
 }
 
 test "GC traces closure envs and reclaims dead closures and their captured heaps" {
     let vm = Vm.new()
-    let _ = try { vm.eval("""
+    let _ = try { vm.eval_standalone("""
         function makeKeeper(label) {
             let box = { label: label, nums: [1, 2] };
             return () => {
@@ -673,12 +744,12 @@ test "GC traces closure envs and reclaims dead closures and their captured heaps
     assert stats.reclaimed_envs >= 1
     assert stats.live_arrays == 1
 
-    let after = try vm.eval("liveFn()")
+    let after = try vm.eval_standalone("liveFn()")
     let .Ok(val) = move after else {
         assert false
         return
     }
-    assert vm.display(val) == "ok:1,2,3"
+    assert val.to_display(vm.heap) == "ok:1,2,3"
 }
 
 test "Heap.collect_garbage directly traces Function -> Env parent chain -> Object and Array" {
@@ -712,7 +783,7 @@ test "Heap.collect_garbage directly traces Function -> Env parent chain -> Objec
 test "GC reuses reclaimed handle slots without unbounded growth" {
     let vm = Vm.new()
     for _ in 0..4 {
-        let _ = try { vm.eval("let tmp = { a: [1, 2, 3] }; tmp = null;")? } catch {
+        let _ = try { vm.eval_standalone("let tmp = { a: [1, 2, 3] }; tmp = null;")? } catch {
             _ => {
                 assert false
                 Value.Undefined
@@ -760,22 +831,22 @@ test "syntax errors reject malformed programs" {
     ]
     for src in cases {
         let vm = Vm.new()
-        let res = try vm.eval(src)
+        let res = try vm.eval_standalone(src)
         assert res is .Err(.Syntax(_))
     }
 }
 
 test "multiple eval calls share global environment across GC" {
     let vm = Vm.new()
-    let r1 = try vm.eval("let base = 10; function bump(x) { return base + x; }")
+    let r1 = try vm.eval_standalone("let base = 10; function bump(x) { return base + x; }")
     assert r1.is_ok()
     let _ = vm.collect_garbage()
-    let r2 = try vm.eval("base = 20; bump(22);")
+    let r2 = try vm.eval_standalone("base = 20; bump(22);")
     let .Ok(val) = move r2 else {
         assert false
         return
     }
-    assert vm.display(val) == "42"
+    assert val.to_display(vm.heap) == "42"
 }
 
 test "string comparison, NaN ordering, and unary plus coercion" {
@@ -978,16 +1049,16 @@ test "function constructors, prototype methods, custom return from new, and call
             pt instanceof Point,
             ov.custom,
             ov instanceof Override,
-            greet.call({ who: "engine" }, "[", "]"),
+            greet.call({ who: "blood" }, "[", "]"),
             greet.apply({ who: "blood" }, ["<", ">"])
         ].join("|");
         """
-    assert eval_display(src) == "42|true|42|false|[engine]|<blood>"
+    assert eval_display(src) == "42|true|42|false|[blood]|<blood>"
 }
 
 test "GC traces Object.proto chain and reclaims unreachable prototype graphs" {
     let vm = Vm.new()
-    let _ = try { vm.eval("""
+    let _ = try { vm.eval_standalone("""
         let liveProto = { tag: "alive" };
         let liveChild = Object.create(liveProto);
         liveProto = null;
@@ -1005,13 +1076,40 @@ test "GC traces Object.proto chain and reclaims unreachable prototype graphs" {
     let stats = vm.collect_garbage()
     assert stats.reclaimed_objects == 2
 
-    let check = try vm.eval("liveChild.tag")
+    let check = try vm.eval_standalone("liveChild.tag")
     let .Ok(val) = move check else {
         assert false
         return
     }
-    assert vm.display(val) == "alive"
+    assert val.to_display(vm.heap) == "alive"
 }
+
+test "instanceof works for built-in constructors" {
+    let src = """
+        const p = Promise.resolve(1);
+        const m = new Map();
+        const s = new Set();
+        const r = /abc/;
+        const u = new URL("https://example.com/");
+        const e = new Error("oops");
+        [
+            p instanceof Promise,
+            m instanceof Map,
+            s instanceof Set,
+            r instanceof RegExp,
+            u instanceof URL,
+            u.searchParams instanceof URLSearchParams,
+            e instanceof Error,
+            [1] instanceof Array,
+            m instanceof Set
+        ].join(",");
+        """
+    assert eval_display(src) == "true,true,true,true,true,true,true,true,false"
+}
+
+// =========================================================================
+// Deliverable 2: Promise + WHATWG Microtask Queue + Event Loop + async/await
+// =========================================================================
 
 test "new Promise resolve, reject, executor throw, and idempotency" {
     let src = """
@@ -1108,6 +1206,29 @@ test "WHATWG event loop ordering: sync -> microtasks -> timers + clearTimeout" {
     assert eval_display(src) == "sync,promise,micro,t0,t0-micro,t10"
 }
 
+test "Vm.drain_microtasks drains queue and enforces fuel budget" {
+    let vm = Vm.new()
+    vm.max_instructions = 300
+    let res = try vm.eval_standalone("""
+        function spin() { queueMicrotask(spin); }
+        spin();
+    """)
+    assert res == .Err(.FuelExhausted)
+
+    let vm2 = Vm.new()
+    let dummy = html.Arena.new()
+    let r = try vm2.eval_standalone("let hits = 0; queueMicrotask(() => { hits += 1; }); hits;")
+    assert r.is_ok()
+    let d = try vm2.drain_microtasks(mut dummy, false)
+    assert d.is_ok()
+    let check = try vm2.eval_standalone("hits")
+    let .Ok(val) = move check else {
+        assert false
+        return
+    }
+    assert val.to_display(vm2.heap) == "1"
+}
+
 test "async function, async arrow, async method, and await suspension ordering" {
     let src = """
         const log = [];
@@ -1163,7 +1284,7 @@ test "async/await with try/catch/finally, loops, and Promise.all" {
 
 test "GC reclaims unreachable Promises" {
     let vm = Vm.new()
-    let _ = try { vm.eval("""
+    let _ = try { vm.eval_standalone("""
         let kept = Promise.resolve("ok");
         let drop = Promise.resolve({ junk: 1 });
         drop = null;
@@ -1326,7 +1447,7 @@ test "Set add, has, delete, size, clear, deduplication, and spread" {
 
 test "GC traces Map and Set entries and reclaims unreachable collections" {
     let vm = Vm.new()
-    let _ = try { vm.eval("""
+    let _ = try { vm.eval_standalone("""
         let liveMap = new Map();
         liveMap.set({ k: "liveKey" }, { v: "liveVal" });
         let liveSet = new Set([{ s: "liveItem" }]);
@@ -1348,12 +1469,12 @@ test "GC traces Map and Set entries and reclaims unreachable collections" {
     assert stats.live_sets == 1
     assert stats.reclaimed_sets == 1
 
-    let check = try vm.eval("liveMap.size + ':' + liveSet.size")
+    let check = try vm.eval_standalone("liveMap.size + ':' + liveSet.size")
     let .Ok(val) = move check else {
         assert false
         return
     }
-    assert vm.display(val) == "1:1"
+    assert val.to_display(vm.heap) == "1:1"
 }
 
 test "switch statement with break, fallthrough, default, and enclosing loop continue" {
@@ -1495,6 +1616,213 @@ test "optional chaining ?. short-circuits and preserves this" {
     assert eval_display(src) == "42|42|undefined|undefined|undefined|20|undefined|0"
 }
 
+test "nullish coalescing ?? distinguishes nullish from falsy and respects ternary decimals" {
+    let src = """
+        const user = { profile: { age: 0, bio: "" } };
+        const half = true ? .5 : 1;
+        [
+            null ?? "fallback",
+            undefined ?? "fallback2",
+            0 ?? 99,
+            "" ?? "nonempty",
+            false ?? true,
+            null ?? undefined ?? "third",
+            user?.profile?.name ?? "anon",
+            user?.profile?.age ?? 18,
+            half
+        ].join("|");
+        """
+    assert eval_display(src) == "fallback|fallback2|0||false|third|anon|0|0.5"
+}
+
+// =========================================================================
+// Deliverable 5: DOM Events, innerHTML, classList, localStorage, URL
+// =========================================================================
+
+test "DOM addEventListener, removeEventListener, dispatchEvent capture/target/bubble" {
+    let markup = """
+        <html><body>
+            <div id="outer"><div id="inner"><button id="btn">Go</button></div></div>
+            <script>
+                const trace = [];
+                const outer = document.getElementById("outer");
+                const inner = document.getElementById("inner");
+                const btn = document.getElementById("btn");
+
+                outer.addEventListener("click", e => trace.push("outer-cap:" + e.eventPhase + ":" + e.target.id + ":" + e.currentTarget.id), true);
+                inner.addEventListener("click", e => trace.push("inner-cap:" + e.eventPhase), true);
+                btn.addEventListener("click", e => trace.push("btn-target:" + e.eventPhase));
+                const removable = () => trace.push("removed");
+                btn.addEventListener("click", removable);
+                btn.removeEventListener("click", removable);
+                inner.addEventListener("click", e => trace.push("inner-bub:" + e.eventPhase));
+                outer.addEventListener("click", e => trace.push("outer-bub:" + e.eventPhase));
+
+                const notCancelled = btn.dispatchEvent({ type: "click" });
+
+                const stopTrace = [];
+                inner.addEventListener("ping", e => { stopTrace.push("inner"); e.stopPropagation(); e.preventDefault(); });
+                outer.addEventListener("ping", e => stopTrace.push("outer"));
+                const pingRes = btn.dispatchEvent({ type: "ping" });
+
+                console.log(trace.join(","), "|", notCancelled, "|", stopTrace.join(","), "|", pingRes);
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "outer-cap:1:btn:outer,inner-cap:1,btn-target:2,inner-bub:3,outer-bub:3 | true | inner | false"
+}
+
+test "DOM classList add, remove, toggle, contains" {
+    let markup = """
+        <html><body>
+            <div id="card" class="box"></div>
+            <script>
+                const el = document.getElementById("card");
+                el.classList.add("active", "box", "highlighted");
+                const c1 = el.classList.contains("active");
+                el.classList.remove("highlighted");
+                const t1 = el.classList.toggle("open");
+                const t2 = el.classList.toggle("open");
+                const t3 = el.classList.toggle("pinned", true);
+                const t4 = el.classList.toggle("box", false);
+                console.log(c1, t1, t2, t3, t4, el.classList.length, el.getAttribute("class"));
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true true false true false 2 active pinned"
+    let .Some(card) = dom.get_element_by_id("card") else {
+        assert false
+        return
+    }
+    assert dom.get_element_attr(card, "class") == .Some("active pinned")
+}
+
+test "DOM innerHTML getter and setter with parse_html_fragment" {
+    let markup = """
+        <html><body>
+            <div id="host"><span>old</span></div>
+            <script>
+                const host = document.getElementById("host");
+                const before = host.innerHTML;
+                host.innerHTML = '<p id="greeting">Hello <b>Blood</b></p><span class="tag">ok</span>';
+                const after = host.innerHTML;
+                const g = document.getElementById("greeting");
+                const tags = document.querySelectorAll(".tag");
+                console.log(before, "|", after, "|", g.textContent, "|", tags.length);
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "<span>old</span> | <p id=\"greeting\">Hello <b>Blood</b></p><span class=\"tag\">ok</span> | Hello Blood | 1"
+}
+
+test "DOM remove, parentNode, firstChild, and nextSibling" {
+    let markup = """
+        <html><body>
+            <ul id="list"><li id="a">A</li><li id="b">B</li><li id="c">C</li></ul>
+            <script>
+                const ul = document.getElementById("list");
+                const first = ul.firstChild;
+                const second = first.nextSibling;
+                const parentId = second.parentNode.id;
+                second.remove();
+                const newNext = first.nextSibling;
+                const remaining = Array.from(ul.children).map(x => x.id).join(",");
+                console.log(first.id, second.id, parentId, newNext.id, second.parentNode === null, remaining);
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "a b list c true a,c"
+}
+
+test "localStorage persists on Vm.storage with getItem, setItem, removeItem, clear, length" {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone("""
+        const missing = localStorage.getItem("nope") === null;
+        localStorage.setItem("theme", "dark");
+        localStorage.setItem("lang", "en");
+        const l1 = localStorage.length;
+        const t = localStorage.getItem("theme");
+        localStorage.removeItem("lang");
+        const l2 = localStorage.length;
+        const removedNull = localStorage.getItem("lang") === null;
+        [missing, l1, t, l2, removedNull].join("|");
+    """)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "true|2|dark|1|true"
+    assert vm.storage.lookup("theme") == .Some("dark")
+    assert vm.storage.len() == 1
+
+    let cleared = try vm.eval_standalone("localStorage.clear(); localStorage.length;")
+    let .Ok(cval) = move cleared else {
+        assert false
+        return
+    }
+    assert cval.to_display(vm.heap) == "0"
+    assert vm.storage.is_empty()
+}
+
+test "new URL and new URLSearchParams backed by web_cap.Url" {
+    let src = """
+        const u = new URL("https://example.com:8080/a/b?x=1&name=hello+world#top");
+        const rel = new URL("../docs?q=blood", "https://example.com/a/b/index.html");
+        const sp = new URLSearchParams("?foo=1&bar=two");
+        sp.set("foo", "99");
+        sp.set("extra", "a b");
+        u.searchParams.set("x", "42");
+        let badThrew = false;
+        try {
+            new URL("not a valid url");
+        } catch (e) {
+            badThrew = e.name === "TypeError";
+        }
+        [
+            u.protocol,
+            u.hostname,
+            u.port,
+            u.pathname,
+            u.search,
+            u.hash,
+            u.origin,
+            u.searchParams.get("name"),
+            u.searchParams.has("missing"),
+            rel.href,
+            rel.searchParams.get("q"),
+            sp.get("foo"),
+            sp.has("bar"),
+            sp.toString(),
+            badThrew
+        ].join("|");
+        """
+    assert eval_display(src) == "https:|example.com|8080|/a/b|?x=42&name=hello+world|#top|https://example.com:8080|hello world|false|https://example.com/a/docs?q=blood|blood|99|true|foo=99&bar=two&extra=a+b|true"
+}
+
+// =========================================================================
+// Deliverable 6: for...of, Event/CustomEvent Constructors, & ES Built-ins
+// =========================================================================
+
 test "for...of iterates Array, String, Set, and Map with const/let/var/assign" {
     let src = """
         let arrSum = 0;
@@ -1604,6 +1932,83 @@ test "for...of supports break, continue, nesting, per-iteration closures, try un
         ].join("|");
         """
     assert eval_display(src) == "1,3|1,3,4|10,20,30|4|TypeError|0"
+}
+
+test "new Event and new CustomEvent constructors with bubbling, cancelable, and propagation" {
+    let markup = """
+        <html><body>
+            <div id="parent"><button id="child">Go</button></div>
+            <script>
+                const parent = document.getElementById("parent");
+                const child = document.getElementById("child");
+
+                const plain = new Event("click");
+                const nonBubLog = [];
+                parent.addEventListener("click", () => nonBubLog.push("parent"));
+                child.addEventListener("click", e => {
+                    nonBubLog.push("child:" + e.type + ":" + (e.target === child) + ":" + (e.currentTarget === child));
+                    e.preventDefault();
+                });
+                const rPlain = child.dispatchEvent(plain);
+
+                const bubLog = [];
+                parent.addEventListener("go", e => {
+                    bubLog.push("parent:" + (e.target === child) + ":" + (e.currentTarget === parent) + ":" + e.detail);
+                    e.preventDefault();
+                });
+                child.addEventListener("go", e => bubLog.push("child1:" + e.detail));
+                child.addEventListener("go", e => bubLog.push("child2:" + e.detail));
+                const cev = new CustomEvent("go", { detail: 42, bubbles: true, cancelable: true });
+                const rCev = child.dispatchEvent(cev);
+
+                const stopLog = [];
+                parent.addEventListener("halt", () => stopLog.push("parent"));
+                child.addEventListener("halt", e => { stopLog.push("c1"); e.stopPropagation(); });
+                child.addEventListener("halt", () => stopLog.push("c2"));
+                child.dispatchEvent(new Event("halt", { bubbles: true }));
+
+                const immLog = [];
+                parent.addEventListener("imm", () => immLog.push("parent"));
+                child.addEventListener("imm", e => { immLog.push("c1"); e.stopImmediatePropagation(); });
+                child.addEventListener("imm", () => immLog.push("c2"));
+                child.dispatchEvent(new Event("imm", { bubbles: true }));
+
+                const defaultCustom = new CustomEvent("empty");
+                let noArgErr = "";
+                try {
+                    new Event();
+                } catch (e) {
+                    noArgErr = e.name;
+                }
+
+                console.log([
+                    plain.bubbles,
+                    plain.cancelable,
+                    plain.defaultPrevented,
+                    rPlain,
+                    nonBubLog.join(","),
+                    cev instanceof CustomEvent,
+                    cev instanceof Event,
+                    plain instanceof CustomEvent,
+                    cev.defaultPrevented,
+                    rCev,
+                    cev.target === child,
+                    cev.currentTarget === null,
+                    bubLog.join(">"),
+                    stopLog.join(","),
+                    immLog.join(","),
+                    defaultCustom.detail === null,
+                    noArgErr
+                ].join("|"));
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "false|false|false|true|child:click:true:true|true|true|false|true|false|true|true|child1:42>child2:42>parent:true:true:42|c1,c2|c1|true|TypeError"
 }
 
 test "Promise.race and Promise.allSettled handle fulfillment, rejection, and ordering" {
@@ -1745,24 +2150,24 @@ test "ShapeId hidden classes share transitions and accelerate monomorphic IC rea
         const poly = sumPoint(pOther);
         "" + total + "|" + poly + "|" + p0.x + "," + p0.y + "|" + p1.x + "," + p1.y;
         """
-    let res = try vm.eval(src)
+    let res = try vm.eval_standalone(src)
     let .Ok(val) = move res else {
         assert false
         return
     }
-    assert vm.display(val) == "590|3|1,0|2,2"
+    assert val.to_display(vm.heap) == "590|3|1,0|2,2"
     assert vm.ic_hits >= 40
 
     // Verify Point instances share identical ShapeId while reversed-order literal has distinct ShapeId.
-    let .Ok(.Object(p0_oid)) = try vm.eval("p0") else {
+    let .Ok(.Object(p0_oid)) = try vm.eval_standalone("p0") else {
         assert false
         return
     }
-    let .Ok(.Object(p1_oid)) = try vm.eval("p1") else {
+    let .Ok(.Object(p1_oid)) = try vm.eval_standalone("p1") else {
         assert false
         return
     }
-    let .Ok(.Object(other_oid)) = try vm.eval("pOther") else {
+    let .Ok(.Object(other_oid)) = try vm.eval_standalone("pOther") else {
         assert false
         return
     }
@@ -1807,18 +2212,78 @@ test "default 2M fuel ceiling runs fib(20) and 50k loops while trapping infinite
         }
         "" + fib(20) + ":" + acc;
         """
-    let res = try vm.eval(src)
+    let res = try vm.eval_standalone(src)
     let .Ok(val) = move res else {
         assert false
         return
     }
-    assert vm.display(val) == "6765:50000"
+    assert val.to_display(vm.heap) == "6765:50000"
     assert vm.instructions > 100_000
     assert vm.instructions <= 2_000_000
 
     let vm_inf = Vm.new()
-    let inf_res = try vm_inf.eval("while (true) {}")
+    let inf_res = try vm_inf.eval_standalone("while (true) {}")
     assert inf_res == .Err(.FuelExhausted)
+}
+
+test "URL exposes username and password from userinfo" {
+    let src = """
+        const u1 = new URL("https://alice:s3cr3t@example.com:8443/path?a=1#top");
+        const u2 = new URL("https://bob@example.com/");
+        const u3 = new URL("https://example.com/plain");
+        [
+            u1.username,
+            u1.password,
+            u1.hostname,
+            u1.port,
+            u1.href,
+            u2.username,
+            u2.password,
+            u3.username,
+            u3.password
+        ].join("|");
+        """
+    assert eval_display(src) == "alice|s3cr3t|example.com|8443|https://alice:s3cr3t@example.com:8443/path?a=1#top|bob|||"
+}
+
+test "Web globals: window, self, globalThis, navigator, location, and performance" {
+    let vm = Vm.new()
+    vm.set_location("https://example.com:8080/docs/guide?lang=en#intro")
+    let src = """
+        window.sharedVal = 42;
+        var globalVar = "hi";
+        const t1 = performance.now();
+        let spin = 0;
+        for (let i = 0; i < 20; i++) spin += i;
+        const t2 = performance.now();
+        [
+            window === self,
+            self === globalThis,
+            window.window === window,
+            window.document === document,
+            sharedVal,
+            globalThis.globalVar,
+            navigator.userAgent,
+            navigator.language,
+            navigator.languages.join(","),
+            location.href,
+            location.protocol,
+            location.host,
+            location.hostname,
+            location.port,
+            location.pathname,
+            location.search,
+            location.hash,
+            location.origin,
+            t1 >= 0 && t2 > t1
+        ].join("|");
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "true|true|true|true|42|hi|BloodJS/0.6 (Blood)|en-US|en-US,en|https://example.com:8080/docs/guide?lang=en#intro|https:|example.com:8080|example.com|8080|/docs/guide|?lang=en|#intro|https://example.com:8080|true"
 }
 
 test "Date.now, new Date, getTime, toISOString, and invalid date RangeError" {
@@ -1863,7 +2328,7 @@ test "Symbol uniqueness, well-known symbols, computed keys, and Symbol.for" {
         const obj = {
             visible: 1,
             [s1]: "secret",
-            [Symbol.toStringTag]: "EngineBox"
+            [Symbol.toStringTag]: "CustomBox"
         };
         let newThrew = false;
         try {
@@ -1890,7 +2355,7 @@ test "Symbol uniqueness, well-known symbols, computed keys, and Symbol.for" {
             newThrew
         ].join("|");
         """
-    assert eval_display(src) == "symbol|false|true|id|undefined|Symbol(id)|Symbol()|symbol|true|symbol|true|app.key|secret|visible|[object EngineBox]|true"
+    assert eval_display(src) == "symbol|false|true|id|undefined|Symbol(id)|Symbol()|symbol|true|symbol|true|app.key|secret|visible|[object CustomBox]|true"
 }
 
 test "for...in enumerates own and prototype keys, skips symbols, and supports in operator" {
@@ -1969,15 +2434,126 @@ test "ArrayBuffer and Uint8Array length, byteLength, clamping 0..255, views, and
             typeof a[99]
         ].join("|");
         """
-    let res = try vm.eval(src)
+    let res = try vm.eval_standalone(src)
     let .Ok(val) = move res else {
         assert false
         return
     }
-    assert vm.display(val) == "4|4|241,42,44,0|10,4,251,128|6|1,2,3,99,5,6|3|3-99-5|true|true|undefined"
+    assert val.to_display(vm.heap) == "4|4|241,42,44,0|10,4,251,128|6|1,2,3,99,5,6|3|3-99-5|true|true|undefined"
     let stats = vm.collect_garbage()
     assert stats.reclaimed_objects >= 2
 }
+
+test "DOM APIs: documentElement, head, createTextNode, DocumentFragment, insertAdjacentHTML, prepend/append/before/after, matches/closest, has/removeAttribute, outerHTML, style" {
+    let markup = """
+        <html><head><title>DOM</title></head><body>
+            <div id="wrap" class="card" data-old="yes"><p id="mid" class="note">Middle</p></div>
+            <script>
+                const rootTag = document.documentElement.tagName;
+                const headTag = document.head.tagName;
+                const wrap = document.getElementById("wrap");
+                const mid = document.getElementById("mid");
+
+                mid.insertAdjacentHTML("beforebegin", "<span id=bb>BB</span>");
+                mid.insertAdjacentHTML("afterbegin", "<em>[</em>");
+                mid.insertAdjacentHTML("beforeend", "<em>]</em>");
+                mid.insertAdjacentHTML("afterend", "<span id=ae>AE</span>");
+
+                const frag = document.createDocumentFragment();
+                const tnode = document.createTextNode("FragText");
+                const fspan = document.createElement("span");
+                fspan.id = "fs";
+                fspan.appendChild(tnode);
+                frag.appendChild(fspan);
+
+                wrap.prepend("Lead:", frag);
+                wrap.append(document.createTextNode(":Tail"));
+                mid.before(document.createElement("hr"));
+                mid.after(document.createElement("br"));
+
+                const m1 = mid.matches("div.card > p#mid.note");
+                const m2 = mid.matches("section p");
+                const c1 = mid.closest(".card").id;
+                const c2 = mid.closest("section") === null;
+
+                const hadBefore = wrap.hasAttribute("data-old");
+                wrap.removeAttribute("data-old");
+                const hadAfter = wrap.hasAttribute("data-old");
+
+                mid.style.backgroundColor = "navy";
+                mid.style.fontSize = "16px";
+                const sAttr = mid.getAttribute("style");
+                const sBg = mid.style.backgroundColor;
+                mid.style.removeProperty("background-color");
+                const sAfter = mid.getAttribute("style");
+
+                const bbOuter = document.getElementById("bb").outerHTML;
+                const tags = Array.from(wrap.children).map(el => el.tagName).join(",");
+
+                console.log([
+                    rootTag,
+                    headTag,
+                    m1,
+                    m2,
+                    c1,
+                    c2,
+                    hadBefore,
+                    hadAfter,
+                    sAttr,
+                    sBg,
+                    sAfter,
+                    bbOuter,
+                    tags,
+                    wrap.textContent
+                ].join("|"));
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "HTML|HEAD|true|false|wrap|true|true|false|background-color: navy; font-size: 16px|navy|font-size: 16px|<span id=\"bb\">BB</span>|SPAN,SPAN,HR,P,BR,SPAN|Lead:FragTextBB[Middle]AE:Tail"
+}
+
+test "Vm.run_scripts executes multi-script sequence and example.com/s.js DOM injection" {
+    let markup = """
+        <!doctype html><html><head><title>Example Domain</title></head><body><p>Initial</p></body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let external_lib = """
+        window.APP_BOOT = "v1";
+        function formatSummary(body) {
+            return Array.from(body.children).map(el => el.tagName).join(",");
+        }
+        """
+    let example_sjs = """
+        var B=document.body,P,p;
+        B.children[0].insertAdjacentHTML("afterend","<p lang=ar dir=rtl>ar</p><p lang=zh>zh</p><p lang=fr>fr</p><p lang=ru>ru</p><p lang=es>es</p><a href=https://iana.org/help/example-domains>Learn more</a>");
+        P=[...B.querySelectorAll("p")];
+        P[0].lang="en";
+        navigator.languages.some(l=>p=P.find(p=>p.lang==l.split("-")[0]));
+        p=p||P[0];
+        B.prepend(p);
+        B.insertAdjacentHTML("afterbegin",'<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox=0,0,20,20 width=44 height=44 fill=currentColor aria-hidden=true><path d="M6 4H3v12"/></svg>');
+        """
+    let inline_app = """
+        console.log(APP_BOOT, formatSummary(document.body), document.body.querySelectorAll("p").length, document.body.querySelector("a").href);
+        """
+    let report = vm.run_scripts([external_lib, example_sjs, inline_app], mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "v1 STYLE,svg,P,P,P,P,P,P,A 6 https://iana.org/help/example-domains"
+    let sheets = dom.inline_stylesheets()
+    assert sheets.len() == 1
+    assert sheets[0].contains("svg{display:block")
+}
+
+// =========================================================================
+// Track A: ES2024 Language Completeness, Live WebIDL, Fetch, Observers, Canvas2D
+// =========================================================================
 
 test "bitwise operators (&, |, ^, ~, <<, >>, >>>) and 32-bit semantics" {
     let src = """
@@ -2252,7 +2828,7 @@ test "class public fields, #private fields, static fields, and subclass isolatio
 
 test "private field outside enclosing class is rejected with SyntaxError" {
     let vm = Vm.new()
-    let res = try vm.eval("const o = {}; o.#secret;")
+    let res = try vm.eval_standalone("const o = {}; o.#secret;")
     assert res is .Err(.Syntax(_))
 }
 
@@ -2362,23 +2938,23 @@ test "WeakMap and WeakSet support object keys, reject primitives, and clean up o
         deadKey = null;
         before;
         """
-    let res = try vm.eval(src)
+    let res = try vm.eval_standalone(src)
     let .Ok(val) = move res else {
         assert false
         return
     }
-    assert vm.display(val) == "true|true|kept|true|true|true|false|TypeError|TypeError"
+    assert val.to_display(vm.heap) == "true|true|kept|true|true|true|false|TypeError|TypeError"
 
     // Ephemeron GC: deadKey and its associated WeakMap value must be reclaimed while liveKey survives.
     let stats = vm.collect_garbage()
     assert stats.reclaimed_objects >= 2
 
-    let after = try vm.eval("wm.get(liveKey) + '|' + ws.has(liveKey) + '|' + wm.delete(liveKey) + '|' + wm.has(liveKey) + '|' + ws.delete(liveKey) + '|' + ws.has(liveKey)")
+    let after = try vm.eval_standalone("wm.get(liveKey) + '|' + ws.has(liveKey) + '|' + wm.delete(liveKey) + '|' + wm.has(liveKey) + '|' + ws.delete(liveKey) + '|' + ws.has(liveKey)")
     let .Ok(aval) = move after else {
         assert false
         return
     }
-    assert vm.display(aval) == "kept|true|true|false|true|false"
+    assert aval.to_display(vm.heap) == "kept|true|true|false|true|false"
 }
 
 test "Number constants and String.fromCharCode / String.fromCodePoint" {
@@ -2399,6 +2975,436 @@ test "Number constants and String.fromCharCode / String.fromCodePoint" {
         """
     assert eval_display(src) == "9007199254740991|-9007199254740991|true|true|true|true|ABC|Hi!|RangeError"
 }
+
+test "live pkg/webidl registry exposes core interfaces, inheritance, and Object.prototype.toString tags" {
+    let vm = Vm.new()
+    assert vm.webidl_interface_count() == 12
+    assert vm.webidl_has_member("Window", "fetch")
+    assert vm.webidl_has_member("Document", "createElement")
+    assert vm.webidl_has_member("HTMLElement", "addEventListener")
+    assert vm.webidl_has_member("Headers", "get")
+    assert vm.webidl_has_member("Storage", "setItem")
+    assert vm.webidl_has_member("Node", "ELEMENT_NODE")
+    assert !vm.webidl_has_member("Headers", "nonExistentMethod")
+
+    let markup = "<html><body><div id='x'></div></body></html>"
+    let dom = html.parse_html(markup)
+    let src = """
+        const tag = v => Object.prototype.toString.call(v);
+        const div = document.getElementById("x");
+        [
+            tag(window),
+            tag(document),
+            tag(localStorage),
+            tag(new URL("https://example.com/")),
+            tag(new URLSearchParams("a=1")),
+            tag(new Headers()),
+            tag(new Event("go")),
+            tag(new CustomEvent("go")),
+            tag(div),
+            tag([1, 2]),
+            tag(null),
+            tag(undefined)
+        ].join("|");
+        """
+    let res = try vm.eval(src, mut dom)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "[object Window]|[object Document]|[object Storage]|[object URL]|[object URLSearchParams]|[object Headers]|[object Event]|[object CustomEvent]|[object HTMLDivElement]|[object Array]|[object Null]|[object Undefined]"
+}
+
+test "Headers supports case-insensitive get, set, append, has, delete, and init forms" {
+    let src = """
+        const h = new Headers({ "Content-Type": "text/plain", "X-Tag": "one" });
+        h.append("x-tag", "two");
+        const g1 = h.get("content-type");
+        const g2 = h.get("X-TAG");
+        h.set("CONTENT-TYPE", "application/json");
+        const g3 = h.get("Content-Type");
+        const hasBefore = h.has("x-tag");
+        h.delete("X-Tag");
+        const hasAfter = h.has("x-tag");
+        const missing = h.get("x-tag") === null;
+
+        const h2 = new Headers([["Accept", "text/html"], ["Accept", "application/json"]]);
+        const h3 = new Headers(h);
+
+        [
+            h instanceof Headers,
+            g1,
+            g2,
+            g3,
+            hasBefore,
+            hasAfter,
+            missing,
+            h2.get("accept"),
+            h3.get("content-type")
+        ].join("|");
+        """
+    assert eval_display(src) == "true|text/plain|one, two|application/json|true|false|true|text/html, application/json|application/json"
+}
+
+test "Request and Response constructors, properties, text(), json(), and clone()" {
+    let src = """
+        const log = [];
+        const req = new Request("https://api.example/items", {
+            method: "post",
+            headers: { "X-Auth": "tok" },
+            body: '{"id":7}'
+        });
+        const res = new Response('{"ok":true,"n":42}', {
+            status: 201,
+            statusText: "Created",
+            url: "https://api.example/items",
+            headers: { "Content-Type": "application/json" }
+        });
+        const errRes = new Response("nope", { status: 404, statusText: "Not Found" });
+        const cloned = res.clone();
+
+        async function run() {
+            const reqJson = await req.json();
+            const resText = await res.text();
+            const resJson = await cloned.json();
+            log.push([
+                req instanceof Request,
+                req.method,
+                req.url,
+                req.headers.get("x-auth"),
+                reqJson.id,
+                res instanceof Response,
+                res.ok,
+                res.status,
+                res.statusText,
+                res.headers.get("content-type"),
+                errRes.ok,
+                resText.length,
+                resJson.n
+            ].join("|"));
+        }
+        run();
+        log;
+        """
+    assert eval_display(src) == "true|POST|https://api.example/items|tok|7|true|true|201|Created|application/json|false|18|42"
+}
+
+test "AbortController and AbortSignal fire abort listeners and reject aborted fetch" {
+    let src = """
+        const log = [];
+        const ctrl = new AbortController();
+        const sig = ctrl.signal;
+        log.push("before:" + sig.aborted);
+        sig.addEventListener("abort", e => log.push("ev:" + e.type + ":" + sig.aborted));
+        ctrl.abort("user-cancelled");
+        ctrl.abort("ignored-second");
+        log.push("reason:" + sig.reason);
+
+        fetch("https://example.com/slow", { signal: sig }).catch(err => {
+            log.push("fetchErr:" + err);
+        });
+        log;
+        """
+    assert eval_display(src) == "before:false,ev:abort:true,reason:user-cancelled,fetchErr:user-cancelled"
+}
+
+test "fetch() resolves via Vm.fetch_responses returning Promise<Response>" {
+    let vm = Vm.new()
+    vm.fetch_responses.insert("https://api.example.test/user", FetchReply {
+        status: 200
+        status_text: "OK"
+        url: "https://api.example.test/user"
+        headers: [("Content-Type", "application/json"), ("X-Mode", "stub")]
+        body: "{\"name\":\"blood\",\"score\":99}"
+    })
+    let src = """
+        const out = [];
+        async function load() {
+            const res = await fetch("https://api.example.test/user");
+            const data = await res.json();
+            out.push([
+                res.ok,
+                res.status,
+                res.statusText,
+                res.url,
+                res.headers.get("x-mode"),
+                data.name,
+                data.score
+            ].join("|"));
+        }
+        load();
+        out;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "true|200|OK|https://api.example.test/user|stub|blood|99"
+}
+
+priv layer StubFetchLayer: Fetch {
+    fn fetch(url: str, method: str, body: str) -> FetchReply fails { Error } {
+        FetchReply {
+            status: 200
+            status_text: "OK"
+            url: url.clone()
+            headers: [("X-Method", method.clone())]
+            body: "echo:$method:$body"
+        }
+    }
+}
+
+test "Vm.eval_with_fetch routes fetch() through Fetch service layer and Offline rejects" {
+    let dom = html.Arena.new()
+    let vm = Vm.new()
+    let live_out = provide { StubFetchLayer } {
+        let r = try vm.eval_with_fetch("""
+            const out = [];
+            async function run() {
+                const res = await fetch("https://svc.test/echo", { method: "POST", body: "hello" });
+                const txt = await res.text();
+                out.push(res.status + "|" + res.headers.get("x-method") + "|" + txt);
+            }
+            run();
+            out;
+        """, mut dom)
+        match move r {
+            .Ok(v) => v.to_display(vm.heap)
+            .Err(e) => "ERR:${e.message()}"
+        }
+    }
+    assert live_out == "200|POST|echo:POST:hello"
+
+    let vm_off = Vm.new()
+    let off_res = try vm_off.eval_standalone("""
+        const out = [];
+        fetch("https://offline.test/x").catch(e => out.push(e.name));
+        out;
+    """)
+    let .Ok(oval) = move off_res else {
+        assert false
+        return
+    }
+    assert oval.to_display(vm_off.heap) == "TypeError"
+}
+
+test "TextEncoder and TextDecoder roundtrip ASCII and multibyte UTF-8" {
+    let src = """
+        const enc = new TextEncoder();
+        const dec = new TextDecoder();
+        const bytes = enc.encode("Hello \\u00e9!");
+        const roundtrip = dec.decode(bytes);
+        [
+            enc.encoding,
+            dec.encoding,
+            bytes instanceof Uint8Array,
+            bytes.length,
+            bytes[0],
+            bytes[6],
+            bytes[7],
+            roundtrip
+        ].join("|");
+        """
+    assert eval_display(src) == "utf-8|utf-8|true|9|72|195|169|Hello \u{e9}!"
+}
+
+test "btoa and atob RFC 4648 base64 and InvalidCharacterError" {
+    let src = """
+        const enc = btoa("Hello, World!");
+        const dec = atob(enc);
+        const noPad = atob("SGVsbG8");
+        let btoaErr = "";
+        try { btoa("\\u0100"); } catch (e) { btoaErr = e.name; }
+        let atobErr = "";
+        try { atob("a"); } catch (e) { atobErr = e.name; }
+        [enc, dec, noPad, btoaErr, atobErr].join("|");
+        """
+    assert eval_display(src) == "SGVsbG8sIFdvcmxkIQ==|Hello, World!|Hello|InvalidCharacterError|InvalidCharacterError"
+}
+
+test "structuredClone deep clones objects, arrays, maps, sets, typed arrays, dates, and cycles" {
+    let src = """
+        const orig = {
+            nested: { a: [1, 2, 3] },
+            map: new Map([["k", { v: 10 }]]),
+            set: new Set([4, 5]),
+            bytes: new Uint8Array([9, 8, 7]),
+            when: new Date(1700000000000)
+        };
+        orig.self = orig;
+
+        const copy = structuredClone(orig);
+        orig.nested.a.push(99);
+        orig.bytes[0] = 1;
+        orig.map.get("k").v = 999;
+
+        let fnErr = "";
+        try { structuredClone({ f: () => 1 }); } catch (e) { fnErr = e.name; }
+
+        [
+            copy !== orig,
+            copy.self === copy,
+            copy.nested.a.join(","),
+            copy.map.get("k").v,
+            copy.set.has(5),
+            copy.bytes.join(","),
+            copy.when instanceof Date,
+            copy.when.getTime(),
+            fnErr
+        ].join("|");
+        """
+    assert eval_display(src) == "true|true|1,2,3|10|true|9,8,7|true|1700000000000|DataCloneError"
+}
+
+test "MutationObserver queues real MutationRecords via microtask on DOM mutations" {
+    let markup = """
+        <html><body>
+            <div id="host" data-old="1"><span id="keep">hi</span></div>
+            <script>
+                const host = document.getElementById("host");
+                const events = [];
+                const mo = new MutationObserver(records => {
+                    for (const r of records) {
+                        events.push(
+                            r.type + ":" + r.target.id + ":" +
+                            r.addedNodes.length + ":" + r.removedNodes.length + ":" +
+                            (r.attributeName === null ? "-" : r.attributeName)
+                        );
+                    }
+                });
+                mo.observe(host, { childList: true, attributes: true });
+
+                const p = document.createElement("p");
+                p.id = "added";
+                host.appendChild(p);
+                host.removeChild(p);
+                host.setAttribute("data-state", "open");
+                host.removeAttribute("data-old");
+                host.innerHTML = "<b>fresh</b>";
+                host.textContent = "plain";
+
+                events.push("sync-end");
+                console.log(events.join("|"));
+                queueMicrotask(() => console.log("after:" + events.join("|")));
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 2
+    assert report.console_logs[0] == "sync-end"
+    assert report.console_logs[1] == "after:sync-end|childList:host:1:0:-|childList:host:0:1:-|attributes:host:0:0:data-state|attributes:host:0:0:data-old|childList:host:1:1:-|childList:host:1:1:-"
+}
+
+test "MutationObserver subtree, takeRecords, disconnect, and ResizeObserver" {
+    let markup = """
+        <html><body>
+            <div id="root"><div id="child"></div></div>
+            <div id="box" width="320" height="180"></div>
+            <script>
+                const root = document.getElementById("root");
+                const child = document.getElementById("child");
+                const box = document.getElementById("box");
+                const moLog = [];
+                const mo = new MutationObserver(recs => moLog.push("cb:" + recs.length));
+                mo.observe(root, { attributes: true, subtree: true });
+
+                child.setAttribute("data-x", "1");
+                const taken = mo.takeRecords();
+                moLog.push("taken:" + taken.length + ":" + taken[0].target.id + ":" + taken[0].attributeName);
+                mo.disconnect();
+                child.setAttribute("data-y", "2");
+
+                const roLog = [];
+                const ro = new ResizeObserver(entries => {
+                    for (const e of entries) {
+                        roLog.push(e.target.id + ":" + e.contentRect.width + "x" + e.contentRect.height);
+                    }
+                });
+                ro.observe(box);
+                ro.unobserve(root);
+
+                queueMicrotask(() => {
+                    ro.disconnect();
+                    console.log(moLog.join("|"), "::", roLog.join(","));
+                });
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "taken:1:child:data-x :: box:320x180"
+}
+
+test "CanvasRenderingContext2D records real CanvasCmd commands in Vm and Report" {
+    let markup = """
+        <html><body>
+            <canvas id="art" width="400" height="300"></canvas>
+            <script>
+                const canvas = document.getElementById("art");
+                const ctx = canvas.getContext("2d");
+                const sameCtx = canvas.getContext("2d") === ctx;
+                const badCtx = canvas.getContext("webgl") === null;
+
+                ctx.clearRect(0, 0, 400, 300);
+                ctx.fillStyle = "#ff0000";
+                ctx.fillRect(10, 20, 100, 50);
+                ctx.strokeStyle = "#00ff00";
+                ctx.lineWidth = 3;
+                ctx.strokeRect(5, 5, 80, 40);
+
+                ctx.beginPath();
+                ctx.moveTo(0, 0);
+                ctx.lineTo(50, 60);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.fillStyle = "#0000ff";
+                ctx.arc(100, 100, 25, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.font = "bold 20px sans-serif";
+                ctx.fillStyle = "#222222";
+                ctx.fillText("Blood", 15, 35);
+
+                console.log(sameCtx, badCtx, canvas.width, canvas.height, Object.prototype.toString.call(ctx));
+            </script>
+        </body></html>
+        """
+    let dom = html.parse_html(markup)
+    let .Some(canvas_nid) = dom.get_element_by_id("art") else {
+        assert false
+        return
+    }
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true true 400 300 [object CanvasRenderingContext2D]"
+
+    let .Some(cmds) = report.canvas_cmds.lookup(canvas_nid.raw) else {
+        assert false
+        return
+    }
+    assert cmds.len() == 6
+    assert cmds[0] == CanvasCmd.ClearRect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+    assert cmds[1] == CanvasCmd.FillRect { x: 10.0, y: 20.0, w: 100.0, h: 50.0, color: "#ff0000" }
+    assert cmds[2] == CanvasCmd.StrokeRect { x: 5.0, y: 5.0, w: 80.0, h: 40.0, color: "#00ff00", line_width: 3.0 }
+    assert cmds[3] == CanvasCmd.Line { x1: 0.0, y1: 0.0, x2: 50.0, y2: 60.0, color: "#00ff00", line_width: 3.0 }
+    assert cmds[4] == CanvasCmd.Arc { cx: 100.0, cy: 100.0, r: 25.0, color: "#0000ff", fill: true, line_width: 3.0 }
+    assert cmds[5] == CanvasCmd.FillText { x: 15.0, y: 35.0, text: "Blood", color: "#222222", font_size: 20.0 }
+}
+
+// =========================================================================
+// Test262 Burndown: Prototypes, Descriptors, eval/Function, ToPrimitive,
+// Date.UTC, Thenables, Computed Class Members, TDZ, BigInt, Proxy
+// =========================================================================
 
 test "built-in prototypes, Function.prototype.{call,apply,bind}, and generic array-like calls" {
     let src = """
@@ -2518,6 +3524,33 @@ test "Date.UTC year offset, calendar rollover, and getTimezoneOffset" {
         [epoch, offset99 === full1999, rollover, tz, tzNan].join("|");
         """
     assert eval_display(src) == "0|true|2025-01-01T00:00:00.000Z|0|true"
+}
+
+test "Promise.resolve unwraps thenables asynchronously and rejects non-new Promise()" {
+    let markup = """
+        <html><body><script>
+            let noNewErr = "";
+            try { Promise(() => {}); } catch (e) { noNewErr = e.name; }
+            const trace = [];
+            const thenable = {
+                then(resolve) {
+                    trace.push("then");
+                    resolve("unwrapped");
+                }
+            };
+            Promise.resolve(thenable).then(v => {
+                trace.push("got:" + v);
+                console.log(noNewErr + "|" + trace.join(","));
+            });
+            trace.push("sync");
+        </script></body></html>
+        """
+    let dom = html.parse_html(markup)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "TypeError|sync,then,got:unwrapped"
 }
 
 test "computed class members, static blocks, computed object accessors, and logical assignment" {
@@ -2656,9 +3689,582 @@ test "Proxy traps, Proxy.revocable, and Array.isArray on Proxy" {
     assert eval_display(src) == "10|3|true|4|a,b,c,d|12|true|true|false|TypeError|get:a,set:c,has:b,def:d,desc:d,keys"
 }
 
+test "WPT CSS Selectors L4, dataset, window[id], and constraint validity" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+          <div id="box" data-expect-match="1" class="a b">
+            <span id="kid" class="hit">hi</span>
+          </div>
+          <input id="inp" type="email" required value="bad">
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let src = """
+        const hasMatch = document.querySelector("div:has(> .hit)") === box;
+        const isMatch = kid.matches(":is(span, p):where(.hit)");
+        const emptyIs = document.querySelectorAll(":is()").length;
+        let synErr = "";
+        try { document.querySelector(":::bad"); } catch (e) {
+            synErr = (e instanceof DOMException) + ":" + e.name + ":" + e.code;
+        }
+        const ds1 = box.dataset.expectMatch;
+        box.dataset.newKey = "ok";
+        const ds2 = box.getAttribute("data-new-key") + ":" + ("newKey" in box.dataset);
+        delete box.dataset.newKey;
+        const ds3 = String("newKey" in box.dataset);
+        const v1 = inp.validity.valid + ":" + inp.checkValidity();
+        inp.value = "a@b.com";
+        const v2 = inp.validity.valid + ":" + inp.checkValidity();
+        inp.setCustomValidity("nope");
+        const v3 = inp.validity.valid + ":" + inp.validity.customError;
+        [hasMatch, isMatch, emptyIs, synErr, ds1, ds2, ds3, v1, v2, v3].join("|");
+        """
+    let out = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert out.to_display(vm.heap) == "true|true|0|true:SyntaxError:12|1|ok:true|false|false:false|true:true|false:true"
+}
+
+test "WPT DOM: DOMTokenList, Attr/NamedNodeMap, CharacterData, NodeIterator, EventTarget" {
+    let dom = html.parse_html("<html><body><div id='root'><p id='p1'>hello</p><a id='lnk' rel='noopener'></a></div></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const root = document.getElementById("root");
+        const p1 = document.getElementById("p1");
+        const lnk = document.getElementById("lnk");
+        // DOMTokenList tear-off, replace validation order, and relList
+        const addFn = root.classList.add;
+        addFn.apply(root.classList, ["x", "y"]);
+        let repErr = "";
+        try { root.classList.replace(" ", ""); } catch (e) { repErr = e.name; }
+        const iterSame = root.classList[Symbol.iterator] === Array.prototype[Symbol.iterator];
+        const relOk = lnk.relList.contains("noopener");
+
+        // Attr + NamedNodeMap + InUseAttributeError + live write-back
+        root.setAttributeNS("urn:a", "k", "1");
+        root.setAttributeNS("urn:b", "k", "2");
+        const attrA = root.getAttributeNodeNS("urn:a", "k");
+        attrA.value = "10";
+        let inUse = "";
+        try { p1.setAttributeNode(attrA); } catch (e) { inUse = e.name; }
+
+        // CharacterData + splitText + CDATASection in XML doc
+        const t = p1.firstChild;
+        t.appendData(" world");
+        const t2 = t.splitText(5);
+        const xmlDoc = document.implementation.createDocument(null, "r", null);
+        const cdata = xmlDoc.createCDATASection("raw");
+
+        // NodeIterator live pre-remove
+        const ni = document.createNodeIterator(root);
+        ni.nextNode();
+        ni.nextNode();
+        root.removeChild(p1);
+        const niAfter = ni.referenceNode === root;
+
+        // Window event propagation path
+        const phases = [];
+        window.addEventListener("ping", e => phases.push("w:" + e.eventPhase), true);
+        document.addEventListener("ping", e => phases.push("d:" + e.eventPhase), true);
+        root.addEventListener("ping", e => phases.push("r:" + e.eventPhase));
+        window.addEventListener("ping", e => phases.push("wb:" + e.eventPhase));
+        root.dispatchEvent(new Event("ping", { bubbles: true }));
+
+        [
+            root.className, repErr, iterSame, relOk,
+            root.getAttributeNS("urn:a", "k"), root.getAttributeNS("urn:b", "k"), inUse,
+            t.data, t2.data, cdata.nodeType, cdata.nodeName,
+            niAfter, phases.join(",")
+        ].join("|");
+        """
+    let out = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert out.to_display(vm.heap) == "x y|SyntaxError|true|true|10|2|InUseAttributeError|hello| world|4|#cdata-section|true|w:1,d:1,r:2,wb:3"
+}
+
+// =========================================================================
+// Live Per-Tab Event Loop: setInterval, rAF, Vm.tick, Vm.dispatch_user_event
+// =========================================================================
+
+test "Live event loop: setInterval + clearInterval across multiple Vm.tick calls and DOM mutation tracking" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <div id="count">0</div>
+            <script>
+                let n = 0;
+                const cancelledByInterval = setInterval(() => { n += 100; }, 20);
+                clearInterval(cancelledByInterval);
+                const cancelledByTimeout = setInterval(() => { n += 1000; }, 25);
+                clearTimeout(cancelledByTimeout);
+                const id = setInterval(() => {
+                    n += 1;
+                    document.getElementById("count").textContent = String(n);
+                    console.log("tick:" + n);
+                    if (n >= 3) clearInterval(id);
+                }, 50);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(count_id) = dom.get_element_by_id("count") else {
+        assert false
+        return
+    }
+    assert dom.text_content(count_id) == "0"
+
+    let t1 = vm.tick(mut dom, 25)
+    assert t1.fired_timers == 0
+    assert t1.fired_raf == 0
+    assert !t1.dom_mutated
+    assert !t1.canvas_mutated
+    assert t1.pending_work
+    assert t1.next_delay_ms == 25
+    assert t1.errors.is_empty()
+
+    let t2 = vm.tick(mut dom, 50)
+    assert t2.fired_timers == 1
+    assert t2.dom_mutated
+    assert !t2.canvas_mutated
+    assert t2.pending_work
+    assert t2.next_delay_ms == 50
+    assert t2.errors.is_empty()
+    assert dom.text_content(count_id) == "1"
+
+    let t3 = vm.tick(mut dom, 99)
+    assert t3.fired_timers == 0
+    assert !t3.dom_mutated
+    assert t3.pending_work
+    assert t3.next_delay_ms == 1
+
+    let t4 = vm.tick(mut dom, 100)
+    assert t4.fired_timers == 1
+    assert t4.dom_mutated
+    assert t4.pending_work
+    assert t4.next_delay_ms == 50
+    assert dom.text_content(count_id) == "2"
+
+    let t5 = vm.tick(mut dom, 150)
+    assert t5.fired_timers == 1
+    assert t5.dom_mutated
+    assert !t5.pending_work
+    assert t5.next_delay_ms == 0
+    assert t5.errors.is_empty()
+    assert dom.text_content(count_id) == "3"
+    assert !vm.has_pending_work()
+
+    let t6 = vm.tick(mut dom, 250)
+    assert t6.fired_timers == 0
+    assert !t6.dom_mutated
+    assert !t6.pending_work
+    assert t6.next_delay_ms == 0
+
+    let snap = vm.snapshot_report()
+    assert snap.console_logs == ["tick:1", "tick:2", "tick:3"]
+    assert snap.instructions > 0
+    assert snap.gc_stats.live_objects > 0
+}
+
+test "Live event loop: requestAnimationFrame + cancelAnimationFrame next-frame scheduling and Canvas2D canvas_mutated" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <canvas id="cv" width="120" height="80"></canvas>
+            <script>
+                const cv = document.getElementById("cv");
+                const ctx = cv.getContext("2d");
+                const frames = [];
+                const badId = requestAnimationFrame(() => frames.push("cancelled"));
+                cancelAnimationFrame(badId);
+
+                let sibBId = 0;
+                function step(ts) {
+                    frames.push("f:" + ts);
+                    ctx.clearRect(0, 0, 120, 80);
+                    ctx.fillStyle = "#ff0000";
+                    ctx.fillRect(frames.length * 10, 10, 20, 20);
+                    if (frames.length === 1) {
+                        requestAnimationFrame(step);
+                        requestAnimationFrame(() => {
+                            frames.push("sibA");
+                            cancelAnimationFrame(sibBId);
+                        });
+                        sibBId = requestAnimationFrame(() => frames.push("sibB"));
+                    } else if (frames.length === 2) {
+                        requestAnimationFrame(step);
+                    }
+                }
+                requestAnimationFrame(step);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(cv_id) = dom.get_element_by_id("cv") else {
+        assert false
+        return
+    }
+
+    // Frame 1: runs step(16), schedules step + sibA + sibB for NEXT frame (no infinite recursion).
+    let f1 = vm.tick(mut dom, 16)
+    assert f1.fired_timers == 0
+    assert f1.fired_raf == 1
+    assert !f1.dom_mutated
+    assert f1.canvas_mutated
+    assert f1.pending_work
+    assert f1.next_delay_ms == 16
+    assert f1.errors.is_empty()
+
+    // Frame 2: runs step(32) and sibA (which cancels sibB before sibB runs); schedules step for frame 3.
+    let f2 = vm.tick(mut dom, 32)
+    assert f2.fired_raf == 2
+    assert !f2.dom_mutated
+    assert f2.canvas_mutated
+    assert f2.pending_work
+    assert f2.next_delay_ms == 16
+    assert f2.errors.is_empty()
+
+    // Frame 3: runs step(48) and stops re-scheduling.
+    let f3 = vm.tick(mut dom, 48)
+    assert f3.fired_raf == 1
+    assert !f3.dom_mutated
+    assert f3.canvas_mutated
+    assert !f3.pending_work
+    assert f3.next_delay_ms == 0
+    assert !vm.has_pending_work()
+
+    // Frame 4: idle tick reports no mutations.
+    let f4 = vm.tick(mut dom, 64)
+    assert f4.fired_raf == 0
+    assert !f4.dom_mutated
+    assert !f4.canvas_mutated
+    assert !f4.pending_work
+
+    let trace = (try vm.eval("frames.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace.to_display(vm.heap) == "f:16,f:32,sibA,f:48"
+
+    let snap = vm.snapshot_report()
+    let .Some(cmds) = snap.canvas_cmds.lookup(cv_id.raw) else {
+        assert false
+        return
+    }
+    assert cmds.len() == 6
+}
+
+test "Live event loop: Vm.dispatch_user_event click capture/bubble, preventDefault, and inline onclick" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <div id="outer" onclick="trace.push('outer-inline:' + event.eventPhase)">
+                <button id="btn" onclick="trace.push('btn-inline:' + this.id + ':' + event.type + ':' + event.eventPhase); document.getElementById('status').textContent = 'clicked';">Go</button>
+            </div>
+            <span id="status">idle</span>
+            <a id="lnk" href="/next" onclick="return false;">Next</a>
+            <button id="noop">Noop</button>
+            <script>
+                const trace = [];
+                const outer = document.getElementById("outer");
+                const btn = document.getElementById("btn");
+                const noop = document.getElementById("noop");
+                let noopHits = 0;
+                outer.addEventListener("click", e => trace.push("outer-cap:" + e.eventPhase), true);
+                btn.addEventListener("click", e => {
+                    trace.push("btn-bub:" + e.eventPhase);
+                    e.preventDefault();
+                });
+                outer.addEventListener("click", e => trace.push("outer-bub:" + e.eventPhase));
+                noop.addEventListener("click", () => { noopHits += 1; });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(btn_id) = dom.get_element_by_id("btn") else {
+        assert false
+        return
+    }
+    let .Some(status_id) = dom.get_element_by_id("status") else {
+        assert false
+        return
+    }
+    let .Some(lnk_id) = dom.get_element_by_id("lnk") else {
+        assert false
+        return
+    }
+    let .Some(noop_id) = dom.get_element_by_id("noop") else {
+        assert false
+        return
+    }
+
+    let ev = vm.dispatch_user_event(mut dom, btn_id, "click", "", "")
+    assert ev.default_prevented
+    assert ev.listeners_invoked == 5
+    assert ev.dom_mutated
+    assert !ev.canvas_mutated
+    assert ev.errors.is_empty()
+    assert dom.text_content(status_id) == "clicked"
+
+    let trace_val = (try vm.eval("trace.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace_val.to_display(vm.heap) == "outer-cap:1,btn-inline:btn:click:2,btn-bub:2,outer-inline:3,outer-bub:3"
+
+    // Inline `onclick="return false;"` sets defaultPrevented without mutating DOM.
+    let lnk_ev = vm.dispatch_user_event(mut dom, lnk_id, "click", "", "")
+    assert lnk_ev.default_prevented
+    assert lnk_ev.listeners_invoked == 1
+    assert !lnk_ev.dom_mutated
+    assert !lnk_ev.canvas_mutated
+    assert lnk_ev.errors.is_empty()
+
+    // Non-mutating JS listener reports dom_mutated == false and canvas_mutated == false.
+    let noop_ev = vm.dispatch_user_event(mut dom, noop_id, "click", "", "")
+    assert !noop_ev.default_prevented
+    assert noop_ev.listeners_invoked == 1
+    assert !noop_ev.dom_mutated
+    assert !noop_ev.canvas_mutated
+    assert noop_ev.errors.is_empty()
+}
+
+test "Live event loop: Vm.dispatch_user_event input updates el.value, fires oninput + MutationObserver, and keydown passes event.key" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <input id="field" value="init" oninput="seen.push('inline:' + this.value); mirror.textContent = event.target.value;" onkeydown="keys.push('inline:' + event.key);">
+            <div id="mirror"></div>
+            <script>
+                const seen = [];
+                const keys = [];
+                const moLog = [];
+                const field = document.getElementById("field");
+                const mo = new MutationObserver(records => {
+                    for (const r of records) {
+                        moLog.push(r.type + ":" + r.attributeName + ":" + r.oldValue + "->" + r.target.value);
+                    }
+                });
+                mo.observe(field, { attributes: true, attributeOldValue: true });
+                field.addEventListener("input", e => seen.push("listener:" + e.target.value));
+                field.addEventListener("keydown", e => {
+                    keys.push("listener:" + e.key);
+                    if (e.key === "Enter") e.preventDefault();
+                });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(field_id) = dom.get_element_by_id("field") else {
+        assert false
+        return
+    }
+    let .Some(mirror_id) = dom.get_element_by_id("mirror") else {
+        assert false
+        return
+    }
+
+    let inp_ev = vm.dispatch_user_event(mut dom, field_id, "input", "", "blood")
+    assert !inp_ev.default_prevented
+    assert inp_ev.listeners_invoked == 2
+    assert inp_ev.dom_mutated
+    assert !inp_ev.canvas_mutated
+    assert inp_ev.errors.is_empty()
+    assert dom.get_element_attr(field_id, "value") == .Some("blood")
+    assert dom.text_content(mirror_id) == "blood"
+
+    let seen_val = (try vm.eval("seen.join(',') + '|' + moLog.join(',')", mut dom)).ok() ?? .Undefined
+    assert seen_val.to_display(vm.heap) == "inline:blood,listener:blood|attributes:value:init->blood"
+
+    let key_ev = vm.dispatch_user_event(mut dom, field_id, "keydown", "Enter", "")
+    assert key_ev.default_prevented
+    assert key_ev.listeners_invoked == 2
+    assert !key_ev.dom_mutated
+    assert key_ev.errors.is_empty()
+
+    let keys_val = (try vm.eval("keys.join(',')", mut dom)).ok() ?? .Undefined
+    assert keys_val.to_display(vm.heap) == "inline:Enter,listener:Enter"
+}
+
+test "Live event loop: one-shot run_document_scripts does not hang with setInterval and requestAnimationFrame" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <script>
+                const order = [];
+                Promise.resolve().then(() => order.push("micro"));
+                setTimeout(() => order.push("timeout"), 0);
+                setInterval(() => order.push("interval"), 10);
+                requestAnimationFrame(ts => order.push("raf:" + ts));
+                order.push("sync");
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert vm.has_pending_work()
+
+    let after_init = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_init.to_display(vm.heap) == "sync,micro,timeout"
+
+    let tick1 = vm.tick(mut dom, 10)
+    assert tick1.fired_timers == 1
+    assert tick1.fired_raf == 1
+    assert tick1.pending_work
+    assert tick1.next_delay_ms == 10
+    assert tick1.errors.is_empty()
+
+    let after_tick = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_tick.to_display(vm.heap) == "sync,micro,timeout,interval,raf:10"
+}
+
+test "Live event loop: tick_with_fetch and dispatch_user_event_with_fetch run with live Fetch layer" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <button id="go">Fetch</button>
+            <div id="out">empty</div>
+            <script>
+                const go = document.getElementById("go");
+                const out = document.getElementById("out");
+                go.addEventListener("click", () => {
+                    fetch("https://live.test/click", { method: "POST", body: "btn" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                });
+                const iv = setInterval(() => {
+                    clearInterval(iv);
+                    fetch("https://live.test/tick", { method: "POST", body: "iv" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                }, 40);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(go_id) = dom.get_element_by_id("go") else {
+        assert false
+        return
+    }
+    let .Some(out_id) = dom.get_element_by_id("out") else {
+        assert false
+        return
+    }
+
+    let ev = provide { StubFetchLayer } {
+        vm.dispatch_user_event_with_fetch(mut dom, go_id, "click", "", "")
+    }
+    assert ev.errors.is_empty()
+    assert ev.listeners_invoked == 1
+    assert ev.dom_mutated
+    assert dom.text_content(out_id) == "echo:POST:btn"
+
+    let tk = provide { StubFetchLayer } {
+        vm.tick_with_fetch(mut dom, 40)
+    }
+    assert tk.errors.is_empty()
+    assert tk.fired_timers == 1
+    assert tk.dom_mutated
+    assert !tk.pending_work
+    assert dom.text_content(out_id) == "echo:POST:iv"
+}
+
+test "DOMParser XML and SVG parsing preserves case, CDATA, entities, comments, and reports parsererror" {
+    let dom = html.parse_html("<html><body></body></html>")
+    let vm = Vm.new()
+    let svg_res = (try vm.eval(
+        """
+        const parser = new DOMParser();
+        const svgDoc = parser.parseFromString(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><defs><linearGradient id="gradA"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><!-- banner --><text><![CDATA[a < b & c > d]]></text><desc>5 &lt; 10 &amp; &#x2603;</desc></svg>',
+            'image/svg+xml'
+        );
+        const root = svgDoc.documentElement;
+        const grads = svgDoc.getElementsByTagName('linearGradient');
+        const lowerGrads = svgDoc.getElementsByTagName('lineargradient');
+        const textEl = svgDoc.getElementsByTagName('text')[0];
+        const descEl = svgDoc.getElementsByTagName('desc')[0];
+        let commentData = '';
+        for (let i = 0; i < root.childNodes.length; i++) {
+            if (root.childNodes[i].nodeType === 8) commentData = root.childNodes[i].data;
+        }
+        [
+            root.tagName,
+            root.namespaceURI,
+            root.getAttribute('viewBox'),
+            String(root.getAttribute('viewbox')),
+            String(grads.length),
+            String(lowerGrads.length),
+            grads[0].tagName,
+            grads[0].getAttribute('id'),
+            String(textEl.firstChild.nodeType),
+            textEl.textContent,
+            descEl.textContent,
+            commentData.trim()
+        ].join('|');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert svg_res.to_display(vm.heap) == "svg|http://www.w3.org/2000/svg|0 0 200 100|null|1|0|linearGradient|gradA|4|a < b & c > d|5 < 10 & ☃|banner"
+
+    let xml_res = (try vm.eval(
+        """
+        const xmlDoc = parser.parseFromString(
+            '<?xml version="1.0" encoding="UTF-8"?><Catalog><BookItem isbn="123" title="A &amp; B &quot;C&quot; &apos;D&apos;">&lt;ok&gt;</BookItem></Catalog>',
+            'application/xml'
+        );
+        const book = xmlDoc.getElementsByTagName('BookItem')[0];
+        [
+            xmlDoc.documentElement.tagName,
+            book.tagName,
+            book.getAttribute('isbn'),
+            book.getAttribute('title'),
+            book.textContent
+        ].join('|');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert xml_res.to_display(vm.heap) == "Catalog|BookItem|123|A & B \"C\" 'D'|<ok>"
+
+    let err_res = (try vm.eval(
+        """
+        const cases = [
+            parser.parseFromString('<root><child></other></root>', 'application/xml'),
+            parser.parseFromString('<Root></root>', 'text/xml'),
+            parser.parseFromString('<root><unclosed>', 'application/xml'),
+            parser.parseFromString('<root a="1" a="2"/>', 'application/xml'),
+            parser.parseFromString('<root a=1/>', 'image/svg+xml'),
+            parser.parseFromString('', 'application/xhtml+xml')
+        ];
+        cases.map(d =>
+            d.documentElement && d.documentElement.tagName === 'parsererror'
+                && d.getElementsByTagName('parsererror').length === 1
+                && d.documentElement.textContent.length > 0
+                ? 'ok' : 'fail'
+        ).join(',');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert err_res.to_display(vm.heap) == "ok,ok,ok,ok,ok,ok"
+}
+
 test "Host timezone hook wires Date.getTimezoneOffset and Intl.DateTimeFormat" {
     let vm = Vm.new()
-    let utc_res = (try vm.eval(
+    let utc_res = (try vm.eval_standalone(
         """
         const off0 = new Date('2025-01-15T18:00:00Z').getTimezoneOffset();
         const tz0 = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -2666,10 +4272,10 @@ test "Host timezone hook wires Date.getTimezoneOffset and Intl.DateTimeFormat" {
         off0 + '|' + tz0 + '|' + fmt0;
         """,
     )).ok() ?? .Undefined
-    assert vm.display(utc_res) == "0|UTC|1/15/2025"
+    assert utc_res.to_display(vm.heap) == "0|UTC|1/15/2025"
 
     vm.set_timezone("Asia/Singapore", -480)
-    let sg_res = (try vm.eval(
+    let sg_res = (try vm.eval_standalone(
         """
         const off1 = new Date('2025-01-15T18:00:00Z').getTimezoneOffset();
         const tz1 = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -2679,10 +4285,10 @@ test "Host timezone hook wires Date.getTimezoneOffset and Intl.DateTimeFormat" {
         off1 + '|' + tz1 + '|' + tz1New + '|' + fmt1 + '|' + fmtUtc;
         """,
     )).ok() ?? .Undefined
-    assert vm.display(sg_res) == "-480|Asia/Singapore|Asia/Singapore|1/16/2025|1/15/2025"
+    assert sg_res.to_display(vm.heap) == "-480|Asia/Singapore|Asia/Singapore|1/16/2025|1/15/2025"
 
     vm.set_timezone("America/New_York", 300)
-    let ny_res = (try vm.eval(
+    let ny_res = (try vm.eval_standalone(
         """
         const off2 = new Date('2025-01-15T02:00:00Z').getTimezoneOffset();
         const tz2 = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -2690,10 +4296,181 @@ test "Host timezone hook wires Date.getTimezoneOffset and Intl.DateTimeFormat" {
         off2 + '|' + tz2 + '|' + fmt2;
         """,
     )).ok() ?? .Undefined
-    assert vm.display(ny_res) == "300|America/New_York|1/14/2025"
+    assert ny_res.to_display(vm.heap) == "300|America/New_York|1/14/2025"
 }
 
-test "Verify property fuzz: malformed JS programs never trap Vm.eval" {
+test "WebSocket open, send, outgoing drain, inbound message DOM mutation, GC, and close" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <div id="status">init</div>
+            <div id="msg">none</div>
+            <script>
+                const log = [];
+                const statusEl = document.getElementById('status');
+                const msgEl = document.getElementById('msg');
+                const constsOk = WebSocket.CONNECTING === 0 && WebSocket.OPEN === 1
+                    && WebSocket.CLOSING === 2 && WebSocket.CLOSED === 3;
+                const ws = new WebSocket('ws://chat.example:8080/room');
+                let threwConnecting = false;
+                try { ws.send('early'); } catch (e) { threwConnecting = (e.name === 'InvalidStateError'); }
+                ws.onopen = () => {
+                    log.push('onopen:' + ws.readyState);
+                    ws.send('hello');
+                    ws.send('world');
+                    statusEl.textContent = 'open';
+                };
+                ws.addEventListener('open', () => { log.push('evopen'); });
+                ws.onmessage = (e) => {
+                    log.push('onmsg:' + e.data + '@' + e.origin);
+                    Promise.resolve().then(() => {
+                        msgEl.textContent = e.data + '|' + e.origin;
+                    });
+                };
+                const extraMsg = (e) => { log.push('evmsg:' + e.data); };
+                ws.addEventListener('message', extraMsg);
+                ws.onclose = (e) => { log.push('onclose:' + e.code + ':' + e.reason); };
+                ws.addEventListener('close', () => { log.push('evclose:' + ws.readyState); });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.web_sockets.len() == 1
+    let ws_id = vm.web_sockets[0].id
+    assert vm.web_sockets[0].url == "ws://chat.example:8080/room"
+    assert vm.web_sockets[0].ready_state == 0
+
+    let pre = (try vm.eval("constsOk + '|' + threwConnecting + '|' + ws.readyState + '|' + ws.url", mut dom)).ok() ?? .Undefined
+    assert pre.to_display(vm.heap) == "true|true|0|ws://chat.example:8080/room"
+
+    // Force GC pass to verify WebSocketEntry.obj_id is properly rooted.
+    let _ = vm.collect_garbage()
+
+    let .Some(status_id) = dom.get_element_by_id("status") else { assert false; return }
+    let .Some(msg_id) = dom.get_element_by_id("msg") else { assert false; return }
+
+    let open_rep = vm.ws_open(mut dom, ws_id)
+    assert open_rep.errors.is_empty()
+    assert open_rep.listeners_invoked == 2
+    assert open_rep.dom_mutated
+    assert dom.text_content(status_id) == "open"
+    assert vm.web_sockets[0].ready_state == 1
+
+    let outgoing = vm.ws_take_outgoing(ws_id)
+    assert outgoing.len() == 2
+    assert outgoing[0] == "hello"
+    assert outgoing[1] == "world"
+    assert vm.ws_take_outgoing(ws_id).is_empty()
+
+    let msg_rep = vm.ws_deliver_message(mut dom, ws_id, "server-reply")
+    assert msg_rep.errors.is_empty()
+    assert msg_rep.listeners_invoked == 2
+    assert msg_rep.dom_mutated
+    assert dom.text_content(msg_id) == "server-reply|ws://chat.example:8080"
+
+    let close_res = (try vm.eval("ws.close(1000, 'bye'); ws.readyState + '|' + log.join(',')", mut dom)).ok() ?? .Undefined
+    assert close_res.to_display(vm.heap) == "3|onopen:1,evopen,onmsg:server-reply@ws://chat.example:8080,evmsg:server-reply,onclose:1000:bye,evclose:3"
+    assert vm.web_sockets[0].ready_state == 3
+
+    let after_close = vm.ws_deliver_message(mut dom, ws_id, "ignored")
+    assert after_close.listeners_invoked == 0
+    assert !after_close.dom_mutated
+}
+
+test "EventSource SSE default message and custom named events mutate DOM" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+            <div id="feed">idle</div>
+            <div id="ticker">0</div>
+            <script>
+                const events = [];
+                const feedEl = document.getElementById('feed');
+                const tickerEl = document.getElementById('ticker');
+                const esConstsOk = EventSource.CONNECTING === 0
+                    && EventSource.OPEN === 1 && EventSource.CLOSED === 2;
+                const es = new EventSource('https://stream.example/sse');
+                es.onmessage = (e) => {
+                    events.push('onmsg:' + e.data + ':' + e.lastEventId + ':' + es.readyState);
+                    feedEl.textContent = e.data + '#' + e.lastEventId;
+                };
+                const removable = (e) => { events.push('evmsg:' + e.data); };
+                es.addEventListener('message', removable);
+                es.addEventListener('price', (e) => {
+                    events.push('price:' + e.type + ':' + e.data + ':' + e.lastEventId);
+                    Promise.resolve().then(() => {
+                        tickerEl.textContent = e.type + ':' + e.data + '#' + e.lastEventId;
+                    });
+                });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.event_sources.len() == 1
+    let es_id = vm.event_sources[0].id
+    assert vm.event_sources[0].url == "https://stream.example/sse"
+    assert vm.event_sources[0].ready_state == 0
+
+    let _ = vm.collect_garbage()
+
+    let .Some(feed_id) = dom.get_element_by_id("feed") else { assert false; return }
+    let .Some(ticker_id) = dom.get_element_by_id("ticker") else { assert false; return }
+
+    let msg_rep = vm.sse_deliver_event(mut dom, es_id, "message", "hello-sse", "ev-42")
+    assert msg_rep.errors.is_empty()
+    assert msg_rep.listeners_invoked == 2
+    assert msg_rep.dom_mutated
+    assert dom.text_content(feed_id) == "hello-sse#ev-42"
+    assert vm.event_sources[0].ready_state == 1
+
+    let price_rep = vm.sse_deliver_event(mut dom, es_id, "price", "123.45", "ev-43")
+    assert price_rep.errors.is_empty()
+    assert price_rep.listeners_invoked == 1
+    assert price_rep.dom_mutated
+    assert dom.text_content(ticker_id) == "price:123.45#ev-43"
+
+    let close_res = (try vm.eval("es.removeEventListener('message', removable); es.close(); esConstsOk + '|' + es.readyState + '|' + events.join(',')", mut dom)).ok() ?? .Undefined
+    assert close_res.to_display(vm.heap) == "true|2|onmsg:hello-sse:ev-42:1,evmsg:hello-sse,price:price:123.45:ev-43"
+    assert vm.event_sources[0].ready_state == 2
+
+    let after_close = vm.sse_deliver_event(mut dom, es_id, "price", "999.99", "ev-44")
+    assert after_close.listeners_invoked == 0
+    assert !after_close.dom_mutated
+}
+
+priv fn gen_malformed_js_program(mut t: std.Tape) -> str {
+    let mode = t.pick(3)
+    if mode == 0 {
+        return t.ascii(48)
+    }
+    if mode == 1 {
+        return t.utf8(36)
+    }
+    let toks: Vec<str> = [
+        "function", "class", "async", "await", "let", "const", "var", "return",
+        "throw", "try", "catch", "finally", "if", "else", "for", "while",
+        "switch", "case", "new", "typeof", "delete", "in", "of", "yield",
+        "=>", "?.", "??", "...", "===", "!==", "&&", "||", "+", "-", "*", "/",
+        "(", ")", "{", "}", "[", "]", ";", ",", ".", ":", "?", "=",
+        "`", "'", "\"", "/a/", "0", "1", "x", "y", "null", "true", " ", "\n",
+    ]
+    let count = t.uint_span(1, 16)
+    let out = ""
+    for _ in 0..count {
+        let idx = t.pick(toks.len())
+        out.push(toks[idx])
+        if t.bool() { out.push(" ") }
+    }
+    out
+}
+
+test "Verify property fuzz: malformed JS programs never trap Vm.eval_standalone" {
     verify.property(verify.TrialOptions {
         name: "js_malformed_no_trap"
         seed: 0x5649_5845_4Eu64
@@ -2704,7 +4481,7 @@ test "Verify property fuzz: malformed JS programs never trap Vm.eval" {
         t.show("src", src)
         let vm = Vm.new()
         vm.max_instructions = 3_000
-        let res = try vm.eval(src)
+        let res = try vm.eval_standalone(src)
         res.is_ok() || res.is_err()
     }
 }
@@ -2782,10 +4559,55 @@ test "ES2025 conformance: TCO, with, Symbol.dispose, Promise capabilities, Array
         ].join("|");
         """
     let vm = Vm.new()
-    let v = (try vm.eval(src)).ok() ?? .Undefined
-    let async_v = (try vm.eval("asyncOut")).ok() ?? .Undefined
-    assert vm.display(v) == "2500|1|2|true|TypeError|RangeError|true|true|true|true|{\"n\":9007199254740993}|RangeError|SyntaxError|true"
-    assert vm.display(async_v) == "true:10,20,30:TypeError"
+    let v = (try vm.eval_standalone(src)).ok() ?? .Undefined
+    let async_v = (try vm.eval_standalone("asyncOut")).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "2500|1|2|true|TypeError|RangeError|true|true|true|true|{\"n\":9007199254740993}|RangeError|SyntaxError|true"
+    assert async_v.to_display(vm.heap) == "true:10,20,30:TypeError"
+}
+
+test "WPT DOM conformance: MessageChannel, iframe contentDocument, NamedNodeMap own props, :invalid" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+          <div id="el" data-a="1" title="hi"></div>
+          <iframe id="fr"></iframe>
+          <input id="req" required value="">
+        </body></html>
+        """,
+    )
+    let src = """
+        const el = document.getElementById("el");
+        const attrKeys = Object.getOwnPropertyNames(el.attributes);
+        const hasIdx0 = Object.prototype.hasOwnProperty.call(el.attributes, "0");
+        const desc0 = Object.getOwnPropertyDescriptor(el.attributes, "0");
+
+        const fr = document.getElementById("fr");
+        const subDoc = fr.contentDocument;
+        const subP = subDoc.createElement("p");
+        subDoc.body.appendChild(subP);
+
+        const invMatch = document.getElementById("req").matches(":invalid");
+
+        const ch = new MessageChannel();
+        let msgGot = "";
+        ch.port2.onmessage = (e) => { msgGot = e.data; };
+        ch.port1.postMessage("ping");
+
+        [
+            hasIdx0,
+            desc0 && desc0.value.name,
+            attrKeys.includes("0") && attrKeys.includes("title"),
+            subDoc !== document,
+            frames[0] === fr.contentWindow,
+            subP.isConnected,
+            invMatch
+        ].join("|");
+        """
+    let vm = Vm.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    let msg = (try vm.eval("msgGot", mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "true|id|true|true|true|true|true"
+    assert msg.to_display(vm.heap) == "ping"
 }
 
 test "Sprint 2 RegExp: backtracking lookbehind, backrefs, duplicate named groups, zero-width \\Z, and fast property escapes" {
@@ -2822,8 +4644,8 @@ test "Sprint 2 RegExp: backtracking lookbehind, backrefs, duplicate named groups
         ].join("|");
         """
     let vm = Vm.new()
-    let v = (try vm.eval(src)).ok() ?? .Undefined
-    assert vm.display(v) == "cd|xx:abcd|def|def|true|b:true:b:b|aabb:b|xz:true:true|bab:b|true|true|x|1|true|true"
+    let v = (try vm.eval_standalone(src)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "cd|xx:abcd|def|def|true|b:true:b:b|aabb:b|xz:true:true|bab:b|true|true|x|1|true|true"
 }
 
 test "Sprint 2 ES semantics: @decorator syntax, with-destructuring order, and async generator yield* throw" {
@@ -2904,12 +4726,411 @@ test "Sprint 2 ES semantics: @decorator syntax, with-destructuring order, and as
         [decLog.join(","), wLog.join(","), varTarget].join("|");
         """
     let vm = Vm.new()
-    let v = (try vm.eval(src)).ok() ?? .Undefined
-    let ylog_v = (try vm.eval("yLog.join(',')")).ok() ?? .Undefined
-    let ares_v = (try vm.eval("asyncRes")).ok() ?? .Undefined
-    assert vm.display(v) == "b:class:Decorated,a:class:Decorated,function|binding::source,binding::sourceKey,sourceKey,binding::varTarget,get source,binding::defaultValue|7"
-    assert vm.display(ylog_v) == "before,get next,get throw,call throw:1:err1,get done 1,get val 1,get throw,call throw:1:undefined,get done 2,get val 2,after:tv2"
-    assert vm.display(ares_v) == "n1,tv1,ret,true"
+    let v = (try vm.eval_standalone(src)).ok() ?? .Undefined
+    let ylog_v = (try vm.eval_standalone("yLog.join(',')")).ok() ?? .Undefined
+    let ares_v = (try vm.eval_standalone("asyncRes")).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "b:class:Decorated,a:class:Decorated,function|binding::source,binding::sourceKey,sourceKey,binding::varTarget,get source,binding::defaultValue|7"
+    assert ylog_v.to_display(vm.heap) == "before,get next,get throw,call throw:1:err1,get done 1,get val 1,get throw,call throw:1:undefined,get done 2,get val 2,after:tv2"
+    assert ares_v.to_display(vm.heap) == "n1,tv1,ret,true"
+}
+
+test "Sprint 2 ES2024 ArrayBuffer.transfer and isolated Realms (ShadowRealm & iframe.contentWindow)" {
+    let dom = html.parse_html("<html><body><iframe id='f'></iframe></body></html>")
+    let src = """
+        // 1. ArrayBuffer.prototype.transfer & transferToFixedLength
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        u8[0] = 42;
+        u8[1] = 99;
+        const dv = new DataView(ab);
+        const ab2 = ab.transfer(8);
+        let dvErr = "";
+        try { dv.getUint8(0); } catch (e) { dvErr = e.name; }
+        let taErr = "";
+        try { u8.set([1], 0); } catch (e) { taErr = e.name; }
+        const ab3 = ab2.transferToFixedLength(2);
+        const u8_3 = new Uint8Array(ab3);
+
+        // 2. ShadowRealm isolation
+        const sr = new ShadowRealm();
+        const srVal = sr.evaluate("var __r = 21; __r * 2");
+        const outerUndef = typeof __r === "undefined";
+
+        // 3. iframe.contentWindow isolated intrinsics
+        const cw = document.getElementById("f").contentWindow;
+        const diffObj = cw.Object !== Object;
+        const diffArr = cw.Array !== Array;
+        const diffFn = cw.Function !== Function;
+        const diffErr = cw.Error !== Error && cw.TypeError !== TypeError;
+        const realmErr = new cw.TypeError("boom");
+        const errIso = (realmErr instanceof cw.TypeError) && !(realmErr instanceof TypeError);
+
+        [
+            ab.detached, ab.byteLength, ab2.detached, ab3.byteLength, u8_3[0], u8_3[1],
+            dvErr, taErr, srVal, outerUndef,
+            diffObj, diffArr, diffFn, diffErr, errIso
+        ].join("|");
+        """
+    let vm = Vm.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "true|0|true|2|42|99|TypeError|TypeError|42|true|true|true|true|true|true"
+}
+
+test "Sprint 2 WPT DOM & CSS: scrollTo, offsetHeight, documentElement, template.content, Comment MO, attachShadow + CSSStyleSheet" {
+    let dom = html.parse_html(
+        """
+        <!-- leading comment -->
+        <!doctype html>
+        <html><head><style>
+        .box { display: block; width: 200px; height: 100px; }
+        .hid { display: none; width: 50px; height: 50px; }
+        </style></head><body>
+          <div id="container"><div id="b1" class="box"></div><div id="b2" class="box"></div><div id="h" class="hid"></div></div>
+          <template id="tpl"><div id="bar"><span id="foo" data-yes="1"></span></div></template>
+          <div id="host"></div>
+        </body></html>
+        """,
+    )
+    let src = """
+        // 1. Viewport & scrollTo/scrollBy
+        const iw = window.innerWidth;
+        const ih = window.innerHeight;
+        window.scrollTo(120, 45);
+        window.scrollBy(30, 15);
+        const sc = window.scrollX + "," + window.scrollY + "," + pageXOffset + "," + pageYOffset;
+
+        // 2. Layout metrics (offsetHeight, offsetWidth, display:none, getBoundingClientRect)
+        const b1 = document.getElementById("b1");
+        const cont = document.getElementById("container");
+        const hid = document.getElementById("h");
+        const rect = b1.getBoundingClientRect();
+        const metrics = [b1.offsetWidth, b1.offsetHeight, cont.offsetHeight, hid.offsetHeight, rect.width, rect.height].join(",");
+
+        // 3. documentElement skips Doctype & Comment
+        const docEl = document.documentElement.tagName;
+
+        // 4. HTMLTemplateElement.content
+        const tpl = document.getElementById("tpl");
+        const foo = tpl.content.getElementById("foo");
+        const tplOk = foo !== null && foo.hasAttribute("data-yes");
+
+        // 5. MutationObserver on Comment & Document
+        const cNode = document.createComment("hello");
+        document.body.appendChild(cNode);
+        const moLog = [];
+        const mo = new MutationObserver(recs => {
+            for (const r of recs) moLog.push(r.type + ":" + r.oldValue);
+        });
+        mo.observe(cNode, { characterData: true, characterDataOldValue: true });
+        mo.observe(document, { childList: true, subtree: true });
+        cNode.data = "world";
+        cNode.replaceData(0, 5, "done");
+
+        // 6. attachShadow + CSSStyleSheet + adoptedStyleSheets
+        const host = document.getElementById("host");
+        const sr = host.attachShadow({ mode: "open" });
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(".adopted { display: block; height: 77px; width: 88px; }");
+        sr.adoptedStyleSheets = [sheet];
+        document.adoptedStyleSheets = [sheet];
+        const adEl = document.createElement("div");
+        adEl.className = "adopted";
+        document.body.appendChild(adEl);
+
+        [
+            iw, ih, sc, metrics, docEl, tplOk,
+            host.shadowRoot === sr, sr.host === host,
+            sr.adoptedStyleSheets.length,
+            adEl.offsetHeight, adEl.offsetWidth
+        ].join("|");
+        """
+    let vm = Vm.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    let mo_v = (try vm.eval("moLog.join(',')", mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "900|600|150,60,150,60|200,100,200,0,200,100|HTML|true|true|true|1|77|88"
+    assert mo_v.to_display(vm.heap) == "characterData:hello,characterData:world,childList:null"
+}
+
+test "Sprint 2 ES Modules: import/export via Vm.register_module and inline <script type='module'>" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+          <div id="out"></div>
+          <script type="module">
+            import defVal, { add, PI as pi } from "./math.js";
+            import * as ns from "./math.js";
+            document.getElementById("out").textContent = [defVal, add(2, 3), pi, ns.mul(3, 4)].join(":");
+          </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    vm.register_module(
+        "./math.js",
+        """
+        export const PI = 3.14;
+        export function add(a, b) { return a + b; }
+        function mul(a, b) { return a * b; }
+        export { mul };
+        export default "MATH";
+        """,
+    )
+    let rep = vm.run_document_scripts(mut dom)
+    assert rep.errors.is_empty()
+    assert dom.text_content(dom.get_element_by_id("out") ?? html.ROOT_NODE) == "MATH:5:3.14:12"
+}
+
+test "Sprint 2 Cross-realm intrinsics, detached DataView getters, and Proxy Object.keys" {
+    let dom = html.parse_html("<html><body></body></html>")
+    let vm = Vm.new()
+    let other_g = vm.create_realm()
+    vm.heap.set_prop(vm.global_obj, "other", .Object(other_g))
+    vm.heap.env_define(vm.global_env, "other", .Object(other_g))
+    let src = """
+        // 1. Detached DataView byteLength/byteOffset return 0 (while getUint8 throws TypeError)
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab, 4, 8);
+        ab.transfer();
+        let dvGetThrew = false;
+        try { dv.getUint8(0); } catch (e) { dvGetThrew = e instanceof TypeError; }
+
+        // 2. Cross-realm BigInt & Error.prototype.stack getter
+        const biOk = BigInt.prototype.valueOf.call(other.Object(other.BigInt(0))) === 0n;
+        const getA = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get;
+        const getB = Object.getOwnPropertyDescriptor(other.Error.prototype, 'stack').get;
+        const stackOk = getA !== getB && typeof getA.call(new other.Error('x')) === 'string' && typeof getB.call(new Error('y')) === 'string';
+
+        // 3. Cross-realm RegExp.prototype.dotAll & RegExp.escape
+        const dotAll = Object.getOwnPropertyDescriptor(RegExp.prototype, 'dotAll').get;
+        const otherDotAll = Object.getOwnPropertyDescriptor(other.RegExp.prototype, 'dotAll').get;
+        let reA = false;
+        let reB = false;
+        try { dotAll.call(other.RegExp.prototype); } catch (e) { reA = e instanceof TypeError; }
+        try { otherDotAll.call(RegExp.prototype); } catch (e) { reB = e instanceof other.TypeError; }
+        const reEsc = typeof other.RegExp.escape === 'function';
+
+        // 4. Cross-realm class call TypeError & Reflect.construct proto-from-ctor
+        const C = other.eval('(class {})');
+        let clsRealmErr = false;
+        try { C(); } catch (e) { clsRealmErr = e instanceof other.TypeError; }
+        const F = new other.Function();
+        F.prototype = null;
+        const fnProtoOk = Object.getPrototypeOf(Reflect.construct(Function, [], F)) === other.Function.prototype;
+        const boundProtoOk = Object.getPrototypeOf(Reflect.construct((function(){}).bind(), [], F)) === other.Object.prototype;
+
+        // 5. Proxy Object.keys throws on non-object ownKeys trap
+        const p = new Proxy({}, { ownKeys() { return undefined; } });
+        let pkThrew = false;
+        try { Object.keys(p); } catch (e) { pkThrew = e instanceof TypeError; }
+
+        [dv.byteLength, dv.byteOffset, dvGetThrew, biOk, stackOk, reA, reB, reEsc, clsRealmErr, fnProtoOk, boundProtoOk, pkThrew].join(",");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "0,0,true,true,true,true,true,true,true,true,true,true"
+}
+
+test "Sprint 3 CSSStyleSheet insertRule/deleteRule, adoptedStyleSheets.push sync, named global, TestRendered + checked" {
+    let dom = html.parse_html(
+        """
+        <html class="reftest-wait"><head></head><body>
+          <div id="host"><template shadowrootmode="open"></template><div class="child"></div></div>
+          <div style="display: none"><input type="checkbox" id="cb"></div>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let src = """
+        const sheet = new CSSStyleSheet();
+        const i0 = sheet.insertRule(".a { color: red; }");
+        const i1 = sheet.insertRule(":is(:host, #host):has(.child) { background: green; }", 1);
+        let oobInsert = "";
+        try { sheet.insertRule(".x {}", 5); } catch (e) { oobInsert = e.name; }
+        document.adoptedStyleSheets.push(sheet);
+        host.shadowRoot.adoptedStyleSheets.push(sheet);
+        sheet.deleteRule(0);
+        let oobDelete = "";
+        try { sheet.deleteRule(5); } catch (e) { oobDelete = e.name; }
+        const afterPushRule = sheet.insertRule(".after { display: block; }", 1);
+
+        let renderedFired = 0;
+        document.addEventListener("TestRendered", function() {
+            renderedFired++;
+            document.querySelector("input").checked = true;
+            document.documentElement.className = "";
+        });
+        [i0, i1, oobInsert, oobDelete, afterPushRule, sheet.cssRules.length, host.id, document.adoptedStyleSheets.length, host.shadowRoot.adoptedStyleSheets.length].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "0|1|IndexSizeError|IndexSizeError|1|2|host|1|1"
+
+    // Verify TestRendered fired automatically at end of drain_event_loop and updated DOM checked attr + className.
+    let cb = dom.get_element_by_id("cb") ?? html.ROOT_NODE
+    assert dom.get_element_attr(cb, "checked").is_some()
+    let rf = (try vm.eval("renderedFired + '|' + document.documentElement.className + '|' + document.querySelector('input').checked", mut dom)).ok() ?? .Undefined
+    assert rf.to_display(vm.heap) == "1||true"
+
+    // Verify adoptedStyleSheets synced CSS into both document and shadowRoot <style> elements.
+    let doc_sheets = dom.inline_stylesheets()
+    let has_doc_rule = for s in doc_sheets {
+        if s.contains("background: green") && s.contains(".after") && !s.contains("color: red") { break true }
+    } else {
+        false
+    }
+    assert has_doc_rule
+    let host_nid = dom.get_element_by_id("host") ?? html.ROOT_NODE
+    let sr_nid = dom.shadow_root(host_nid) ?? html.ROOT_NODE
+    let sr_style_found = for cid in dom.children_ids(sr_nid) {
+        if dom.tag_of(cid) == .Some("style") && dom.text_content(cid).contains("background: green") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert sr_style_found
+}
+
+test "Sprint 3 Document.createElement valid/invalid names, XML/XHTML/SVG contentType, and iframe defineProperty" {
+    let dom = html.parse_html("<html><body><iframe id='fr' src='/test.xml#sec'></iframe></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const HTMLNS = "http://www.w3.org/1999/xhtml";
+        const xmlDoc = new DOMParser().parseFromString("<foo>Dummy XML document</foo>", "application/xml");
+        const xhtmlDoc = new DOMParser().parseFromString('<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Dummy XHTML document</title></head><body /></html>', "application/xhtml+xml");
+        const svgDoc = new DOMParser().parseFromString("<svg/>", "image/svg+xml");
+
+        // Link iframe contentDocument via Object.defineProperty before reading contentWindow
+        const fr = document.getElementById("fr");
+        Object.defineProperty(fr, "contentDocument", { value: xmlDoc, configurable: true });
+        const cw = fr.contentWindow;
+        const linkedDv = xmlDoc.defaultView === cw && typeof cw.NodeList === "function";
+
+        const eHtml = document.createElement("f<oo");
+        const eXml = xmlDoc.createElement("FOO");
+        const eXhtml = xhtmlDoc.createElement("FOO");
+        const eSvg = svgDoc.createElement("Rect");
+
+        let badLess = "";
+        try { document.createElement("<foo"); } catch (e) { badLess = e.name; }
+        let badGreater = "";
+        try { document.createElement("foo>"); } catch (e) { badGreater = e.name; }
+
+        [
+            xmlDoc.documentElement.textContent,
+            xhtmlDoc.documentElement.textContent,
+            xmlDoc.contentType, xhtmlDoc.contentType, svgDoc.contentType,
+            linkedDv, fr.contentDocument === xmlDoc,
+            eHtml.localName, eHtml.tagName, eHtml.namespaceURI === HTMLNS,
+            eXml.localName, eXml.tagName, eXml.namespaceURI === null,
+            eXhtml.localName, eXhtml.tagName, eXhtml.namespaceURI === HTMLNS,
+            eSvg.localName, eSvg.tagName, eSvg.namespaceURI === null,
+            badLess, badGreater
+        ].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "Dummy XML document|Dummy XHTML document|application/xml|application/xhtml+xml|image/svg+xml|true|true|f<oo|F<OO|true|FOO|FOO|true|FOO|FOO|true|Rect|Rect|true|InvalidCharacterError|InvalidCharacterError"
+}
+
+test "Sprint 3 getElementsByTagName WHATWG DOM 4.2.5, dispatchEvent window.onerror, HTMLCollection prototype" {
+    let dom = html.parse_html("<html><body><div id='box'></div></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const box = document.getElementById("box");
+        const upperHtml = box.appendChild(document.createElementNS("http://www.w3.org/1999/xhtml", "I"));
+        const nonHtmlPref = box.appendChild(document.createElementNS("test", "te:st"));
+        const nonHtmlUpper = box.appendChild(document.createElementNS("test", "te:ST"));
+        const htmlNonAscii = box.appendChild(document.createElementNS("http://www.w3.org/1999/xhtml", "test:aÇ"));
+        const nonHtmlNonAscii = box.appendChild(document.createElementNS("test", "TEST:AÇ"));
+
+        const t1 = document.getElementsByTagName("I").length === 0 && document.getElementsByTagName("i").length === 0;
+        const t2 = box.getElementsByTagName("st").length === 0 && box.getElementsByTagName("te:st").length === 1 && box.getElementsByTagName("te:ST").length === 1;
+        const t3 = document.getElementsByTagName("TEST:AÇ").length === 2
+            && document.getElementsByTagName("test:aÇ").length === 1
+            && document.getElementsByTagName("test:aç").length === 0;
+
+        // Event dispatch throwing invokes window.onerror with string message and continues to next listener
+        let errCount = 0;
+        let errType = "";
+        let errEventFired = 0;
+        let secondRan = false;
+        window.onerror = function(msg) { errType = typeof msg; errCount++; };
+        window.addEventListener("error", function() { errEventFired++; });
+        const target = document.createElement("div");
+        target.addEventListener("click", function() { throw new Error("boom"); });
+        target.addEventListener("click", function() { secondRan = true; });
+        target.dispatchEvent(new Event("click"));
+
+        // HTMLCollection as prototype
+        const p = document.createElement("p");
+        p.id = "named";
+        box.appendChild(p);
+        const col = document.getElementsByTagName("p");
+        const protoObj = Object.create(col);
+        let lenThrew = false;
+        try { protoObj.length; } catch (e) { lenThrew = e instanceof TypeError; }
+        const inheritedNamed = protoObj.named === p && protoObj[0] === p && ("named" in protoObj);
+        protoObj.named = "shadow";
+        const shadowOk = protoObj.named === "shadow" && col.named === p;
+
+        [t1, t2, t3, errCount, errType, errEventFired, secondRan, lenThrew, inheritedNamed, shadowOk].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "true|true|true|1|string|1|true|true|true|true"
+}
+
+test "Sprint 3 Selectors bridge (:target, |div, .5cm, pseudo-elements, :empty, fragment :root) and fast literal eval RegExp" {
+    let dom = html.parse_html(
+        """
+        <html><body>
+          <div id="wrap"><p id="e1"></p><p id="e2"><!-- c --></p><p id="e3"> </p></div>
+          <div id="ns"></div>
+          <iframe id="f2" src="doc.html#hit"></iframe>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let src = """
+        const nsDiv = document.getElementById("ns");
+        nsDiv.appendChild(document.createElement("div"));
+        const nullNs = document.createElementNS("", "div");
+        nullNs.setAttribute("id", "null-div");
+        nsDiv.appendChild(nullNs);
+
+        const emptyIds = Array.from(document.querySelectorAll("#wrap p:empty")).map(e => e.id).join(",");
+        const nullNsMatch = document.querySelector("#ns |div") === nullNs && document.querySelector("#ns |*") === nullNs;
+        const peOk = document.querySelectorAll("#wrap:first-letter").length === 0
+            && document.querySelectorAll("#wrap::first-letter").length === 0
+            && document.querySelectorAll("::slotted(foo)").length === 0
+            && document.querySelectorAll("::slotted(foo").length === 0;
+        let badCls = "";
+        try { document.querySelector(".5cm"); } catch (e) { badCls = e.name; }
+
+        const frag = document.createDocumentFragment();
+        frag.appendChild(document.createElement("div"));
+        const fragRootNull = frag.querySelector(":root") === null;
+
+        const subDoc = new DOMParser().parseFromString("<div id='hit'>target</div>", "text/html");
+        const f2 = document.getElementById("f2");
+        Object.defineProperty(f2, "contentDocument", { value: subDoc, configurable: true });
+        const hitEl = subDoc.getElementById("hit");
+        const targetOk = hitEl.matches(":target") && subDoc.querySelector(":target") === hitEl;
+
+        // Fast standalone eval RegExp literal + literal fast_kind matching (sticky/global/source/errors)
+        let evalCount = 0;
+        for (let cu = 65; cu <= 90; cu++) {
+            const xx = "nnnn" + String.fromCharCode(cu);
+            const re = eval("/" + xx + "/");
+            if (re.source === xx && re.test("__" + xx + "__") && !re.test("__zzzz__")) evalCount++;
+        }
+        const stickyRe = eval("/abc/y");
+        stickyRe.lastIndex = 2;
+        const stickyOk = stickyRe.test("xxabc") && !stickyRe.test("xxabc");
+        let ltThrew = false;
+        try { eval("/a\\nb/"); } catch (e) { ltThrew = e instanceof SyntaxError; }
+
+        [emptyIds, nullNsMatch, peOk, badCls, fragRootNull, targetOk, evalCount, stickyOk, ltThrew].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.heap) == "e1,e2|true|true|SyntaxError|true|true|26|true|true"
 }
 
 test "ES2025 for-await-of, async generators, yield*, and AsyncFromSyncIterator" {
@@ -3105,897 +5326,390 @@ test "WeakRef, FinalizationRegistry, ThrowTypeError, AggregateError, parseInt, e
     assert eval_display(src) == "true|true|TypeError|true|false|true|TypeError|true|URIError|true"
 }
 
+test "getComputedStyle, CSS.supports, CSS.escape, style validation, and global EventTarget" {
+    let dom = html.parse_html("<!doctype html><html><head><style>#box { --pad: 12px; color: red; padding-top: var(--pad); }</style></head><body><div id='box' style='font-size: 20px; width: 2em'>hi</div></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const box = document.getElementById("box");
+        const cs = getComputedStyle(box);
+        const csWin = window.getComputedStyle(box);
+        box.style.gridArea = "auto / auto";
+        const ga = box.style.getPropertyValue("grid-area");
+        box.style.display = "not-a-display-value";
+        const disp = box.style.display;
+        box.style.rotate = "acos(1)";
+        const rot = getComputedStyle(box).rotate;
+        let fired = 0;
+        addEventListener("ping", () => { fired += 1; });
+        dispatchEvent(new Event("ping"));
+        [
+            "color" in cs,
+            cs.color,
+            csWin.getPropertyValue("--pad"),
+            cs.paddingTop,
+            cs.width,
+            ga,
+            disp,
+            rot,
+            CSS.supports("display", "flex"),
+            CSS.supports("display", "bogus"),
+            CSS.supports("(display: grid) and (not (color: bogus))"),
+            CSS.escape("1a:b"),
+            fired
+        ].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "true|rgb(255, 0, 0)|12px|12px|40px|auto||0deg|true|false|true|\\31 a\\:b|1"
+}
 
-// =========================================================================
-// Embeddable Public API & Host Interop Tests
-// =========================================================================
+test "Range comparePoint, isPointInRange, intersectsNode, live mutations, and getSelection" {
+    let dom = html.parse_html("<!doctype html><html><body><p id='p'>hello world</p></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const p = document.getElementById("p");
+        const txt = p.firstChild;
+        const r = document.createRange();
+        r.setStart(txt, 2);
+        r.setEnd(txt, 8);
+        const cpBefore = r.comparePoint(txt, 1);
+        const cpIn = r.comparePoint(txt, 5);
+        const cpAfter = r.comparePoint(txt, 10);
+        const inR = r.isPointInRange(txt, 5);
+        const inter = r.intersectsNode(txt);
+        r.detach();
+        let oobErr = "";
+        try { r.setStart(txt, 999); } catch (e) { oobErr = e.name; }
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        txt.deleteData(0, 2);
+        [
+            cpBefore,
+            cpIn,
+            cpAfter,
+            inR,
+            inter,
+            oobErr,
+            sel === document.getSelection(),
+            sel.rangeCount,
+            r.startOffset,
+            r.endOffset,
+            r.toString()
+        ].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "-1|0|1|true|true|IndexSizeError|true|1|0|6|llo wo"
+}
 
-pub layer HostCall.TestMath: HostCall {
-    fn call(name: str, args: Vec<JsVal>) -> JsVal fails { JsError } {
-        if name == "host_add" {
-            let a = if args.len() >= 1 { args[0].as_f64() ?? 0.0 } else { 0.0 }
-            let b = if args.len() >= 2 { args[1].as_f64() ?? 0.0 } else { 0.0 }
-            return .Number(a + b)
-        }
-        if name == "host_greet" {
-            let who = if args.len() >= 1 { args[0].as_str() ?? "world" } else { "world" }
-            return .Str("Hello, $who!")
-        }
-        if name == "host_fail" {
-            fail JsError.Runtime("boom from Blood host")
-        }
-        fail JsError.Runtime("unknown host function: $name")
+test "TextDecoder WHATWG labels, UTF-16LE/BE, single-byte fatal, and TextEncoder.encodeInto" {
+    let src = """
+        let badLabel = "";
+        try { new TextDecoder("definitely-invalid-encoding"); } catch (e) { badLabel = e.name; }
+        let replLabel = "";
+        try { new TextDecoder("iso-2022-kr"); } catch (e) { replLabel = e.name; }
+        const u16le = new TextDecoder("utf-16le").decode(new Uint8Array([0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00]));
+        const u16be = new TextDecoder("utf-16be").decode(new Uint8Array([0xFE, 0xFF, 0x00, 0x43, 0x00, 0x44]));
+        let fatalSurr = "";
+        try { new TextDecoder("utf-16le", { fatal: true }).decode(new Uint8Array([0x00, 0xD8])); } catch (e) { fatalSurr = e.name; }
+        const w1252 = new TextDecoder("latin1").decode(new Uint8Array([0x80, 0xE9]));
+        let sbFatal = "";
+        try { new TextDecoder("iso-8859-3", { fatal: true }).decode(new Uint8Array([0xA5])); } catch (e) { sbFatal = e.name; }
+        const dest = new Uint8Array(4);
+        const encRes = new TextEncoder().encodeInto("Hi€", dest);
+        [badLabel, replLabel, u16le, u16be, fatalSurr, w1252, sbFatal, encRes.read, encRes.written].join("|");
+        """
+    assert eval_display(src) == "RangeError|RangeError|AB|CD|TypeError|€é|TypeError|2|2"
+}
+
+test "URL.parse/canParse/toJSON, URLSearchParams extensions, Headers v2, and btoa ToString" {
+    let src = """
+        const u = URL.parse("https://example.com/?z=1&a=2&a=3");
+        const canBad = URL.canParse("not a url");
+        const sp = u.searchParams;
+        sp.sort();
+        const has2 = sp.has("a", "3") && !sp.has("a", "9");
+        sp.delete("a", "2");
+        const sz = sp.size;
+        u.search = "";
+        const cleared = sp.toString();
+
+        const h = new Headers();
+        h.append("Set-Cookie", "a=1");
+        h.append("Set-Cookie", "b=2");
+        let badHdr = "";
+        try { h.set("bad name", "v"); } catch (e) { badHdr = e.name; }
+        const cookies = h.getSetCookie().join(",");
+        const b64 = btoa({ toString() { return "foo"; } });
+        [
+            JSON.stringify(u),
+            canBad,
+            has2,
+            sz,
+            cleared,
+            badHdr,
+            cookies,
+            b64
+        ].join("|");
+        """
+    assert eval_display(src) == "\"https://example.com/\"|false|true|2||TypeError|a=1,b=2|Zm9v"
+}
+
+test "HTMLTableElement, HTMLTableSectionElement, HTMLTableRowElement, and HTMLTableCellElement" {
+    let dom = html.parse_html("<!doctype html><html><body><table id='t'></table></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const t = document.getElementById("t");
+        const cap = t.createCaption();
+        const th = t.createTHead();
+        const tf = t.createTFoot();
+        const tb = t.createTBody();
+        const rHead = th.insertRow();
+        const rBody = tb.insertRow();
+        const rFoot = tf.insertRow();
+        const c0 = rBody.insertCell();
+        const c1 = rBody.insertCell();
+        const beforeDel = [t.caption === cap, t.tHead === th, t.tFoot === tf, t.tBodies.length, t.rows.length, rHead.rowIndex, rBody.rowIndex, rFoot.rowIndex, rBody.sectionRowIndex, c0.cellIndex, c1.cellIndex, rBody.cells.length].join(",");
+        t.deleteCaption();
+        rBody.deleteCell(0);
+        t.deleteRow(2);
+        [beforeDel, t.caption === null, rBody.cells.length, t.rows.length].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "true,true,true,1,3,0,1,2,0,0,1,2|true|1|2"
+}
+
+test "CSS Color 4/5: color-mix, relative colors, alpha, contrast-color, float alpha, and validation" {
+    let dom = html.parse_html("<!doctype html><html><head><style>#c { container-type: inline-size; width: 100px; }</style></head><body><div id='c'><div id='t'></div></div></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const t = document.getElementById("t");
+        t.style.color = "rgba(2, 3, 4, 0.5)";
+        const halfA = getComputedStyle(t).color;
+        t.style.color = "color-mix(in srgb, red, blue)";
+        const mixRgb = getComputedStyle(t).color;
+        t.style.color = "color-mix(in hsl longer hue, hsl(60deg 100% 50%), hsl(60deg 100% 50%))";
+        const mixLonger = getComputedStyle(t).color;
+        t.style.color = "color-mix(in srgb, red 0%, blue 0%)";
+        const mixZero = getComputedStyle(t).color;
+        t.style.color = "color-mix(in oklab, oklab(0.1 0.2 0.3), oklab(0.5 0.6 0.7))";
+        const mixSpec = t.style.color;
+        t.style.color = "hsl(from hsl(180 0 50%) h s l)";
+        const relPowerless = getComputedStyle(t).color;
+        t.style.color = "hsl(from lab(50 none none) h s l)";
+        const relNone = getComputedStyle(t).color;
+        t.style.color = "rgba(calc(50% + (sign(2cqw - 10px) * 10%)), 0%, 0%, 52%)";
+        const cqwCol = getComputedStyle(t).color;
+        t.style.color = "lch(10 20 1.28rad)";
+        const lchRad = getComputedStyle(t).color;
+        t.style.color = "";
+        t.style.color = "color-mix(in hsl, red -10%, blue)";
+        const badMix = t.style.color;
+        t.style.color = "hsl(120, 50, 50)";
+        const badHsl = t.style.color;
+        [halfA, mixRgb, mixLonger, mixZero, mixSpec, relPowerless, relNone, cqwCol, lchRad, badMix, badHsl].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "rgba(2, 3, 4, 0.5)|color(srgb 0.5 0 0.5)|color(srgb 0 0 1)|color(srgb 0.5 0 0.5 / 0)|color-mix(oklab(0.1 0.2 0.3), oklab(0.5 0.6 0.7))|color(srgb 0.5 0.5 0.5)|hsl(none none 46.632661%)|rgba(102, 0, 0, 0.52)|lch(10 20 73.3386)||"
+}
+
+test "CSS Values 4/5: calc-tree canonicalization, math functions, calc-size, attr, if, and NaN min/max" {
+    let dom = html.parse_html("<!doctype html><html><head><style>#c { container-type: inline-size; width: 10px; } #t { --x: 3; width: 200px; height: 300px; }</style></head><body><div id='c'><div id='t' data-len='3EM'></div></div></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const t = document.getElementById("t");
+        t.style.transform = "rotate(acos(1))";
+        const rotSpec = t.style.transform;
+        t.style.translate = "100px calc(10px - 10%)";
+        const trSpec = t.style.translate;
+        t.style.perspective = "calc(10px + (5px * sign(20cqw - 10px)))";
+        const perspCqw = getComputedStyle(t).perspective;
+        t.style.width = "max(15px, NaN * 1px)";
+        const nanMax = getComputedStyle(t).width;
+        t.style.width = "calc-size(min-content, size * 2)";
+        const csOk = t.style.width;
+        t.style.maxWidth = "calc-size(auto, size)";
+        const csBadMax = t.style.maxWidth;
+        t.style.width = "calc-size(content, size)";
+        const csBadContent = t.style.width;
+        t.style.marginLeft = "attr(data-len type(<length>))";
+        const attrLen = getComputedStyle(t).marginLeft;
+        t.style.color = "if(style(--x: 3): rgb(0, 128, 0); else: rgb(255, 0, 0))";
+        const ifCol = getComputedStyle(t).color;
+        [rotSpec, trSpec, perspCqw, nanMax, csOk, csBadMax, csBadContent, attrLen, ifCol].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "rotate(calc(0deg))|100px calc(-10% + 10px)|5px|0px|calc-size(min-content, 2 * size)||calc-size(min-content, 2 * size)|48px|rgb(0, 128, 0)"
+}
+
+test "CSSOM shorthands, grid/background/transform validation, display blockification, and dir=auto" {
+    let dom = html.parse_html("<!doctype html><html><head><style>#fx { flex-flow: column wrap; flex: auto; } #abs { position: absolute; display: ruby-base; width: 200px; height: 300px; }</style></head><body><div id='fx'></div><div id='abs'></div><div id='bi' dir='auto'></div><bdi id='bdi'>اختبر SomeText</bdi></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const fx = document.getElementById("fx");
+        const abs = document.getElementById("abs");
+        const bi = document.getElementById("bi");
+        const bdi = document.getElementById("bdi");
+        const fxDir = getComputedStyle(fx).flexDirection;
+        const fxWrap = getComputedStyle(fx).flexWrap;
+        const fxGrow = getComputedStyle(fx).flexGrow;
+        const absDisp = getComputedStyle(abs).display;
+        abs.style.perspectiveOrigin = "10% center";
+        const poComp = getComputedStyle(abs).perspectiveOrigin;
+        abs.style.background = "none";
+        const bgPos = abs.style.backgroundPosition;
+        const bgCol = abs.style.backgroundColor;
+        abs.style.background = "";
+        abs.style.background = "black 0 url(https://example.invalid/) / cover";
+        const badBg = abs.style.background;
+        abs.style.gridAutoColumns = "none";
+        const badGac = abs.style.gridAutoColumns;
+        abs.style.gridTemplateAreas = '"  a  \t  b  " "c ..."';
+        const gta = abs.style.gridTemplateAreas;
+        abs.style.grid = "none none";
+        const badGrid = abs.style.grid;
+        const dirBefore = getComputedStyle(bi).direction;
+        bi.appendChild(document.createTextNode("اختبر SomeText"));
+        const dirAfter = getComputedStyle(bi).direction;
+        const bdiDir = getComputedStyle(bdi).direction;
+        [fxDir, fxWrap, fxGrow, absDisp, poComp, bgPos, bgCol, badBg, badGac, gta, badGrid, dirBefore, dirAfter, bdiDir].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "column|wrap|1|block|20px 150px|0% 0%|transparent|||\"a b\" \"c .\"||ltr|rtl|rtl"
+}
+
+test "DOM Range modulo-65536 & Attr, StaticRange, AbortSignal.any/timeout/throwIfAborted, and Table edge cases" {
+    let dom = html.parse_html("<!doctype html><html><body><div id='d' data-a='1'>hi</div><table id='t'>\n<caption id='c'></caption><tbody></tbody></table><iframe id='fr'></iframe></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const d = document.getElementById("d");
+        const r1 = document.createRange();
+        const r2 = document.createRange();
+        r1.selectNodeContents(d);
+        r2.selectNodeContents(d);
+        const cmpMod = r1.compareBoundaryPoints(65536, r2);
+        const attr = d.getAttributeNode("data-a");
+        const ra = document.createRange();
+        ra.selectNodeContents(attr);
+        let attrErr = "";
+        try { ra.insertNode(document.createTextNode("x")); } catch (e) { attrErr = e.name; }
+        const sr = new StaticRange({ startContainer: d, startOffset: 0, endContainer: d, endOffset: 1 });
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const anySig = AbortSignal.any([c1.signal, c2.signal]);
+        c2.abort("boom");
+        let thrown = "";
+        try { anySig.throwIfAborted(); } catch (e) { thrown = String(e); }
+        const fr = document.getElementById("fr");
+        const frSig = fr.contentWindow.AbortSignal.abort();
+        const frCtorOk = frSig.reason.constructor === fr.contentWindow.DOMException;
+        const t = document.getElementById("t");
+        const th = t.createTHead();
+        const thAfterCap = th.previousSibling === document.getElementById("c");
+        const td = document.createElement("td");
+        const hdrLen = td.headers.length;
+        const emptyTbl = document.createElement("table");
+        emptyTbl.deleteRow(-1);
+        [cmpMod, attrErr, sr.collapsed, anySig.aborted, thrown, frCtorOk, thAfterCap, hdrLen].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "0|HierarchyRequestError|false|true|boom|true|true|0"
+}
+
+test "Encoding lone surrogates & Big5, Response Set-Cookie guard, URLSearchParams, and document.dir/translate" {
+    let dom = html.parse_html("<!doctype html><html><body><div id='host' translate='no'></div><a id='lnk' href='https://example.com:8080/p?q=1#h'></a></body></html>")
+    let vm = Vm.new()
+    let src = """
+        const enc = new TextEncoder().encode("\\uD800");
+        const encHex = Array.from(enc).map(b => b.toString(16)).join(",");
+        const big5 = new TextDecoder("big5").decode(new Uint8Array([0x41, 0xFF, 0x42])) === "A\\uFFFDB";
+        const resp = new Response("ok", { headers: { "Set-Cookie": "a=1", "X-Ok": "2" } });
+        const hasSc = resp.headers.has("set-cookie");
+        const xok = resp.headers.get("x-ok");
+        const sp = new URLSearchParams("?a=1&b=2");
+        document.dir = "rtl";
+        const docDir = document.dir;
+        const host = document.getElementById("host");
+        const sr = host.attachShadow({ mode: "open" });
+        const child = document.createElement("span");
+        sr.appendChild(child);
+        const trShadow = child.translate;
+        const lnk = document.getElementById("lnk");
+        [encHex, big5, hasSc, xok, sp.get("a"), docDir, trShadow, lnk.hostname, lnk.port, lnk.pathname, lnk.search, lnk.hash].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "ef,bf,bd|true|false|2|1|rtl|true|example.com|8080|/p|?q=1|#h"
+}
+
+test "S6 Web APIs: FormData, SharedArrayBuffer, Streams, GB18030, CSS Values/Variables/Grid, and Highlights" {
+    let dom = html.parse_html(
+        """
+        <!doctype html>
+        <html>
+          <head>
+            <style>
+              @property --len { syntax: "<length>"; inherits: false; initial-value: 10px; }
+              #box { --x: 3; --len: 20px; width: calc(10px + 2 * 5px); z-index: clamp(-1, calc(1 / sign(mod(-1, -1))), 1); }
+              #g { display: grid-lanes; grid-template-columns: 1px repeat(auto-fill, auto) 3px; }
+            </style>
+          </head>
+          <body>
+            <div id="box" data-sz="12px"></div>
+            <div id="g"></div>
+            <textarea id="ta">hello world</textarea>
+          </body>
+        </html>
+        """,
+    )
+    let vm = Vm.new()
+    let src = """
+        const fd = new FormData();
+        fd.append("a", "1");
+        fd.append("a", "2");
+        fd.set("b", "3");
+        const fdOk = fd.getAll("a").join(",") + ":" + fd.get("b");
+        const sab = new SharedArrayBuffer(4, { maxByteLength: 8 });
+        sab.grow(8);
+        const gb = new TextDecoder("gb18030").decode(new Uint8Array([0x81, 0x30, 0x81, 0x30]));
+        const box = document.getElementById("box");
+        const cs = getComputedStyle(box);
+        const gcs = getComputedStyle(document.getElementById("g"));
+        const ta = document.getElementById("ta");
+        const orng = ta.createValueRange(0, 5);
+        const hl = new Highlight(orng);
+        CSS.highlights.set("h1", hl);
+        const hlSize = CSS.highlights.size;
+        CSS.highlights.clear();
+        const tds = new TextDecoderStream("utf-8");
+        const tes = new TextEncoderStream();
+        [fdOk, sab.byteLength, gb.codePointAt(0), cs.width, cs.zIndex, cs.getPropertyValue("--len"), gcs.gridTemplateColumns, orng.endOffset, hlSize, tds.encoding, tes.encoding].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.heap) == "1,2:3|8|128|20px|-1|20px|1px 0px 3px|5|1|utf-8|utf-8"
+}
+
+test "standalone eval, eval_str, globals, console capture, and custom userAgent" {
+    let sum = eval_str("20 + 22") catch { e => fail e }
+    assert sum == "42"
+    let raw = eval("1 + 2") catch { e => fail e }
+    match raw {
+        .Number(v) => assert v == 3.0
+        _ => assert false
     }
-}
 
-test "embeddable Vm.eval returns typed JsVal and Vm.eval_to_string formats output" {
     let vm = Vm.new()
-    assert (try vm.eval("undefined")) == .Ok(.Undefined)
-    assert (try vm.eval("null")) == .Ok(.Null)
-    assert (try vm.eval("true")) == .Ok(.Bool(true))
-    assert (try vm.eval("6 * 7")) == .Ok(.Number(42.0))
-    assert (try vm.eval("'pure blood'")) == .Ok(.Str("pure blood"))
-    assert (try vm.eval("123456789012345678901234567890n")) == .Ok(.BigInt("123456789012345678901234567890"))
-    assert (try vm.eval("Symbol('tag')")) == .Ok(.Symbol("tag"))
-
-    let v_undef = (try vm.eval("undefined")).ok() ?? .Null
-    assert v_undef.is_undefined()
-    assert !v_undef.is_null()
-
-    let v_null = (try vm.eval("null")).ok() ?? .Undefined
-    assert v_null.is_null()
-
-    let v_num = (try vm.eval("3.5 + 1.5")).ok() ?? .Undefined
-    assert v_num.as_f64() == .Some(5.0)
-
-    let v_str = (try vm.eval("'hello' + '!'")).ok() ?? .Undefined
-    assert v_str.as_str() == .Some("hello!")
-
-    let v_bool = (try vm.eval("2 < 3")).ok() ?? .Undefined
-    assert v_bool.as_bool() == .Some(true)
-
-    assert (try vm.eval_to_string("[1, 2, 3].map(x => x * 10).join('-')")) == .Ok("10-20-30")
-}
-
-test "embeddable global interop set_global_* and get_global preserve values" {
-    let vm = Vm.new()
-    vm.set_global_str("app", "blood-js")
-    vm.set_global_f64("version", 1.0)
-    vm.set_global_bool("enabled", true)
-    vm.set_global_val("extra", .Str("injected"))
-
-    assert (try vm.eval_to_string(r"`${app}:${version}:${enabled}:${extra}`")) == .Ok("blood-js:1:true:injected")
-
-    let _ = try vm.eval("var computed = { x: 10, y: 20 }; var answer = computed.x + computed.y;")
-    assert vm.get_global("answer") == .Number(30.0)
-    assert vm.get_global("missing_global").is_undefined()
-
-    let obj = vm.get_global("computed")
-    vm.set_global_val("alias_obj", obj)
-    assert (try vm.eval_to_string("alias_obj === computed && alias_obj.y === 20")) == .Ok("true")
-}
-
-test "console.log, console.warn, console.error, and console.info capture into take_console" {
-    let vm = Vm.new()
-    let _ = try vm.eval("""
-        console.log("alpha", 1);
-        console.warn("beta", true);
-        console.error("gamma");
-        console.info("delta", 2 + 2);
-    """)
+    vm.set_global_str("who", "Blood")
+    vm.set_global_f64("n", 7.0)
+    vm.set_global_bool("ok", true)
+    vm.set_user_agent("CustomAgent/1.0")
+    let out = vm.eval_to_string("""
+        console.log("hi", who, n);
+        [who, n * 6, ok, navigator.userAgent].join("|");
+        """) catch { e => fail e }
+    assert out == "Blood|42|true|CustomAgent/1.0"
+    assert vm.display(vm.get_global("who")) == "Blood"
     let logs = vm.take_console()
-    assert logs.len() == 4
-    assert logs[0] == "alpha 1"
-    assert logs[1] == "beta true"
-    assert logs[2] == "gamma"
-    assert logs[3] == "delta 4"
+    assert logs.len() == 1
+    assert logs[0] == "hi Blood 7"
     assert vm.take_console().is_empty()
 }
 
-test "ES modules with register_module, eval_module, and eval_module_named" {
-    let vm = Vm.new()
-    vm.register_module("math.js", """
-        export const PI = 3.14159;
-        export function square(n) { return n * n; }
-        export default function double(n) { return n * 2; }
-    """)
-    let ns_res = try vm.eval_module("""
-        import double, { PI, square } from "math.js";
-        export const result = double(square(3));
-        export const approxPi = Math.round(PI * 100);
-    """)
-    let .Ok(.Object(ns_oid)) = move ns_res else {
-        assert false
-        return
-    }
-    assert vm.heap.get_own_prop(ns_oid, "result") == .Some(.Number(18.0))
-    assert vm.heap.get_own_prop(ns_oid, "approxPi") == .Some(.Number(314.0))
-
-    let named_res = try vm.eval_module_named("entry.js", """
-        import { square } from "math.js";
-        export const out = square(7);
-    """)
-    let .Ok(.Object(named_oid)) = move named_res else {
-        assert false
-        return
-    }
-    assert vm.heap.get_own_prop(named_oid, "out") == .Some(.Number(49.0))
-}
-
-test "HostCall service exposes Blood functions to JS via register_host_fn and eval_with_host" {
-    let vm = Vm.new()
-    vm.register_host_fn("host_add")
-    vm.register_host_fn("host_greet")
-    vm.register_host_fn("host_fail")
-
-    provide { HostCall.TestMath } {
-        let sum = try vm.eval_with_host("host_add(19, 23)")
-        assert sum == .Ok(.Number(42.0))
-
-        let msg = try vm.eval_to_string_with_host("[1, 2, 3].map(n => host_add(n, 10)).join(',') + '|' + host_greet('Blood')")
-        assert msg == .Ok("11,12,13|Hello, Blood!")
-
-        let caught = try vm.eval_to_string_with_host("try { host_fail(); } catch (e) { e.name + ':' + e.message; }")
-        assert caught == .Ok("Error:boom from Blood host")
-    }
-}
-
-test "ShadowRealm and TypedArrays including Float16Array and DataView" {
-    let src = """
-        const r = new ShadowRealm();
-        const rVal = r.evaluate("const x = 21; x * 2");
-
-        const f16 = new Float16Array([1.5, -2.25, 3.5]);
-        const i32 = new Int32Array([10, -20, 30]);
-        const bi64 = new BigInt64Array([100n, -200n]);
-        const dv = new DataView(new ArrayBuffer(8));
-        dv.setFloat32(0, 1.5, true);
-        dv.setInt32(4, -42, false);
-
-        [
-            rVal,
-            f16.length, f16[0], f16[1],
-            i32.reduce((a, b) => a + b, 0),
-            bi64[0] + bi64[1],
-            dv.getFloat32(0, true),
-            dv.getInt32(4, false),
-        ].join("|");
-    """
-    assert eval_display(src) == "42|3|1.5|-2.25|20|-100|1.5|-42"
-}
-
-// =========================================================================
-// Sandboxed Embedding: Structured Diagnostics, Resource Limits, Abort, Suspend/Resume
-// =========================================================================
-
-pub layer HostCall.AbortHost: HostCall {
-    fn call(name: str, args: Vec<JsVal>) -> JsVal fails { JsError } {
-        let _ = args
-        if name == "abort_now" {
-            fail JsError.Aborted("host halted execution")
-        }
-        if name == "sync_double" {
-            let n = if args.is_empty() { 0.0 } else { args[0].as_f64() ?? 0.0 }
-            return .Number(n * 2.0)
-        }
-        fail JsError.Runtime("unknown host function: $name")
-    }
-}
-
-test "structured diagnostics for syntax errors include line, column, and caret snippet" {
-    // 1. Parser syntax error on line 2
-    let vm = Vm.new()
-    let bad_parse = "const a = 1;\nconst b = (2 + 3;\n"
-    let res = try vm.eval_named("parse.js", bad_parse)
-    assert res is .Err(.Syntax(_))
-    let .Some(diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert diag.kind == .SyntaxError
-    assert diag.source_name == "parse.js"
-    assert diag.line == 2
-    assert diag.column == 17
-    let rendered = diag.format_diagnostic(bad_parse)
-    assert rendered.contains("SyntaxError:")
-    assert rendered.contains("--> parse.js:2:17")
-    assert rendered.contains("2 | const b = (2 + 3;")
-    assert rendered.contains("  |                 ^")
-
-    // 2. Lexer syntax error (unterminated string)
-    let bad_lex = "let x = 1;\nlet s = \"unterminated\n"
-    let lex_res = try vm.eval_named("lex.js", bad_lex)
-    assert lex_res is .Err(.Syntax(_))
-    let .Some(lex_diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert lex_diag.kind == .SyntaxError
-    assert lex_diag.line == 2
-    assert lex_diag.column == 9
-    let lex_rendered = lex_diag.format_diagnostic(bad_lex)
-    assert lex_rendered.contains("--> lex.js:2:9")
-    assert lex_rendered.contains("  |         ^")
-
-    // 3. Compiler-phase syntax error (illegal break outside loop)
-    let bad_comp = "let x = 1;\nbreak;\n"
-    let comp_res = try vm.eval_named("comp.js", bad_comp)
-    assert comp_res is .Err(.Syntax(_))
-    let .Some(comp_diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert comp_diag.kind == .SyntaxError
-    assert comp_diag.line == 2
-    assert comp_diag.column == 1
-    assert comp_diag.format_diagnostic(bad_comp).contains("2 | break;\n  | ^")
-}
-
-test "structured diagnostics for runtime errors capture multi-frame stack and caret" {
-    let vm = Vm.new()
-    let src = "function inner() {\n    const x = null;\n    return x.boom;\n}\nfunction outer() {\n    try { throw new Error('ignored'); } catch (e) {}\n    return inner();\n}\nouter();\n"
-    let res = try vm.eval_named("app.js", src)
-    assert res is .Err(.Runtime(_))
-    let .Some(diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert diag.kind == .RuntimeError
-    assert diag.source_name == "app.js"
-    assert diag.line == 3
-    assert diag.column == 14
-    assert diag.stack.len() == 3
-    assert diag.stack[0].function_name == "inner"
-    assert diag.stack[0].line == 3
-    assert diag.stack[0].column == 14
-    assert diag.stack[1].function_name == "outer"
-    assert diag.stack[1].line == 7
-    assert diag.stack[2].function_name == "<script>"
-    assert diag.stack[2].line == 9
-
-    let rendered = diag.format_diagnostic(src)
-    assert rendered.contains("RuntimeError: TypeError:")
-    assert rendered.contains("--> app.js:3:14")
-    assert rendered.contains("3 |     return x.boom;")
-    assert rendered.contains("  |              ^")
-    assert rendered.contains("at inner (app.js:3:14)")
-    assert rendered.contains("at outer (app.js:7:")
-    assert rendered.contains("at app.js:9:1")
-}
-
-test "structured diagnostics for FuelExhausted report loop location and stack" {
-    let vm = Vm.new()
-    vm.max_instructions = 200
-    let src = "function spin() {\n    while (true) {}\n}\nspin();\n"
-    let res = try vm.eval_named("spin.js", src)
-    assert res == .Err(.FuelExhausted)
-    let .Some(diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert diag.kind == .FuelExhausted
-    assert diag.source_name == "spin.js"
-    assert diag.line == 2
-    assert diag.stack.len() >= 2
-    assert diag.stack[0].function_name == "spin"
-    let rendered = diag.format_diagnostic(src)
-    assert rendered.contains("FuelExhausted:")
-    assert rendered.contains("--> spin.js:2:")
-    assert rendered.contains("at spin (spin.js:2:")
-}
-
-test "resource limits enforce max_heap_objects (with GC recovery) and configurable max_call_depth" {
-    // 1. max_heap_objects prevents allocation bombs and is uncatchable by JS try/catch
-    let vm = Vm.new()
-    vm.max_heap_objects = 120
-    assert (try vm.eval("1 + 2 * 3")) == .Ok(.Number(7.0))
-
-    let bomb_src = "try {\n    const arr = [];\n    for (let i = 0; i < 500; i++) arr.push({ v: i });\n    'survived';\n} catch (e) {\n    'caught';\n}\n"
-    let bomb_res = try vm.eval_named("bomb.js", bomb_src)
-    assert bomb_res == .Err(.MemoryLimit)
-    let .Some(mem_diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert mem_diag.kind == .MemoryLimit
-    assert mem_diag.line == 3
-    assert mem_diag.format_diagnostic(bomb_src).contains("MemoryLimit:")
-
-    // 2. GC reclaims unreachable objects so subsequent bounded allocations succeed
-    let vm2 = Vm.new()
-    vm2.max_heap_objects = 150
-    let _ = try vm2.eval("(() => { const tmp = []; for (let i = 0; i < 60; i++) tmp.push({ k: i }); })();")
-    assert vm2.script_heap_objects() >= 60
-    let _ = vm2.collect_garbage()
-    let after_gc = vm2.script_heap_objects()
-    assert after_gc < 60
-    let ok2 = try vm2.eval("(() => { const tmp = []; for (let i = 0; i < 60; i++) tmp.push({ k: i }); return tmp.length; })();")
-    assert ok2 == .Ok(.Number(60.0))
-
-    // 3. Configurable max_call_depth
-    let vm3 = Vm.new()
-    vm3.max_call_depth = 6
-    let rec_res = try vm3.eval("function f(n) { return n <= 0 ? 0 : 1 + f(n - 1); } f(10);")
-    assert rec_res is .Err(.Runtime(_))
-    let .Some(rec_diag) = vm3.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert rec_diag.message.contains("Maximum call stack size exceeded")
-    assert (try vm3.eval("f(2)")) == .Ok(.Number(2.0))
-}
-
-test "cooperative abort cancels execution, bypasses JS try/catch, and supports reset_abort" {
-    // 1. Direct vm.abort prevents eval and start
-    let vm = Vm.new()
-    assert !vm.is_aborted()
-    vm.abort("user cancelled")
-    assert vm.is_aborted()
-    let eval_res = try vm.eval("1 + 1")
-    assert eval_res == .Err(.Aborted("user cancelled"))
-    let .Some(abort_diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert abort_diag.kind == .Aborted
-    assert abort_diag.message == "user cancelled"
-
-    // Resetting abort allows reuse
-    vm.reset_abort()
-    assert !vm.is_aborted()
-    assert (try vm.eval("20 + 22")) == .Ok(.Number(42.0))
-
-    // 2. HostCall returning JsError.Aborted is uncatchable by JS try/catch
-    let vm2 = Vm.new()
-    vm2.register_host_fn("abort_now")
-    provide { HostCall.AbortHost } {
-        let res = try vm2.eval_with_host("try { abort_now(); } catch (e) { 'caught'; }")
-        assert res == .Err(.Aborted("host halted execution"))
-    }
-    let .Some(host_diag) = vm2.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert host_diag.kind == .Aborted
-    assert host_diag.message == "host halted execution"
-}
-
-test "async host-call suspend/resume supports sequential awaits, try/catch rejection, and mid-flight abort" {
-    let vm = Vm.new()
-    vm.register_async_host_fn("fetch_item")
-    vm.register_async_host_fn("risky_op")
-
-    let src = """
-        async function workflow() {
-            const first = await fetch_item("alpha");
-            const second = await fetch_item("beta");
-            let recovered = "";
-            try {
-                await risky_op("boom");
-            } catch (e) {
-                recovered = e.message;
-            }
-            return first + "+" + second + ":" + recovered;
-        }
-        workflow();
-    """
-
-    let status = vm.start_named("workflow.js", src)
-    let .Suspended(req1) = move status else {
-        assert false
-        return
-    }
-    assert req1.name == "fetch_item"
-    assert req1.args == [.Str("alpha")]
-
-    // GC while suspended must preserve pending Promise and AsyncFrame
-    let _ = vm.collect_garbage()
-
-    let status2 = vm.resume_ok(req1.id, .Str("A"))
-    let .Suspended(req2) = move status2 else {
-        assert false
-        return
-    }
-    assert req2.name == "fetch_item"
-    assert req2.args == [.Str("beta")]
-
-    let status3 = vm.resume_ok(req2.id, .Str("B"))
-    let .Suspended(req3) = move status3 else {
-        assert false
-        return
-    }
-    assert req3.name == "risky_op"
-    assert req3.args == [.Str("boom")]
-
-    let status4 = vm.resume_err(req3.id, "upstream failed")
-    assert status4 == .Completed(.Str("A+B:upstream failed"))
-
-    // Uncaught async host rejection returns .Failed(JsDiagnostic) with stack frame
-    let fail_src = "async function load() {\n    return await risky_op('x');\n}\nload();\n"
-    let f1 = vm.start_named("load.js", fail_src)
-    let .Suspended(freq) = move f1 else {
-        assert false
-        return
-    }
-    let f2 = vm.resume_err(freq.id, "network down")
-    let .Failed(fdiag) = move f2 else {
-        assert false
-        return
-    }
-    assert fdiag.kind == .RuntimeError
-    assert fdiag.message.contains("network down")
-    assert !fdiag.stack.is_empty()
-    assert fdiag.stack[0].function_name == "load"
-    assert fdiag.stack[0].line == 2
-
-    // Aborting while suspended cancels pending work cleanly
-    let a1 = vm.start("async function wait() { return await fetch_item('hold'); } wait();")
-    let .Suspended(areq) = move a1 else {
-        assert false
-        return
-    }
-    vm.abort("deadline exceeded")
-    let a2 = vm.resume_ok(areq.id, .Str("too late"))
-    let .Failed(adiag) = move a2 else {
-        assert false
-        return
-    }
-    assert adiag.kind == .Aborted
-    assert adiag.message == "deadline exceeded"
-}
-
-test "async host-call suspend/resume handles concurrent Promise.all, out-of-order settlement, and sync HostCall mix" {
-    let vm = Vm.new()
-    vm.register_async_host_fn("fetch_num")
-    vm.register_host_fn("sync_double")
-
-    let src = """
-        async function compute() {
-            const [a, b] = await Promise.all([fetch_num("x"), fetch_num("y")]);
-            return sync_double(a + b);
-        }
-        compute();
-    """
-
-    provide { HostCall.AbortHost } {
-        let s1 = vm.start_with_host(src)
-        assert s1 is .Suspended(_)
-        let pending = vm.pending_host_requests()
-        assert pending.len() == 2
-        assert pending[0].name == "fetch_num"
-        assert pending[0].args == [.Str("x")]
-        assert pending[1].name == "fetch_num"
-        assert pending[1].args == [.Str("y")]
-
-        // Settle second request FIRST, then first request (out-of-order batching)
-        assert vm.settle_ok(pending[1].id, .Number(15.0))
-        assert vm.settle_ok(pending[0].id, .Number(6.0))
-        let done = vm.step_with_host()
-        assert done == .Completed(.Number(42.0))
-    }
-}
-
-test "fast-frame iterative calls handle recursion, loops, TDZ, const, and diagnostic stacks" {
-    let vm = Vm.new()
-    vm.max_instructions = 20_000_000
-
-    // Recursive fib(24) exercises fast-frame CallFrame stack, flat local slots, and inline f64 ops
-    let fib_res = vm.eval("""
-        function fib(n) {
-            if (n < 2) return n;
-            return fib(n - 1) + fib(n - 2);
-        }
-        fib(24);
-    """)?
-    assert fib_res == .Number(46368.0)
-
-    // Tight numeric loop with flat locals, UpdateLocalDiscard, and compare-and-branch super-ops
-    let loop_res = vm.eval("""
-        function sumSquares(n) {
-            let acc = 0;
-            for (let i = 0; i < n; i++) {
-                acc = acc + (i * i) % 97;
-            }
-            return acc;
-        }
-        sumSquares(5000);
-    """)?
-    assert loop_res == .Number(240096.0)
-
-    // TDZ and const assignment guards inside fast-frame functions
-    let tdz_res = vm.eval("""
-        function checkTdz() {
-            try {
-                const a = x;
-                let x = 1;
-                return a;
-            } catch (e) {
-                return e.name;
-            }
-        }
-        function checkConst() {
-            const c = 10;
-            try {
-                c = 20;
-                return "no-error";
-            } catch (e) {
-                return e.name;
-            }
-        }
-        checkTdz() + ":" + checkConst();
-    """)?
-    assert tdz_res == .Str("ReferenceError:TypeError")
-
-    // Fast-frame stack overflow respects vm.max_call_depth and captures diagnostic stack
-    let vm2 = Vm.new()
-    vm2.max_call_depth = 32
-    let rec_src = "function deep(n) {\n    return deep(n + 1);\n}\ndeep(0);\n"
-    let rec_res = try vm2.eval_named("rec.js", rec_src)
-    assert rec_res is .Err(.Runtime(_))
-    let .Some(diag) = vm2.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert diag.kind == .RuntimeError
-    assert diag.message.contains("Maximum call stack size exceeded")
-    assert diag.stack.len() >= 10
-    assert diag.stack[0].function_name == "deep"
-}
-
-test "IC epoch invalidation covers vars, property transitions, method ICs, and dense array HOFs" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // 1. Property shape transition IC + prototype setter invalidation
-        function makePoint(x, y) {
-            const o = {};
-            o.x = x;
-            o.y = y;
-            return o;
-        }
-        let sum = 0;
-        for (let i = 0; i < 100; i++) {
-            const p = makePoint(i, i * 2);
-            sum += p.x + p.y;
-        }
-
-        // Prototype setter invalidates SetProp transition IC via proto_epoch
-        const proto = {};
-        let setterHits = 0;
-        function setK(o, v) { o.k = v; }
-        const a = Object.create(proto);
-        const b = Object.create(proto);
-        setK(a, 1);
-        Object.defineProperty(proto, "k", {
-            set(v) { setterHits += v; },
-            configurable: true
-        });
-        setK(b, 7);
-
-        // 2. Method ICs (Array.prototype.push & RegExp.prototype.test) + monkey-patch invalidation
-        const arr = [];
-        for (let i = 0; i < 50; i++) arr.push(i);
-        const re = /^[a-z]+[0-9]+$/;
-        let matches = 0;
-        for (let i = 0; i < 20; i++) {
-            if (re.test("abc123")) matches++;
-        }
-
-        // 3. Dense array HOF fast paths (map / filter / reduce) with fast-frame callbacks
-        const hof = arr
-            .map(x => x * 2)
-            .filter(x => x % 4 === 0)
-            .reduce((acc, x) => acc + x, 0);
-
-        [sum, setterHits, arr.length, matches, hof].join(",");
-    """)?
-    assert out == .Str("14850,7,50,20,1200")
-}
-
-test "Sprint 5 RegExp /v unicodeSets, UTF-16 lastIndex, /d indices, and replaceAll" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // /v unicodeSets: single-char \\q{} in negated class allowed; multi-char rejected
-        const vSingle = /[^\\q{a}]/v;
-        let vNegMultiErr = false;
-        try { new RegExp("[^\\\\q{ab}]", "v"); } catch (e) { vNegMultiErr = e.name === "SyntaxError"; }
-
-        // UTF-16 surrogate pair lastIndex & /d indices
-        const emoji = "\\uD83D\\uDE00x";
-        const rd = /x/du;
-        const dm = rd.exec(emoji);
-        const idxPair = dm.index + ":" + dm.indices[0][0] + "-" + dm.indices[0][1];
-
-        // String.prototype.replaceAll with global RegExp and non-global TypeError
-        let nonGlobalErr = false;
-        try { "aba".replaceAll(/a/, "z"); } catch (e) { nonGlobalErr = e.name === "TypeError"; }
-        const rep = "a1b2a3".replaceAll(/a(\\d)/g, "[$1]");
-
-        [vSingle.test("b"), vSingle.test("a"), vNegMultiErr, idxPair, nonGlobalErr, rep].join("|");
-    """)?
-    assert out == .Str("true|false|true|2:2-3|true|[1]b2[3]")
-}
-
-test "Sprint 5 Proxy forwarding/invariants, DataView/ArrayBuffer proto, and TypedArray keys" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // Proxy prototype setter trap + invariant checks
-        let trapped = "";
-        const protoProxy = new Proxy({}, {
-            set(t, k, v) { trapped = String(k) + "=" + v; return true; }
-        });
-        const child = Object.create(protoProxy);
-        child.answer = 42;
-
-        // TypedArray OwnPropertyKeys + HasProperty prototype walk + delete canonical index
-        const ta = new Uint8Array([10, 20, 30]);
-        const taKeys = Reflect.ownKeys(ta).join(",");
-        const del0 = delete ta[0];
-        const delOob = delete ta[99];
-
-        // ArrayBuffer subclass custom prototype lookup + DataView
-        class SubAB extends ArrayBuffer {
-            tag() { return "custom-ab"; }
-        }
-        const ab = new SubAB(4);
-        const dv = new DataView(ab);
-        dv.setUint16(0, 0x1234, false);
-
-        [trapped, taKeys, del0, delOob, ab.tag(), dv.getUint16(0, false)].join("|");
-    """)?
-    assert out == .Str("answer=42|0,1,2|false|true|custom-ab|4660")
-}
-
-test "Sprint 5 sparse Array virtual_len, Object.defineProperty, and Array length invariants" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // Sparse array with huge virtual_len does not OOM or hang
-        const sp = [];
-        sp.length = 1000000;
-        sp[999999] = "tail";
-        const tailVal = sp[999999];
-        const holeIn = (500000 in sp);
-        sp.length = 2;
-        const truncated = (999999 in sp);
-
-        // Non-configurable property redefinition invariant
-        const obj = {};
-        Object.defineProperty(obj, "k", { value: 7, writable: false, configurable: false });
-        let redefErr = false;
-        try {
-            Object.defineProperty(obj, "k", { value: 8 });
-        } catch (e) {
-            redefErr = e.name === "TypeError";
-        }
-
-        [tailVal, holeIn, sp.length, truncated, redefErr].join("|");
-    """)?
-    assert out == .Str("tail|false|2|false|true")
-}
-
-test "Sprint 5 live mapped arguments [[DefineOwnProperty]] and Promise.try" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // Sloppy mapped arguments sync with parameter and detach on non-writable / delete
-        function mapped(a, b) {
-            arguments[0] = 10;
-            const afterSet = a;
-            Object.defineProperty(arguments, "0", { value: 20, writable: false });
-            const afterDef = a;
-            a = 30;
-            const afterDetach = arguments[0];
-            delete arguments[1];
-            b = 99;
-            return [afterSet, afterDef, afterDetach, arguments[1] === undefined, b].join(",");
-        }
-
-        // Promise.try captures sync throws into rejected Promise
-        let pRes = "";
-        Promise.try(() => 21 * 2).then(v => { pRes += "ok:" + v; });
-        Promise.try(() => { throw new RangeError("boom"); }).catch(e => { pRes += "|err:" + e.name; });
-        mapped(1, 2);
-    """)?
-    let p_res = vm.eval("pRes")?
-    assert out == .Str("10,20,20,true,99")
-    assert p_res == .Str("ok:42|err:RangeError")
-}
-
-test "Sprint 5 parameter TDZ, hashbang, super assignment, direct eval, and lexical globals" {
-    let vm = Vm.new()
-    let src = "#!/usr/bin/env node\n"
-    src.push("""
-        // Parameter TDZ
-        let paramTdz = false;
-        try {
-            (function(a = b, b = 1) { return a + b; })();
-        } catch (e) {
-            paramTdz = e.name === "ReferenceError";
-        }
-
-        // Strict ReferenceError on undeclared compound/update assignment
-        let strictRefErr = false;
-        try {
-            (function() { "use strict"; undeclaredX += 1; })();
-        } catch (e) {
-            strictRefErr = e.name === "ReferenceError";
-        }
-
-        // super assignment target + direct eval context
-        class Base {
-            constructor() { this._v = 10; }
-            get v() { return this._v; }
-            set v(x) { this._v = x; }
-        }
-        class Sub extends Base {
-            bump() {
-                super.v += 5;
-                return eval("super.v");
-            }
-        }
-        const subVal = new Sub().bump();
-
-        // Global lexical binding is not a property on globalThis
-        let lexNotGlobal = !("subVal" in globalThis);
-
-        // Exact BigInt division / modulo & IEEE-754 comparison
-        const bi = (1000000000000000000000n / 3n).toString() + ":" + (10n % 3n).toString() + ":" + (10n === 10) + ":" + (10n == 10);
-
-        [paramTdz, strictRefErr, subVal, lexNotGlobal, bi].join("|");
-    """)
-    let out = vm.eval(src)?
-    assert out == .Str("true|true|15|true|333333333333333333333:1:false:true")
-}
-
-test "Sprint 6 RegExp /v set operations and inline modifier groups" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // /v set subtraction (--) and intersection (&&)
-        const noVowels = new RegExp("[[a-z]--[aeiou]]", "v");
-        const hexLower = new RegExp("[[0-9a-z]&&[0-9a-f]]", "v");
-        const qSub = new RegExp("[\\\\q{ab|cd|ef}--\\\\q{cd}]", "v");
-
-        // Inline modifier groups (?i:...), (?-i:...), (?s:...), (?m:...)
-        const modI = /^(?i:abc)def$/;
-        const modNoI = /^(?-i:a)b$/i;
-        const modS = /^(?s:.)$/;
-        const modM = /(?m:^bar$)/;
-
-        [
-            noVowels.test("b"),
-            noVowels.test("e"),
-            hexLower.test("f"),
-            hexLower.test("g"),
-            qSub.test("ab"),
-            qSub.test("cd"),
-            modI.test("ABCdef"),
-            modI.test("ABCDEF"),
-            modNoI.test("aB"),
-            modNoI.test("AB"),
-            modS.test("\\n"),
-            modM.test("foo\\nbar\\nbaz"),
-        ].join("|");
-    """)?
-    assert out == .Str("true|false|true|false|true|false|true|false|true|false|true|true")
-}
-
-test "Sprint 6 VM superinstructions, CallFrame pooling, and leaf array callbacks" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // Superinstructions: IncLocalJump, AddAssignLocal, AddAssignVarLocal,
-        // LocalAddConst/Sub/Mul/AddLocal, LocalLt*/Le*JumpIfFalse, LocalGetProp,
-        // VarGetProp, VarSetPropLocal, ReturnLocal, and CallFrame pooling
-        function fib(n) {
-            if (n < 2) return n;
-            return fib(n - 1) + fib(n - 2);
-        }
-
-        let outerAcc = 0;
-        let box = { v: 0 };
-        function runLoops(n) {
-            let sum = 0;
-            for (let i = 0; i < n; i++) {
-                let d = i * 2 + 1;
-                sum += d;
-                outerAcc += i;
-                box.v = sum;
-            }
-            const o = { a: 10, b: 32 };
-            return sum + box.v + o.a + o.b;
-        }
-
-        // Leaf array callbacks (map / filter / reduce) + deopt to non-numeric fallback
-        const nums = [1, 2, 3, 4, 5, 6];
-        const leafVal = nums
-            .map(x => x * 3 + 1)
-            .filter(x => x > 7)
-            .reduce((a, b) => a + b, 0);
-        const deoptVal = [1, "x", 2].map(x => x + 1).join(",");
-
-        [fib(16), runLoops(20), outerAcc, box.v, leafVal, deoptVal].join("|");
-    """)?
-    assert out == .Str("987|842|190|400|58|2,x1,3")
-
-    // Throwing inside a superinstruction preserves accurate source line diagnostics
-    let err_src = "function failProp(o) {\n    return o.missing;\n}\nfailProp(null);\n"
-    let err_res = try vm.eval_named("super.js", err_src)
-    assert err_res is .Err(.Runtime(_))
-    let .Some(diag) = vm.last_diagnostic() else {
-        assert false
-        return
-    }
-    assert diag.source_name == "super.js"
-    assert diag.line == 2
-    assert diag.stack.len() == 2
-    assert diag.stack[0].function_name == "failProp"
-}
-
-test "Sprint 6 cross-realm intrinsics, Unicode 17 properties, and NFD localeCompare" {
-    let vm = Vm.new()
-    // Isolated realm intrinsics via Vm.create_realm + ShadowRealm
-    let _ = vm.create_realm()
-    let out = vm.eval("""
-        const sr = new ShadowRealm();
-        const sameObj = sr.evaluate("Object.prototype") === undefined ? false : true;
-        const realmChecks = sr.evaluate(`
-            const biObj = Object(1n);
-            const symObj = Object(Symbol("k"));
-            const u8 = new Uint8Array([7, 8]);
-            [
-                Object.getPrototypeOf(biObj) === BigInt.prototype,
-                Object.getPrototypeOf(symObj) === Symbol.prototype,
-                u8 instanceof Uint8Array,
-                new Function("a", "return a + 1")(41),
-                Array.isArray(new Array(1, 2)),
-            ].join(",");
-        `);
-
-        // Unicode 17 string properties (/v) + UTF-16 charAt + canonical NFD localeCompare
-        const rgi = new RegExp("\\\\p{RGI_Emoji}", "v");
-        const keycap = new RegExp("\\\\p{Emoji_Keycap_Sequence}", "v");
-        const nfdEq = "\\u00E9".localeCompare("e\\u0301") === 0;
-        const pair = "\\uD83D" + "\\uDE00";
-        const charAtCode = pair.charAt(0).charCodeAt(0) === 0xD83D && pair.charAt(1).charCodeAt(0) === 0xDE00;
-
-        [sameObj, realmChecks, rgi.test("\\u{1F600}"), keycap.test("1\\uFE0F\\u20E3"), nfdEq, charAtCode].join("|");
-    """)?
-    assert out == .Str("true|true,true,true,42,true|true|true|true|true")
-}
-
-test "Sprint 6 Proxy private fields, groupBy iterator close, and non-module import rejection" {
-    let vm = Vm.new()
-    let out = vm.eval("""
-        // Proxy target private field access throws TypeError per ECMA-262
-        class Secret {
-            #x = 42;
-            read(o) { return o.#x; }
-        }
-        const s = new Secret();
-        const p = new Proxy(s, {});
-        let privProxyErr = false;
-        try { s.read(p); } catch (e) { privProxyErr = e.name === "TypeError"; }
-
-        // Object.groupBy closes iterator when callback throws
-        let closed = false;
-        const iterable = {
-            [Symbol.iterator]() {
-                let i = 0;
-                return {
-                    next() { return i++ < 3 ? { value: i, done: false } : { value: undefined, done: true }; },
-                    return() { closed = true; return { value: undefined, done: true }; }
-                };
-            }
-        };
-        let groupErr = false;
-        try {
-            Object.groupBy(iterable, () => { throw new Error("stop"); });
-        } catch (e) {
-            groupErr = e.message === "stop";
-        }
-
-        // import/export rejected in eval/script context
-        let evalImportErr = false;
-        try { eval("import x from 'y';"); } catch (e) { evalImportErr = e.name === "SyntaxError"; }
-
-        [s.read(s), privProxyErr, closed, groupErr, evalImportErr].join("|");
-    """)?
-    assert out == .Str("42|true|true|true|true")
-}
