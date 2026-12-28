@@ -4085,6 +4085,20 @@ priv fn env_resolve_for_read(
     env_resolve_for_read_strict(mut vm, start_env, name, false)?
 }
 
+// Global object bindings include inherited properties. Keep an undefined
+// property value distinct from an unresolvable name.
+priv fn global_object_has_binding(mut vm: Vm, global_obj: ObjId, name: str) -> bool needs { HostBridge } fails { ExecError } {
+    let key = Value.Str(vm.heap.alloc_str(name))
+    eval_in_op(mut vm, key, .Object(global_obj))?
+}
+
+priv fn get_global_object_binding(mut vm: Vm, global_obj: ObjId, name: str) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if global_object_has_binding(mut vm, global_obj, name)? {
+        return .Some(lookup_object_prop_with_accessors(mut vm, global_obj, .Object(global_obj), name)?)
+    }
+    .None
+}
+
 priv fn put_resolved_with_ref(
     mut vm: Vm,
     cid: u64,
@@ -4094,14 +4108,18 @@ priv fn put_resolved_with_ref(
 ) -> () needs { HostBridge } fails { ExecError } {
     if ref_val is .Object(roid) {
         let kind = vm.heap.get_prop(roid, "\0kind").to_number(vm.heap).to_u64()
-        if kind == 1 {
+        if kind == 1 || kind == 4 {
             let base = vm.heap.get_prop(roid, "\0base")
             let key_val = Value.Str(vm.heap.alloc_str(name))
             let still_exists = eval_in_op(mut vm, key_val, base)?
             if !still_exists && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "$name is not defined"))
             }
-            let ok = set_member(mut vm, base, name, val)?
+            let ok = if kind == 4 && base is .Object(global_obj) {
+                set_object_prop_with_accessors(mut vm, global_obj, base, name, val)?
+            } else {
+                set_member(mut vm, base, name, val)?
+            }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$name'"))
             }
@@ -4178,7 +4196,7 @@ priv fn exec_fallible_op(
                     if name == "\0new_target" {
                         return .Some(.Undefined)
                     }
-                    if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         .Some(gv)
                     } else if eff_global_obj == vm.global_obj && vm.has_host {
                         match HostBridge.host_lookup_global_fallback(mut vm, name) {
@@ -4210,7 +4228,7 @@ priv fn exec_fallible_op(
                     .Some(v)
                 }
                 .None => {
-                    if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         stack.push(.Undefined)
                         .Some(gv)
                     } else {
@@ -4237,9 +4255,7 @@ priv fn exec_fallible_op(
                     if name == "this" {
                         return .Some(.Str(vm.heap.alloc_str("object")))
                     }
-                    let kv = Value.Str(vm.heap.alloc_str(name))
-                    if eval_in_op(mut vm, kv, .Object(eff_global_obj))? {
-                        let gv = get_member(mut vm, .Object(eff_global_obj), name)?
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         let t = if gv is .Proxy(_) && is_callable_proxy(vm, gv) { "function" } else { gv.type_of() }
                         .Some(.Str(vm.heap.alloc_str(t)))
                     } else if eff_global_obj == vm.global_obj && vm.has_host && HostBridge.host_lookup_global_fallback(mut vm, name).is_some() {
@@ -4310,7 +4326,7 @@ priv fn exec_fallible_op(
                 }
                 cur = vm.heap.envs[idx].parent
             }
-            if vm.heap.has_prop(eff_global_obj, name) {
+            if global_object_has_binding(mut vm, eff_global_obj, name)? {
                 let ok = set_object_prop_with_accessors(mut vm, eff_global_obj, .Object(eff_global_obj), name, val)?
                 if !ok && vm.chunks[cid].is_strict {
                     fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Cannot assign to read only property '$name'"))
@@ -4594,9 +4610,11 @@ priv fn exec_fallible_op(
                 cur = vm.heap.envs[idx].parent
             }
             if !found {
-                if vm.heap.has_prop(vm.global_obj, name) {
-                    vm.heap.set_prop(roid, "\0kind", .Number(1.0))
-                    vm.heap.set_prop(roid, "\0base", .Object(vm.global_obj))
+                let global_obj = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+                if global_object_has_binding(mut vm, global_obj, name)? {
+                    // Property-backed global, distinct from a with-object binding.
+                    vm.heap.set_prop(roid, "\0kind", .Number(4.0))
+                    vm.heap.set_prop(roid, "\0base", .Object(global_obj))
                 } else {
                     vm.heap.set_prop(roid, "\0kind", .Number(3.0))
                 }
@@ -4608,7 +4626,7 @@ priv fn exec_fallible_op(
             let ref_val = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }
             if ref_val is .Object(roid) {
                 let kind = vm.heap.get_prop(roid, "\0kind").to_number(vm.heap).to_u64()
-                if kind == 1 {
+                if kind == 1 || kind == 4 {
                     let base = vm.heap.get_prop(roid, "\0base")
                     let key_val = Value.Str(vm.heap.alloc_str(name))
                     if !eval_in_op(mut vm, key_val, base)? {
@@ -15419,11 +15437,9 @@ priv fn exec_update_var(
     }
     let eff_realm_opt = realm_global_of_env(vm, cur_env)
     let eff_global_obj = eff_realm_opt ?? vm.global_obj
-    let from_global_obj = false
     if found_env.is_none() {
-        if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+        if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
             raw_val = gv
-            from_global_obj = true
         } else {
             fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "ReferenceError", "$name is not defined"))
         }
@@ -15476,7 +15492,7 @@ priv fn exec_update_var(
                 vm.heap.envs[idx].bindings.insert(name.clone(), new_val.to_nan())
             }
         }
-    } else if from_global_obj {
+    } else {
         let ok = set_object_prop_with_accessors(mut vm, eff_global_obj, .Object(eff_global_obj), name, new_val)?
         if !ok && vm.chunks[cid].is_strict {
             fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Cannot assign to read only property '$name'"))
