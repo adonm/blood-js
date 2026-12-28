@@ -44,13 +44,13 @@ Preludes run before the other scripts in one VM. Within each group, inputs run i
 - **Exotic object protocol:** `host_get_member`, `host_set_member`, `host_delete_prop`, `host_has_prop`, `host_enum_keys`, `host_get_own_prop_desc`, `host_define_prop`, `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
 - **Engine/host events:** `host_on_array_mutated`, `host_load_module`, `host_run_microtask`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
 
-Hooks use numeric phases/modes (documented in `host.blood`); core attaches no DOM-specific constants or variants. Host objects are opaque `Value.Host(HostKind, HostId)` pairs: `HostKind { raw: u8 }` is assigned by the host runtime (`0..7`), `HostId { raw: u32 }` is an opaque host handle, and NaN-box tags `0xFFF8_0005..000C` encode host kinds `0..7`. `vm.host_extra_props` is the engine's opaque per-host-handle expando table. Host runtimes supply their layer via `provide { ... }`; standalone execution uses `HostBridge.None`.
+Hooks use numeric phases/modes (documented in `host.blood`); core attaches no DOM-specific constants or variants. Host objects are opaque `Value.Host(HostKind, HostId)` pairs: `HostKind { raw: u8 }` is assigned by the host runtime (`0..7`), `HostId { raw: u32 }` is an opaque host handle, and NaN-box tags `0xFFF8_0005..000C` encode host kinds `0..7`. `vm.host_extra_props` keys expando properties by both kind and handle. Host runtimes supply their layer via `provide { ... }`; standalone execution uses `HostBridge.None`.
 
 Vixen's `pkg/web_runtime` owns DOM/CSSOM compatibility. On cutover to this engine its `WebHostLayer` will map host kinds `node=0, class_list=1, style=2, dataset=3` and supply the microtask kind constants.
 
 ## Consuming via Git
 
-Once v0.1.0 is tagged, add `web_js` (and optionally `js_blood_aot` or `wasm`) to `package.blood`:
+Tags `v0.1.0` through `v0.6.0` still refer to the original standalone `js` package. Until the extracted workspace is released, pin an extraction commit. For example, add `web_js` to `package.blood`:
 
 ```blood
 Package {
@@ -58,7 +58,11 @@ Package {
     deps: [
         Dep {
             name: "web_js"
-            source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.1.0", path: "pkg/web_js" }
+            source: .Git {
+                url: "https://github.com/adonm/blood-js.git"
+                rev: "b9505afc81a4ef08c178936328e900c71e83f3c2"
+                path: "pkg/web_js"
+            }
         }
     ]
 }
@@ -67,9 +71,10 @@ Package {
 Or with the CLI:
 
 ```sh
-blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/web_js
+rev=b9505afc81a4ef08c178936328e900c71e83f3c2
+blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/web_js
 # AOT is opt-in and requires capabilities + allow_ffi on the direct dep:
-blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
+blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
 ```
 
 Minimal API:

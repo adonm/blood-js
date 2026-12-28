@@ -20,17 +20,17 @@ The engine is host-agnostic. Core property get/set/delete/has/enum/proto/definit
 - `HostKind { raw: u8 }` — host-assigned kind (`0..7`); core attaches no meaning.
 - `HostId { raw: u32 }` — opaque host handle.
 - Strict equality compares kind and id; GC treats host values as non-traced handles; display is generic (JS-visible strings go through `host_to_string_tag` / host hooks).
-- `vm.host_extra_props` maps `HostId.raw -> ObjId` for the engine's opaque per-handle expando table used by `Object.defineProperty`, own-descriptor, and delete paths.
+- `vm.host_extra_props` maps `HostKey { kind, id } -> ObjId` for the engine's expando table used by `Object.defineProperty`, own-descriptor, and delete paths. Different host kinds can reuse the same handle.
 
 ### HostBridge contract
 
 `host.blood` exports `service HostBridge default HostBridge.None` with 21 hooks, grouped:
 
 - **Callables / globals:** `call_host_native`, `host_on_missing_global`, `host_lookup_global_fallback`.
-- **Exotic object operations:** `host_get_member` (phase 0 pre, 1 post, 2 proto step, returns `Option<Value>`), `host_set_member` (phases 0/1/2, returns `Option<bool>`), `host_delete_prop`, `host_has_prop` (phases 0/1), `host_enum_keys` (modes 0..4), `host_get_own_prop_desc`, `host_define_prop` (phases 0/1), `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
+- **Exotic object operations:** `host_get_member` (phase 0 pre, 1 post, 2 proto step, returns `Option<Value>`), `host_set_member` (phases 0/1/2, returns `Option<bool>`), `host_delete_prop`, `host_has_prop` (phases 0/1), `host_enum_keys` (modes 0..4), `host_get_own_prop_desc`, `host_define_prop` (phase 0 can reject a definition before allocation; phase 1 synchronizes a completed definition), `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
 - **Engine events and lifetime:** `host_on_array_mutated` (array-shape/exotic feedback), `host_load_module`, `host_run_microtask(kind, payload)`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
 
-All hook signatures are stable in v0.1.0. `HostBridge.None` supplies no-op defaults for standalone ES execution. VM flags `has_host`, `has_lazy_globals`, and `has_exotic_arrays` let host adapters enable generic fast-path guards; they do not encode DOM semantics.
+`HostBridge.None` supplies no-op defaults for standalone ES execution. VM flags `has_host`, `has_lazy_globals`, and `has_exotic_arrays` let host adapters enable generic fast-path guards; they do not encode DOM semantics.
 
 ### Microtasks
 
