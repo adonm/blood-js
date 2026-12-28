@@ -2,7 +2,7 @@
 
 Standalone pure-Blood JavaScript engine, opt-in Tier-2 AOT compiler, and WebAssembly runtime extracted from `adonm/blood-web` v0.14.0.
 
-**Status:** unreleased. The Test262 runner and the first release are follow-ups.
+**Status:** unreleased.
 
 - **`pkg/web_js`** — ES2025 bytecode compiler, NaN-boxed register VM (Tier 0/0.5), and generic `HostBridge` boundary. Pure Blood: `caps: []`, zero `unsafe`, zero `extern`/`ffi`, no DOM/CSSOM/browser dependencies.
 - **`pkg/js_blood_aot`** — opt-in Tier-2 JS/RegIR → pure safe Blood → LLVM `-O3` disk-cached `cdylib` and static AOT compiler. Crosses FFI only through `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`).
@@ -22,11 +22,10 @@ Pure packages (`web_js`, `wasm`) declare `caps: []`, contain zero `unsafe`, zero
 
 | Directory | Package | Entry | Caps | Purpose |
 |---|---|---|---|---|
-| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test`, `test-native`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262` placeholder. |
+| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test`, `test-native`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262`. |
 | `tools/js-cli` | `js_cli` | `js_cli.main` | `[.Env, .Fs, .Stdio]` | Standalone `web_js.Vm` Script evaluator: `--js-file <paths...>`, `--js-prelude <path\|str>`, `--prelude-str`, `--eval`, `--max-instructions`, `--console`, `--print-result`, `--version`. |
 | `tools/js-bench` | `js_bench` | `js_bench.main` | `[.Env, .Fs, .Process, .Stdio]` | 12 pure-JS core workloads, 8 real-world workloads, differential fuzzer (Tier-0 vs Tier-2 vs optional Node), comparative harness (Node/Bun/Deno/QJS), Tier-2 AOT driver. |
-
-The Test262 runner and corpus manifest are a follow-up; `dev test262` is currently reserved.
+| `tools/test262` | `test262_runner` | `test262_runner.main` | `[.Env, .Fs, .Process, .Stdio]` | Test262 Script runner with a pinned [ES2025-core selection and smoke suite](conformance/README.md). |
 
 ```sh
 blood pkg fetch

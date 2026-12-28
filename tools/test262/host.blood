@@ -1,0 +1,180 @@
+namespace test262_runner
+
+priv const PRINT: u32 = web_js.HOST_NATIVE_BASE
+priv const CREATE_REALM: u32 = web_js.HOST_NATIVE_BASE + 1
+priv const DETACH: u32 = web_js.HOST_NATIVE_BASE + 2
+priv const NO_SAFE_GC: u32 = web_js.HOST_NATIVE_BASE + 3
+priv const NO_REALM_SCRIPT: u32 = web_js.HOST_NATIVE_BASE + 4
+
+priv struct HostOutput {
+    pub printed: Vec<str> = []
+    pub uncaught: Vec<str> = []
+    pub unsupported: str = ""
+}
+
+priv fn bind_host_method(mut vm: web_js.Vm, obj: web_js.ObjId, name: str, id: u32, arity: u32, data: web_js.Value) {
+    let fid = vm.heap.alloc_bound_native_fn(id, name, .Some(data))
+    vm.heap.functions[fid.raw.to_u64()].arity = .Some(arity)
+    vm.heap.bind_builtin_prop(obj, name, .Function(fid), 13u8)
+}
+
+priv fn install_host(mut vm: web_js.Vm, global: web_js.ObjId) -> web_js.Value {
+    let realm: Option<web_js.ObjId> = if global == vm.global_obj { .None } else { .Some(global) }
+    let object_proto = web_js.realm_intrinsic_proto_val(vm, realm, "Object", .Object(vm.object_proto))
+    let obj = vm.heap.alloc_object_with_proto(match object_proto {
+        .Object(proto) => .Some(proto)
+        _ => .None
+    })
+    let api: web_js.Value = .Object(obj)
+    vm.heap.bind_builtin_prop(global, "$262", api, 13u8)
+    vm.heap.set_prop(obj, "global", .Object(global))
+    bind_host_method(mut vm, global, "print", PRINT, 1, .Undefined)
+    bind_host_method(mut vm, obj, "createRealm", CREATE_REALM, 0, .Undefined)
+    bind_host_method(mut vm, obj, "gc", NO_SAFE_GC, 0, .Object(global))
+    // The existing native evaluates a Script in the main realm.
+    let evaluator = if realm.is_none() { web_js.NAT_EVAL_SCRIPT } else { NO_REALM_SCRIPT }
+    bind_host_method(mut vm, obj, "evalScript", evaluator, 1, .Object(global))
+
+    // Capture the engine intrinsic before any test can replace it.
+    let ctor = vm.get_global("ArrayBuffer")
+    let transfer: web_js.Value = if ctor is .Function(fid) {
+        let props = vm.heap.ensure_fn_props(fid)
+        if vm.heap.get_prop(props, "prototype") is .Object(proto) {
+            vm.heap.get_prop(proto, "transfer")
+        } else { .Undefined }
+    } else { .Undefined }
+    bind_host_method(mut vm, obj, "detachArrayBuffer", DETACH, 1, transfer)
+    api
+}
+
+priv layer TestHost(output: view std.sync.Mutex<HostOutput>): web_js.HostBridge {
+    fn call_host_native(
+        mut vm: web_js.Vm,
+        fid: web_js.FnId,
+        native_id: u32,
+        _receiver: web_js.Value,
+        args: Vec<web_js.Value>,
+        _is_construct: bool,
+        _new_target: web_js.Value,
+    ) -> web_js.Value fails { web_js.ExecError } {
+        let value = args.get_cloned(0) ?? .Undefined
+        let bound = vm.heap.functions[fid.raw.to_u64()].bound_data ?? .Undefined
+        match native_id {
+            id if id == PRINT => {
+                let text = provide { web_js.HostBridge.None } { web_js.to_string_vm(mut vm, value)? }
+                output.with { mut state => state.printed.push(move text) }
+            }
+            id if id == CREATE_REALM => {
+                let global = vm.create_realm()
+                return install_host(mut vm, global)
+            }
+            id if id == DETACH => {
+                let .ArrayBuffer(id) = value else {
+                    fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "expected an ArrayBuffer"))
+                }
+                if !vm.heap.array_buffers[id.raw.to_u64()].detached {
+                    provide { web_js.HostBridge.None } { let _ = web_js.invoke_value(mut vm, bound, value, [])? }
+                }
+            }
+            id if id == NO_SAFE_GC || id == NO_REALM_SCRIPT => {
+                let reason = if id == NO_SAFE_GC {
+                    "explicit collection during a Script is unavailable"
+                } else {
+                    "isolated-realm Script evaluation unavailable"
+                }
+                output.with { mut state => state.unsupported = reason.clone() }
+                fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", reason))
+            }
+            _ => fail web_js.ExecError.VmError(web_js.Error.Runtime("unknown Test262 host native $native_id"))
+        }
+        .Undefined
+    }
+
+    fn host_report_uncaught_error(mut vm: web_js.Vm, _target: web_js.ObjId, thrown: web_js.Value) {
+        let text = web_js.format_uncaught(vm.heap, thrown)
+        output.with { mut state => state.uncaught.push(move text) }
+    }
+
+    // Test262 uses ordinary JS objects and no host event loop.
+    fn host_get_member(
+        mut _vm: web_js.Vm,
+        _obj: web_js.Value,
+        _receiver: web_js.Value,
+        _prop: str,
+        _phase: u8,
+    ) -> Option<web_js.Value> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_set_member(
+        mut _vm: web_js.Vm,
+        _obj: web_js.Value,
+        _receiver: web_js.Value,
+        _prop: str,
+        _val: web_js.Value,
+        _phase: u8,
+    ) -> Option<bool> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_delete_prop(mut _vm: web_js.Vm, _obj: web_js.Value, _key: str) -> Option<bool> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_has_prop(mut _vm: web_js.Vm, _target: web_js.Value, _lhs: web_js.Value, _key: str, _phase: u8) -> Option<bool> {
+        .None
+    }
+
+    fn host_enum_keys(mut _vm: web_js.Vm, _target: web_js.Value, _extra_key: str, _mode: u8) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_get_own_prop_desc(mut _vm: web_js.Vm, _oid: web_js.ObjId, _key: str) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_define_prop(mut _vm: web_js.Vm, _target: web_js.Value, _key: str, _desc_val: web_js.Value, _phase: u8) -> () fails { web_js.ExecError } {
+    }
+
+    fn host_get_proto(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_set_proto(mut _vm: web_js.Vm, _val: web_js.Value, _proto_arg: web_js.Value) -> bool {
+        false
+    }
+
+    fn host_to_string_tag(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<str> {
+        .None
+    }
+
+    fn host_iter_values(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<Vec<web_js.Value>> {
+        .None
+    }
+
+    fn host_on_missing_global(mut _vm: web_js.Vm, _name: str) {
+    }
+
+    fn host_lookup_global_fallback(mut _vm: web_js.Vm, _name: str) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_on_array_mutated(mut _vm: web_js.Vm, _aid: web_js.ArrId) {
+    }
+
+    fn host_load_module(mut _vm: web_js.Vm, _specifier: str) -> Option<str> {
+        .None
+    }
+
+    fn host_run_microtask(mut _vm: web_js.Vm, _kind: u32, _payload: u32) -> () fails { web_js.Error } {
+    }
+
+    fn host_post_microtask_checkpoint(mut _vm: web_js.Vm) {
+    }
+
+    fn host_drain_event_loop(mut _vm: web_js.Vm) -> () fails { web_js.Error } {
+    }
+
+    fn host_collect_gc_roots(_vm: web_js.Vm, mut _roots: Vec<web_js.Value>) {
+    }
+}
