@@ -153,13 +153,6 @@ priv fn promise_resolve_intrinsic_vm(
     pid
 }
 
-priv fn promise_resolve_value(mut vm: Vm, val: Value) -> PromiseId {
-    if val is .Promise(pid) { return pid }
-    let pid = vm.heap.alloc_promise()
-    resolve_promise(mut vm, pid, val)
-    pid
-}
-
 priv fn promise_resolve_value_vm(
     mut vm: Vm,
     val: Value,
@@ -211,15 +204,6 @@ pub fn promise_then(
     .Promise(child)
 }
 
-priv fn promise_finally(mut vm: Vm, pid: PromiseId, on_finally: Value) -> Value {
-    if !(on_finally is .Function(_)) {
-        return promise_then(mut vm, pid, on_finally, on_finally)
-    }
-    let on_f = vm.heap.alloc_bound_native_fn(NAT_PROMISE_FINALLY_FULFILL, "finallyFulfill", .Some(on_finally))
-    let on_r = vm.heap.alloc_bound_native_fn(NAT_PROMISE_FINALLY_REJECT, "finallyReject", .Some(on_finally))
-    promise_then(mut vm, pid, .Function(on_f), .Function(on_r))
-}
-
 /// Default-species `Promise.prototype.finally` fast path (no species lookup / boxing).
 pub fn promise_finally_fast_vm(mut vm: Vm, pid: PromiseId, on_fin: Value) -> Value {
     if !is_callable_value(vm, on_fin) {
@@ -239,28 +223,6 @@ pub fn promise_finally_fast_vm(mut vm: Vm, pid: PromiseId, on_fin: Value) -> Val
     vm.heap.functions[tf.raw.to_u64()].arity = .Some(1)
     vm.heap.functions[cf.raw.to_u64()].arity = .Some(1)
     promise_then(mut vm, pid, .Function(tf), .Function(cf))
-}
-
-priv fn call_promise_method(
-    mut vm: Vm,
-    pid: PromiseId,
-    method: str,
-    args: Vec<Value>,
-) -> Value fails { ExecError } {
-    if method == "then" {
-        let on_f = if args.is_empty() { Value.Undefined } else { args[0] }
-        let on_r = if args.len() < 2 { Value.Undefined } else { args[1] }
-        return promise_then(mut vm, pid, on_f, on_r)
-    }
-    if method == "catch" {
-        let on_r = if args.is_empty() { Value.Undefined } else { args[0] }
-        return promise_then(mut vm, pid, .Undefined, on_r)
-    }
-    if method == "finally" {
-        let on_fin = if args.is_empty() { Value.Undefined } else { args[0] }
-        return promise_finally(mut vm, pid, on_fin)
-    }
-    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Promise method `$method` is not a function"))
 }
 
 pub fn is_callable_value(vm: Vm, v: Value) -> bool {
@@ -434,32 +396,6 @@ priv fn promise_reject_static(
     prom
 }
 
-priv fn construct_promise(
-    mut vm: Vm,
-    args: Vec<Value>,
-) -> Value needs { HostBridge } fails { ExecError } {
-    if args.is_empty() || !is_callable_value(vm, args[0]) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Promise resolver is not a function"))
-    }
-    let pid = vm.heap.alloc_promise()
-    let res_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "", .Some(.Promise(pid)))
-    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "", .Some(.Promise(pid)))
-    vm.heap.functions[res_fn.raw.to_u64()].arity = .Some(1)
-    vm.heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
-    let exec_res = try invoke_value(
-        mut vm,
-        args[0],
-        .Undefined,
-        [.Function(res_fn), .Function(rej_fn)],
-    )
-    match move exec_res {
-        .Ok(_) => {}
-        .Err(.JsThrow(thrown)) => reject_promise(mut vm, pid, thrown)
-        .Err(.VmError(e)) => fail ExecError.VmError(e)
-    }
-    .Promise(pid)
-}
-
 pub fn iterable_to_values(
     mut vm: Vm,
     val: Value,
@@ -562,182 +498,6 @@ pub fn iterable_to_values(
         }
     }
     items
-}
-
-priv fn promise_all(
-    mut vm: Vm,
-    receiver: Value,
-    args: Vec<Value>,
-) -> Value needs { HostBridge } fails { ExecError } {
-    if !is_js_object_like(receiver) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Promise.all called on non-object"))
-    }
-    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver)?
-    let setup_res: Result<(Value, Value, Value), ExecError> = try {
-        let p_res = get_promise_resolve(mut vm, receiver)?
-        let iter_arg = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (iter, next_fn) = get_iterator_record(mut vm, iter_arg)?
-        (p_res, iter, next_fn)
-    }
-    let (promise_resolve, iter, next_fn) = match move setup_res {
-        .Ok(t) => t
-        .Err(.JsThrow(thrown)) => {
-            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-            return cap_prom
-        }
-        .Err(.VmError(e)) => fail ExecError.VmError(e)
-    }
-    let results_aid = vm.heap.alloc_array()
-    let state_oid = vm.heap.alloc_object()
-    vm.heap.set_prop(state_oid, "remaining", .Number(1.0))
-    vm.heap.set_prop(state_oid, "results", .Array(results_aid))
-    vm.heap.set_prop(state_oid, "resolve", cap_res)
-    vm.heap.set_prop(state_oid, "reject", cap_rej)
-    let index: u64 = 0
-    loop {
-        tick(mut vm)?
-        let step_res: Result<Option<Value>, ExecError> = try {
-            let step = invoke_value(mut vm, next_fn, iter, [])?
-            if !is_js_object_like(step) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
-            }
-            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) {
-                .None
-            } else {
-                .Some(get_member(mut vm, step, "value")?)
-            }
-        }
-        let next_val = match move step_res {
-            .Ok(.Some(v)) => v
-            .Ok(.None) => break
-            .Err(.JsThrow(thrown)) => {
-                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-                return cap_prom
-            }
-            .Err(.VmError(e)) => fail ExecError.VmError(e)
-        }
-        let body_res: Result<(), ExecError> = try {
-            let _ = vm.heap.array_push(results_aid, .Undefined)
-            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val])?
-            let box_oid = vm.heap.alloc_object()
-            vm.heap.set_prop(box_oid, "called", .Bool(false))
-            let step_oid = vm.heap.alloc_object()
-            vm.heap.set_prop(step_oid, "called_box", .Object(box_oid))
-            vm.heap.set_prop(step_oid, "state", .Object(state_oid))
-            vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
-            let step_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_STEP, "", .Some(.Object(step_oid)))
-            vm.heap.functions[step_fn.raw.to_u64()].arity = .Some(1)
-            let rem_now = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0
-            vm.heap.set_prop(state_oid, "remaining", .Number(rem_now))
-            let then_fn = get_member(mut vm, next_prom, "then")?
-            let _ = invoke_value(mut vm, then_fn, next_prom, [.Function(step_fn), cap_rej])?
-        }
-        match move body_res {
-            .Ok(_) => {}
-            .Err(.JsThrow(thrown)) => {
-                iterator_close_on_error(mut vm, iter)
-                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-                return cap_prom
-            }
-            .Err(.VmError(e)) => fail ExecError.VmError(e)
-        }
-        index += 1
-    }
-    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
-    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
-    if rem_end <= 0.0 {
-        let _ = invoke_value(mut vm, cap_res, .Undefined, [.Array(results_aid)])?
-    }
-    cap_prom
-}
-
-priv fn promise_all_settled(
-    mut vm: Vm,
-    receiver: Value,
-    args: Vec<Value>,
-) -> Value needs { HostBridge } fails { ExecError } {
-    if !is_js_object_like(receiver) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Promise.allSettled called on non-object"))
-    }
-    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver)?
-    let setup_res: Result<(Value, Value, Value), ExecError> = try {
-        let p_res = get_promise_resolve(mut vm, receiver)?
-        let iter_arg = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (iter, next_fn) = get_iterator_record(mut vm, iter_arg)?
-        (p_res, iter, next_fn)
-    }
-    let (promise_resolve, iter, next_fn) = match move setup_res {
-        .Ok(t) => t
-        .Err(.JsThrow(thrown)) => {
-            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-            return cap_prom
-        }
-        .Err(.VmError(e)) => fail ExecError.VmError(e)
-    }
-    let results_aid = vm.heap.alloc_array()
-    let state_oid = vm.heap.alloc_object()
-    vm.heap.set_prop(state_oid, "remaining", .Number(1.0))
-    vm.heap.set_prop(state_oid, "results", .Array(results_aid))
-    vm.heap.set_prop(state_oid, "resolve", cap_res)
-    vm.heap.set_prop(state_oid, "reject", cap_rej)
-    let index: u64 = 0
-    loop {
-        tick(mut vm)?
-        let step_res: Result<Option<Value>, ExecError> = try {
-            let step = invoke_value(mut vm, next_fn, iter, [])?
-            if !is_js_object_like(step) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
-            }
-            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) {
-                .None
-            } else {
-                .Some(get_member(mut vm, step, "value")?)
-            }
-        }
-        let next_val = match move step_res {
-            .Ok(.Some(v)) => v
-            .Ok(.None) => break
-            .Err(.JsThrow(thrown)) => {
-                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-                return cap_prom
-            }
-            .Err(.VmError(e)) => fail ExecError.VmError(e)
-        }
-        let body_res: Result<(), ExecError> = try {
-            let _ = vm.heap.array_push(results_aid, .Undefined)
-            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val])?
-            let box_oid = vm.heap.alloc_object()
-            vm.heap.set_prop(box_oid, "called", .Bool(false))
-            let step_oid = vm.heap.alloc_object()
-            vm.heap.set_prop(step_oid, "called_box", .Object(box_oid))
-            vm.heap.set_prop(step_oid, "state", .Object(state_oid))
-            vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
-            let on_f = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_FULFILL, "", .Some(.Object(step_oid)))
-            let on_r = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_REJECT, "", .Some(.Object(step_oid)))
-            vm.heap.functions[on_f.raw.to_u64()].arity = .Some(1)
-            vm.heap.functions[on_r.raw.to_u64()].arity = .Some(1)
-            let rem_now = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0
-            vm.heap.set_prop(state_oid, "remaining", .Number(rem_now))
-            let then_fn = get_member(mut vm, next_prom, "then")?
-            let _ = invoke_value(mut vm, then_fn, next_prom, [.Function(on_f), .Function(on_r)])?
-        }
-        match move body_res {
-            .Ok(_) => {}
-            .Err(.JsThrow(thrown)) => {
-                iterator_close_on_error(mut vm, iter)
-                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?
-                return cap_prom
-            }
-            .Err(.VmError(e)) => fail ExecError.VmError(e)
-        }
-        index += 1
-    }
-    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
-    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
-    if rem_end <= 0.0 {
-        let _ = invoke_value(mut vm, cap_res, .Undefined, [.Array(results_aid)])?
-    }
-    cap_prom
 }
 
 priv fn promise_race(
