@@ -1,41 +1,113 @@
 # blood-js
 
-Standalone extraction of the pure-Blood JavaScript engine (`web_js`), the opt-in Tier-2 AOT compiler (`js_blood_aot`), and the pure-Blood WebAssembly runtime (`wasm`) from `adonm/blood-web`.
+Standalone pure-Blood JavaScript engine, opt-in Tier-2 AOT compiler, and WebAssembly runtime extracted from `adonm/blood-web` v0.14.0.
 
-**Status:** seeded; tooling, Test262 harness, benchmarks, bandage baseline, CI, and full docs are a follow-up. Not yet released.
+**Status:** unreleased. The Test262 runner and the first release are follow-ups.
+
+- **`pkg/web_js`** — ES2025 bytecode compiler, NaN-boxed register VM (Tier 0/0.5), and generic `HostBridge` boundary. Pure Blood: `caps: []`, zero `unsafe`, zero `extern`/`ffi`, no DOM/CSSOM/browser dependencies.
+- **`pkg/js_blood_aot`** — opt-in Tier-2 JS/RegIR → pure safe Blood → LLVM `-O3` disk-cached `cdylib` and static AOT compiler. Crosses FFI only through `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`).
+- **`pkg/wasm`** — self-contained pure-Blood WebAssembly runtime (interpreter + Blood emission), `caps: []`, zero `unsafe`, zero FFI.
 
 ## Packages
 
 | Directory | Package | Version | `caps` | `test_caps` | Dependencies | Notes |
 |---|---|---|---|---|---|---|
-| `pkg/web_js` | `web_js` | `0.1.0` | `[]` | — | `regex`, `cache` (`.Blood`); `verify` (`test_deps`) | ES2025 bytecode compiler, NaN-boxed register VM (`tier 0`/`0.5`), generic `HostBridge`; pure Blood, zero `unsafe`, zero FFI. |
-| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio]` | `web_js` | Opt-in Tier-2 JS/RegIR → pure safe Blood (`caps: []`) → LLVM `-O3` disk-cached `cdylib`/static AOT compiler. Single `extern service Tier2Loader` in `loader.blood`; FFI is `c/dl_loader.c` plus `libdl` on Linux (`dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`). |
-| `pkg/wasm` | `wasm` | `0.1.0` | `[]` | `[.Fs, .Process, .Env, .Stdio]` | `[]` | Pure-Blood WebAssembly 1.0 + sign-extension + non-trapping float-to-int + bulk-memory + multi-value + SIMD128 runtime; zero FFI. |
+| `pkg/web_js` | `web_js` | `0.1.0` | `[]` | — | `regex`, `cache` (`.Blood`); `verify` (`test_deps`) | ES2025 compiler + VM (`tier 0`/`0.5`), generic `HostBridge`; pure Blood, zero `unsafe`, zero FFI. |
+| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio]` | `web_js` | Opt-in Tier-2 AOT: SSA IR, AV/PEA/vectorization, Blood emitter, LLVM `-O3` disk cache, live engine/deopt, static AOT. Single `extern service Tier2Loader` in `loader.blood`; FFI is `c/dl_loader.c` plus `libdl` on Linux. |
+| `pkg/wasm` | `wasm` | `0.1.0` | `[]` | `[.Fs, .Process, .Env, .Stdio]` | `[]` | WebAssembly 1.0 + sign-extension + non-trapping float-to-int + bulk-memory + multi-value + SIMD128; interpreter and Blood emission; zero FFI. |
 
-Pure packages (`web_js`, `wasm`) declare `caps: []`, contain zero `unsafe`, zero `extern`, and no `ffi`. `js_blood_aot` is the only package crossing FFI and is intended to stay opt-in (never linked into pure consumers).
+Pure packages (`web_js`, `wasm`) declare `caps: []`, contain zero `unsafe`, zero `extern`, and no `ffi`. `js_blood_aot` is the only package crossing FFI and stays opt-in (never linked into pure consumers). The workspace security auditor enforces these invariants.
 
-## HostBridge overview
+## Tools
 
-`pkg/web_js/host.blood` defines the open service `HostBridge` (default layer `HostBridge.None`) with 21 hooks covering host natives, exotic property get/set/delete/has/enum/descriptor/define, prototypes, `Object.prototype.toString` tags, iterables, lazy globals, module loading, host microtasks, event-loop draining, and host-owned GC roots.
+| Directory | Package | Entry | Caps | Purpose |
+|---|---|---|---|---|
+| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test`, `test-native`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262` placeholder. |
+| `tools/js-cli` | `js_cli` | `js_cli.main` | `[.Env, .Fs, .Stdio]` | Standalone `web_js.Vm` Script evaluator: `--js-file <paths...>`, `--js-prelude <path\|str>`, `--prelude-str`, `--eval`, `--max-instructions`, `--console`, `--print-result`, `--version`. |
+| `tools/js-bench` | `js_bench` | `js_bench.main` | `[.Env, .Fs, .Process, .Stdio]` | 12 pure-JS core workloads, 8 real-world workloads, differential fuzzer (Tier-0 vs Tier-2 vs optional Node), comparative harness (Node/Bun/Deno/QJS), Tier-2 AOT driver. |
 
-- Host objects are opaque `Value.Host(HostKind, HostId)` pairs. `HostKind { raw: u8 }` is assigned by the host runtime (`0..7`); `HostId { raw: u32 }` is an opaque host handle. NaN-box tags `0xFFF8_0005..000C` hold host kinds `0..7`.
-- Core has no DOM/CSSOM/browser-specific variants, constants, or names. Host microtask `kind`/`payload` are opaque `u32` values owned by the host layer.
-- `vm.host_extra_props` is the engine's opaque per-host-handle expando table (used by `Object.defineProperty`, own-descriptor, and delete paths); host layers may read it through `vm`.
-- Host runtimes provide their own layer via `provide { ... }`; standalone execution uses `HostBridge.None`. A generic mock layer and core tests live in `pkg/web_js/host_tests.blood`.
-- The DOM/CSSOM compatibility shim remains outside this repository (in vixen `pkg/web_runtime`); its planned kind mapping is `node=0`, `class_list=1`, `style=2`, `dataset=3`, with the former microtask constants moved into the shim.
+The Test262 runner and corpus manifest are a follow-up; `dev test262` is currently reserved.
+
+```sh
+blood pkg fetch
+blood --frozen build --dev js_cli.main -o .tmp/js-cli
+./.tmp/js-cli --prelude-str 'let x = 40' --eval 'x + 2' --print-result
+```
+
+Preludes run before the other scripts in one VM. Within each group, inputs run in argument order, with a separate instruction budget for each Script. A file read, parse, or execution error returns a nonzero exit.
+
+## HostBridge and generic host values
+
+`pkg/web_js/host.blood` defines the open service `HostBridge` (default layer `HostBridge.None`) with 21 hooks:
+
+- **Callable/native boundary:** `call_host_native`, `host_on_missing_global`, `host_lookup_global_fallback`.
+- **Exotic object protocol:** `host_get_member`, `host_set_member`, `host_delete_prop`, `host_has_prop`, `host_enum_keys`, `host_get_own_prop_desc`, `host_define_prop`, `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
+- **Engine/host events:** `host_on_array_mutated`, `host_load_module`, `host_run_microtask`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
+
+Hooks use numeric phases/modes (documented in `host.blood`); core attaches no DOM-specific constants or variants. Host objects are opaque `Value.Host(HostKind, HostId)` pairs: `HostKind { raw: u8 }` is assigned by the host runtime (`0..7`), `HostId { raw: u32 }` is an opaque host handle, and NaN-box tags `0xFFF8_0005..000C` encode host kinds `0..7`. `vm.host_extra_props` is the engine's opaque per-host-handle expando table. Host runtimes supply their layer via `provide { ... }`; standalone execution uses `HostBridge.None`.
+
+Vixen's `pkg/web_runtime` owns DOM/CSSOM compatibility. On cutover to this engine its `WebHostLayer` will map host kinds `node=0, class_list=1, style=2, dataset=3` and supply the microtask kind constants.
+
+## Consuming via Git
+
+Once v0.1.0 is tagged, add `web_js` (and optionally `js_blood_aot` or `wasm`) to `package.blood`:
+
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "web_js"
+            source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.1.0", path: "pkg/web_js" }
+        }
+    ]
+}
+```
+
+Or with the CLI:
+
+```sh
+blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/web_js
+# AOT is opt-in and requires capabilities + allow_ffi on the direct dep:
+blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
+```
+
+Minimal API:
+
+```blood
+let vm = web_js.Vm.new()
+let value = vm.eval_standalone("1 + 2")?
+```
+
+`js_blood_aot` requires `caps: [.Env, .Fs, .Process]` and `allow_ffi: true` on the consumer's dependency declaration; Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts. `pkg/wasm` is dependency-free.
 
 ## Verification
 
+Use Blood v0.0.25, Clang 16+, and bandage v0.2.1 on `PATH`.
+
 ```sh
-blood pkg lock
-blood --frozen check --all-errors pkg
-blood lint pkg
-BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/web_js
-BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/wasm
+export BLOOD_JOBS=2 BLOOD_THREADS=2
+blood pkg fetch
+blood --frozen build --dev dev.main -o .tmp/blood-js-dev
+./.tmp/blood-js-dev verify
 ```
 
-Platform support: Linux and macOS for the pure packages; AOT currently targets Linux (`dlopen`) and macOS via libSystem, with Windows deferred (no Windows link block/guards). `tools/dev`, `js-cli`, the Test262 runner, `js-bench`, bandage, and CI are follow-ups.
+`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits the three engine packages, checks the bandage baseline, runs the JS VM tests and native Wasm/tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
+
+Additional commands:
+
+```sh
+./.tmp/blood-js-dev test-aot            # pkg/js_blood_aot (includes slow AOT tests; needs Clang)
+./.tmp/blood-js-dev test-all            # fast + native + AOT lanes
+./.tmp/blood-js-dev bench-build --release
+./.tmp/blood-js-dev bench --suite
+./.tmp/blood-js-dev bench --realworld
+./.tmp/blood-js-dev bench-all --tier2   # core + realworld suites with AOT
+./.tmp/blood-js-dev bench --compare --engines blood-release,node --rounds 1 --iters 1 --warmup 0
+```
+
+Platform support: Linux and macOS for the pure packages and AOT (macOS uses libSystem `dlopen`); Windows is deferred for AOT (no Windows link block or `#ifdef _WIN32`). `wasm` and `web_js` are portable Blood.
 
 ## Provenance
 
-Seeded from `adonm/blood-web` tag `v0.14.0` (`a366c3ea352b6d8554cdfc55ffdf3eea86898127`), Apache-2.0. Code was extracted with package/namespace rename `js` → `web_js`, directory `pkg/js-blood-aot` → `pkg/js_blood_aot`, and the HostBridge core genericized from four DOM-named value variants to `Value.Host(HostKind, HostId)`. See `LICENSE` and `THIRD_PARTY.md`.
+Seeded from `adonm/blood-web` tag `v0.14.0` (`a366c3ea352b6d8554cdfc55ffdf3eea86898127`), Apache-2.0. Sources were extracted with package/namespace renames (`js` → `web_js`, `pkg/js-blood-aot` → `pkg/js_blood_aot`), genericization of the HostBridge core from four DOM-named value variants to `Value.Host(HostKind, HostId)`, and removal of DOM-coupled benchmark workloads. See `LICENSE`, `THIRD_PARTY.md`, and `ARCHITECTURE.md`.
