@@ -14,22 +14,27 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_DAEMON: "1"
   BLOOD_JOBS: "2"
+  BLOOD_THREADS: "2"
+  BLOOD_VERSION: "0.0.25"
+  BANDAGE_VERSION: "0.2.1"
 
 jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: linux-x86_64
             runner: ubuntu-24.04
+            bandage_sha: 92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328
           - os: macos-arm64
             runner: macos-15
+            bandage_sha: e1488acb1da2da1181a6c737e68321811309519941bcfb06bb6e88bc0c05d2c8
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,10 +75,165 @@ jobs:
             echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           fi
 
-      - name: Fetch, check, lint, and test
+      - name: Install bandage v${{ env.BANDAGE_VERSION }}
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          archive="bandage-${TARGET_OS}.tar.gz"
+          url="https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "$url" -o "${tmp}/${archive}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.bandage_sha }}  ${tmp}/${archive}" | sha256sum -c -
+          else
+            echo "${{ matrix.bandage_sha }}  ${tmp}/${archive}" | shasum -a 256 -c -
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/bin" bandage
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch and build dev CLI
+        run: |
+          blood pkg fetch
+          blood --frozen build --dev dev.main -o .tmp/blood-js-dev
+
+      - name: Run full verification gate
+        run: ./.tmp/blood-js-dev verify
+
+  aot:
+    name: AOT tests (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        env:
+          TARGET_OS: linux-x86_64
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${TARGET_OS}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          if [ -d "$HOME/.local/blood/bin" ]; then
+            echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Fetch locked packages and run AOT + wasm slow tests
         run: |
           blood --version
           blood pkg fetch
-          blood check --all-errors
-          blood lint js
-          blood test
+          blood test --all-reaching pkg/js_blood_aot
+          blood test --all-reaching --tag slow-aot pkg/wasm
+
+  bench:
+    name: Bench (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        env:
+          TARGET_OS: linux-x86_64
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${TARGET_OS}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          if [ -d "$HOME/.local/blood/bin" ]; then
+            echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build benchmark binary and run Tier-0 suites
+        run: |
+          blood --version
+          blood pkg fetch
+          blood --frozen build --release js_bench.main -o .tmp/js-bench-release
+          ./.tmp/js-bench-release --suite --iters 1 --warmup 0
+          ./.tmp/js-bench-release --realworld --iters 1 --warmup 0
+          node --version
+          ./.tmp/js-bench-release --compare --engines blood-release,node --rounds 1 --iters 1 --warmup 0
+
+      - name: Run Tier-2 suites and differential fuzzing
+        run: |
+          ./.tmp/js-bench-release --suite --tier2
+          ./.tmp/js-bench-release --realworld --tier2
+          ./.tmp/js-bench-release --fuzz 50
+
+  bandage:
+    name: Bandage static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install bandage v${{ env.BANDAGE_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="bandage-linux-x86_64.tar.gz"
+          url="https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "$url" -o "${tmp}/${archive}"
+          echo "92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/bin" bandage
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run bandage
+        run: |
+          bandage --version
+          bandage --baseline bandage-baseline.json --fail-on error
+
+      - name: Audit PR changes with bandage
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bandage audit --base "origin/$BASE_REF" --format github

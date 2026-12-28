@@ -1,0 +1,274 @@
+namespace dev
+
+test "usage_text documents all commands" {
+    let u = usage_text()
+    for cmd in ["fetch", "check", "lint", "test-fast", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "bench-build", "bench", "bench-all", "verify", "test262"] {
+        assert(u.contains(cmd))
+    }
+}
+
+test "package groups partition pure VM and native/AOT packages" {
+    let pure = pure_pkgs()
+    let vm = vm_pkgs()
+    let io = io_pkgs()
+    assert(pure.len() == 2u64)
+    assert(pure.contains("pkg/web_js"))
+    assert(pure.contains("pkg/wasm"))
+    assert(vm.len() == 1u64 && vm[0] == "pkg/web_js")
+    assert(io.len() == 1u64 && io[0] == "pkg/js_blood_aot")
+}
+
+test "test lane argument builders skip slow AOT and forward extra args" {
+    let fast = build_test_fast_args([])
+    assert(fast[0] == "test")
+    assert(fast.contains("--all-reaching"))
+    assert(fast.contains("--skip-tag"))
+    assert(fast.contains("slow-aot"))
+    assert(fast.contains("pkg/web_js"))
+
+    let fast_extra = build_test_fast_args(["--failed", "-k", "host"])
+    assert(fast_extra.contains("--failed"))
+    assert(fast_extra.contains("-k"))
+    assert(fast_extra.contains("host"))
+
+    let native = build_test_native_args([])
+    assert(native.contains("pkg/wasm"))
+    assert(native.contains("slow-aot"))
+    assert(!native.contains("--engine"))
+
+    let aot = build_test_aot_args([])
+    assert(aot.contains("pkg/js_blood_aot"))
+    assert(!aot.contains("--skip-tag"))
+}
+
+test "parse_build_mode_args accepts build flags and rejects unknown bench-build flags" {
+    let .Ok(d) = parse_build_mode_args([], "release", "bench-build") else {
+        assert(false)
+        return
+    }
+    assert(d.mode == "release")
+    assert(!d.help)
+    assert(d.rest.is_empty())
+
+    let .Ok(dev_m) = parse_build_mode_args(["--dev"], "release", "bench-build") else {
+        assert(false)
+        return
+    }
+    assert(dev_m.mode == "dev")
+
+    let .Ok(fast_m) = parse_build_mode_args(["--fast"], "release", "bench-build") else {
+        assert(false)
+        return
+    }
+    assert(fast_m.mode == "fast")
+
+    assert(parse_build_mode_args(["--bogus"], "release", "bench-build").is_err())
+    let .Ok(bench_p) = parse_build_mode_args(["--bogus", "--suite"], "release", "bench") else {
+        assert(false)
+        return
+    }
+    assert(bench_p.rest.len() == 2u64)
+    assert(build_flags_for_mode("release")[0] == "--release")
+    assert(build_flags_for_mode("fast").contains("--opt"))
+    assert(build_flags_for_mode("dev")[0] == "--dev")
+}
+
+test "resolve_program_in_path resolves host binaries from augmented PATH" {
+    provide { std.sys.MemFs() } {
+        assert((try std.sys.Fs.make_dir_all("/thorn/bin")).is_ok())
+        assert((try std.sys.write_text("/thorn/bin/blood", "bin")).is_ok())
+        assert(resolve_program_in_path("blood", "/nope:/thorn/bin") == "/thorn/bin/blood")
+        assert(resolve_program_in_path("missing", "/nope:/thorn/bin") == "missing")
+    }
+}
+
+test "audit-safety: scan_blood_source ignores comments/strings/identifiers and detects real unsafe/extern" {
+    let clean_src = """
+// zero unsafe, zero extern "C"
+/* nested /* unsafe { extern fn } */ comment */
+namespace sample
+pub fn has_unsafe_inline(s: str) -> bool {
+    let a = "unsafe { extern fn }"
+    let b = r#"unsafe fn foo() { extern "C" }"#
+    let c = "safe $${s} unsafe-url"
+    let ch = 'u'
+    let _ = (a, b, c, ch)
+    s == "unsafe" || s == "extern"
+}
+"""
+    let s0 = scan_blood_source(clean_src)
+    assert(s0.unsafe_count == 0u64)
+    assert(s0.extern_count == 0u64)
+    assert(s0.loc >= 10u64)
+
+    let injected_src = """
+namespace bad
+pub fn sneaky() -> u64 {
+    unsafe {
+        42u64
+    }
+}
+pub extern "C" fn c_hook() -> i32
+"""
+    let s1 = scan_blood_source(injected_src)
+    assert(s1.unsafe_count == 1u64)
+    assert(s1.unsafe_lines.len() == 1u64)
+    assert(s1.unsafe_lines[0] == 3u64)
+    assert(s1.extern_count == 1u64)
+    assert(s1.extern_lines.len() == 1u64)
+    assert(s1.extern_lines[0] == 7u64)
+}
+
+test "audit-safety: parse_package_manifest extracts caps, test_caps and ffi" {
+    let pure_m = parse_package_manifest("""
+Package {
+    name: "web_js"
+    version: "0.1.0"
+    caps: []
+}
+""")
+    assert(pure_m.name == "web_js")
+    assert(pure_m.has_caps)
+    assert(pure_m.caps.is_empty())
+    assert(!pure_m.has_ffi)
+
+    let aot_m = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Process]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "web_js", caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: ["js_t2_dl_open", "js_t2_dl_close"]
+        common: Link {
+            c_sources: ["c/dl_loader.c"]
+        }
+    }
+}
+""")
+    assert(aot_m.name == "js_blood_aot")
+    assert(aot_m.caps.len() == 3u64)
+    assert(aot_m.caps.contains(".Env"))
+    assert(aot_m.caps.contains(".Fs"))
+    assert(aot_m.caps.contains(".Process"))
+    assert(aot_m.test_caps.len() == 1u64)
+    assert(aot_m.test_caps[0] == ".Stdio")
+    assert(aot_m.has_ffi)
+    assert(aot_m.ffi_c_sources.len() == 1u64)
+    assert(aot_m.ffi_c_sources[0] == "c/dl_loader.c")
+    assert(aot_m.ffi_symbols.len() == 2u64)
+}
+
+test "audit-safety: policy enforces pure caps, zero unsafe, and single dl_loader boundary" {
+    let m_pure = parse_package_manifest("Package { name: \"web_js\" caps: [] }")
+    let r_unsafe = evaluate_package_policy("pkg/web_js", m_pure, 4u64, 500u64, ["vm.blood:42"], [])
+    assert(!r_unsafe.passed)
+    assert(r_unsafe.violations[0].contains("unsafe"))
+
+    let m_bad_caps = parse_package_manifest("Package { name: \"wasm\" caps: [.Fs] }")
+    let r_caps = evaluate_package_policy("pkg/wasm", m_bad_caps, 5u64, 1000u64, [], [])
+    assert(!r_caps.passed)
+    assert(r_caps.violations[0].contains("caps: []"))
+
+    let m_no_caps = parse_package_manifest("Package { name: \"wasm\" }")
+    let r_no_caps = evaluate_package_policy("pkg/wasm", m_no_caps, 1u64, 10u64, [], [])
+    assert(!r_no_caps.passed)
+
+    let m_aot_ok = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Env, .Fs, .Process]
+    ffi: Ffi {
+        symbols: ["js_t2_dl_open"]
+        common: Link { c_sources: ["c/dl_loader.c"] }
+    }
+}
+""")
+    let r_ok = evaluate_package_policy("pkg/js_blood_aot", m_aot_ok, 8u64, 9000u64, [], ["loader.blood:9"])
+    assert(r_ok.passed)
+    assert(r_ok.note == "dl_loader only")
+
+    let r_bad_ext = evaluate_package_policy(
+        "pkg/js_blood_aot",
+        m_aot_ok,
+        8u64,
+        9000u64,
+        [],
+        ["loader.blood:9", "engine.blood:55"],
+    )
+    assert(!r_bad_ext.passed)
+
+    let m_aot_bad_c = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Env, .Fs, .Process]
+    ffi: Ffi {
+        common: Link { c_sources: ["c/dl_loader.c", "c/evil.c"] }
+    }
+}
+""")
+    let r_bad_c = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_c, 8u64, 9000u64, [], ["loader.blood:9"])
+    assert(!r_bad_c.passed)
+    assert(r_bad_c.violations[0].contains("c/evil.c"))
+
+    let m_aot_bad_caps = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Fs]
+    ffi: Ffi {
+        common: Link { c_sources: ["c/dl_loader.c"] }
+    }
+}
+""")
+    let r_bad_caps = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_caps, 8u64, 9000u64, [], ["loader.blood:9"])
+    assert(!r_bad_caps.passed)
+}
+
+test "audit-safety: live workspace passes with 2 pure packages and one dl_loader package" {
+    provide { std.sys.SystemFs } {
+        let root = resolve_workspace_root()
+        let rep = match audit_workspace(root) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(rep.ok)
+        assert(rep.total_packages == 3u64)
+        assert(rep.pure_packages == 2u64)
+        assert(rep.total_unsafe == 0u64)
+        assert(rep.total_extern == 1u64)
+
+        let table = format_audit_table(rep)
+        assert(table.contains("pkg/web_js"))
+        assert(table.contains("pkg/wasm"))
+        assert(table.contains("pkg/js_blood_aot"))
+        assert(table.contains("PASS"))
+        assert(table.contains("dl_loader only"))
+
+        let json_str = audit_report_to_json(rep)
+        assert(json_str.contains("\"total_packages\": 3"))
+        assert(json_str.contains("\"total_unsafe\": 0"))
+    }
+}
+
+test "audit-safety: parse_audit_args handles --json and errors" {
+    assert(parse_audit_args([]).is_ok())
+    let .Ok(c1) = parse_audit_args(["--json", "/tmp/audit.json"]) else {
+        assert(false)
+        return
+    }
+    assert(c1.json_out == "/tmp/audit.json")
+    assert(!c1.help)
+    let .Ok(c2) = parse_audit_args(["--json=/tmp/a2.json"]) else {
+        assert(false)
+        return
+    }
+    assert(c2.json_out == "/tmp/a2.json")
+    assert(parse_audit_args(["--json"]).is_err())
+    assert(parse_audit_args(["--bogus"]).is_err())
+}
