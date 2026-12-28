@@ -4,7 +4,7 @@
 
 Top-down layer order (enforced by `bandage.toml`; each namespace may use only namespaces after it):
 
-1. `dev`, `js_cli`, `js_bench` (and future `test262_runner`) — leaf tools.
+1. `dev`, `js_cli`, `js_bench`, `test262_runner` — leaf tools.
 2. `js_blood_aot` — opt-in Tier-2 AOT compiler; may use only `web_js`.
 3. `wasm` — self-contained WebAssembly runtime; may not use any other workspace package.
 4. `web_js` — pure ES2025 engine; may not use any other workspace package.
@@ -80,6 +80,6 @@ Keeping the shim in Vixen preserves its purity (`caps: []`) and keeps `web_js` i
 - **AOT lane:** `pkg/js_blood_aot` (27 tests, including daemon/cache/prewarm and compiled-cdylib execution) requires `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
 - **Bench/fuzz:** `js_bench` covers 12 core JS workloads, 8 real-world workloads, differential fuzzing (Tier-0 vs live Tier-2 vs optional Node), and comparative engine runs without any DOM workloads.
 
-## Test262 (follow-up)
+## Test262
 
-The Test262 runner (`tools/test262`) and corpus manifest (`conformance/`) are follow-ups. `dev test262` is reserved for that runner. The planned corpus revision is `3bdf15a6e251c469fea90cc613486b84272785a7`.
+`tools/test262` runs Script scenarios in fresh `web_js.Vm` instances through a Test262-only `HostBridge`. The corpus, manifest format, and commands are documented in [conformance/README.md](conformance/README.md).
