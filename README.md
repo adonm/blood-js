@@ -1,136 +1,113 @@
-> **Moved to [`adonm/blood-web`](https://github.com/adonm/blood-web):** This package is now maintained inside the unified 10-package `blood-web` workspace at `pkg/js`.
->
-> ```sh
-> blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/js
-> ```
+# blood-js
 
-# blood-js (`js`)
+Standalone pure-Blood JavaScript engine, opt-in Tier-2 AOT compiler, and WebAssembly runtime extracted from `adonm/blood-web` v0.14.0.
 
-Embeddable **100% pure-[Blood](https://github.com/anomalyco/blood)** (`caps: []`, zero `unsafe`, zero FFI) **ECMA-262 / ES2025** JavaScript bytecode VM & full **DOM / CSSOM / Web APIs** engine.
+**Status:** unreleased. The Test262 runner and the first release are follow-ups.
 
-- **TC39 Test262 Conformance**
-  - **`24,935 / 25,000` (99.74%)** on `Test262-25k`
-  - **`10,491 / 10,500` (99.91%)** on `Test262-10k`
-  - **`2,415 / 2,415` (100.0%)** on `Test262-2000`
-- **Web Platform Tests (WPT Expanded)**
-  - **`949 / 1,145` (82.9% files / 94.1% subtests)** across DOM, CSSOM, Events, Selectors, URL, Fetch, Streams, Encoding, WebIDL, and Canvas 2D
-- **2–4× Faster Pure-Blood Bytecode VM**
-  - `fib(24)` in **`2.30ms`**, `100k loop` in **`2.04ms`**
-  - Superinstructions (`IncLocalJump`, `AddAssignLocal`, `AddAssignVarLocal`, `LocalAddConst`/`Sub`/`Mul`/`AddLocal`, `LocalGetProp`/`VarGetProp`/`VarSetPropLocal`, compare-and-branch super-ops, `ForSum*Loop`, `CallVar1LocalSubConst`, `ReturnLocal`), `CallFrame` + operand stack pooling, zero-frame leaf array callbacks (`map`/`filter`/`reduce`), flat indexed local slots, epoch-invalidated variable/property/method ICs, and inline `f64` fast paths
-- **Sandboxed & Pure by Default (`caps: []`, zero `unsafe`)**
-  - Zero ambient capabilities — network I/O is opt-in through the explicit `service Fetch` effect (`Fetch.Offline` default)
-  - Deterministic instruction-fuel ceilings (`vm.max_instructions`), handle-based mark-and-sweep GC (`Vm.collect_garbage`), and demand-driven Blood compilation
-- **Portable** — compiles cleanly for native (`linux-x86_64`, `macos-arm64`, `linux-arm64`) and `wasm32` on Blood `v0.0.21`
+- **`pkg/web_js`** — ES2025 bytecode compiler, NaN-boxed register VM (Tier 0/0.5), and generic `HostBridge` boundary. Pure Blood: `caps: []`, zero `unsafe`, zero `extern`/`ffi`, no DOM/CSSOM/browser dependencies.
+- **`pkg/js_blood_aot`** — opt-in Tier-2 JS/RegIR → pure safe Blood → LLVM `-O3` disk-cached `cdylib` and static AOT compiler. Crosses FFI only through `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`).
+- **`pkg/wasm`** — self-contained pure-Blood WebAssembly runtime (interpreter + Blood emission), `caps: []`, zero `unsafe`, zero FFI.
 
-## Features
+## Packages
 
-- **ES2025 Core Runtime** — Iterator helpers (`Iterator.from`, `.map`/`.filter`/`.take`/`.drop`/`.flatMap`/`.reduce`/`.toArray`/etc.), Explicit Resource Management (`using`, `await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`), `Uint8Array` Base64 & Hex (`fromBase64`/`toBase64`/`setFromBase64`/`fromHex`/`toHex`/`setFromHex`), `Float16Array` & `Math.f16round`, `Promise.withResolvers`/`try`, `Array.fromAsync`, `JSON.rawJSON`/`isRawJSON`, `RegExp.escape`, `/v` unicodeSets set operations (`--`/`&&`/`\q{...}`), inline modifier groups `(?ims-ims:...)`, Unicode 17 properties & duplicate named capture groups, `Set` methods (`union`, `intersection`, `difference`, etc.), `Object.groupBy`/`Map.groupBy`, closures, classes (`#private` fields, static blocks, getters/setters), generators & async generators, `async`/`await`, `Promise` + microtask/timer event loop, `Proxy` & `Reflect`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `Map`/`Set`, `BigInt`, all `TypedArray`s & `DataView`, `Symbol`, `Intl.DateTimeFormat`, `ShadowRealm` & isolated realms, and ES Modules (`import`/`export`)
-- **Full DOM, CSSOM & Web APIs** — live `html.Arena` DOM bindings (`Document`, `Element`, `Node`, `DocumentFragment`, `ShadowRoot`, `DOMParser`, `XMLSerializer`, `Range`, `TreeWalker`, `NodeIterator`, `MutationObserver`, `ResizeObserver`, `CustomElementRegistry`), CSSOM (`CSSStyleDeclaration`, `CSSStyleSheet`, `adoptedStyleSheets`, `getComputedStyle`, `matchMedia`), Events (`EventTarget`, capture/bubble/passive/once/`AbortSignal`, `CustomEvent`, `dispatch_user_event`), URL & `URLSearchParams` (via `web_cap`), `Headers`, `Request`, `Response`, `fetch` (via `service Fetch`), WHATWG Streams (`ReadableStream`, `WritableStream`, `TransformStream`), `TextEncoder`/`TextDecoder`, `FormData`, `Blob`/`File`, `AbortController`, `WebSocket`, `EventSource`, `localStorage`/`sessionStorage`, `requestAnimationFrame`/`setTimeout`/`setInterval` (`Vm.tick`), WebIDL spec introspection (`webidl`), and Canvas 2D command recording (`CanvasCmd`)
+| Directory | Package | Version | `caps` | `test_caps` | Dependencies | Notes |
+|---|---|---|---|---|---|---|
+| `pkg/web_js` | `web_js` | `0.1.0` | `[]` | — | `regex`, `cache` (`.Blood`); `verify` (`test_deps`) | ES2025 compiler + VM (`tier 0`/`0.5`), generic `HostBridge`; pure Blood, zero `unsafe`, zero FFI. |
+| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio]` | `web_js` | Opt-in Tier-2 AOT: SSA IR, AV/PEA/vectorization, Blood emitter, LLVM `-O3` disk cache, live engine/deopt, static AOT. Single `extern service Tier2Loader` in `loader.blood`; FFI is `c/dl_loader.c` plus `libdl` on Linux. |
+| `pkg/wasm` | `wasm` | `0.1.0` | `[]` | `[.Fs, .Process, .Env, .Stdio]` | `[]` | WebAssembly 1.0 + sign-extension + non-trapping float-to-int + bulk-memory + multi-value + SIMD128; interpreter and Blood emission; zero FFI. |
 
-## Installation
+Pure packages (`web_js`, `wasm`) declare `caps: []`, contain zero `unsafe`, zero `extern`, and no `ffi`. `js_blood_aot` is the only package crossing FFI and stays opt-in (never linked into pure consumers). The workspace security auditor enforces these invariants.
 
-Add `js` to your Blood package (targets Blood `v0.0.21`):
+## Tools
+
+| Directory | Package | Entry | Caps | Purpose |
+|---|---|---|---|---|
+| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test`, `test-native`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262` placeholder. |
+| `tools/js-cli` | `js_cli` | `js_cli.main` | `[.Env, .Fs, .Stdio]` | Standalone `web_js.Vm` Script evaluator: `--js-file <paths...>`, `--js-prelude <path\|str>`, `--prelude-str`, `--eval`, `--max-instructions`, `--console`, `--print-result`, `--version`. |
+| `tools/js-bench` | `js_bench` | `js_bench.main` | `[.Env, .Fs, .Process, .Stdio]` | 12 pure-JS core workloads, 8 real-world workloads, differential fuzzer (Tier-0 vs Tier-2 vs optional Node), comparative harness (Node/Bun/Deno/QJS), Tier-2 AOT driver. |
+
+The Test262 runner and corpus manifest are a follow-up; `dev test262` is currently reserved.
 
 ```sh
-blood pkg add --name js github:adonm/blood-js@v0.6.0
+blood pkg fetch
+blood --frozen build --dev js_cli.main -o .tmp/js-cli
+./.tmp/js-cli --prelude-str 'let x = 40' --eval 'x + 2' --print-result
 ```
 
-Or declare it directly in `package.blood`:
+Preludes run before the other scripts in one VM. Within each group, inputs run in argument order, with a separate instruction budget for each Script. A file read, parse, or execution error returns a nonzero exit.
+
+## HostBridge and generic host values
+
+`pkg/web_js/host.blood` defines the open service `HostBridge` (default layer `HostBridge.None`) with 21 hooks:
+
+- **Callable/native boundary:** `call_host_native`, `host_on_missing_global`, `host_lookup_global_fallback`.
+- **Exotic object protocol:** `host_get_member`, `host_set_member`, `host_delete_prop`, `host_has_prop`, `host_enum_keys`, `host_get_own_prop_desc`, `host_define_prop`, `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
+- **Engine/host events:** `host_on_array_mutated`, `host_load_module`, `host_run_microtask`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
+
+Hooks use numeric phases/modes (documented in `host.blood`); core attaches no DOM-specific constants or variants. Host objects are opaque `Value.Host(HostKind, HostId)` pairs: `HostKind { raw: u8 }` is assigned by the host runtime (`0..7`), `HostId { raw: u32 }` is an opaque host handle, and NaN-box tags `0xFFF8_0005..000C` encode host kinds `0..7`. `vm.host_extra_props` is the engine's opaque per-host-handle expando table. Host runtimes supply their layer via `provide { ... }`; standalone execution uses `HostBridge.None`.
+
+Vixen's `pkg/web_runtime` owns DOM/CSSOM compatibility. On cutover to this engine its `WebHostLayer` will map host kinds `node=0, class_list=1, style=2, dataset=3` and supply the microtask kind constants.
+
+## Consuming via Git
+
+Once v0.1.0 is tagged, add `web_js` (and optionally `js_blood_aot` or `wasm`) to `package.blood`:
 
 ```blood
-deps: [Dep { name: "js", source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.6.0" } }]
-```
-
-## Quickstart
-
-### One-line standalone JS evaluation
-
-```blood
-let answer = js.eval_str("[1, 2, 3, 4].reduce((a, b) => a + b, 0)")?
-// answer == "10"
-```
-
-### Reusable VM with globals and `console` capture
-
-```blood
-let vm = js.Vm.new()
-vm.set_global_str("name", "Blood")
-vm.set_global_f64("taxRate", 0.08)
-
-let total = vm.eval_str("""
-    const subtotal = [10, 20, 30].reduce((a, b) => a + b, 0);
-    console.log("hello", name, subtotal);
-    subtotal * (1 + taxRate);
-""")?
-
-let logs = vm.take_console() // ["hello Blood 60"]
-```
-
-### Live DOM & `<script>` execution against `html.Arena`
-
-```blood
-let dom = html.parse("<html><body><div id='app'></div><script>document.getElementById('app').textContent = 'Ready';</script></body></html>")
-let vm = js.Vm.new()
-let report = vm.run_document_scripts(mut dom)
-// report.errors.is_empty() == true
-```
-
-### Live `fetch()` via `service Fetch`
-
-```blood
-pub layer MockFetch: js.Fetch {
-    fn fetch(url: str, method: str, body: str) -> js.FetchReply fails { js.Error } {
-        let _ = (method, body)
-        js.FetchReply {
-            status: 200
-            status_text: "OK"
-            url
-            body: "{\"ok\":true}"
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "web_js"
+            source: .Git { url: "https://github.com/adonm/blood-js.git", tag: "v0.1.0", path: "pkg/web_js" }
         }
-    }
-}
-
-let dom = html.Arena.new()
-let vm = js.Vm.new()
-provide { MockFetch } {
-    let val = vm.eval_with_fetch("fetch('https://example.test/api').then(r => r.json()).then(d => d.ok)", mut dom)?
-    // vm.display(val) == "true"
+    ]
 }
 ```
 
-## Public API (`namespace js`)
-
-| Symbol | Signature | Description |
-|---|---|---|
-| `eval` / `eval_str` | `(source: str) -> Value / str fails { Error }` | One-shot standalone JS evaluation |
-| `Vm` | `pub struct Vm` | Self-contained bytecode JS VM (`heap`, `max_instructions`, `console_logs`, `canvas_cmds`, etc.) |
-| `Value` | `@derive(Copy) pub enum Value` | Zero-`unsafe` handle-based JS value |
-| `Error` | `@derive(Eq, Show) pub enum Error` | `Syntax(str)`, `Runtime(str)`, `FuelExhausted` |
-| `Fetch` / `FetchReply` | `pub service Fetch` / `pub struct FetchReply` | Capability-gated network hook (`Fetch.Offline` default) |
-| `CanvasCmd` | `pub enum CanvasCmd` | Recorded 2D Canvas drawing commands |
-| `Report` / `TickReport` / `EventReport` | `pub struct` | Structured execution, timer/rAF tick, and event dispatch summaries |
-| `Vm.new` | `() -> Vm` | Create a fresh VM with full ES2025 + Web API intrinsics |
-| `Vm.eval_standalone` / `Vm.eval_str` / `Vm.eval_to_string` | `(mut vm: Vm, source: str) -> Value / str fails { Error }` | Evaluate standalone JS without a DOM |
-| `Vm.eval` / `Vm.eval_with_fetch` | `(mut vm: Vm, source: str, mut dom: html.Arena) -> Value ...` | Evaluate JS against a live `html.Arena` (offline or with `Fetch`) |
-| `Vm.run_scripts` / `Vm.run_document_scripts` | `(mut vm: Vm, ..., mut dom: html.Arena) -> Report` | Run script batches or inline `<script>` / `<script type="module">` tags |
-| `Vm.register_module` / `Vm.eval_module` | `(mut vm: Vm, specifier: str, source: str, ...)` | Register and evaluate ES Modules |
-| `Vm.dispatch_user_event` / `_with_fetch` | `(mut vm: Vm, mut dom: html.Arena, ...)` | Dispatch DOM user events (`click`, `input`, `keydown`, etc.) |
-| `Vm.tick` / `Vm.tick_with_fetch` / `Vm.has_pending_work` | `(mut vm: Vm, mut dom: html.Arena, now_ms: u64) -> TickReport` | Advance `setTimeout`, `setInterval`, and `requestAnimationFrame` |
-| `Vm.set_location` / `Vm.set_user_agent` / `Vm.set_timezone` | `(mut vm: Vm, ...)` | Configure `window.location`, `navigator.userAgent`, and host timezone |
-| `Vm.set_global_str` / `_f64` / `_bool` / `_val` / `Vm.get_global` | `(mut vm: Vm, name: str, ...)` | Read and write globals on `globalThis` |
-| `Vm.take_console` / `Vm.display` | `(mut vm: Vm) -> Vec<str>` / `(vm: Vm, val: Value) -> str` | Drain `console` output and format JS values |
-| `Vm.ws_open` / `Vm.ws_deliver_message` / `Vm.ws_take_outgoing` / `Vm.sse_deliver_event` | `(mut vm: Vm, ...)` | Host bridges for `WebSocket` and `EventSource` |
-| `Vm.collect_garbage` / `Vm.create_realm` / `Vm.drain_microtasks` | `(mut vm: Vm, ...)` | Mark-and-sweep GC, isolated realms, and microtask draining |
-
-## Development
+Or with the CLI:
 
 ```sh
-blood pkg lock
-blood check --all-errors
-blood lint js
-BLOOD_JOBS=2 blood test
+blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/web_js
+# AOT is opt-in and requires capabilities + allow_ffi on the direct dep:
+blood pkg add github:adonm/blood-js@v0.1.0 --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
 ```
 
-## License
+Minimal API:
 
-Apache-2.0 — see [LICENSE](LICENSE).
+```blood
+let vm = web_js.Vm.new()
+let value = vm.eval_standalone("1 + 2")?
+```
+
+`js_blood_aot` requires `caps: [.Env, .Fs, .Process]` and `allow_ffi: true` on the consumer's dependency declaration; Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts. `pkg/wasm` is dependency-free.
+
+## Verification
+
+Use Blood v0.0.25, Clang 16+, and bandage v0.2.1 on `PATH`.
+
+```sh
+export BLOOD_JOBS=2 BLOOD_THREADS=2
+blood pkg fetch
+blood --frozen build --dev dev.main -o .tmp/blood-js-dev
+./.tmp/blood-js-dev verify
+```
+
+`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits the three engine packages, checks the bandage baseline, runs the JS VM tests and native Wasm/tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
+
+Additional commands:
+
+```sh
+./.tmp/blood-js-dev test-aot            # pkg/js_blood_aot (includes slow AOT tests; needs Clang)
+./.tmp/blood-js-dev test-all            # fast + native + AOT lanes
+./.tmp/blood-js-dev bench-build --release
+./.tmp/blood-js-dev bench --suite
+./.tmp/blood-js-dev bench --realworld
+./.tmp/blood-js-dev bench-all --tier2   # core + realworld suites with AOT
+./.tmp/blood-js-dev bench --compare --engines blood-release,node --rounds 1 --iters 1 --warmup 0
+```
+
+Platform support: Linux and macOS for the pure packages and AOT (macOS uses libSystem `dlopen`); Windows is deferred for AOT (no Windows link block or `#ifdef _WIN32`). `wasm` and `web_js` are portable Blood.
+
+## Provenance
+
+Seeded from `adonm/blood-web` tag `v0.14.0` (`a366c3ea352b6d8554cdfc55ffdf3eea86898127`), Apache-2.0. Sources were extracted with package/namespace renames (`js` → `web_js`, `pkg/js-blood-aot` → `pkg/js_blood_aot`), genericization of the HostBridge core from four DOM-named value variants to `Value.Host(HostKind, HostId)`, and removal of DOM-coupled benchmark workloads. See `LICENSE`, `THIRD_PARTY.md`, and `ARCHITECTURE.md`.
