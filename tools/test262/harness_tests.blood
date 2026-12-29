@@ -1,0 +1,158 @@
+namespace test262_runner
+
+test "CanBlockIsFalse disables Atomics.wait suspension and CanBlockIsTrue enables it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("test262-canblock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        setup_minimal_harness(root)?
+
+        write_fixture(root, "test/built-ins/Atomics/wait/can-block-false.js", """
+/*---
+description: CanBlockIsFalse sets vm.can_block = false
+flags: [CanBlockIsFalse]
+---*/
+const i32a = new Int32Array(new SharedArrayBuffer(16));
+let threw = false;
+try {
+  Atomics.wait(i32a, 0, 0, 0);
+} catch (e) {
+  threw = e instanceof TypeError;
+}
+assert.sameValue(threw, true);
+""")?
+        let false_res = run_test(root, "test/built-ins/Atomics/wait/can-block-false.js", 5_000_000)
+        assert false_res.status == "pass"
+
+        write_fixture(root, "test/built-ins/Atomics/wait/can-block-true.js", """
+/*---
+description: CanBlockIsTrue allows Atomics.wait timeout
+flags: [CanBlockIsTrue]
+---*/
+const i32a = new Int32Array(new SharedArrayBuffer(16));
+assert.sameValue(Atomics.wait(i32a, 0, 0, 0), "timed-out");
+""")?
+        let true_res = run_test(root, "test/built-ins/Atomics/wait/can-block-true.js", 5_000_000)
+        assert true_res.status == "pass"
+
+        write_fixture(root, "test/built-ins/Atomics/wait/can-block-conflict.js", """
+/*---
+description: conflicting CanBlock flags are blocked
+flags: [CanBlockIsFalse, CanBlockIsTrue]
+---*/
+""")?
+        let conflict_res = run_test(root, "test/built-ins/Atomics/wait/can-block-conflict.js", 5_000_000)
+        assert conflict_res.status == "blocked"
+        assert conflict_res.detail == "conflicting CanBlock flags"
+    }
+}
+
+test "$262.agent supports monotonicNow and cleanly blocks multi-threaded agent calls" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("test262-agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        setup_minimal_harness(root)?
+
+        write_fixture(root, "test/built-ins/Atomics/waitAsync/monotonic.js", """
+/*---
+description: monotonicNow advances monotonically and getReport can be bound without throwing
+---*/
+const boundGetReport = $262.agent.getReport.bind($262.agent);
+assert.sameValue(typeof boundGetReport, "function");
+const t0 = $262.agent.monotonicNow();
+const t1 = $262.agent.monotonicNow();
+assert.sameValue(typeof t0, "number");
+assert.sameValue(t1 > t0, true);
+""")?
+        let mono_res = run_test(root, "test/built-ins/Atomics/waitAsync/monotonic.js", 5_000_000)
+        assert mono_res.status == "pass"
+
+        write_fixture(root, "test/built-ins/Atomics/wait/agent-start-blocked.js", """
+/*---
+description: calling $262.agent.start reports an unsupported host limitation
+---*/
+$262.agent.start("1 + 1");
+""")?
+        let blocked_res = run_test(root, "test/built-ins/Atomics/wait/agent-start-blocked.js", 5_000_000)
+        assert blocked_res.status == "blocked"
+        assert blocked_res.scenarios.len() == 2
+        assert blocked_res.scenarios[0].status == "blocked"
+        assert blocked_res.scenarios[0].detail.contains("$262.agent")
+    }
+}
+
+test "parse_options validates --path prefixes and rejects manifest conflicts" {
+    let ok = try parse_options(["--corpus", "/tmp/test262", "--path", "test/built-ins/ShadowRealm/", "--path", "test/language/comments/hashbang/use-strict.js"])
+    assert ok is .Ok(_)
+    if ok is .Ok(opts) {
+        assert opts.paths.len() == 2
+        assert opts.manifest.is_empty()
+    }
+
+    let def = try parse_options(["--corpus", "/tmp/test262"])
+    assert def is .Ok(_)
+    if def is .Ok(opts) {
+        assert opts.paths.is_empty()
+        assert opts.manifest == "conformance/es2025-core.txt"
+    }
+
+    let conflict_manifest = try parse_options(["--corpus", "/tmp/test262", "--manifest", "conformance/smoke.txt", "--path", "test/built-ins/ShadowRealm/"])
+    assert conflict_manifest is .Err(_)
+
+    let conflict_smoke = try parse_options(["--corpus", "/tmp/test262", "--smoke", "--path", "test/built-ins/ShadowRealm/"])
+    assert conflict_smoke is .Err(_)
+
+    let bad_path = try parse_options(["--corpus", "/tmp/test262", "--path", "../escape/"])
+    assert bad_path is .Err(_)
+
+    let bad_fixture = try parse_options(["--corpus", "/tmp/test262", "--path", "test/language/module-code/foo_FIXTURE.js"])
+    assert bad_fixture is .Err(_)
+}
+
+test "run lists paths via --help, --manifest, and --path against a tracked corpus" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let help_code = run(["--help"])?
+        assert help_code == 0u8
+        let help_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert help_out.contains("--path PREFIX")
+
+        let tmp = std.r#test.TempDir.with_prefix("test262-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        write_fixture(root, "harness/assert.js", "")?
+        write_fixture(root, "test/built-ins/ShadowRealm/a.js", "/*---\n---*/\n")?
+        write_fixture(root, "test/built-ins/ShadowRealm/a_FIXTURE.js", "export const x = 1;\n")?
+        write_fixture(root, "test/language/comments/hashbang/b.js", "/*---\n---*/\n")?
+
+        let _ = git(root, ["init", "-q"])?
+        let _ = git(root, ["config", "user.email", "test@example.com"])?
+        let _ = git(root, ["config", "user.name", "Test"])?
+        let _ = git(root, ["add", "harness", "test"])?
+        let _ = git(root, ["commit", "-q", "-m", "init"])?
+        let rev = git(root, ["rev-parse", "HEAD"])?.trim()
+
+        let manifest_path = std.path.join(root, "sample.txt")
+        std.sys.write_text(
+            manifest_path,
+            "revision $rev\npaths 1\n+ test/built-ins/ShadowRealm/\n",
+        )?
+
+        let m_code = run(["--corpus", root.clone(), "--manifest", manifest_path, "--list"])?
+        assert m_code == 0u8
+        let p_code = run([
+            "--corpus",
+            root,
+            "--path",
+            "test/built-ins/ShadowRealm/",
+            "--path",
+            "test/language/comments/hashbang/b.js",
+            "--list",
+        ])?
+        assert p_code == 0u8
+        let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert out.contains("test/built-ins/ShadowRealm/a.js")
+        assert out.contains("test/language/comments/hashbang/b.js")
+        assert !out.contains("a_FIXTURE.js")
+    }
+}

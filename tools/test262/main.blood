@@ -6,7 +6,8 @@ priv struct RunnerError {
 
 priv struct Options {
     pub corpus: str = ""
-    pub manifest: str = "conformance/es2025-core.txt"
+    pub manifest: str = ""
+    pub paths: Vec<str> = []
     pub filter: str = ""
     pub json: str = ""
     pub jobs: u64 = 8
@@ -32,6 +33,7 @@ priv fn usage() -> str {
     r#"Usage: test262 --corpus PATH [options]
   --manifest FILE       Select paths by manifest (default: conformance/es2025-core.txt)
   --smoke               Use conformance/smoke.txt
+  --path PREFIX         Select tracked test/ directory (trailing /) or test/...js file (repeatable)
   --filter TEXT         Run only selected paths containing TEXT
   --list                Print selected paths instead of running tests
   --json FILE           Write a per-path and per-scenario JSON report
@@ -69,6 +71,12 @@ priv fn parse_options(args: Vec<str>) -> Options fails { RunnerError } {
         match key {
             "--corpus" => opts.corpus = value.clone()
             "--manifest" => opts.manifest = value.clone()
+            "--path" => {
+                if !valid_rule_path(value) {
+                    fail RunnerError { message: "invalid --path: expected a test/.../ directory or test/...js file" }
+                }
+                opts.paths.push(value.clone())
+            }
             "--filter" => opts.filter = value.clone()
             "--json" => opts.json = value.clone()
             "--jobs" => opts.jobs = number(value, key, 64)?
@@ -78,6 +86,12 @@ priv fn parse_options(args: Vec<str>) -> Options fails { RunnerError } {
         }
     }
     if opts.corpus.is_empty() { fail RunnerError { message: "--corpus is required" } }
+    if !opts.paths.is_empty() && !opts.manifest.is_empty() {
+        fail RunnerError { message: "--path cannot be combined with --manifest or --smoke" }
+    }
+    if opts.paths.is_empty() && opts.manifest.is_empty() {
+        opts.manifest = "conformance/es2025-core.txt"
+    }
     opts
 }
 
@@ -158,13 +172,19 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
     if !args.is_empty() && args[0] == "--worker" { return run_worker(args)? }
     let opts = parse_options(args)?
-    let manifest = read_manifest(opts.manifest)?
-    let paths = select_paths(manifest, opts.corpus, opts.filter)?
+    let (revision, paths) = if !opts.paths.is_empty() {
+        opts.manifest = std.text.join(opts.paths, ",")
+        select_paths_from_prefixes(opts.paths, opts.corpus, opts.filter)?
+    } else {
+        let manifest = read_manifest(opts.manifest)?
+        let selected = select_paths(manifest, opts.corpus, opts.filter)?
+        (manifest.revision, selected)
+    }
     if opts.list {
         write_stdout("${std.text.join(paths, "\n")}\n")?
         return 0u8
     }
-    let report = run_paths(opts, manifest.revision, paths)?
+    let report = run_paths(opts, revision, paths)?
     if !opts.json.is_empty() {
         try { std.sys.write_text(opts.json, std.json.encode(report))? } catch {
             e => fail RunnerError { message: "cannot write ${opts.json}: ${e.kind.message()}" }
