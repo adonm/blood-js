@@ -1,6 +1,26 @@
 namespace js_cli
 
-test "parse_args handles flags, files, preludes, eval, and errors" {
+priv fn run_captured(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { std.sys.Fs } {
+    let .Ok(opts) = parse_args(args) else {
+        assert false
+        return (2u8, "", "parse_args failed")
+    }
+    provide { std.sys.Stdio.Capture } {
+        if !stdin_text.is_empty() {
+            std.sys.Stdio.Capture.feed_text(stdin_text)
+        }
+        let rc = run(opts)
+        let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        let err = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
+        (rc, out, err)
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    assert (try std.sys.write_text(path, content)).is_ok()
+}
+
+test "parse_args handles flags, files, positional scripts, modules, stdin, and errors" {
     let .Ok(o) = parse_args([
         "--js-file",
         "a.js",
@@ -13,25 +33,44 @@ test "parse_args handles flags, files, preludes, eval, and errors" {
         "globalThis.flag2 = 2;",
         "--eval",
         "1 + 2",
+        "--stdin",
+        "-",
+        "pos.js",
+        "--module",
         "--max-instructions",
         "1234",
         "--console",
         "--print-result",
+        "--",
+        "-dash-file.js",
     ]) else {
         assert false
         return
     }
-    assert o.scripts.len() == 3u64
+    assert o.scripts.len() == 7u64
     assert o.scripts[0] is .File("a.js")
     assert o.scripts[1] is .File("b.js")
     assert o.scripts[2] is .Source("--eval", "1 + 2")
+    assert o.scripts[3] is .Stdin
+    assert o.scripts[4] is .Stdin
+    assert o.scripts[5] is .File("pos.js")
+    assert o.scripts[6] is .File("-dash-file.js")
     assert o.preludes.len() == 3u64
     assert o.preludes[0] is .Prelude("harness/sta.js")
     assert o.preludes[1] is .Prelude("globalThis.flag = 1;")
     assert o.preludes[2] is .Source("--prelude-str", "globalThis.flag2 = 2;")
+    assert o.module_mode
     assert o.max_instructions == 1234u64
     assert o.console
     assert o.print_result
+
+    let .Ok(short_m) = parse_args(["-m", "entry.js"]) else {
+        assert false
+        return
+    }
+    assert short_m.module_mode
+    assert short_m.scripts.len() == 1u64
+    assert short_m.scripts[0] is .File("entry.js")
 
     let .Ok(v) = parse_args(["--version"]) else {
         assert false
@@ -44,8 +83,10 @@ test "parse_args handles flags, files, preludes, eval, and errors" {
     assert parse_args(["--max-instructions", "0"]).is_err()
     assert parse_args(["--max-instructions", "abc"]).is_err()
     assert parse_args(["--js-prelude"]).is_err()
+    assert parse_args(["--prelude-str"]).is_err()
+    assert parse_args(["--eval"]).is_err()
     assert parse_args(["--bogus"]).is_err()
-    assert parse_args(["stray.js"]).is_err()
+    assert parse_args(["-z"]).is_err()
 }
 
 test "parse_max_instructions accepts positive integers only" {
@@ -66,7 +107,144 @@ test "usage text mentions all public flags" {
     let u = usage_text()
     assert u.contains("--js-file")
     assert u.contains("--js-prelude")
+    assert u.contains("--module")
+    assert u.contains("--stdin")
     assert u.contains("--max-instructions")
     assert u.contains("--console")
     assert u.contains("--version")
+}
+
+test "run evaluates positional script file and stdin with prelude and console" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-script") else {
+            assert false
+            return
+        }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let script_path = std.path.join(dir, "hello.js")
+        write_file(script_path, "console.log('hi ' + globalThis.who); 21 * 2;")
+
+        let (rc, out, err) = run_captured(
+            ["--prelude-str", "globalThis.who = 'blood';", "--console", "--print-result", script_path],
+            "",
+        )
+        assert rc == 0u8
+        assert err.is_empty()
+        assert out == "hi blood\n42\n"
+
+        let (rc_stdin, out_stdin, err_stdin) = run_captured(
+            ["--prelude-str", "const base = 10;", "--print-result", "-"],
+            "base + 32",
+        )
+        assert rc_stdin == 0u8
+        assert err_stdin.is_empty()
+        assert out_stdin == "42\n"
+
+        let (rc_stdin2, out_stdin2, err_stdin2) = run_captured(
+            ["--stdin", "--console"],
+            "console.log('from-stdin');",
+        )
+        assert rc_stdin2 == 0u8
+        assert err_stdin2.is_empty()
+        assert out_stdin2 == "from-stdin\n"
+
+        let (rc_empty, _, err_empty) = run_captured([], "")
+        assert rc_empty == 2u8
+        assert err_empty.contains("no script provided")
+    }
+}
+
+test "run evaluates ES modules with relative imports, nested dirs, re-exports, caching, and promises" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-mod") else {
+            assert false
+            return
+        }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let sub_dir = std.path.join(dir, "sub")
+        assert (try std.sys.Fs.make_dir_all(sub_dir)).is_ok()
+
+        write_file(
+            std.path.join(dir, "shared.mjs"),
+            "globalThis.sharedLoads = (globalThis.sharedLoads || 0) + 1;\nexport const BASE = 10;\n",
+        )
+        write_file(
+            std.path.join(sub_dir, "leaf.mjs"),
+            "export default function mul(a, b) { return a * b; }\nexport const BONUS = 2;\n",
+        )
+        write_file(
+            std.path.join(sub_dir, "mid.mjs"),
+            "import mul, { BONUS } from './leaf.mjs';\nimport { BASE } from '../shared.mjs';\nexport { BONUS } from './leaf.mjs';\nexport const COMPUTED = mul(BASE, 4) + BONUS;\n",
+        )
+        write_file(
+            std.path.join(dir, "sibling.mjs"),
+            "import { BASE } from './shared.mjs';\nexport const SIB = BASE + 5;\n",
+        )
+        let entry_path = std.path.join(dir, "entry.mjs")
+        write_file(
+            entry_path,
+            "import { COMPUTED, BONUS } from './sub/mid.mjs';\nimport * as sib from './sibling.mjs';\nconst localOnly = 999;\nexport const total = COMPUTED + sib.SIB + BONUS;\nexport default total + (globalThis.offset || 0);\nconsole.log('loads=' + globalThis.sharedLoads + ',total=' + total + ',leaked=' + (typeof globalThis.localOnly));\nPromise.resolve('async-ok').then(v => console.log(v));\n",
+        )
+
+        // Auto-detected .mjs entry without --module flag
+        let (rc, out, err) = run_captured(
+            ["--prelude-str", "globalThis.offset = 1;", "--console", "--print-result", entry_path],
+            "",
+        )
+        assert rc == 0u8
+        assert err.is_empty()
+        assert out.contains("loads=1,total=59,leaked=undefined\n")
+        assert out.contains("async-ok\n")
+        assert out.contains("[Module { default: 60, total: 59 }]\n")
+
+        // Explicit --module on a .js file importing via extension fallback and absolute path
+        let js_mod_path = std.path.join(dir, "explicit.js")
+        write_file(
+            js_mod_path,
+            "import { BASE } from './shared';\nexport const doubled = BASE * 2;\n",
+        )
+        let (rc2, out2, err2) = run_captured(["--module", "--print-result", js_mod_path], "")
+        assert rc2 == 0u8
+        assert err2.is_empty()
+        assert out2 == "[Module { doubled: 20 }]\n"
+
+        // --module with stdin importing an absolute module path
+        let shared_abs = std.path.join(dir, "shared.mjs")
+        let (rc3, out3, err3) = run_captured(
+            ["--module", "--console", "--print-result", "-"],
+            "import { BASE } from '$shared_abs';\nconsole.log('stdin-mod=' + BASE);\nexport const ok = BASE + 1;\n",
+        )
+        assert rc3 == 0u8
+        assert err3.is_empty()
+        assert out3 == "stdin-mod=10\n[Module { ok: 11 }]\n"
+    }
+}
+
+test "run reports missing module imports and strict-mode module errors cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-err") else {
+            assert false
+            return
+        }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+
+        let missing_imp = std.path.join(dir, "bad_import.mjs")
+        write_file(missing_imp, "import { nope } from './does_not_exist.mjs';\nconsole.log(nope);\n")
+        let (rc1, _, err1) = run_captured([missing_imp], "")
+        assert rc1 == 1u8
+        assert err1.contains("Cannot resolve ES module")
+
+        let strict_err = std.path.join(dir, "strict_fail.js")
+        write_file(strict_err, "undeclaredVar = 123;\n")
+        let (rc2, _, err2) = run_captured(["--module", strict_err], "")
+        assert rc2 == 1u8
+        assert err2.contains("ReferenceError")
+
+        let (rc3, _, err3) = run_captured([std.path.join(dir, "nonexistent.js")], "")
+        assert rc3 == 1u8
+        assert err3.contains("cannot read")
+    }
 }

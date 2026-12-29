@@ -2,11 +2,13 @@ namespace js_cli
 
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 500_000_000
+pub const MAX_STDIN_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 pub enum Script {
     File(str)
     Source(str, str)
     Prelude(str)
+    Stdin
 }
 
 pub struct CliOptions {
@@ -14,25 +16,30 @@ pub struct CliOptions {
     pub help: bool
     pub console: bool
     pub print_result: bool
+    pub module_mode: bool
     pub max_instructions: u64
     pub preludes: Vec<Script>
     pub scripts: Vec<Script>
 }
 
 pub fn usage_text() -> str {
-    r#"js_cli 0.1.0 — standalone web_js Script evaluator
+    r#"js_cli 0.1.0 — standalone web_js Script & ES Module evaluator
 
-Usage: js_cli [options]
+Usage: js_cli [options] [file...]
 
 Options:
+  [file...]                  Evaluate positional script/module file(s) (.mjs auto-enables module mode)
   --js-file <path...>        Evaluate script file(s) in order in one VM
   --js-prelude <path|str>    Evaluate file if it exists, otherwise literal JS source (repeatable)
   --prelude-str <code>       Evaluate literal JS source as a prelude (repeatable)
-  --eval <code>              Evaluate literal JS source (repeatable)
+  -e, --eval <code>          Evaluate literal JS source (repeatable)
+  --stdin, -                 Evaluate JS source read from standard input
+  -m, --module               Evaluate script(s) as ES modules with filesystem import resolution
   --max-instructions <n>     Instruction budget per script (default: 500000000)
   --console                  Print captured console.log/warn/error/info lines
-  --print-result             Print completion value of the last script
-  --version                  Print version and exit
+  --print-result             Print completion value (or module namespace) of the last script
+  --                         Treat all remaining arguments as file paths
+  -V, --version              Print version and exit
   -h, --help                 Show this help text"#
 }
 
@@ -41,80 +48,118 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File
 }
 
+priv fn parse_value_flag(args: Vec<str>, i: u64, mut opts: CliOptions) -> Result<u64, str> {
+    let arg = args[i]
+    if arg == "--max-instructions" {
+        if i + 1u64 >= args.len() {
+            return .Err("js_cli: --max-instructions requires an integer")
+        }
+        match parse_max_instructions(args[i + 1u64]) {
+            .Ok(n) => { opts.max_instructions = n }
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(i + 2u64)
+    }
+    if arg.starts_with("--max-instructions=") {
+        match parse_max_instructions(str_slice(arg, 19u64, arg.len())) {
+            .Ok(n) => { opts.max_instructions = n }
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(i + 1u64)
+    }
+    if arg == "--js-prelude" {
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+            return .Err("js_cli: --js-prelude requires <path|source>")
+        }
+        opts.preludes.push(.Prelude(args[i + 1u64].clone()))
+        return .Ok(i + 2u64)
+    }
+    if arg == "--prelude-str" {
+        if i + 1u64 >= args.len() {
+            return .Err("js_cli: --prelude-str requires <source>")
+        }
+        opts.preludes.push(.Source("--prelude-str", args[i + 1u64].clone()))
+        return .Ok(i + 2u64)
+    }
+    if arg == "--eval" || arg == "-e" {
+        if i + 1u64 >= args.len() {
+            return .Err("js_cli: $arg requires <source>")
+        }
+        opts.scripts.push(.Source("--eval", args[i + 1u64].clone()))
+        return .Ok(i + 2u64)
+    }
+    if arg == "--js-file" {
+        let next = i + 1u64
+        while next < args.len() && !args[next].starts_with("-") {
+            opts.scripts.push(.File(args[next].clone()))
+            next += 1u64
+        }
+        if next == i + 1u64 {
+            return .Err("js_cli: --js-file requires at least one path")
+        }
+        return .Ok(next)
+    }
+    .Err("js_cli: unexpected argument `$arg`")
+}
+
+priv fn parse_flag(args: Vec<str>, i: u64, mut opts: CliOptions) -> Result<u64, str> {
+    let arg = args[i]
+    if arg == "-h" || arg == "--help" {
+        opts.help = true
+        return .Ok(i + 1u64)
+    }
+    if arg == "--version" || arg == "-V" {
+        opts.version = true
+        return .Ok(i + 1u64)
+    }
+    if arg == "--console" {
+        opts.console = true
+        return .Ok(i + 1u64)
+    }
+    if arg == "--print-result" {
+        opts.print_result = true
+        return .Ok(i + 1u64)
+    }
+    if arg == "--module" || arg == "-m" {
+        opts.module_mode = true
+        return .Ok(i + 1u64)
+    }
+    if arg == "--stdin" || arg == "-" {
+        opts.scripts.push(.Stdin)
+        return .Ok(i + 1u64)
+    }
+    parse_value_flag(args, i, mut opts)
+}
+
 pub fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
     let opts = CliOptions {
         version: false
         help: false
         console: false
         print_result: false
+        module_mode: false
         max_instructions: DEFAULT_MAX_INSTRUCTIONS
         preludes: []
         scripts: []
     }
-    let i: u64 = 0
+    let i: u64 = 0u64
+    let positional_only = false
     while i < args.len() {
         let arg = args[i]
-        if arg == "-h" || arg == "--help" {
-            opts.help = true
-            i += 1
-        } else if arg == "--version" || arg == "-V" {
-            opts.version = true
-            i += 1
-        } else if arg == "--console" {
-            opts.console = true
-            i += 1
-        } else if arg == "--print-result" {
-            opts.print_result = true
-            i += 1
-        } else if arg == "--max-instructions" {
-            if i + 1u64 >= args.len() {
-                return .Err("js_cli: --max-instructions requires an integer")
-            }
-            match parse_max_instructions(args[i + 1u64]) {
-                .Ok(n) => {
-                    opts.max_instructions = n
-                }
+        if positional_only {
+            opts.scripts.push(.File(arg.clone()))
+            i += 1u64
+        } else if arg == "--" {
+            positional_only = true
+            i += 1u64
+        } else if arg.starts_with("-") {
+            match parse_flag(args, i, mut opts) {
+                .Ok(next) => { i = next }
                 .Err(e) => return .Err(e)
-            }
-            i += 2
-        } else if arg.starts_with("--max-instructions=") {
-            match parse_max_instructions(str_slice(arg, 19u64, arg.len())) {
-                .Ok(n) => {
-                    opts.max_instructions = n
-                }
-                .Err(e) => return .Err(e)
-            }
-            i += 1
-        } else if arg == "--js-prelude" {
-            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
-                return .Err("js_cli: --js-prelude requires <path|source>")
-            }
-            opts.preludes.push(.Prelude(args[i + 1u64].clone()))
-            i += 2
-        } else if arg == "--prelude-str" {
-            if i + 1u64 >= args.len() {
-                return .Err("js_cli: --prelude-str requires <source>")
-            }
-            opts.preludes.push(.Source("--prelude-str", args[i + 1u64].clone()))
-            i += 2
-        } else if arg == "--eval" || arg == "-e" {
-            if i + 1u64 >= args.len() {
-                return .Err("js_cli: $arg requires <source>")
-            }
-            opts.scripts.push(.Source("--eval", args[i + 1u64].clone()))
-            i += 2
-        } else if arg == "--js-file" {
-            i += 1
-            let first = i
-            while i < args.len() && !args[i].starts_with("-") {
-                opts.scripts.push(.File(args[i].clone()))
-                i += 1
-            }
-            if i == first {
-                return .Err("js_cli: --js-file requires at least one path")
             }
         } else {
-            return .Err("js_cli: unexpected argument `$arg`")
+            opts.scripts.push(.File(arg.clone()))
+            i += 1u64
         }
     }
     .Ok(opts)
@@ -148,6 +193,16 @@ priv fn read_text_checked(path: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
+priv fn read_stdin_checked() -> Result<str, str> needs { std.sys.Stdio } {
+    try {
+        let bytes = std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)?
+        .Ok(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .Err("js_cli: cannot read stdin")
+        std.Malformed { .. } => .Err("js_cli: invalid UTF-8 on stdin")
+    }
+}
+
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("js_cli: stdout write error")
@@ -163,41 +218,129 @@ priv fn flush_console(mut vm: web_js.Vm, enabled: bool) needs { std.sys.Stdio } 
     }
 }
 
+priv struct LoadedInput {
+    pub label: str
+    pub source: str
+    pub as_module: bool
+    pub module_specifier: str
+    pub base_dir: str
+}
+
+priv fn load_script_input(
+    script: Script,
+    is_prelude: bool,
+    module_mode: bool,
+    seq: u64,
+) -> Result<LoadedInput, str> needs { std.sys.Fs, std.sys.Stdio } {
+    match script {
+        .File(path) => {
+            let source = match read_text_checked(path) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let as_module = !is_prelude && (module_mode || path.ends_with(".mjs"))
+            let resolved = if as_module { canonical_or_normalized(path) } else { "" }
+            let base_dir = if as_module { parent_dir(resolved) } else { "" }
+            .Ok(LoadedInput {
+                label: path.clone()
+                source
+                as_module
+                module_specifier: resolved
+                base_dir
+            })
+        }
+        .Prelude(value) => {
+            if is_file(value) {
+                let source = match read_text_checked(value) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                .Ok(LoadedInput {
+                    label: value.clone()
+                    source
+                    as_module: false
+                    module_specifier: ""
+                    base_dir: ""
+                })
+            } else {
+                .Ok(LoadedInput {
+                    label: "--js-prelude"
+                    source: value.clone()
+                    as_module: false
+                    module_specifier: ""
+                    base_dir: ""
+                })
+            }
+        }
+        .Source(name, source) => {
+            let as_module = !is_prelude && module_mode
+            let base_dir = if as_module { canonical_or_normalized(".") } else { "" }
+            .Ok(LoadedInput {
+                label: name.clone()
+                source: source.clone()
+                as_module
+                module_specifier: "<$name:$seq>"
+                base_dir
+            })
+        }
+        .Stdin => {
+            let source = match read_stdin_checked() {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let as_module = !is_prelude && module_mode
+            let base_dir = if as_module { canonical_or_normalized(".") } else { "" }
+            .Ok(LoadedInput {
+                label: "<stdin>"
+                source
+                as_module
+                module_specifier: "<stdin:$seq>"
+                base_dir
+            })
+        }
+    }
+}
+
 priv fn eval_one(
     mut vm: web_js.Vm,
+    host_state: view std.sync.Mutex<ModuleHostState>,
     script: Script,
+    is_prelude: bool,
+    module_mode: bool,
+    seq: u64,
     print_console: bool,
     print_result: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let (label, input, from_file) = match script {
-        .File(path) => (path.clone(), path.clone(), true)
-        .Prelude(value) => {
-            if is_file(value) {
-                (value.clone(), value.clone(), true)
-            } else {
-                ("--js-prelude", value.clone(), false)
-            }
+    let loaded = match load_script_input(script, is_prelude, module_mode, seq) {
+        .Ok(inp) => inp
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e)
+            return 1u8
         }
-        .Source(name, source) => (name.clone(), source.clone(), false)
     }
-    let source = if from_file {
-        match read_text_checked(input) {
-            .Ok(s) => s
+    vm.instructions = 0
+    if loaded.as_module {
+        let res = eval_module_entry(mut vm, host_state, loaded.module_specifier, loaded.source, loaded.base_dir)
+        let ns_oid = match move res {
+            .Ok(oid) => oid
             .Err(e) => {
-                std.sys.Stdio.eprintln(e)
+                flush_console(mut vm, print_console)
+                std.sys.Stdio.eprintln("js_cli: ${loaded.label}: ${e.message()}")
                 return 1u8
             }
         }
-    } else {
-        input
+        flush_console(mut vm, print_console)
+        if print_result {
+            write_stdout("${format_module_namespace(vm, ns_oid)}\n")
+        }
+        return 0u8
     }
-    vm.instructions = 0
-    let res = try vm.eval_standalone(source)
+    let res = try vm.eval_standalone(loaded.source)
     let val = match move res {
         .Ok(v) => v
         .Err(e) => {
             flush_console(mut vm, print_console)
-            std.sys.Stdio.eprintln("js_cli: $label: ${e.message()}")
+            std.sys.Stdio.eprintln("js_cli: ${loaded.label}: ${e.message()}")
             return 1u8
         }
     }
@@ -211,22 +354,38 @@ priv fn eval_one(
 pub fn run(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let total = opts.preludes.len() + opts.scripts.len()
     if total == 0u64 {
-        std.sys.Stdio.eprintln("js_cli: no script provided (use --js-file, --js-prelude, or --eval)")
+        std.sys.Stdio.eprintln("js_cli: no script provided (pass a file, -, --stdin, --js-file, --js-prelude, or --eval)")
         return 2u8
     }
 
     let vm = web_js.Vm.new()
     vm.max_instructions = opts.max_instructions
+    let host_state = std.sync.Mutex.new(ModuleHostState {})
+    let rc_out: u8 = 0u8
     for i in 0..total {
-        let script = if i < opts.preludes.len() {
+        let is_prelude = i < opts.preludes.len()
+        let script = if is_prelude {
             opts.preludes[i].clone()
         } else {
             opts.scripts[i - opts.preludes.len()].clone()
         }
-        let rc = eval_one(mut vm, script, opts.console, opts.print_result && i + 1u64 == total)
-        if rc != 0u8 { return rc }
+        let rc = eval_one(
+            mut vm,
+            host_state,
+            script,
+            is_prelude,
+            opts.module_mode,
+            i,
+            opts.console,
+            opts.print_result && i + 1u64 == total,
+        )
+        if rc != 0u8 {
+            rc_out = rc
+            break
+        }
     }
-    0u8
+    let _ = std.sync.Mutex.into_inner(move host_state)
+    rc_out
 }
 
 pub fn main() -> u8 {
