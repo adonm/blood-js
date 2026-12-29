@@ -354,6 +354,22 @@ priv fn numeric_step_vm(mut heap: Heap, v: Value, is_inc: bool) -> Value {
 // eval() and Function() Constructor
 // =========================================================================
 
+priv fn is_js_line_terminator_at(src: str, pos: u64) -> bool {
+    let c = src.byte(pos)
+    if c == '\n' || c == '\r' { return true }
+    c == 0xE2 && pos + 2 < src.len() && src.byte(pos + 1) == 0x80 && (src.byte(pos + 2) == 0xA8 || src.byte(pos + 2) == 0xA9)
+}
+
+priv fn are_ascii_alpha_flags(src: str, start: u64) -> bool {
+    let i = start
+    while i < src.len() {
+        let fb = src.byte(i)
+        if !((fb >= 'a' && fb <= 'z') || (fb >= 'A' && fb <= 'Z')) { return false }
+        i += 1
+    }
+    true
+}
+
 priv fn try_parse_standalone_regexp_eval(src: str) -> Option<(str, str)> {
     let n = src.len()
     if n < 3 || src.byte(0) != '/' { return .None }
@@ -364,57 +380,139 @@ priv fn try_parse_standalone_regexp_eval(src: str) -> Option<(str, str)> {
     let slash_pos: u64 = 0
     let closed = false
     while i < n {
+        if is_js_line_terminator_at(src, i) { return .None }
         let c = src.byte(i)
-        if c == '\n' || c == '\r' { return .None }
-        if c == 0xE2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xA8 || src.byte(i + 2) == 0xA9) {
-            return .None
-        }
         if c == '\\' {
-            if i + 1 >= n { return .None }
+            if i + 1 >= n || is_js_line_terminator_at(src, i + 1) { return .None }
             let nc = src.byte(i + 1)
-            if nc == '\n' || nc == '\r' { return .None }
-            if nc == 0xE2 && i + 3 < n && src.byte(i + 2) == 0x80 && (src.byte(i + 3) == 0xA8 || src.byte(i + 3) == 0xA9) {
-                return .None
-            }
-            if nc < 0x80 {
-                i += 2
-            } else {
-                let dec = std.text.decode_char(src, i + 1)
-                i += 1 + dec.len
-            }
+            i += if nc < 0x80 { 2 } else { 1 + std.text.decode_char(src, i + 1).len }
             continue
         }
-        if c == '[' {
-            in_class = true
-            i += 1
-            continue
-        }
-        if c == ']' {
-            in_class = false
-            i += 1
-            continue
-        }
-        if c == '/' && !in_class {
-            slash_pos = i
-            i += 1
-            closed = true
-            break
-        }
+        if c == '[' { in_class = true; i += 1; continue }
+        if c == ']' { in_class = false; i += 1; continue }
+        if c == '/' && !in_class { slash_pos = i; i += 1; closed = true; break }
         i += 1
     }
-    if !closed { return .None }
-    let flags_start = i
-    while i < n {
-        let fb = src.byte(i)
-        if (fb >= 'a' && fb <= 'z') || (fb >= 'A' && fb <= 'Z') {
-            i += 1
-        } else {
-            return .None
+    if !closed || !are_ascii_alpha_flags(src, i) { return .None }
+    let pv: view str = src[1..slash_pos]
+    let fv: view str = src[i..n]
+    .Some((pv.to_owned(), fv.to_owned()))
+}
+
+priv fn check_eval_env_var_collisions(
+    mut vm: Vm,
+    cidx: u64,
+    widx: u64,
+    is_param: bool,
+    realm: Option<ObjId>,
+) -> () fails { ExecError } {
+    for op in vm.chunks[cidx].ops {
+        let var_ni: Option<u32> = match op {
+            .DefineVar(ni) | .DefineVarIfAbsent(ni) => .Some(ni)
+            _ => .None
+        }
+        if var_ni is .Some(ni) {
+            let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+            if (is_param && vm.heap.envs[widx].bindings.contains(vname))
+                || vm.heap.envs[widx].lexical_bindings.contains(vname)
+            {
+                fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$vname' has already been declared"))
+            }
         }
     }
-    let pv: view str = src[1..slash_pos]
-    let fv: view str = src[flags_start..n]
-    .Some((pv.to_owned(), fv.to_owned()))
+}
+
+priv fn check_eval_var_collisions(
+    mut vm: Vm,
+    cidx: u64,
+    cur_env: EnvId,
+    eval_fn_env: EnvId,
+    realm: Option<ObjId>,
+) -> () fails { ExecError } {
+    let walk: Option<EnvId> = .Some(cur_env)
+    while walk is .Some(weid) {
+        let widx = weid.raw.to_u64()
+        if widx >= vm.heap.envs.len() || !vm.heap.envs[widx].alive { break }
+        let is_param = vm.heap.envs[widx].is_param_scope
+        let has_lex = !vm.heap.envs[widx].is_simple_catch && !vm.heap.envs[widx].lexical_bindings.is_empty()
+        if is_param || has_lex {
+            check_eval_env_var_collisions(mut vm, cidx, widx, is_param, realm)?
+        }
+        if weid == eval_fn_env { break }
+        walk = vm.heap.envs[widx].parent
+    }
+}
+
+priv fn is_annex_b_eval_fn_blocked(
+    vm: Vm,
+    fname: str,
+    cur_env: EnvId,
+    eval_fn_env: EnvId,
+    global_lex: EnvId,
+) -> bool {
+    let walk: Option<EnvId> = .Some(cur_env)
+    while walk is .Some(weid) {
+        if weid == eval_fn_env { return false }
+        let widx = weid.raw.to_u64()
+        if widx >= vm.heap.envs.len() || !vm.heap.envs[widx].alive { return false }
+        if !vm.heap.envs[widx].is_simple_catch {
+            if vm.heap.envs[widx].lexical_bindings.contains(fname)
+                || (weid == global_lex && vm.heap.envs[widx].bindings.contains(fname))
+            {
+                return true
+            }
+        }
+        walk = vm.heap.envs[widx].parent
+    }
+    false
+}
+
+priv fn mark_blocked_eval_annex_b_fns(
+    mut vm: Vm,
+    cidx: u64,
+    cur_env: EnvId,
+    eval_fn_env: EnvId,
+    eval_env: EnvId,
+    global_lex: EnvId,
+) {
+    let ab_fns = vm.chunks[cidx].script_annex_b_fns.clone()
+    for fname in ab_fns {
+        if is_annex_b_eval_fn_blocked(vm, fname, cur_env, eval_fn_env, global_lex) {
+            vm.heap.env_define(eval_env, "\0ab_skip:$fname", .Bool(true))
+        }
+    }
+}
+
+priv fn validate_global_eval_decls(
+    mut vm: Vm,
+    cidx: u64,
+    realm: Option<ObjId>,
+) -> () fails { ExecError } {
+    let global = realm ?? vm.global_obj
+    let g_extensible = vm.heap.objects[global.raw.to_u64()].extensible
+    for oi in 0..vm.chunks[cidx].ops.len() {
+        match vm.chunks[cidx].ops[oi] {
+            .DefineVar(ni) => {
+                let is_fn_hoist = oi > 0 && vm.chunks[cidx].ops[oi - 1] is .MakeClosure(_)
+                if !is_fn_hoist { continue }
+                let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+                if vm.heap.get_prop_meta(global, vname) is .Some(gm) {
+                    if !gm.configurable && (!gm.writable || !gm.enumerable || gm.is_accessor) {
+                        fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname'"))
+                    }
+                } else if !g_extensible && !script_global_has_own(vm, global, vname) {
+                    fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname' on non-extensible global"))
+                }
+            }
+            .DefineVarIfAbsent(ni) => {
+                let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+                if !g_extensible && !script_global_has_own(vm, global, vname) {
+                    fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$vname' on non-extensible global"))
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn js_eval_in_env(
@@ -453,93 +551,16 @@ pub fn js_eval_in_env(
     }
     let cidx = chunk_id.to_u64()
     let eval_env = vm.heap.alloc_env(.Some(cur_env))
-    let eval_fn_env = if vm.chunks[cidx].is_strict {
-        eval_env
-    } else {
-        fn_env
-    }
+    let eval_fn_env = if vm.chunks[cidx].is_strict { eval_env } else { fn_env }
     if !vm.chunks[cidx].is_strict {
-        // Walk from cur_env up to eval_fn_env checking lexical binding / param scope collisions
-        let walk: Option<EnvId> = .Some(cur_env)
-        while walk is .Some(weid) {
-            let widx = weid.raw.to_u64()
-            if widx >= vm.heap.envs.len() || !vm.heap.envs[widx].alive { break }
-            let is_param = vm.heap.envs[widx].is_param_scope
-            let is_simple_catch = vm.heap.envs[widx].is_simple_catch
-            let has_lex = !is_simple_catch && !vm.heap.envs[widx].lexical_bindings.is_empty()
-            if is_param || has_lex {
-                for op in vm.chunks[cidx].ops {
-                    let var_ni: Option<u32> = match op {
-                        .DefineVar(ni) | .DefineVarIfAbsent(ni) => .Some(ni)
-                        _ => .None
-                    }
-                    if var_ni is .Some(ni) {
-                        let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                        if (is_param && vm.heap.envs[widx].bindings.contains(vname))
-                            || vm.heap.envs[widx].lexical_bindings.contains(vname)
-                        {
-                            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$vname' has already been declared"))
-                        }
-                    }
-                }
-            }
-            if weid == eval_fn_env { break }
-            walk = vm.heap.envs[widx].parent
-        }
+        check_eval_var_collisions(mut vm, cidx, cur_env, eval_fn_env, realm)?
     }
     let (global_lex, global_env) = script_envs(vm, realm)
     if !vm.chunks[cidx].is_strict && !vm.chunks[cidx].script_annex_b_fns.is_empty() {
-        let ab_fns = vm.chunks[cidx].script_annex_b_fns.clone()
-        for fname in ab_fns {
-            let blocked = false
-            let walk: Option<EnvId> = .Some(cur_env)
-            while walk is .Some(weid) {
-                if weid == eval_fn_env { break }
-                let widx = weid.raw.to_u64()
-                if widx >= vm.heap.envs.len() || !vm.heap.envs[widx].alive { break }
-                if !vm.heap.envs[widx].is_simple_catch {
-                    if vm.heap.envs[widx].lexical_bindings.contains(fname)
-                        || (weid == global_lex && vm.heap.envs[widx].bindings.contains(fname))
-                    {
-                        blocked = true
-                        break
-                    }
-                }
-                walk = vm.heap.envs[widx].parent
-            }
-            if blocked {
-                vm.heap.env_define(eval_env, "\0ab_skip:$fname", .Bool(true))
-            }
-        }
+        mark_blocked_eval_annex_b_fns(mut vm, cidx, cur_env, eval_fn_env, eval_env, global_lex)
     }
     if eval_fn_env == global_env {
-        // Pre-validate CanDeclareGlobalFunction / CanDeclareGlobalVar before creating any binding
-        let global = realm ?? vm.global_obj
-        let g_extensible = vm.heap.objects[global.raw.to_u64()].extensible
-        for oi in 0..vm.chunks[cidx].ops.len() {
-            match vm.chunks[cidx].ops[oi] {
-                .DefineVar(ni) => {
-                    let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                    let is_fn_hoist = oi > 0 && vm.chunks[cidx].ops[oi - 1] is .MakeClosure(_)
-                    if is_fn_hoist {
-                        if vm.heap.get_prop_meta(global, vname) is .Some(gm) {
-                            if !gm.configurable && (!gm.writable || !gm.enumerable || gm.is_accessor) {
-                                fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname'"))
-                            }
-                        } else if !g_extensible && !script_global_has_own(vm, global, vname) {
-                            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname' on non-extensible global"))
-                        }
-                    }
-                }
-                .DefineVarIfAbsent(ni) => {
-                    let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                    if !g_extensible && !script_global_has_own(vm, global, vname) {
-                        fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$vname' on non-extensible global"))
-                    }
-                }
-                _ => {}
-            }
-        }
+        validate_global_eval_decls(mut vm, cidx, realm)?
     }
     run_chunk(mut vm, chunk_id, eval_env, eval_fn_env)?
 }
@@ -603,28 +624,36 @@ priv fn construct_function_from_strings_env(
     }
     let res = run_chunk(mut vm, chunk_id, target_env, target_env)?
     if res is .Function(rfid) {
-        let ridx = rfid.raw.to_u64()
-        if ridx < vm.heap.functions.len() && vm.heap.functions[ridx].alive {
-            vm.heap.functions[ridx].source_text = fn_src
-            if is_generator {
-                let poid = vm.heap.ensure_fn_prototype(rfid)
-                if realm_global is .Some(rg) {
-                    let rk = if is_async { "\0AsyncGeneratorProto" } else { "\0GeneratorProto" }
-                    if vm.heap.get_own_prop(rg, rk) is .Some(.Object(rp)) {
-                        vm.heap.set_proto(poid, .Some(rp))
-                    }
-                }
-            } else if !is_async {
-                if realm_global is .Some(rg) {
-                    let poid = vm.heap.ensure_fn_prototype(rfid)
-                    if realm_intrinsic_proto_val(vm, .Some(rg), "Object", .Object(vm.object_proto)) is .Object(rop) {
-                        vm.heap.set_proto(poid, .Some(rop))
-                    }
-                }
-            }
-        }
+        attach_constructed_fn_proto(mut vm, rfid, realm_global, move fn_src, is_async, is_generator)
     }
     res
+}
+
+priv fn attach_constructed_fn_proto(
+    mut vm: Vm,
+    rfid: FnId,
+    realm_global: Option<ObjId>,
+    move fn_src: str,
+    is_async: bool,
+    is_generator: bool,
+) {
+    let ridx = rfid.raw.to_u64()
+    if ridx >= vm.heap.functions.len() || !vm.heap.functions[ridx].alive { return }
+    vm.heap.functions[ridx].source_text = fn_src
+    if is_generator {
+        let poid = vm.heap.ensure_fn_prototype(rfid)
+        if realm_global is .Some(rg) {
+            let rk = if is_async { "\0AsyncGeneratorProto" } else { "\0GeneratorProto" }
+            if vm.heap.get_own_prop(rg, rk) is .Some(.Object(rp)) {
+                vm.heap.set_proto(poid, .Some(rp))
+            }
+        }
+    } else if !is_async && realm_global is .Some(rg) {
+        let poid = vm.heap.ensure_fn_prototype(rfid)
+        if realm_intrinsic_proto_val(vm, .Some(rg), "Object", .Object(vm.object_proto)) is .Object(rop) {
+            vm.heap.set_proto(poid, .Some(rop))
+        }
+    }
 }
 
 priv fn box_primitive_object(mut vm: Vm, v: Value) -> Value {
@@ -735,6 +764,190 @@ priv fn concat_wtf8_str(ls: str, rs: str) -> str {
     "$ls$rs"
 }
 
+priv fn bigint_pow_vm(mut vm: Vm, la: BigIntId, rb: BigIntId) -> BigIntId fails { ExecError } {
+    let base_v = vm.heap.bigint_val(la)
+    let exp_v = vm.heap.bigint_val(rb)
+    if exp_v.is_neg() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Exponent must be positive"))
+    }
+    if exp_v.is_zero() || base_v == std.bigint.BigInt.one() {
+        return vm.heap.alloc_bigint_val(std.bigint.BigInt.one())
+    }
+    if base_v.is_zero() {
+        return vm.heap.alloc_bigint_val(std.bigint.BigInt.zero())
+    }
+    let neg_one = std.bigint.BigInt.from_i64(-1)
+    if base_v == neg_one {
+        let odd = (exp_v.to_u64_wrapping() & 1u64) != 0u64
+        return vm.heap.alloc_bigint_val(if odd { neg_one } else { std.bigint.BigInt.one() })
+    }
+    let .Some(exp_u) = (try exp_v.to_u64_checked()).ok() else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Maximum BigInt size exceeded"))
+    }
+    let bl = base_v.bit_len()
+    let max_bits = std.bigint.MAX_LIMBS * 64u64
+    if exp_u > 1_000_000u64 || bl > max_bits || exp_u > max_bits / bl {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Maximum BigInt size exceeded"))
+    }
+    vm.heap.alloc_bigint_val(base_v.pow(exp_u.to_u32()))
+}
+
+priv fn eval_binary_add_vm(
+    mut vm: Vm,
+    l: Value,
+    r: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let lp = to_primitive_vm(mut vm, l, .Default)?
+    let rp = to_primitive_vm(mut vm, r, .Default)?
+    if lp is .Str(_) || rp is .Str(_) {
+        let ls = to_string_vm(mut vm, lp)?
+        let rs = to_string_vm(mut vm, rp)?
+        let is_real = (l is .Str(lsid) && vm.heap.str_real_unicode.contains(lsid.raw))
+            || (r is .Str(rsid) && vm.heap.str_real_unicode.contains(rsid.raw))
+            || (lp is .Str(lsid2) && vm.heap.str_real_unicode.contains(lsid2.raw))
+            || (rp is .Str(rsid2) && vm.heap.str_real_unicode.contains(rsid2.raw))
+        if is_real { return .Str(vm.heap.alloc_str_real_unicode("$ls$rs")) }
+        return .Str(vm.heap.alloc_str(concat_wtf8_str(ls, rs)))
+    }
+    let ln = to_numeric_vm(mut vm, lp)?
+    let rn = to_numeric_vm(mut vm, rp)?
+    if ln is .BigInt(la) && rn is .BigInt(rb) {
+        return .BigInt(bigint_add(mut vm.heap, la, rb))
+    }
+    if ln is .BigInt(_) || rn is .BigInt(_) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
+    }
+    let a = if ln is .Number(x) { x } else { std.f64.NAN }
+    let b = if rn is .Number(y) { y } else { std.f64.NAN }
+    .Number(a + b)
+}
+
+priv fn eval_binary_arith_vm(
+    mut vm: Vm,
+    op: Op,
+    l: Value,
+    r: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let ln = to_numeric_vm(mut vm, l)?
+    let rn = to_numeric_vm(mut vm, r)?
+    if ln is .BigInt(la) && rn is .BigInt(rb) {
+        return match op {
+            .Sub => .BigInt(bigint_sub(mut vm.heap, la, rb))
+            .Mul => .BigInt(bigint_mul(mut vm.heap, la, rb))
+            .Div => .BigInt(bigint_div_rem(mut vm, la, rb, false)?)
+            .Rem => .BigInt(bigint_div_rem(mut vm, la, rb, true)?)
+            .Pow => .BigInt(bigint_pow_vm(mut vm, la, rb)?)
+            _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Unsupported BigInt operation"))
+        }
+    }
+    if ln is .BigInt(_) || rn is .BigInt(_) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
+    }
+    let a = if ln is .Number(x) { x } else { std.f64.NAN }
+    let b = if rn is .Number(y) { y } else { std.f64.NAN }
+    match op {
+        .Sub => .Number(a - b)
+        .Mul => .Number(a * b)
+        .Div => .Number(a / b)
+        .Rem => .Number(a % b)
+        _ => .Number(js_pow(a, b))
+    }
+}
+
+priv fn eval_binary_bitwise_vm(
+    mut vm: Vm,
+    op: Op,
+    l: Value,
+    r: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let ln = to_numeric_vm(mut vm, l)?
+    let rn = to_numeric_vm(mut vm, r)?
+    if ln is .BigInt(la) && rn is .BigInt(rb) {
+        return match op {
+            .BitAnd => .BigInt(bigint_bitop(mut vm.heap, la, rb, '&'))
+            .BitOr => .BigInt(bigint_bitop(mut vm.heap, la, rb, '|'))
+            .BitXor => .BigInt(bigint_bitop(mut vm.heap, la, rb, '^'))
+            .Shl => .BigInt(bigint_shift(mut vm, la, rb, false)?)
+            .Shr => .BigInt(bigint_shift(mut vm, la, rb, true)?)
+            _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "BigInts have no unsigned right shift"))
+        }
+    }
+    if ln is .BigInt(_) || rn is .BigInt(_) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
+    }
+    let a = if ln is .Number(x) { x } else { std.f64.NAN }
+    let b = if rn is .Number(y) { y } else { std.f64.NAN }
+    match op {
+        .BitAnd => .Number(std.u32.cast_signed(js_to_uint32(a) & js_to_uint32(b)).to_f64())
+        .BitOr => .Number(std.u32.cast_signed(js_to_uint32(a) | js_to_uint32(b)).to_f64())
+        .BitXor => .Number(std.u32.cast_signed(js_to_uint32(a) ^ js_to_uint32(b)).to_f64())
+        .Shl => .Number(std.u32.cast_signed(js_to_uint32(a) << (js_to_uint32(b) & 31u32)).to_f64())
+        .Shr => .Number((js_to_int32(a) >> (js_to_uint32(b) & 31u32).to_i32()).to_f64())
+        _ => .Number((js_to_uint32(a) >> (js_to_uint32(b) & 31u32)).to_f64())
+    }
+}
+
+priv fn cmp_utf16_units(u1: Vec<u16>, u2: Vec<u16>) -> i32 {
+    let min_l = if u1.len() < u2.len() { u1.len() } else { u2.len() }
+    for ci in 0..min_l {
+        if u1[ci] < u2[ci] { return -1 }
+        if u1[ci] > u2[ci] { return 1 }
+    }
+    if u1.len() < u2.len() { -1 } else if u1.len() > u2.len() { 1 } else { 0 }
+}
+
+priv fn apply_relop_cmp(op: Op, c: i32) -> Value {
+    match op {
+        .Lt => .Bool(c < 0)
+        .Le => .Bool(c <= 0)
+        .Gt => .Bool(c > 0)
+        _ => .Bool(c >= 0)
+    }
+}
+
+priv fn eval_binary_relational_vm(
+    mut vm: Vm,
+    op: Op,
+    l: Value,
+    r: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let lp = to_primitive_vm(mut vm, l, .Number)?
+    let rp = to_primitive_vm(mut vm, r, .Number)?
+    if lp is .Str(ls) && rp is .Str(rs) {
+        let c = cmp_utf16_units(utf16_units_of_str(vm.heap.get_str(ls)), utf16_units_of_str(vm.heap.get_str(rs)))
+        return apply_relop_cmp(op, c)
+    }
+    if lp is .BigInt(la) && rp is .Str(rs) {
+        let .Some(rb) = bigint_parse_str(mut vm.heap, vm.heap.get_str(rs)) else { return .Bool(false) }
+        return apply_relop_cmp(op, bigint_cmp(vm.heap, la, rb))
+    }
+    if lp is .Str(ls) && rp is .BigInt(rb) {
+        let .Some(la) = bigint_parse_str(mut vm.heap, vm.heap.get_str(ls)) else { return .Bool(false) }
+        return apply_relop_cmp(op, bigint_cmp(vm.heap, la, rb))
+    }
+    if lp is .BigInt(la) && rp is .BigInt(rb) {
+        return apply_relop_cmp(op, bigint_cmp(vm.heap, la, rb))
+    }
+    if lp is .BigInt(la) {
+        let b = to_number_vm(mut vm, rp)?
+        let .Some(c) = bigint_cmp_f64(vm.heap, la, b) else { return .Bool(false) }
+        return apply_relop_cmp(op, c)
+    }
+    if rp is .BigInt(rb) {
+        let a = to_number_vm(mut vm, lp)?
+        let .Some(c_rev) = bigint_cmp_f64(vm.heap, rb, a) else { return .Bool(false) }
+        return apply_relop_cmp(op, 0 - c_rev)
+    }
+    let a = to_number_vm(mut vm, lp)?
+    let b = to_number_vm(mut vm, rp)?
+    match op {
+        .Lt => .Bool(a < b)
+        .Le => .Bool(a <= b)
+        .Gt => .Bool(a > b)
+        _ => .Bool(a >= b)
+    }
+}
+
 priv fn eval_binary_op_vm(
     mut vm: Vm,
     op: Op,
@@ -742,182 +955,10 @@ priv fn eval_binary_op_vm(
     r: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
     match op {
-        .Add => {
-            let lp = to_primitive_vm(mut vm, l, .Default)?
-            let rp = to_primitive_vm(mut vm, r, .Default)?
-            if lp is .Str(_) || rp is .Str(_) {
-                let ls = to_string_vm(mut vm, lp)?
-                let rs = to_string_vm(mut vm, rp)?
-                let is_real = (l is .Str(lsid) && vm.heap.str_real_unicode.contains(lsid.raw))
-                    || (r is .Str(rsid) && vm.heap.str_real_unicode.contains(rsid.raw))
-                    || (lp is .Str(lsid2) && vm.heap.str_real_unicode.contains(lsid2.raw))
-                    || (rp is .Str(rsid2) && vm.heap.str_real_unicode.contains(rsid2.raw))
-                if is_real {
-                    return .Str(vm.heap.alloc_str_real_unicode("$ls$rs"))
-                }
-                return .Str(vm.heap.alloc_str(concat_wtf8_str(ls, rs)))
-            }
-            let ln = to_numeric_vm(mut vm, lp)?
-            let rn = to_numeric_vm(mut vm, rp)?
-            if ln is .BigInt(la) && rn is .BigInt(rb) {
-                return .BigInt(bigint_add(mut vm.heap, la, rb))
-            }
-            if ln is .BigInt(_) || rn is .BigInt(_) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
-            }
-            let a = if ln is .Number(x) { x } else { std.f64.NAN }
-            let b = if rn is .Number(y) { y } else { std.f64.NAN }
-            .Number(a + b)
-        }
-        .Sub | .Mul | .Div | .Rem | .Pow => {
-            let ln = to_numeric_vm(mut vm, l)?
-            let rn = to_numeric_vm(mut vm, r)?
-            if ln is .BigInt(la) && rn is .BigInt(rb) {
-                if op == .Sub { return .BigInt(bigint_sub(mut vm.heap, la, rb)) }
-                if op == .Mul { return .BigInt(bigint_mul(mut vm.heap, la, rb)) }
-                if op == .Div { return .BigInt(bigint_div_rem(mut vm, la, rb, false)?) }
-                if op == .Rem { return .BigInt(bigint_div_rem(mut vm, la, rb, true)?) }
-                if op == .Pow {
-                    let base_v = vm.heap.bigint_val(la)
-                    let exp_v = vm.heap.bigint_val(rb)
-                    if exp_v.is_neg() {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Exponent must be positive"))
-                    }
-                    if exp_v.is_zero() {
-                        return .BigInt(vm.heap.alloc_bigint_val(std.bigint.BigInt.one()))
-                    }
-                    if base_v.is_zero() {
-                        return .BigInt(vm.heap.alloc_bigint_val(std.bigint.BigInt.zero()))
-                    }
-                    if base_v == std.bigint.BigInt.one() {
-                        return .BigInt(vm.heap.alloc_bigint_val(std.bigint.BigInt.one()))
-                    }
-                    let neg_one = std.bigint.BigInt.from_i64(-1)
-                    if base_v == neg_one {
-                        let odd = (exp_v.to_u64_wrapping() & 1u64) != 0u64
-                        return .BigInt(vm.heap.alloc_bigint_val(if odd { neg_one } else { std.bigint.BigInt.one() }))
-                    }
-                    let .Some(exp_u) = (try exp_v.to_u64_checked()).ok() else {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Maximum BigInt size exceeded"))
-                    }
-                    let bl = base_v.bit_len()
-                    let max_bits = std.bigint.MAX_LIMBS * 64u64
-                    if exp_u > 1_000_000u64 || bl > max_bits || exp_u > max_bits / bl {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Maximum BigInt size exceeded"))
-                    }
-                    return .BigInt(vm.heap.alloc_bigint_val(base_v.pow(exp_u.to_u32())))
-                }
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Unsupported BigInt operation"))
-            }
-            if ln is .BigInt(_) || rn is .BigInt(_) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
-            }
-            let a = if ln is .Number(x) { x } else { std.f64.NAN }
-            let b = if rn is .Number(y) { y } else { std.f64.NAN }
-            if op == .Sub { .Number(a - b) }
-            else if op == .Mul { .Number(a * b) }
-            else if op == .Div { .Number(a / b) }
-            else if op == .Rem { .Number(a % b) }
-            else { .Number(js_pow(a, b)) }
-        }
-        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Ushr => {
-            let ln = to_numeric_vm(mut vm, l)?
-            let rn = to_numeric_vm(mut vm, r)?
-            if ln is .BigInt(la) && rn is .BigInt(rb) {
-                if op == .BitAnd { return .BigInt(bigint_bitop(mut vm.heap, la, rb, '&')) }
-                if op == .BitOr { return .BigInt(bigint_bitop(mut vm.heap, la, rb, '|')) }
-                if op == .BitXor { return .BigInt(bigint_bitop(mut vm.heap, la, rb, '^')) }
-                if op == .Shl { return .BigInt(bigint_shift(mut vm, la, rb, false)?) }
-                if op == .Shr { return .BigInt(bigint_shift(mut vm, la, rb, true)?) }
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "BigInts have no unsigned right shift"))
-            }
-            if ln is .BigInt(_) || rn is .BigInt(_) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot mix BigInt and other types, use explicit conversions"))
-            }
-            let a = if ln is .Number(x) { x } else { std.f64.NAN }
-            let b = if rn is .Number(y) { y } else { std.f64.NAN }
-            if op == .BitAnd {
-                .Number(std.u32.cast_signed(js_to_uint32(a) & js_to_uint32(b)).to_f64())
-            } else if op == .BitOr {
-                .Number(std.u32.cast_signed(js_to_uint32(a) | js_to_uint32(b)).to_f64())
-            } else if op == .BitXor {
-                .Number(std.u32.cast_signed(js_to_uint32(a) ^ js_to_uint32(b)).to_f64())
-            } else if op == .Shl {
-                let sh = js_to_uint32(b) & 31u32
-                .Number(std.u32.cast_signed(js_to_uint32(a) << sh).to_f64())
-            } else if op == .Shr {
-                let sh = (js_to_uint32(b) & 31u32).to_i32()
-                .Number((js_to_int32(a) >> sh).to_f64())
-            } else {
-                let sh = js_to_uint32(b) & 31u32
-                .Number((js_to_uint32(a) >> sh).to_f64())
-            }
-        }
-        .Lt | .Le | .Gt | .Ge => {
-            let lp = to_primitive_vm(mut vm, l, .Number)?
-            let rp = to_primitive_vm(mut vm, r, .Number)?
-            if lp is .Str(ls) && rp is .Str(rs) {
-                let s1 = vm.heap.get_str(ls)
-                let s2 = vm.heap.get_str(rs)
-                let u1 = utf16_units_of_str(s1)
-                let u2 = utf16_units_of_str(s2)
-                let min_l = if u1.len() < u2.len() { u1.len() } else { u2.len() }
-                let cmp_res: i32 = 0
-                for ci in 0..min_l {
-                    if u1[ci] < u2[ci] { cmp_res = -1; break }
-                    if u1[ci] > u2[ci] { cmp_res = 1; break }
-                }
-                if cmp_res == 0 {
-                    if u1.len() < u2.len() { cmp_res = -1 }
-                    else if u1.len() > u2.len() { cmp_res = 1 }
-                }
-                let ok = if op == .Lt { cmp_res < 0 }
-                    else if op == .Le { cmp_res <= 0 }
-                    else if op == .Gt { cmp_res > 0 }
-                    else { cmp_res >= 0 }
-                return .Bool(ok)
-            }
-            if lp is .BigInt(la) && rp is .Str(rs) {
-                let s = vm.heap.get_str(rs)
-                if bigint_parse_str(mut vm.heap, s) is .Some(rb) {
-                    let c = bigint_cmp(vm.heap, la, rb)
-                    let ok = if op == .Lt { c < 0 } else if op == .Le { c <= 0 } else if op == .Gt { c > 0 } else { c >= 0 }
-                    return .Bool(ok)
-                }
-                return .Bool(false)
-            }
-            if lp is .Str(ls) && rp is .BigInt(rb) {
-                let s = vm.heap.get_str(ls)
-                if bigint_parse_str(mut vm.heap, s) is .Some(la) {
-                    let c = bigint_cmp(vm.heap, la, rb)
-                    let ok = if op == .Lt { c < 0 } else if op == .Le { c <= 0 } else if op == .Gt { c > 0 } else { c >= 0 }
-                    return .Bool(ok)
-                }
-                return .Bool(false)
-            }
-            if lp is .BigInt(la) && rp is .BigInt(rb) {
-                let c = bigint_cmp(vm.heap, la, rb)
-                let ok = if op == .Lt { c < 0 } else if op == .Le { c <= 0 } else if op == .Gt { c > 0 } else { c >= 0 }
-                return .Bool(ok)
-            }
-            if lp is .BigInt(la) {
-                let b = to_number_vm(mut vm, rp)?
-                let .Some(c) = bigint_cmp_f64(vm.heap, la, b) else { return .Bool(false) }
-                let ok = if op == .Lt { c < 0 } else if op == .Le { c <= 0 } else if op == .Gt { c > 0 } else { c >= 0 }
-                return .Bool(ok)
-            }
-            if rp is .BigInt(rb) {
-                let a = to_number_vm(mut vm, lp)?
-                let .Some(c_rev) = bigint_cmp_f64(vm.heap, rb, a) else { return .Bool(false) }
-                let c = 0 - c_rev
-                let ok = if op == .Lt { c < 0 } else if op == .Le { c <= 0 } else if op == .Gt { c > 0 } else { c >= 0 }
-                return .Bool(ok)
-            }
-            let a = to_number_vm(mut vm, lp)?
-            let b = to_number_vm(mut vm, rp)?
-            let ok = if op == .Lt { a < b } else if op == .Le { a <= b } else if op == .Gt { a > b } else { a >= b }
-            .Bool(ok)
-        }
+        .Add => eval_binary_add_vm(mut vm, l, r)?
+        .Sub | .Mul | .Div | .Rem | .Pow => eval_binary_arith_vm(mut vm, op, l, r)?
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Ushr => eval_binary_bitwise_vm(mut vm, op, l, r)?
+        .Lt | .Le | .Gt | .Ge => eval_binary_relational_vm(mut vm, op, l, r)?
         .Eq | .Ne => {
             let eq = loose_eq_vm(mut vm, l, r)?
             .Bool(if op == .Eq { eq } else { !eq })
