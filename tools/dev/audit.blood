@@ -723,6 +723,87 @@ priv fn format_u64_commas(n: u64) -> str {
 priv fn is_pure_library_pkg(pkg_dir: str) -> bool {
     pkg_dir == "pkg/web_js"
         || pkg_dir == "pkg/wasm"
+        || pkg_dir == "pkg/wasm_js"
+        || pkg_dir == "pkg/js_aot_core"
+}
+
+priv fn check_pure_pkg_policy(
+    manifest: ParsedManifest,
+    extern_sites: Vec<str>,
+    mut violations: Vec<str>,
+) {
+    if !manifest.has_caps || !manifest.caps.is_empty() {
+        let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
+        violations.push("pure library must declare caps: [] (found $got)")
+    }
+    if !extern_sites.is_empty() {
+        let sites = std.text.join(extern_sites, ", ")
+        violations.push("forbidden `extern` usage (${extern_sites.len()}): $sites")
+    }
+    if manifest.has_ffi {
+        violations.push("pure library must not declare an `ffi` block")
+    }
+}
+
+priv fn check_dl_loader_policy(
+    manifest: ParsedManifest,
+    extern_sites: Vec<str>,
+    mut violations: Vec<str>,
+) {
+    if !manifest.has_caps || !manifest.caps.is_empty() {
+        let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
+        violations.push("js_aot_dl must declare caps: [] (found $got)")
+    }
+    let bad_externs: Vec<str> = []
+    for site in extern_sites {
+        if !site.starts_with("loader.blood:") {
+            bad_externs.push(site.clone())
+        }
+    }
+    if !bad_externs.is_empty() {
+        let bad = std.text.join(bad_externs, ", ")
+        violations.push("`extern` outside explicit dl_loader boundary (loader.blood): $bad")
+    }
+    if extern_sites.len() > 1u64 {
+        violations.push("expected at most 1 `extern` boundary in loader.blood (found ${extern_sites.len()})")
+    }
+    if !manifest.has_ffi {
+        violations.push("FFI block missing required c/dl_loader.c shim")
+        return
+    }
+    let bad_c: Vec<str> = []
+    for src_file in manifest.ffi_c_sources {
+        if src_file != "c/dl_loader.c" {
+            bad_c.push(src_file.clone())
+        }
+    }
+    if !bad_c.is_empty() {
+        let bad = std.text.join(bad_c, ", ")
+        violations.push("FFI c_sources outside c/dl_loader.c: $bad")
+    }
+    if manifest.ffi_c_sources.len() != 1u64 {
+        violations.push("FFI c_sources must be exactly c/dl_loader.c")
+    }
+}
+
+priv fn check_aot_driver_policy(
+    manifest: ParsedManifest,
+    extern_sites: Vec<str>,
+    mut violations: Vec<str>,
+) {
+    let allowed: Vec<str> = [".Env", ".Fs", ".Process"]
+    if !same_cap_set(manifest.caps, allowed) {
+        let got = format_caps_list(manifest.caps)
+        let exp = format_caps_list(allowed)
+        violations.push("runtime caps mismatch: expected $exp, found $got")
+    }
+    if !extern_sites.is_empty() {
+        let sites = std.text.join(extern_sites, ", ")
+        violations.push("forbidden `extern` usage (${extern_sites.len()}): $sites")
+    }
+    if manifest.has_ffi {
+        violations.push("pkg/js_blood_aot must not declare an `ffi` block (isolated in pkg/js_aot_dl)")
+    }
 }
 
 /// Evaluate the workspace security & capability policy for a single package.
@@ -748,61 +829,18 @@ pub fn evaluate_package_policy(
 
     // 2. Per-package capability & FFI boundary verification
     if is_pure_library_pkg(pkg_dir) {
-        if !manifest.has_caps || !manifest.caps.is_empty() {
-            let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
-            violations.push("pure library must declare caps: [] (found $got)")
-        }
-        if extern_count > 0u64 {
-            let sites = std.text.join(extern_sites, ", ")
-            violations.push("forbidden `extern` usage ($extern_count): $sites")
-        }
-        if manifest.has_ffi {
-            violations.push("pure library must not declare an `ffi` block")
-        }
-    } else if pkg_dir == "pkg/js_blood_aot" {
-        let allowed: Vec<str> = [".Env", ".Fs", ".Process"]
-        if !same_cap_set(manifest.caps, allowed) {
-            let got = format_caps_list(manifest.caps)
-            let exp = format_caps_list(allowed)
-            violations.push("runtime caps mismatch: expected $exp, found $got")
-        }
-        // Restrict extern strictly to loader.blood (single explicit dl_loader boundary)
-        let bad_externs: Vec<str> = []
-        for site in extern_sites {
-            if !site.starts_with("loader.blood:") {
-                bad_externs.push(site.clone())
-            }
-        }
-        if !bad_externs.is_empty() {
-            let bad = std.text.join(bad_externs, ", ")
-            violations.push("`extern` outside explicit dl_loader boundary (loader.blood): $bad")
-        }
-        if extern_count > 1u64 {
-            violations.push("expected at most 1 `extern` boundary in loader.blood (found $extern_count)")
-        }
-        // Restrict manifest FFI C sources strictly to the single c/dl_loader.c shim.
-        if !manifest.has_ffi {
-            violations.push("FFI block missing required c/dl_loader.c shim")
-        } else {
-            let bad_c: Vec<str> = []
-            for src_file in manifest.ffi_c_sources {
-                if src_file != "c/dl_loader.c" {
-                    bad_c.push(src_file.clone())
-                }
-            }
-            if !bad_c.is_empty() {
-                let bad = std.text.join(bad_c, ", ")
-                violations.push("FFI c_sources outside c/dl_loader.c: $bad")
-            }
-            if manifest.ffi_c_sources.len() != 1u64 {
-                violations.push("FFI c_sources must be exactly c/dl_loader.c")
-            }
-        }
+        check_pure_pkg_policy(manifest, extern_sites, mut violations)
+    } else if pkg_dir == "pkg/js_aot_dl" {
+        check_dl_loader_policy(manifest, extern_sites, mut violations)
         if violations.is_empty() {
             note = "dl_loader only"
         }
+    } else if pkg_dir == "pkg/js_blood_aot" {
+        check_aot_driver_policy(manifest, extern_sites, mut violations)
+        if violations.is_empty() {
+            note = "zero FFI"
+        }
     } else {
-        // Any additional package under pkg/: enforce zero extern & zero FFI by default
         if extern_count > 0u64 {
             let sites = std.text.join(extern_sites, ", ")
             violations.push("forbidden `extern` usage ($extern_count): $sites")
@@ -934,7 +972,7 @@ pub fn audit_workspace(root: str) -> Result<AuditReport, str> needs { std.sys.Fs
         } else {
             failed_count += 1u64
         }
-        if res.caps.is_empty() {
+        if res.caps.is_empty() && !res.has_ffi && res.extern_count == 0u64 {
             pure_count += 1u64
         }
         total_files += res.files

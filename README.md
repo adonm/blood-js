@@ -5,18 +5,24 @@ Standalone pure-Blood JavaScript engine, opt-in Tier-2 AOT compiler, and WebAsse
 **Status:** unreleased.
 
 - **`pkg/web_js`** — ES2025 bytecode compiler, NaN-boxed register VM (Tier 0/0.5), and generic `HostBridge` boundary. Pure Blood: `caps: []`, zero `unsafe`, zero `extern`/`ffi`, no DOM/CSSOM/browser dependencies.
-- **`pkg/js_blood_aot`** — opt-in Tier-2 JS/RegIR → pure safe Blood → LLVM `-O3` disk-cached `cdylib` and static AOT compiler. Crosses FFI only through `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`).
+- **`pkg/js_aot_core`** — pure Tier-2 JS/RegIR → CFG-SSA → AV/PEA/SIMD → safe Blood compiler pipeline. `caps: []`, zero `unsafe`, zero FFI, `wasm32`-ready, VM-testable.
+- **`pkg/js_aot_dl`** — minimal isolated FFI leaf (`loader.blood` + `c/dl_loader.c`: `dlopen`/`dlsym`/`dlclose`, no W^X `mprotect`), `caps: []`, zero workspace deps.
+- **`pkg/js_blood_aot`** — opt-in Tier-2 LLVM `-O3` disk-cached `cdylib` driver, static AOT builder, and live `Tier2Engine` connecting `web_js`, `js_aot_core`, and `js_aot_dl`. Zero `unsafe`, zero `ffi` block.
 - **`pkg/wasm`** — self-contained pure-Blood WebAssembly runtime (interpreter + Blood emission), `caps: []`, zero `unsafe`, zero FFI.
+- **`pkg/wasm_js`** — pure W3C WebAssembly ↔ JS API bridge (`caps: []`, zero `unsafe`, zero FFI).
 
 ## Packages
 
 | Directory | Package | Version | `caps` | `test_caps` | Dependencies | Notes |
 |---|---|---|---|---|---|---|
 | `pkg/web_js` | `web_js` | `0.1.0` | `[]` | — | `regex`, `cache` (`.Blood`); `verify` (`test_deps`) | ES2025 compiler + VM (`tier 0`/`0.5`), generic `HostBridge`; pure Blood, zero `unsafe`, zero FFI. |
-| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio]` | `web_js` | Opt-in Tier-2 AOT: SSA IR, AV/PEA/vectorization, Blood emitter, LLVM `-O3` disk cache, live engine/deopt, static AOT. Single `extern service Tier2Loader` in `loader.blood`; FFI is `c/dl_loader.c` plus `libdl` on Linux. |
+| `pkg/js_aot_core` | `js_aot_core` | `0.1.0` | `[]` | — | `web_js`; `verify` (`test_deps`) | Pure Tier-2 AOT pipeline: SSA IR, verifier, AV/PEA/SIMD passes, safe Blood emitter; zero `unsafe`, zero FFI, `wasm32`-ready. |
+| `pkg/js_aot_dl` | `js_aot_dl` | `0.1.0` | `[]` | `[.Env, .Fs]` | `[]` | Minimal isolated `dlopen`/`dlsym`/`dlclose` FFI leaf: single `extern service Tier2Loader` in `loader.blood`, `c/dl_loader.c` plus `libdl` on Linux. |
+| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio]` | `web_js`, `js_aot_core`, `js_aot_dl` | Opt-in Tier-2 AOT driver: LLVM `-O3` content-addressed disk cache, live `Tier2Engine`/deopt, static AOT build; zero `unsafe`, zero `ffi`. |
 | `pkg/wasm` | `wasm` | `0.1.0` | `[]` | `[.Fs, .Process, .Env, .Stdio]` | `[]` | WebAssembly 1.0 + sign-extension + non-trapping float-to-int + bulk-memory + multi-value + SIMD128; interpreter and Blood emission; zero FFI. |
+| `pkg/wasm_js` | `wasm_js` | `0.1.0` | `[]` | — | `web_js`, `wasm` | Pure W3C WebAssembly JS API bridge; zero `unsafe`, zero FFI. |
 
-Pure packages (`web_js`, `wasm`) declare `caps: []`, contain zero `unsafe`, zero `extern`, and no `ffi`. `js_blood_aot` is the only package crossing FFI and stays opt-in (never linked into pure consumers). The workspace security auditor enforces these invariants.
+Pure packages (`web_js`, `js_aot_core`, `wasm`, `wasm_js`) declare `caps: []`, contain zero `unsafe`, zero `extern`, and no `ffi`. Only the isolated `js_aot_dl` leaf crosses FFI, and `js_blood_aot` stays strictly opt-in (never linked into pure consumers). The workspace security auditor enforces these invariants.
 
 ## Tools
 
@@ -72,7 +78,10 @@ Or with the CLI:
 ```sh
 rev=b9505afc81a4ef08c178936328e900c71e83f3c2
 blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/web_js
-# AOT is opt-in and requires capabilities + allow_ffi on the direct dep:
+# Pure Tier-2 IR/optimizer/Blood-emitter (caps: [], zero FFI, wasm32-ready):
+blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_aot_core
+# Live Tier-2 AOT is opt-in (FFI isolated in js_aot_dl; Blood requires --allow-ffi on edges leading to FFI):
+blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_aot_dl --allow-ffi
 blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
 ```
 
@@ -83,7 +92,7 @@ let vm = web_js.Vm.new()
 let value = vm.eval_standalone("1 + 2")?
 ```
 
-`js_blood_aot` requires `caps: [.Env, .Fs, .Process]` and `allow_ffi: true` on the consumer's dependency declaration; Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts. `pkg/wasm` is dependency-free.
+`js_blood_aot` has zero `ffi` block of its own and requires `caps: [.Env, .Fs, .Process]` plus `allow_ffi: true` on the dependency edge (Blood requires `allow_ffi: true` on every `Dep` leading to an FFI leaf); `js_aot_dl` isolates the actual `dlopen` FFI boundary (`js_aot_dl.Tier2Loader`). Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts. `pkg/wasm` and `pkg/js_aot_dl` have zero workspace dependencies.
 
 ## Verification
 
@@ -96,12 +105,12 @@ blood --frozen build --dev dev.main -o .tmp/blood-js-dev
 ./.tmp/blood-js-dev verify
 ```
 
-`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits the three engine packages, checks the bandage baseline, runs the JS VM tests and native Wasm/tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
+`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits all six workspace packages, checks the bandage baseline, runs the pure VM-lane tests (`web_js`, `wasm_js`, `js_aot_core`) and native Wasm/tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
 
 Additional commands:
 
 ```sh
-./.tmp/blood-js-dev test-aot            # pkg/js_blood_aot (includes slow AOT tests; needs Clang)
+./.tmp/blood-js-dev test-aot            # pkg/js_aot_dl + pkg/js_blood_aot (includes slow AOT tests; needs Clang)
 ./.tmp/blood-js-dev test-all            # fast + native + AOT lanes
 ./.tmp/blood-js-dev bench-build --release
 ./.tmp/blood-js-dev bench --suite

@@ -5,11 +5,13 @@
 Top-down layer order (enforced by `bandage.toml`; each namespace may use only namespaces after it):
 
 1. `dev`, `js_cli`, `js_bench`, `test262_runner` — leaf tools.
-2. `js_blood_aot` — opt-in Tier-2 AOT compiler; may use only `web_js`.
-3. `wasm` — self-contained WebAssembly runtime; may not use any other workspace package.
-4. `web_js` — pure ES2025 engine; may not use any other workspace package.
+2. `js_blood_aot` — opt-in Tier-2 AOT disk-cache & live driver; may use only `web_js`, `js_aot_core`, and `js_aot_dl`.
+3. `js_aot_core` (pure Tier-2 compiler pipeline; may use only `web_js`) and `js_aot_dl` (isolated `dlopen` FFI leaf; zero workspace deps).
+4. `wasm_js` — pure W3C WebAssembly ↔ JS bridge; may use only `web_js` and `wasm`.
+5. `wasm` — self-contained WebAssembly runtime; may not use any other workspace package.
+6. `web_js` — pure ES2025 engine; may not use any other workspace package.
 
-`pkg/web_js` and `pkg/wasm` are `caps: []`, zero `unsafe`, zero `extern`/`ffi`. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio]`; its IR, verifier, optimizer, and Blood emitter are pure Blood, and only `loader.blood` declares `extern service Tier2Loader`. The C shim `c/dl_loader.c` is the sole `c_sources` entry: `dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` (no W^X). Linux links `dl`; macOS resolves through libSystem. Windows AOT is deferred.
+`pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, and `pkg/wasm_js` are `caps: []`, zero `unsafe`, zero `extern`/`ffi`. Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio]`, zero `unsafe`, and zero `ffi` block.
 
 ## Tier 0: compiler and register VM (`web_js`)
 
@@ -40,17 +42,22 @@ The VM owns a FIFO microtask queue (`enqueue_microtask`, promise jobs, `queueMic
 
 `tier05_cbfast.blood`, `tier05_chainic.blood`, `tier05_numloop.blood`, `tier05_recleaf.blood`, and `tier05_strloop.blood` add specialized inline caches and loop/arithmetic fast paths (numeric loops, string loops, call/constructor shortcuts, record-leaf access) on top of Tier 0. They respect host flags (for example `has_exotic_arrays`) so exotic host arrays fall back to generic paths.
 
-## Tier 2: opt-in AOT compiler (`js_blood_aot`)
+## Tier 2: opt-in AOT compiler (`js_aot_core`, `js_aot_dl`, `js_blood_aot`)
 
-`js_blood_aot` lowers eligible JS/Tier-0 register chunks into a typed SSA graph and compiles them to pure safe Blood, then invokes Blood + LLVM to produce native code:
+Tier 2 is strictly split into three layered packages so pure/VM/`wasm32` consumers never touch FFI or filesystem/process capabilities:
 
-1. **Front-end / lowering:** `lower.blood` snapshots chunks and inline caches (including polymorphic shape arms) into `FnSpec`/`ModuleSpec`; `ir.blood` holds NaN-boxing constants and IR types.
-2. **Typed CFG-SSA IR:** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `verify.blood` validates it.
-3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (SIMD loop/SLP vectorization with alias guards and scalar fallback), plus optimization stats in `emit_blood.blood`.
-4. **Blood emitter:** emits a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
-5. **Cache and driver:** `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace when available; writes `.so`/`.dylib`/static artifacts. `engine.blood` implements `Tier2Engine` bridging the live register VM to compiled functions through the loader, tracking `tier2_hits`, `tier2_compiles`, and deopts. `Tier2Loader` (`loader.blood`) loads artifacts via `c/dl_loader.c`; `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
+- **Pure compiler pipeline (`pkg/js_aot_core`, `caps: []`, zero FFI):**
+  1. **Front-end / lowering:** `lower.blood` snapshots chunks and inline caches (including polymorphic shape arms) into `FnSpec`/`ModuleSpec`; `ir.blood` holds NaN-boxing constants and IR types.
+  2. **Typed CFG-SSA IR:** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `verify.blood` validates it.
+  3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (SIMD loop/SLP vectorization with alias guards and scalar fallback), plus optimization stats in `emit_blood.blood`.
+  4. **Blood emitter:** emits a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
+- **Minimal FFI loader (`pkg/js_aot_dl`, `caps: []`, `deps: []`):**
+  - `loader.blood` declares the single `extern service Tier2Loader` and typed `LoadedModule`/`CallOutcome`/`LoadError` wrappers over `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`).
+- **Disk cache & live driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process]`, zero FFI):**
+  - `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace when available; writes `.so`/`.dylib`/static artifacts.
+  - `engine.blood` implements `Tier2Engine` bridging the live register VM to compiled functions through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
 
-The FFI boundary is opt-in: consumers declare `caps: [.Env, .Fs, .Process]` and `allow_ffi: true`; pure consumers never link `js_blood_aot` or `libdl`.
+The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process], allow_ffi: true }` (Blood requires `allow_ffi: true` on every `Dep` edge leading to an FFI leaf); pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
 
 ## WebAssembly (`wasm`)
 
@@ -75,9 +82,9 @@ Keeping the shim in Vixen preserves its purity (`caps: []`) and keeps `web_js` i
 
 ## Testing lanes
 
-- **Fast/VM lane:** `BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/web_js` opts the pure engine suite into Blood's VM test runner, with Blood's native fallback for long-running cases.
+- **Fast/VM lane:** `BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/web_js pkg/wasm_js pkg/js_aot_core` opts the pure engine, Wasm-JS bridge, and pure Tier-2 compiler suites into Blood's VM test runner, with Blood's native fallback for long-running cases.
 - **Native lane:** `dev verify` runs `pkg/wasm` and tool tests. Blood uses native execution by default and routes tape-backed property tests to the VM. This lane skips the `slow-aot` Wasm emission tests and live Tier-2 benchmark fuzzer.
-- **AOT lane:** `pkg/js_blood_aot` (27 tests, including cache/prewarm and compiled-cdylib execution) requires `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
+- **AOT lane:** `pkg/js_aot_dl` (3 loader tests) + `pkg/js_blood_aot` (27 live cdylib/cache/benchmark/parity tests) require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
 - **Bench/fuzz:** `js_bench` covers 12 core JS workloads, 8 real-world workloads, differential fuzzing (Tier-0 vs live Tier-2 vs optional Node), and comparative engine runs without any DOM workloads.
 
 ## Test262

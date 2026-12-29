@@ -11,12 +11,13 @@ test "package groups partition pure VM and native/AOT packages" {
     let pure = pure_pkgs()
     let vm = vm_pkgs()
     let io = io_pkgs()
-    assert(pure.len() == 3u64)
+    assert(pure.len() == 4u64)
     assert(pure.contains("pkg/web_js"))
     assert(pure.contains("pkg/wasm"))
     assert(pure.contains("pkg/wasm_js"))
-    assert(vm.len() == 2u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm_js"))
-    assert(io.len() == 1u64 && io[0] == "pkg/js_blood_aot")
+    assert(pure.contains("pkg/js_aot_core"))
+    assert(vm.len() == 3u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm_js") && vm.contains("pkg/js_aot_core"))
+    assert(io.len() == 2u64 && io.contains("pkg/js_aot_dl") && io.contains("pkg/js_blood_aot"))
 }
 
 test "test lane argument builders skip slow AOT and forward extra args" {
@@ -52,6 +53,7 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     let aot = build_test_aot_args([])
     assert(aot[0] == "--frozen")
     assert(aot[1] == "test")
+    assert(aot.contains("pkg/js_aot_dl"))
     assert(aot.contains("pkg/js_blood_aot"))
     assert(!aot.contains("--skip-tag"))
 }
@@ -250,11 +252,26 @@ Package {
     assert(aot_m.ffi_symbols.len() == 2u64)
 }
 
-test "audit-safety: policy enforces pure caps, zero unsafe, and single dl_loader boundary" {
+test "audit-safety: policy enforces pure caps, zero unsafe, isolated js_aot_dl, and zero-FFI js_blood_aot" {
     let m_pure = parse_package_manifest("Package { name: \"web_js\" caps: [] }")
     let r_unsafe = evaluate_package_policy("pkg/web_js", m_pure, 4u64, 500u64, ["vm.blood:42"], [])
     assert(!r_unsafe.passed)
     assert(r_unsafe.violations[0].contains("unsafe"))
+
+    let m_core_ok = parse_package_manifest("Package { name: \"js_aot_core\" caps: [] }")
+    let r_core_ok = evaluate_package_policy("pkg/js_aot_core", m_core_ok, 10u64, 25000u64, [], [])
+    assert(r_core_ok.passed)
+
+    let m_core_ffi = parse_package_manifest("""
+Package {
+    name: "js_aot_core"
+    caps: []
+    ffi: Ffi { symbols: ["bad"] }
+}
+""")
+    let r_core_ffi = evaluate_package_policy("pkg/js_aot_core", m_core_ffi, 10u64, 25000u64, [], [])
+    assert(!r_core_ffi.passed)
+    assert(r_core_ffi.violations[0].contains("ffi"))
 
     let m_bad_caps = parse_package_manifest("Package { name: \"wasm\" caps: [.Fs] }")
     let r_caps = evaluate_package_policy("pkg/wasm", m_bad_caps, 5u64, 1000u64, [], [])
@@ -265,57 +282,92 @@ test "audit-safety: policy enforces pure caps, zero unsafe, and single dl_loader
     let r_no_caps = evaluate_package_policy("pkg/wasm", m_no_caps, 1u64, 10u64, [], [])
     assert(!r_no_caps.passed)
 
-    let m_aot_ok = parse_package_manifest("""
+    let m_dl_ok = parse_package_manifest("""
 Package {
-    name: "js_blood_aot"
-    caps: [.Env, .Fs, .Process]
+    name: "js_aot_dl"
+    caps: []
     ffi: Ffi {
         symbols: ["js_t2_dl_open"]
         common: Link { c_sources: ["c/dl_loader.c"] }
     }
 }
 """)
-    let r_ok = evaluate_package_policy("pkg/js_blood_aot", m_aot_ok, 8u64, 9000u64, [], ["loader.blood:9"])
-    assert(r_ok.passed)
-    assert(r_ok.note == "dl_loader only")
+    let r_dl_ok = evaluate_package_policy("pkg/js_aot_dl", m_dl_ok, 2u64, 200u64, [], ["loader.blood:12"])
+    assert(r_dl_ok.passed)
+    assert(r_dl_ok.note == "dl_loader only")
 
-    let r_bad_ext = evaluate_package_policy(
-        "pkg/js_blood_aot",
-        m_aot_ok,
-        8u64,
-        9000u64,
+    let r_dl_bad_ext = evaluate_package_policy(
+        "pkg/js_aot_dl",
+        m_dl_ok,
+        2u64,
+        200u64,
         [],
-        ["loader.blood:9", "engine.blood:55"],
+        ["loader.blood:12", "other.blood:5"],
     )
-    assert(!r_bad_ext.passed)
+    assert(!r_dl_bad_ext.passed)
 
-    let m_aot_bad_c = parse_package_manifest("""
+    let m_dl_bad_c = parse_package_manifest("""
 Package {
-    name: "js_blood_aot"
-    caps: [.Env, .Fs, .Process]
+    name: "js_aot_dl"
+    caps: []
     ffi: Ffi {
         common: Link { c_sources: ["c/dl_loader.c", "c/evil.c"] }
     }
 }
 """)
-    let r_bad_c = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_c, 8u64, 9000u64, [], ["loader.blood:9"])
-    assert(!r_bad_c.passed)
-    assert(r_bad_c.violations[0].contains("c/evil.c"))
+    let r_dl_bad_c = evaluate_package_policy("pkg/js_aot_dl", m_dl_bad_c, 2u64, 200u64, [], ["loader.blood:12"])
+    assert(!r_dl_bad_c.passed)
+    assert(r_dl_bad_c.violations[0].contains("c/evil.c"))
 
-    let m_aot_bad_caps = parse_package_manifest("""
+    let m_dl_bad_caps = parse_package_manifest("""
 Package {
-    name: "js_blood_aot"
+    name: "js_aot_dl"
     caps: [.Fs]
     ffi: Ffi {
         common: Link { c_sources: ["c/dl_loader.c"] }
     }
 }
 """)
-    let r_bad_caps = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_caps, 8u64, 9000u64, [], ["loader.blood:9"])
-    assert(!r_bad_caps.passed)
+    let r_dl_bad_caps = evaluate_package_policy("pkg/js_aot_dl", m_dl_bad_caps, 2u64, 200u64, [], ["loader.blood:12"])
+    assert(!r_dl_bad_caps.passed)
+
+    let m_aot_ok = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Env, .Fs, .Process]
+}
+""")
+    let r_aot_ok = evaluate_package_policy("pkg/js_blood_aot", m_aot_ok, 3u64, 5000u64, [], [])
+    assert(r_aot_ok.passed)
+    assert(r_aot_ok.note == "zero FFI")
+
+    let m_aot_ffi = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Env, .Fs, .Process]
+    ffi: Ffi {
+        common: Link { c_sources: ["c/dl_loader.c"] }
+    }
+}
+""")
+    let r_aot_ffi = evaluate_package_policy("pkg/js_blood_aot", m_aot_ffi, 3u64, 5000u64, [], [])
+    assert(!r_aot_ffi.passed)
+    assert(r_aot_ffi.violations[0].contains("ffi"))
+
+    let r_aot_ext = evaluate_package_policy("pkg/js_blood_aot", m_aot_ok, 3u64, 5000u64, [], ["engine.blood:10"])
+    assert(!r_aot_ext.passed)
+
+    let m_aot_bad_caps = parse_package_manifest("""
+Package {
+    name: "js_blood_aot"
+    caps: [.Fs]
+}
+""")
+    let r_aot_bad_caps = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_caps, 3u64, 5000u64, [], [])
+    assert(!r_aot_bad_caps.passed)
 }
 
-test "audit-safety: live workspace passes with 3 pure packages and one dl_loader package" {
+test "audit-safety: live workspace passes with 4 pure packages, zero-FFI driver, and single js_aot_dl leaf" {
     provide { std.sys.SystemFs } {
         let root = resolve_workspace_root()
         let rep = match audit_workspace(root) {
@@ -326,8 +378,8 @@ test "audit-safety: live workspace passes with 3 pure packages and one dl_loader
             }
         }
         assert(rep.ok)
-        assert(rep.total_packages == 4u64)
-        assert(rep.pure_packages == 3u64)
+        assert(rep.total_packages == 6u64)
+        assert(rep.pure_packages == 4u64)
         assert(rep.total_unsafe == 0u64)
         assert(rep.total_extern == 1u64)
 
@@ -335,12 +387,16 @@ test "audit-safety: live workspace passes with 3 pure packages and one dl_loader
         assert(table.contains("pkg/web_js"))
         assert(table.contains("pkg/wasm"))
         assert(table.contains("pkg/wasm_js"))
+        assert(table.contains("pkg/js_aot_core"))
+        assert(table.contains("pkg/js_aot_dl"))
         assert(table.contains("pkg/js_blood_aot"))
         assert(table.contains("PASS"))
         assert(table.contains("dl_loader only"))
+        assert(table.contains("zero FFI"))
 
         let json_str = audit_report_to_json(rep)
-        assert(json_str.contains("\"total_packages\": 4"))
+        assert(json_str.contains("\"total_packages\": 6"))
+        assert(json_str.contains("\"pure_packages\": 4"))
         assert(json_str.contains("\"total_unsafe\": 0"))
     }
 }
