@@ -1,0 +1,437 @@
+namespace web_js
+
+priv fn eval_str_in(mut vm: Vm, source: str) -> str {
+    match (try vm.eval_standalone(source)) {
+        .Ok(v) => v.to_display(vm.heap)
+        .Err(e) => "ERR:${e.message()}"
+    }
+}
+
+priv fn eval_named_str_in(mut vm: Vm, source: str, source_name: str) -> str {
+    match (try vm.eval_standalone_named(source, source_name)) {
+        .Ok(v) => v.to_display(vm.heap)
+        .Err(e) => "ERR:${e.message()}"
+    }
+}
+
+test "error stack captures nested frames with file name, line, and column" {
+    let vm = Vm.new()
+    let src = """
+function leaf() {
+    return new Error("boom");
+}
+function middle() {
+    return leaf();
+}
+function outer() {
+    return middle();
+}
+outer().stack;
+"""
+    let st = eval_named_str_in(mut vm, src, "app/main.js")
+    assert st.starts_with("Error: boom\n")
+    assert st.contains("    at leaf (app/main.js:2:")
+    assert st.contains("    at middle (app/main.js:5:")
+    assert st.contains("    at outer (app/main.js:8:")
+    assert st.contains("    at app/main.js:10:")
+    // Verify frame order: leaf before middle before outer
+    let idx_leaf = st.find("at leaf") ?? 999999u64
+    let idx_mid = st.find("at middle") ?? 999999u64
+    let idx_outer = st.find("at outer") ?? 999999u64
+    assert idx_leaf < idx_mid
+    assert idx_mid < idx_outer
+}
+
+test "error stack captures StackVM try/catch frames and runtime TypeError/ReferenceError" {
+    let vm = Vm.new()
+    let src = """
+function failRef() {
+    try {
+        return missingIdentifier123;
+    } catch (e) {
+        return e.stack;
+    }
+}
+function failType() {
+    try {
+        const x = null;
+        return x.prop;
+    } catch (e) {
+        return e.stack;
+    }
+}
+function wrap() {
+    return failRef() + "|||" + failType();
+}
+wrap();
+"""
+    let out = eval_named_str_in(mut vm, src, "runtime.js")
+    assert out.contains("ReferenceError:")
+    assert out.contains("at failRef (runtime.js:3:")
+    assert out.contains("at wrap (runtime.js:")
+    assert out.contains("TypeError:")
+    assert out.contains("at failType (runtime.js:11:")
+}
+
+test "error stack is formatted lazily preserving post-super name and message mutations" {
+    let vm = Vm.new()
+    let src = """
+class CustomError extends Error {
+    constructor(msg) {
+        super(msg);
+        this.name = "CustomError";
+        this.message = "wrapped: " + this.message;
+    }
+}
+function trigger() {
+    return new CustomError("bad");
+}
+const err = trigger();
+err.name = "FinalError";
+const s1 = err.stack;
+err.name = "MutatedAfterRead";
+const s2 = err.stack;
+JSON.stringify({
+    startsFinal: s1.startsWith("FinalError: wrapped: bad\\n"),
+    hasTrigger: s1.includes("at trigger (lazy.js:9:"),
+    cached: s1 === s2,
+});
+"""
+    let out = eval_named_str_in(mut vm, src, "lazy.js")
+    assert out == "{\"startsFinal\":true,\"hasTrigger\":true,\"cached\":true}"
+}
+
+test "Error.stackTraceLimit defaults to 10 and controls captured frame count" {
+    let vm = Vm.new()
+    let src = """
+function recurse(n) {
+    if (n <= 0) return new Error("deep");
+    return recurse(n - 1);
+}
+const defLimit = Error.stackTraceLimit;
+const eDefault = recurse(15);
+const linesDefault = eDefault.stack.split("\\n").length - 1;
+
+Error.stackTraceLimit = 3;
+const e3 = recurse(15);
+const lines3 = e3.stack.split("\\n").length - 1;
+
+Error.stackTraceLimit = 0;
+const e0 = recurse(5);
+const lines0 = e0.stack.split("\\n").length - 1;
+
+Error.stackTraceLimit = -5;
+const eNeg = recurse(5);
+const linesNeg = eNeg.stack.split("\\n").length - 1;
+
+Error.stackTraceLimit = NaN;
+const eNan = recurse(5);
+const linesNan = eNan.stack.split("\\n").length - 1;
+
+Error.stackTraceLimit = Infinity;
+const eInf = recurse(14);
+const linesInf = eInf.stack.split("\\n").length - 1;
+
+JSON.stringify({ defLimit, linesDefault, lines3, lines0, linesNeg, linesNan, linesInf });
+"""
+    let out = eval_str_in(mut vm, src)
+    assert out == "{\"defLimit\":10,\"linesDefault\":10,\"lines3\":3,\"lines0\":0,\"linesNeg\":0,\"linesNan\":0,\"linesInf\":16}"
+}
+
+test "Error.captureStackTrace supports plain objects, constructorOpt filtering, and validation" {
+    let vm = Vm.new()
+    let src = """
+function MyCustomError(msg) {
+    this.name = "MyCustomError";
+    this.message = msg;
+    Error.captureStackTrace(this, MyCustomError);
+}
+function helper() {
+    return new MyCustomError("oops");
+}
+const e1 = helper();
+const s1 = e1.stack;
+
+const plain = {};
+function tagPlain() {
+    Error.captureStackTrace(plain);
+}
+tagPlain();
+const sPlain = plain.stack;
+
+function missingOpt() {}
+const strippedAll = { name: "Empty", message: "none" };
+Error.captureStackTrace(strippedAll, missingOpt);
+const sEmpty = strippedAll.stack;
+
+plain.stack = "manual-override";
+const sOverride = plain.stack;
+
+let threwOnPrim = false;
+try {
+    Error.captureStackTrace(123);
+} catch (err) {
+    threwOnPrim = err instanceof TypeError;
+}
+
+JSON.stringify({
+    e1Header: s1.startsWith("MyCustomError: oops\\n"),
+    e1OmitsCtor: !s1.includes("MyCustomError ("),
+    e1HasHelper: s1.includes("at helper (cap.js:7:"),
+    plainHeader: sPlain.startsWith("Error\\n"),
+    plainHasTag: sPlain.includes("at tagPlain (cap.js:14:"),
+    sEmpty,
+    sOverride,
+    threwOnPrim,
+});
+"""
+    let out = eval_named_str_in(mut vm, src, "cap.js")
+    assert out == "{\"e1Header\":true,\"e1OmitsCtor\":true,\"e1HasHelper\":true,\"plainHeader\":true,\"plainHasTag\":true,\"sEmpty\":\"Empty: none\",\"sOverride\":\"manual-override\",\"threwOnPrim\":true}"
+}
+
+test "Error.prepareStackTrace receives CallSite array with full metadata and enforces re-entrancy guard" {
+    let vm = Vm.new()
+    let src = """
+class Greeter {
+    constructor() {
+        this.ctorErr = new Error("from-ctor");
+    }
+    greet() {
+        return [1].map(() => new Error("from-map"))[0];
+    }
+    boom() {
+        return new Error("from-method");
+    }
+}
+
+let captured = null;
+let reentrantStackType = "";
+Error.prepareStackTrace = function(err, sites) {
+    const inner = new Error("nested-inside-prepare");
+    reentrantStackType = typeof inner.stack;
+    captured = sites.map(s => ({
+        fn: s.getFunctionName(),
+        method: s.getMethodName(),
+        type: s.getTypeName(),
+        file: s.getFileName(),
+        line: s.getLineNumber(),
+        col: s.getColumnNumber(),
+        isTop: s.isToplevel(),
+        isNative: s.isNative(),
+        isCtor: s.isConstructor(),
+        isEval: s.isEval(),
+        isAsync: s.isAsync(),
+        hasFn: typeof s.getFunction(),
+        str: s.toString(),
+    }));
+    return { custom: true, count: sites.length, msg: err.message };
+};
+
+const g = new Greeter();
+const mStack = g.boom().stack;
+const methodFrame = captured[0];
+const topFrame = captured[captured.length - 1];
+
+const cStack = g.ctorErr.stack;
+const ctorFrame = captured[0];
+
+const mapStack = g.greet().stack;
+const hasNativeMap = captured.some(f => f.isNative && f.fn === "map");
+
+Error.prepareStackTrace = undefined;
+
+JSON.stringify({
+    mCustom: mStack.custom,
+    mMsg: mStack.msg,
+    reentrantStackType,
+    methodFn: methodFrame.fn,
+    methodName: methodFrame.method,
+    methodType: methodFrame.type,
+    methodFile: methodFrame.file,
+    methodLine: methodFrame.line,
+    methodColGt0: methodFrame.col > 0,
+    methodIsTop: methodFrame.isTop,
+    methodHasFn: methodFrame.hasFn,
+    topIsTop: topFrame.isTop,
+    ctorIsCtor: ctorFrame.isCtor,
+    ctorFn: ctorFrame.fn,
+    hasNativeMap,
+    cCustom: cStack.custom,
+    mapCustom: mapStack.custom,
+});
+"""
+    let out = eval_named_str_in(mut vm, src, "sites.js")
+    assert out == "{\"mCustom\":true,\"mMsg\":\"from-method\",\"reentrantStackType\":\"string\",\"methodFn\":\"boom\",\"methodName\":\"boom\",\"methodType\":\"Greeter\",\"methodFile\":\"sites.js\",\"methodLine\":9,\"methodColGt0\":true,\"methodIsTop\":false,\"methodHasFn\":\"function\",\"topIsTop\":true,\"ctorIsCtor\":true,\"ctorFn\":\"Greeter\",\"hasNativeMap\":true,\"cCustom\":true,\"mapCustom\":true}"
+}
+
+test "Error.prepareStackTrace throwing resets re-entrancy guard cleanly" {
+    let vm = Vm.new()
+    let src = """
+let calls = 0;
+Error.prepareStackTrace = function() {
+    calls += 1;
+    if (calls === 1) throw new Error("prep-failed");
+    return "recovered";
+};
+let firstThrew = false;
+try {
+    void new Error("e1").stack;
+} catch (e) {
+    firstThrew = e.message === "prep-failed";
+}
+const second = new Error("e2").stack;
+Error.prepareStackTrace = undefined;
+firstThrew + ":" + second + ":" + calls;
+"""
+    let out = eval_str_in(mut vm, src)
+    assert out == "true:recovered:2"
+}
+
+test "eval frames report isEval and eval origin" {
+    let vm = Vm.new()
+    let src = """
+function runEval() {
+    return eval("function inEval() { return new Error('ev'); } inEval();");
+}
+let evalInfo = null;
+Error.prepareStackTrace = function(_err, sites) {
+    evalInfo = {
+        isEval: sites[0].isEval(),
+        origin: sites[0].getEvalOrigin(),
+        fn: sites[0].getFunctionName(),
+        caller: sites[2] ? sites[2].getFunctionName() : null,
+    };
+    return sites.map(s => s.toString()).join(" | ");
+};
+const st = runEval().stack;
+Error.prepareStackTrace = undefined;
+JSON.stringify({
+    isEval: evalInfo.isEval,
+    hasOrigin: typeof evalInfo.origin === "string" && evalInfo.origin.includes("eval at runEval (host.js:2:"),
+    fn: evalInfo.fn,
+    caller: evalInfo.caller,
+    stHasInEval: st.includes("inEval"),
+});
+"""
+    let out = eval_named_str_in(mut vm, src, "host.js")
+    assert out == "{\"isEval\":true,\"hasOrigin\":true,\"fn\":\"inEval\",\"caller\":\"runEval\",\"stHasInEval\":true}"
+}
+
+test "async function frames report isAsync across await suspension" {
+    let vm = Vm.new()
+    let src = """
+let asyncResult = null;
+async function stepTwo() {
+    await Promise.resolve(1);
+    return new Error("after-await");
+}
+Error.prepareStackTrace = function(_err, sites) {
+    return sites.map(s => s.getFunctionName() + ":" + s.isAsync() + ":" + s.getFileName() + ":" + s.getLineNumber()).join("|");
+};
+stepTwo().then(e => {
+    asyncResult = e.stack;
+    Error.prepareStackTrace = undefined;
+});
+"""
+    let _ = vm.eval_standalone_named(src, "async.js")?
+    let res = eval_str_in(mut vm, "asyncResult")
+    assert res == "stepTwo:true:async.js:4"
+}
+
+test "format_error_stack_host is pure and never triggers Error.prepareStackTrace or getters" {
+    let vm = Vm.new()
+    let src = """
+let sideEffects = 0;
+Error.prepareStackTrace = function() {
+    sideEffects += 1;
+    return "SHOULD_NOT_RUN";
+};
+function innerHost() {
+    const e = new Error("host-err");
+    Object.defineProperty(e, "message", {
+        get() { sideEffects += 10; return "getter-msg"; }
+    });
+    return e;
+}
+globalThis.hostErr = innerHost();
+globalThis.overrideErr = new Error("ov");
+globalThis.overrideErr.stack = "custom-host-stack";
+"""
+    let _ = vm.eval_standalone_named(src, "pure_host.js")?
+    let .Ok(.Object(oid)) = try vm.eval_standalone("hostErr") else {
+        assert false
+        return
+    }
+    let formatted = format_error_stack_host(vm, oid)
+    assert formatted.starts_with("Error")
+    assert formatted.contains("at innerHost (pure_host.js:7:")
+
+    let .Ok(.Object(ov_oid)) = try vm.eval_standalone("overrideErr") else {
+        assert false
+        return
+    }
+    assert format_error_stack_host(vm, ov_oid) == "custom-host-stack"
+
+    let se = eval_str_in(mut vm, "sideEffects")
+    assert se == "0"
+}
+
+test "GC preserves live lazy error traces and sweeps dead error traces" {
+    let vm = Vm.new()
+    let src = """
+function makeErr(tag) {
+    return new Error(tag);
+}
+globalThis.kept = makeErr("alive");
+for (let i = 0; i < 40; i++) {
+    makeErr("dead-" + i);
+}
+"""
+    let _ = vm.eval_standalone_named(src, "gc.js")?
+    let before_alive: u64 = 0u64
+    for t in vm.error_traces {
+        if t.alive { before_alive += 1u64 }
+    }
+    assert before_alive >= 41u64
+
+    let _ = vm.collect_garbage()
+
+    let after_alive: u64 = 0u64
+    for t in vm.error_traces {
+        if t.alive { after_alive += 1u64 }
+    }
+    assert after_alive == 1u64
+    assert !vm.error_trace_free.is_empty()
+
+    let kept_stack = eval_str_in(mut vm, "globalThis.kept.stack")
+    assert kept_stack.starts_with("Error: alive\n")
+    assert kept_stack.contains("at makeErr (gc.js:2:")
+}
+
+test "ES modules include module specifier in error stack traces" {
+    let vm = Vm.new()
+    vm.register_module(
+        "pkg/math.mjs",
+        """
+export function divide(a, b) {
+    if (b === 0) return new Error("div0");
+    return a / b;
+}
+""",
+    )
+    vm.register_module(
+        "pkg/entry.mjs",
+        """
+import { divide } from "pkg/math.mjs";
+export const stackText = divide(10, 0).stack;
+""",
+    )
+    let ns_oid = provide { HostBridge.None } {
+        vm.eval_module_with_host("pkg/entry.mjs")?
+    }
+    let stack_val = vm.heap.get_own_prop(ns_oid, "stackText") ?? .Undefined
+    let st = stack_val.to_display(vm.heap)
+    assert st.starts_with("Error: div0\n")
+    assert st.contains("at divide (pkg/math.mjs:2:")
+    assert st.contains("at pkg/entry.mjs:2:")
+}

@@ -438,20 +438,36 @@ pub struct Chunk {
     pub this_slot: Option<u32> = .None
     pub is_fast_frame: bool = false
     pub is_eval: bool = false
+    pub is_toplevel: bool = false
+    pub is_module: bool = false
+    pub source_name: str = ""
+    pub eval_origin: str = ""
+    pub op_locs: Vec<u64> = []
+    pub cur_loc: u64 = 0u64
     pub script_lex_names: Vec<str> = []
     pub script_var_names: Vec<str> = []
     pub script_fn_names: Vec<str> = []
     priv priv_scopes: Vec<ClassPrivScope> = []
 }
 
+pub fn pack_src_loc(line: u32, col: u32) -> u64 {
+    (line.to_u64() << 32u64) | col.to_u64()
+}
+
+pub fn unpack_src_loc(loc: u64) -> (u32, u32) {
+    ((loc >> 32u64).to_u32(), (loc & 0xFFFF_FFFFu64).to_u32())
+}
+
 pub fn Chunk.emit(mut c: Chunk, op: Op) -> u32 {
     let idx = c.ops.len().to_u32()
     c.ops.push(op)
+    c.op_locs.push(c.cur_loc)
     idx
 }
 
 pub fn Chunk.pop_op(mut c: Chunk) {
     let _ = c.ops.try_pop()
+    let _ = c.op_locs.try_pop()
 }
 
 /// Build the compact `ic_slots` index, dense `ics` table, and interned `name_atoms` after all peephole rewrites finish.
@@ -848,19 +864,48 @@ pub struct AstArena {
     priv exprs: Vec<Expr> = []
     priv stmts: Vec<Stmt> = []
     priv pats: Vec<Pattern> = []
+    priv expr_locs: Vec<u64> = []
+    priv stmt_locs: Vec<u64> = []
+    priv cur_loc: u64 = 0u64
     priv next_class_id: u32 = 1
 }
 
 priv fn AstArena.add_expr(mut a: AstArena, move e: Expr) -> ExprId {
     let id = ExprId { raw: a.exprs.len().to_u32() }
     a.exprs.push(move e)
+    a.expr_locs.push(a.cur_loc)
     id
 }
 
 priv fn AstArena.add_stmt(mut a: AstArena, move s: Stmt) -> StmtId {
     let id = StmtId { raw: a.stmts.len().to_u32() }
     a.stmts.push(move s)
+    a.stmt_locs.push(a.cur_loc)
     id
+}
+
+priv fn AstArena.set_expr_loc(mut a: AstArena, id: ExprId, loc: u64) {
+    let idx = id.raw.to_u64()
+    if idx < a.expr_locs.len() && loc != 0u64 {
+        a.expr_locs[idx] = loc
+    }
+}
+
+priv fn AstArena.set_stmt_loc(mut a: AstArena, id: StmtId, loc: u64) {
+    let idx = id.raw.to_u64()
+    if idx < a.stmt_locs.len() && loc != 0u64 {
+        a.stmt_locs[idx] = loc
+    }
+}
+
+priv fn AstArena.expr_loc(a: AstArena, id: ExprId) -> u64 {
+    let idx = id.raw.to_u64()
+    if idx < a.expr_locs.len() { a.expr_locs[idx] } else { 0u64 }
+}
+
+priv fn AstArena.stmt_loc(a: AstArena, id: StmtId) -> u64 {
+    let idx = id.raw.to_u64()
+    if idx < a.stmt_locs.len() { a.stmt_locs[idx] } else { 0u64 }
 }
 
 priv fn AstArena.add_pat(mut a: AstArena, move p: Pattern) -> PatId {
@@ -3023,8 +3068,31 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
 
 priv const MAX_PARSE_DEPTH: u32 = 256u32
 
+priv fn compute_line_starts(src: str) -> Vec<u32> {
+    let starts: Vec<u32> = [0u32]
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            starts.push((i + 1u64).to_u32())
+            i += 1u64
+        } else if b >= 0x80u8 {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+            if is_unicode_line_term(dec.c) {
+                starts.push(i.to_u32())
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    starts
+}
+
 priv struct Parser {
     src: str = ""
+    line_starts: Vec<u32> = []
     tokens: Vec<Tok>
     pos: u64
     parse_depth: u32 = 0
@@ -3049,6 +3117,17 @@ priv struct Parser {
 
 priv fn peek_start(p: Parser) -> u32 {
     if p.pos < p.tokens.len() { p.tokens[p.pos].start } else { p.src.len().to_u32() }
+}
+
+priv fn peek_loc(p: Parser) -> u64 {
+    if p.pos >= p.tokens.len() { return 0u64 }
+    let tok = p.tokens[p.pos]
+    let line = tok.line
+    if line == 0u32 { return 0u64 }
+    let lidx = (line - 1u32).to_u64()
+    let line_start = if lidx < p.line_starts.len() { p.line_starts[lidx] } else { 0u32 }
+    let col = if tok.start >= line_start { (tok.start - line_start) + 1u32 } else { 1u32 }
+    pack_src_loc(line, col)
 }
 
 priv fn prev_end(p: Parser) -> u32 {
@@ -4484,6 +4563,16 @@ priv fn parse_export_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Er
 }
 
 priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    let loc = peek_loc(p)
+    let prev_loc = ast.cur_loc
+    if loc != 0u64 { ast.cur_loc = loc }
+    defer { ast.cur_loc = prev_loc }
+    let sid = parse_stmt_inner(mut p, mut ast)?
+    ast.set_stmt_loc(sid, loc)
+    sid
+}
+
+priv fn parse_stmt_inner(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
     if p.parse_depth >= MAX_PARSE_DEPTH {
         fail Error.Runtime("RangeError: Maximum call stack size exceeded")
     }
@@ -5251,6 +5340,8 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     }
     p.parse_depth += 1u32
     defer { p.parse_depth -= 1u32 }
+    let eloc = peek_loc(p)
+    if eloc != 0u64 { ast.cur_loc = eloc }
     if p.in_generator && peek_kw(p, "yield") {
         if p.disallow_yield_expr {
             fail Error.Syntax("Yield expression not allowed in formal parameters")
@@ -5756,6 +5847,7 @@ priv fn parse_new_callee(mut p: Parser, mut ast: AstArena) -> ExprId fails { Err
 }
 
 priv fn parse_new_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let new_loc = peek_loc(p)
     let _ = bump(mut p)
     if peek(p) == .Dot && peek_at_kw(p, 1, "target") {
         if !p.allow_new_target {
@@ -5763,7 +5855,9 @@ priv fn parse_new_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error
         }
         let _ = bump(mut p)
         let _ = bump(mut p)
-        return ast.add_expr(.NewTarget)
+        let nt = ast.add_expr(.NewTarget)
+        ast.set_expr_loc(nt, new_loc)
+        return nt
     }
     let callee = parse_new_callee(mut p, mut ast)?
     let args: Vec<CallArg> = if peek(p) == .LParen {
@@ -5771,7 +5865,9 @@ priv fn parse_new_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error
     } else {
         []
     }
-    ast.add_expr(.New { callee, args: move args })
+    let eid = ast.add_expr(.New { callee, args: move args })
+    ast.set_expr_loc(eid, new_loc)
+    eid
 }
 
 priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
@@ -5783,11 +5879,13 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
     loop {
         if peek(p) == .Dot {
             let _ = bump(mut p)
+            let prop_loc = peek_loc(p)
             let property: str = match bump(mut p) {
                 .Ident(nm) | .PrivateIdent(nm) => nm
                 _ => fail Error.Syntax("expected property name")
             }
             expr = ast.add_expr(.Member { object: expr, property: move property })
+            ast.set_expr_loc(expr, prop_loc)
         } else if peek(p) == .QuestionDot {
             let _ = bump(mut p)
             if peek_was_template(p) {
@@ -5856,8 +5954,12 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             expect(mut p, .RBracket)?
             expr = ast.add_expr(.Index { object: expr, index })
         } else if peek(p) == .LParen {
+            let lp_loc = peek_loc(p)
+            let callee_loc = ast.expr_loc(expr)
+            let call_loc = if callee_loc != 0u64 { callee_loc } else { lp_loc }
             let args = parse_call_args(mut p, mut ast)?
             expr = ast.add_expr(.Call { callee: expr, args: move args })
+            ast.set_expr_loc(expr, call_loc)
         } else if (peek(p) == .PlusPlus || peek(p) == .MinusMinus) && peek_line(p) == prev_end_line(p) {
             let uop: UpdateOp = if bump(mut p) == .PlusPlus { .Inc } else { .Dec }
             if !is_assign_target(ast, expr) {
@@ -6025,6 +6127,8 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
     }
     p.parse_depth += 1u32
     defer { p.parse_depth -= 1u32 }
+    let ploc = peek_loc(p)
+    if ploc != 0u64 { ast.cur_loc = ploc }
     let tok_start = peek_start(p)
     let had_esc = peek_had_escape(p)
     let has_oct = peek_has_legacy_octal(p)
@@ -6791,6 +6895,21 @@ pub fn compile_source(
     compile_source_with_strict(source, false, mut ast, mut chunks, mut heap)?
 }
 
+pub fn compile_source_named(
+    source: str,
+    source_name: str,
+    mut ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> u32 fails { Error } {
+    let start_idx = chunks.len()
+    let cid = compile_source_with_strict(source, false, mut ast, mut chunks, mut heap)?
+    for i in start_idx..chunks.len() {
+        chunks[i].source_name = source_name.clone()
+    }
+    cid
+}
+
 priv fn compile_source_with_strict(
     source: str,
     outer_strict: bool,
@@ -6830,8 +6949,10 @@ priv fn compile_source_full(
     mut heap: Heap,
 ) -> u32 fails { Error } {
     let tokens = tokenize(source, true)?
+    let line_starts = compute_line_starts(source)
     let p = Parser {
         src: source.clone()
+        line_starts: move line_starts
         tokens: move tokens
         pos: 0
         in_strict: outer_strict
@@ -6843,7 +6964,8 @@ priv fn compile_source_full(
         allow_module_syntax
     }
     let roots = parse_program(mut p, mut ast)?
-    compile_stmts_to_chunk(
+    let start_idx = chunks.len()
+    let cid = compile_stmts_to_chunk(
         "<script>",
         "",
         false,
@@ -6858,6 +6980,13 @@ priv fn compile_source_full(
         mut chunks,
         mut heap,
     )?
+    chunks[cid.to_u64()].is_toplevel = true
+    for i in start_idx..chunks.len() {
+        if chunks[i].source_name.is_empty() {
+            chunks[i].source_name = "<script>"
+        }
+    }
+    cid
 }
 
 priv fn expr_has_top_level_await(ast: AstArena, root: ExprId) -> bool {
@@ -7265,8 +7394,10 @@ pub fn compile_module_source(
     mut heap: Heap,
 ) -> (u32, ModuleMeta) fails { Error } {
     let tokens = tokenize(source, true)?
+    let line_starts = compute_line_starts(source)
     let p = Parser {
         src: source.clone()
+        line_starts: move line_starts
         tokens: move tokens
         pos: 0
         in_strict: true
@@ -7289,6 +7420,8 @@ pub fn compile_module_source(
             is_async: meta.has_tla
             is_generator: false
             is_strict: true
+            is_toplevel: true
+            is_module: true
             has_param_exprs: false
             arity: .Some(0u32)
         }
@@ -9497,6 +9630,10 @@ priv fn compile_stmt_labeled(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
+    let prev_loc = comp.chunk.cur_loc
+    let sloc = ast.stmt_loc(sid)
+    if sloc != 0u64 { comp.chunk.cur_loc = sloc }
+    defer { comp.chunk.cur_loc = prev_loc }
     let stmt = ast.stmts[sid.raw.to_u64()].clone()
     if stmt is .Labeled { label, body } {
         let next_labels = labels.clone()
@@ -11254,6 +11391,10 @@ priv fn compile_expr(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
+    let prev_loc = comp.chunk.cur_loc
+    let eloc = ast.expr_loc(eid)
+    if eloc != 0u64 { comp.chunk.cur_loc = eloc }
+    defer { comp.chunk.cur_loc = prev_loc }
     if is_opt_chain_expr(ast, eid) {
         compile_opt_chain(mut comp, eid, ast, mut chunks, mut heap)?
         return

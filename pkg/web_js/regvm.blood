@@ -229,6 +229,7 @@ pub struct RegOpData {
 /// Compiled 3-address register chunk paired 1:1 with a `Chunk` index.
 pub struct RegChunk {
     pub ops: Vec<RegOp> = []
+    pub src_pcs: Vec<u32> = []
     pub op_tags: Vec<u8> = []
     pub op_data: Vec<RegOpData> = []
     pub consts: Vec<NanVal> = []
@@ -265,6 +266,8 @@ pub struct RegFrame {
     pub fn_env: EnvId
     pub result_slot: NanVal
     pub prev_realm_raw: u32
+    pub callee_fid_raw: u32 = 4294967295u32
+    pub callee_recv: NanVal = NAN_UNDEF
 }
 
 @derive(Copy)
@@ -275,6 +278,8 @@ priv enum VSlot {
 
 priv struct RegLowerer {
     ops: Vec<RegOp> = []
+    src_pcs: Vec<u32> = []
+    cur_src_pc: u32 = 0u32
     consts: Vec<NanVal> = []
     ics: Vec<IcEntry> = []
     num_locals: u16 = 0
@@ -301,6 +306,7 @@ priv fn RegLowerer.temp_reg(mut l: RegLowerer, depth: u64) -> Option<u16> {
 priv fn RegLowerer.emit(mut l: RegLowerer, op: RegOp) -> u32 {
     let idx = l.ops.len().to_u32()
     l.ops.push(op)
+    l.src_pcs.push(l.cur_src_pc)
     idx
 }
 
@@ -506,6 +512,7 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         }
         old_to_new[pc] = l.ops.len().to_u32()
         if !reachable { continue }
+        l.cur_src_pc = pc.to_u32()
 
         let op = chunk.ops[pc]
         match op {
@@ -1545,7 +1552,7 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         patch_reg_jump(mut l.ops, jidx.to_u64(), new_t)
     }
 
-    optimize_reg_ops(mut l.ops, mut l.ics, mut l.max_regs, num_locals)
+    optimize_reg_ops(mut l.ops, mut l.src_pcs, mut l.ics, mut l.max_regs, num_locals)
 
     let (num_loops, num_loop_by_pc) = build_num_programs(chunk, l.ops, l.consts, l.max_regs)
     let (str_loops, str_loop_by_pc) = build_str_programs(chunk, l.ops, l.max_regs)
@@ -1588,6 +1595,7 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
     for _ in 0..l.ics.len() { chain_ics.push(ChainIc {}) }
     .Some(RegChunk {
         ops: move l.ops
+        src_pcs: move l.src_pcs
         op_tags: move op_tags
         op_data: move op_data
         consts: move l.consts
@@ -2518,7 +2526,7 @@ priv fn find_or_add_hoist_var(mut vars: Vec<u16>, mut written: Vec<bool>, ni: u1
 }
 
 /// Peephole int32/return fusion + guarded pure-loop Env variable promotion.
-priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_regs: u16, num_locals: u16) {
+priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut src_pcs: Vec<u32>, mut ics: Vec<IcEntry>, mut max_regs: u16, num_locals: u16) {
     let n = ops.len()
     if n < 2 { return }
 
@@ -2532,12 +2540,14 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
         }
     }
     let fused: Vec<RegOp> = Vec.with_capacity(n)
+    let fused_pcs: Vec<u32> = Vec.with_capacity(n)
     let remap: Vec<u32> = Vec.with_capacity(n + 1)
     for _ in 0..(n + 1) { remap.push(0u32) }
     let i: u64 = 0u64
     let changed = false
     while i < n {
         remap[i] = fused.len().to_u32()
+        let spc = if i < src_pcs.len() { src_pcs[i] } else { 0u32 }
         // 3-op pattern: MulRI(d, a, k1); AddRI(d, d, k2); BitOrRI(d2, d, 0) -> MulAddI32RI(d2, a, k1, k2)
         if i + 2 < n && !is_target[i + 1] && !is_target[i + 2] {
             if ops[i] is .MulRI(d0, a, k1)
@@ -2551,6 +2561,7 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
                 remap[i + 1] = fused.len().to_u32()
                 remap[i + 2] = fused.len().to_u32()
                 fused.push(.MulAddI32RI(d2, a, k1, k2))
+                fused_pcs.push(spc)
                 changed = true
                 i += 3u64
                 continue
@@ -2561,6 +2572,7 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
             if ops[i] is .AddRR(d0, a, b) && ops[i + 1] is .BitOrRI(d1, a1, 0i32) && a1 == d0 && (d0 >= num_locals || d1 == d0) {
                 remap[i + 1] = fused.len().to_u32()
                 fused.push(.AddI32RR(d1, a, b))
+                fused_pcs.push(spc)
                 changed = true
                 i += 2u64
                 continue
@@ -2568,6 +2580,7 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
             if ops[i] is .AddRI(d0, a, imm) && ops[i + 1] is .BitOrRI(d1, a1, 0i32) && a1 == d0 && (d0 >= num_locals || d1 == d0) {
                 remap[i + 1] = fused.len().to_u32()
                 fused.push(.AddI32RI(d1, a, imm))
+                fused_pcs.push(spc)
                 changed = true
                 i += 2u64
                 continue
@@ -2575,12 +2588,14 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
             if ops[i] is .AddRR(d0, a, b) && ops[i + 1] is .ReturnR(r1) && r1 == d0 {
                 remap[i + 1] = fused.len().to_u32()
                 fused.push(.AddReturnR(a, b))
+                fused_pcs.push(spc)
                 changed = true
                 i += 2u64
                 continue
             }
         }
         fused.push(ops[i])
+        fused_pcs.push(spc)
         i += 1u64
     }
     remap[n] = fused.len().to_u32()
@@ -2594,6 +2609,7 @@ priv fn optimize_reg_ops(mut ops: Vec<RegOp>, mut ics: Vec<IcEntry>, mut max_reg
             }
         }
         ops = move fused
+        src_pcs = move fused_pcs
     }
 
     // Pass 2: Guarded Pure-Loop Env Variable Promotion + Back-Edge Fusion.
@@ -4539,10 +4555,11 @@ priv fn exec_reg_lite(
                             for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() {
                                 regs[new_bp + i] = NAN_UNDEF
                             }
+                            let call_recv = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
                             if reg_chunks[fn_cid].this_slot is .Some(ts) {
-                                regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
+                                regs[new_bp + ts.to_u64()] = call_recv
                             }
-                            frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                            frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fidx.to_u32(), callee_recv: call_recv })
                             call_depth += 1u32
                             let fn_parent_env = heap.functions[fidx].env ?? global_env
                             cid = fn_cid
@@ -4642,7 +4659,7 @@ priv fn exec_reg_lite(
                                     if reg_chunks[fn_cid].this_slot is .Some(ts) {
                                         regs[new_bp + ts.to_u64()] = recv
                                     }
-                                    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                                    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fidx.to_u32(), callee_recv: recv })
                                     call_depth += 1u32
                                     let fn_parent_env = heap.functions[fidx].env ?? global_env
                                     cid = fn_cid
@@ -4870,7 +4887,8 @@ priv fn exec_reg_lite(
                             }
                             if fn_cid == cid && reg_chunks[fn_cid].num_locals == 1u16 && reg_chunks[fn_cid].this_slot.is_none() {
                                 regs[new_bp] = arg0_v
-                                frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                                let c_fid_raw = reg_chunks[cid].ics[ic_u].shape1
+                                frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: c_fid_raw, callee_recv: NAN_UNDEF })
                                 call_depth += 1u32
                                 pc = 0u64
                                 bp = new_bp
@@ -4885,10 +4903,12 @@ priv fn exec_reg_lite(
                             for i in start_z..nl {
                                 regs[new_bp + i] = NAN_UNDEF
                             }
+                            let call_recv = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
                             if reg_chunks[fn_cid].this_slot is .Some(ts) {
-                                regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
+                                regs[new_bp + ts.to_u64()] = call_recv
                             }
-                            frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                            let c_fid_raw = reg_chunks[cid].ics[ic_u].shape1
+                            frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: c_fid_raw, callee_recv: call_recv })
                             call_depth += 1u32
                             let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
                             cid = fn_cid
@@ -4987,10 +5007,12 @@ priv fn exec_reg_lite(
                         for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() {
                             regs[new_bp + i] = NAN_UNDEF
                         }
+                        let call_recv = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
                         if reg_chunks[fn_cid].this_slot is .Some(ts) {
-                            regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
+                            regs[new_bp + ts.to_u64()] = call_recv
                         }
-                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                        let c_fid_raw = reg_chunks[cid].ics[ic_u].shape1
+                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: c_fid_raw, callee_recv: call_recv })
                         call_depth += 1u32
                         let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
                         cid = fn_cid
@@ -5124,10 +5146,11 @@ priv fn exec_reg_lite(
                                             for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() {
                                                 regs[new_bp + i] = NAN_UNDEF
                                             }
+                                            let call_recv = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
                                             if reg_chunks[fn_cid].this_slot is .Some(ts) {
-                                                regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
+                                                regs[new_bp + ts.to_u64()] = call_recv
                                             }
-                                    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                                    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fidx.to_u32(), callee_recv: call_recv })
                                     call_depth += 1u32
                                     let fn_parent_env = heap.functions[fidx].env ?? global_env
                                     cid = fn_cid
@@ -5274,7 +5297,7 @@ priv fn exec_reg_lite(
                                         if reg_chunks[fn_cid].this_slot is .Some(ts) {
                                             regs[new_bp + ts.to_u64()] = recv
                                         }
-                                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
+                                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fidx.to_u32(), callee_recv: recv })
                                         call_depth += 1u32
                                         let fn_parent_env = heap.functions[fidx].env ?? global_env
                                         cid = fn_cid
@@ -5577,6 +5600,8 @@ priv fn run_reg_safepoint_gc(
     if result_slot.is_gc_ref() { roots.push(result_slot.to_value()) }
     for fr in frames {
         if fr.result_slot.is_gc_ref() { roots.push(fr.result_slot.to_value()) }
+        if fr.callee_fid_raw != 4294967295u32 { roots.push(.Function(FnId { raw: fr.callee_fid_raw })) }
+        if fr.callee_recv.is_gc_ref() { roots.push(fr.callee_recv.to_value()) }
     }
     let env_roots: Vec<EnvId> = Vec.with_capacity(frames.len() * 2 + 4)
     env_roots.push(cur_env)
@@ -5624,6 +5649,89 @@ pub fn ensure_reg_chunk(mut vm: Vm, cid: u64) -> bool {
 }
 
 /// Full 3-address register VM entry point (pools register/frame buffers for zero-alloc hot runs).
+priv fn push_reg_trace_frames(
+    mut vm: Vm,
+    frames: [RegFrame],
+    regs: [NanVal],
+    cur_cid: u64,
+    cur_pc: u64,
+    cur_bp: u64,
+    entry_frame: ActiveTraceFrame,
+) {
+    let n = frames.len
+    for i in 0..n {
+        let fr = frames[i]
+        let f_cid = fr.cid.to_u64()
+        let f_pc = if fr.pc > 0u32 { fr.pc - 1u32 } else { 0u32 }
+        let (f_func, f_recv, f_ctor, f_top) = if i == 0 {
+            let r_val: Value = if f_cid < vm.reg_chunks.len() && vm.reg_chunks[f_cid].this_slot is .Some(ts) {
+                let ridx = fr.bp.to_u64() + ts.to_u64()
+                if ridx < regs.len { regs[ridx].to_value() } else { entry_frame.receiver }
+            } else {
+                entry_frame.receiver
+            }
+            (entry_frame.func, r_val, entry_frame.is_constructor, entry_frame.is_toplevel)
+        } else {
+            let prev = frames[i - 1]
+            let fid_opt: Option<FnId> = if prev.callee_fid_raw != 4294967295u32 {
+                .Some(FnId { raw: prev.callee_fid_raw })
+            } else {
+                .None
+            }
+            let r_val: Value = if f_cid < vm.reg_chunks.len() && vm.reg_chunks[f_cid].this_slot is .Some(ts) {
+                let ridx = fr.bp.to_u64() + ts.to_u64()
+                if ridx < regs.len { regs[ridx].to_value() } else { prev.callee_recv.to_value() }
+            } else {
+                prev.callee_recv.to_value()
+            }
+            (fid_opt, r_val, false, false)
+        }
+        vm.trace_frames.push(ActiveTraceFrame {
+            cid: fr.cid
+            pc: f_pc
+            is_reg: true
+            is_native: false
+            is_constructor: f_ctor
+            is_toplevel: f_top
+            func: f_func
+            receiver: f_recv
+        })
+    }
+    let (c_func, c_recv, c_ctor, c_top) = if n == 0 {
+        let r_val: Value = if cur_cid < vm.reg_chunks.len() && vm.reg_chunks[cur_cid].this_slot is .Some(ts) {
+            let ridx = cur_bp + ts.to_u64()
+            if ridx < regs.len { regs[ridx].to_value() } else { entry_frame.receiver }
+        } else {
+            entry_frame.receiver
+        }
+        (entry_frame.func, r_val, entry_frame.is_constructor, entry_frame.is_toplevel)
+    } else {
+        let prev = frames[n - 1]
+        let fid_opt: Option<FnId> = if prev.callee_fid_raw != 4294967295u32 {
+            .Some(FnId { raw: prev.callee_fid_raw })
+        } else {
+            .None
+        }
+        let r_val: Value = if cur_cid < vm.reg_chunks.len() && vm.reg_chunks[cur_cid].this_slot is .Some(ts) {
+            let ridx = cur_bp + ts.to_u64()
+            if ridx < regs.len { regs[ridx].to_value() } else { prev.callee_recv.to_value() }
+        } else {
+            prev.callee_recv.to_value()
+        }
+        (fid_opt, r_val, false, false)
+    }
+    vm.trace_frames.push(ActiveTraceFrame {
+        cid: cur_cid.to_u32()
+        pc: cur_pc.to_u32()
+        is_reg: true
+        is_native: false
+        is_constructor: c_ctor
+        is_toplevel: c_top
+        func: c_func
+        receiver: c_recv
+    })
+}
+
 pub fn exec_reg_chunk(
     mut vm: Vm,
     chunk_id: u32,
@@ -5633,6 +5741,7 @@ pub fn exec_reg_chunk(
     entry_call_depth: u32,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let cid = chunk_id.to_u64()
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
     if cid < vm.chunk_hot_calls.len() {
         vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
         vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
@@ -5757,10 +5866,17 @@ pub fn exec_reg_chunk(
                 fn_env = sfenv
                 result_slot = sres
                 loop_hits = lh
-                let op = vm.reg_chunks[cid].ops[pc]
+                let op_pc = pc
+                let op = vm.reg_chunks[cid].ops[op_pc]
                 pc += 1u64
+                let saved_trace_len = vm.trace_frames.len()
+                push_reg_trace_frames(mut vm, frames, regs, cid, op_pc, bp, entry_tf)
                 if frames.is_empty() && op is .AddReturnR(ra, rb) {
                     let sres = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
+                    if sres is .Err(.JsThrow(thrown)) {
+                        ensure_error_stack_captured(mut vm, thrown)
+                    }
+                    vm.trace_frames.truncate(saved_trace_len)
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres {
                         .Ok(v) => return v
@@ -5784,10 +5900,15 @@ pub fn exec_reg_chunk(
                     )?
                 }
                 if step_res is .Err(err) {
+                    if err is .JsThrow(thrown) {
+                        ensure_error_stack_captured(mut vm, thrown)
+                    }
+                    vm.trace_frames.truncate(saved_trace_len)
                     reg_unwind_on_throw(mut vm, mut frames)
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     fail err
                 }
+                vm.trace_frames.truncate(saved_trace_len)
             }
         }
     }
@@ -5802,6 +5923,7 @@ pub fn exec_reg_chunk_1arg(
     entry_call_depth: u32,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let cid = chunk_id.to_u64()
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
     if cid < vm.reg_chunks.len() {
         if vm.reg_chunks[cid].is_numeric_leaf {
             let rc_ops = vm.reg_chunks[cid].op_tags.len()
@@ -5936,10 +6058,17 @@ pub fn exec_reg_chunk_1arg(
                 fn_env = sfenv
                 result_slot = sres
                 loop_hits = lh
-                let op = vm.reg_chunks[cid].ops[pc]
+                let op_pc = pc
+                let op = vm.reg_chunks[cid].ops[op_pc]
                 pc += 1u64
+                let saved_trace_len = vm.trace_frames.len()
+                push_reg_trace_frames(mut vm, frames, regs, cid, op_pc, bp, entry_tf)
                 if frames.is_empty() && op is .AddReturnR(ra, rb) {
                     let sres2 = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
+                    if sres2 is .Err(.JsThrow(thrown)) {
+                        ensure_error_stack_captured(mut vm, thrown)
+                    }
+                    vm.trace_frames.truncate(saved_trace_len)
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres2 {
                         .Ok(v) => return v
@@ -5963,10 +6092,15 @@ pub fn exec_reg_chunk_1arg(
                     )?
                 }
                 if step_res is .Err(err) {
+                    if err is .JsThrow(thrown) {
+                        ensure_error_stack_captured(mut vm, thrown)
+                    }
+                    vm.trace_frames.truncate(saved_trace_len)
                     reg_unwind_on_throw(mut vm, mut frames)
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     fail err
                 }
+                vm.trace_frames.truncate(saved_trace_len)
             }
         }
     }
@@ -6065,17 +6199,18 @@ priv fn try_push_reg_call_frame(
     for i in copy_n..vm.reg_chunks[fn_cid].num_locals.to_u64() {
         regs[new_bp + i] = NAN_UNDEF
     }
+    let eff_recv_nan = match recv_nan {
+        .Some(rv) => rv
+        .None => if vm.reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) }
+    }
     if vm.reg_chunks[fn_cid].this_slot is .Some(ts) {
-        regs[new_bp + ts.to_u64()] = match recv_nan {
-            .Some(rv) => rv
-            .None => if vm.reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) }
-        }
+        regs[new_bp + ts.to_u64()] = eff_recv_nan
     }
     let saved_realm_raw: u32 = match vm.current_realm_global {
         .Some(ro) => ro.raw
         .None => 4294967295u32
     }
-    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: saved_realm_raw })
+    frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: saved_realm_raw, callee_fid_raw: fidx.to_u32(), callee_recv: eff_recv_nan })
     vm.call_depth += 1u32
     let fn_parent_env = vm.heap.functions[fidx].env ?? vm.global_env
     if !vm.realm_by_env.is_empty() {
@@ -6784,7 +6919,8 @@ priv fn exec_reg_slow_op(
                             .Some(ro) => ro.raw
                             .None => 4294967295u32
                         }
-                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: saved_realm_raw })
+                        let c_recv_nan = if vm.reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) }
+                        frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: saved_realm_raw, callee_fid_raw: fidx.to_u32(), callee_recv: c_recv_nan })
                         vm.call_depth += 1u32
                         if !vm.realm_by_env.is_empty() {
                             vm.current_realm_global = realm_global_of_env(vm, fn_parent_env)
@@ -7282,6 +7418,16 @@ pub struct RegSession {
     pub tier2_loop_threshold: u32 = 32u32
     pub loop_backedge_hits: u32 = 0u32
     pub skip_osr_key: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    pub entry_tf: ActiveTraceFrame = ActiveTraceFrame {
+        cid: 0u32
+        pc: 0u32
+        is_reg: true
+        is_native: false
+        is_constructor: false
+        is_toplevel: true
+        func: .None
+        receiver: .Undefined
+    }
     pub finished: bool = false
 }
 
@@ -7555,6 +7701,7 @@ pub fn Vm.start_reg_session(
     } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
         regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
     }
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
     let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
     frames.clear()
     .Some(RegSession {
@@ -7571,6 +7718,7 @@ pub fn Vm.start_reg_session(
         tier2_loop_threshold
         loop_backedge_hits: 0u32
         skip_osr_key: 0xFFFF_FFFF_FFFF_FFFFu64
+        entry_tf
         finished: false
     })
 }
@@ -7702,10 +7850,17 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                     sess.fn_env = sfenv
                     sess.result_slot = sres
                     sess.loop_backedge_hits = lh
-                    let op = vm.reg_chunks[sess.cid].ops[sess.pc]
+                    let op_pc = sess.pc
+                    let op = vm.reg_chunks[sess.cid].ops[op_pc]
                     sess.pc += 1u64
+                    let saved_trace_len = vm.trace_frames.len()
+                    push_reg_trace_frames(mut vm, sess.frames, sess.regs, sess.cid, op_pc, sess.bp, sess.entry_tf)
                     if sess.frames.is_empty() && op is .AddReturnR(ra, rb) {
                         let sres_add = try eval_binary_op_vm(mut vm, .Add, sess.regs[sess.bp + ra.to_u64()].to_value(), sess.regs[sess.bp + rb.to_u64()].to_value())
+                        if sres_add is .Err(.JsThrow(thrown)) {
+                            ensure_error_stack_captured(mut vm, thrown)
+                        }
+                        vm.trace_frames.truncate(saved_trace_len)
                         sess.finished = true
                         match move sres_add {
                             .Ok(v) => return .Done(v)
@@ -7730,6 +7885,10 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                         )?
                     }
                     if step_res is .Err(err) {
+                        if err is .JsThrow(thrown) {
+                            ensure_error_stack_captured(mut vm, thrown)
+                        }
+                        vm.trace_frames.truncate(saved_trace_len)
                         reg_unwind_on_throw(mut vm, mut sess.frames)
                         sess.finished = true
                         match move err {
@@ -7737,6 +7896,7 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                             .JsThrow(thrown) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                         }
                     }
+                    vm.trace_frames.truncate(saved_trace_len)
                 }
             }
     }

@@ -55,6 +55,51 @@ priv struct AsyncFrame {
     cur_env: EnvId
     fn_env: EnvId
     promise: PromiseId
+    func: Option<FnId> = .None
+    receiver: Value = .Undefined
+}
+
+@derive(Copy)
+pub struct ActiveTraceFrame {
+    pub cid: u32
+    pub pc: u32
+    pub is_reg: bool
+    pub is_native: bool
+    pub is_constructor: bool
+    pub is_toplevel: bool
+    pub func: Option<FnId>
+    pub receiver: Value
+}
+
+@derive(Copy)
+pub struct NextFrameMeta {
+    pub valid: bool = false
+    pub func: Option<FnId> = .None
+    pub receiver: Value = .Undefined
+    pub is_constructor: bool = false
+}
+
+pub struct CapturedFrame {
+    pub func_name: str
+    pub method_name: str
+    pub type_name: str
+    pub file_name: str
+    pub eval_origin: str
+    pub line: u32
+    pub col: u32
+    pub is_native: bool
+    pub is_constructor: bool
+    pub is_toplevel: bool
+    pub is_eval: bool
+    pub is_async: bool
+    pub func: Option<FnId>
+    pub receiver: Value
+}
+
+pub struct CapturedTrace {
+    pub alive: bool = false
+    pub owner: ObjId = ObjId { raw: 0 }
+    pub frames: Vec<CapturedFrame> = []
 }
 
 @derive(Copy)
@@ -194,6 +239,11 @@ pub struct Vm {
     priv frame_pool: Vec<Vec<CallFrame>> = []
     priv reg_pool: Vec<Vec<NanVal>> = []
     priv reg_frame_pool: Vec<Vec<RegFrame>> = []
+    pub trace_frames: Vec<ActiveTraceFrame> = []
+    pub next_frame_meta: NextFrameMeta = NextFrameMeta {}
+    pub error_traces: Vec<CapturedTrace> = []
+    pub error_trace_free: Vec<u32> = []
+    pub preparing_stack: bool = false
     priv gc_active_roots: Vec<Value> = []
     priv cached_re_id: u32 = 4294967295u32
     priv cached_re_steps: Vec<AsciiReStep> = []
@@ -269,7 +319,9 @@ pub struct Vm {
     priv regexp_result_shape: ShapeId
     priv reflect_obj: ObjId
     priv json_obj: ObjId
+    pub error_ctor: FnId = FnId { raw: 0u32 }
     pub error_proto: ObjId
+    pub call_site_proto: ObjId = ObjId { raw: 0u32 }
     pub type_error_proto: ObjId
     pub syntax_error_proto: ObjId
     pub range_error_proto: ObjId
@@ -1020,6 +1072,10 @@ pub fn Vm.new() -> Vm {
     let err_ctor = init_error_subclass(mut heap, global_env, "Error", NAT_ERROR_CTOR, error_proto)
     let err_ctor_props = heap.ensure_fn_props(err_ctor)
     bind_builtin_method(mut heap, err_ctor_props, "isError", NAT_ERROR_IS_ERROR, 1)
+    bind_builtin_method(mut heap, err_ctor_props, "captureStackTrace", NAT_ERROR_CAPTURE_STACK_TRACE, 2)
+    heap.set_prop(err_ctor_props, "stackTraceLimit", .Number(10.0))
+    heap.set_prop_meta(err_ctor_props, "stackTraceLimit", PropMeta { writable: true, enumerable: false, configurable: true })
+    let call_site_proto = init_call_site_proto(mut heap, object_proto)
     let te_ctor = init_error_subclass(mut heap, global_env, "TypeError", NAT_TYPE_ERROR_CTOR, type_error_proto)
     let se_ctor = init_error_subclass(mut heap, global_env, "SyntaxError", NAT_SYNTAX_ERROR_CTOR, syntax_error_proto)
     let re_ctor = init_error_subclass(mut heap, global_env, "RangeError", NAT_RANGE_ERROR_CTOR, range_error_proto)
@@ -1323,7 +1379,9 @@ pub fn Vm.new() -> Vm {
         regexp_result_shape
         reflect_obj
         json_obj
+        error_ctor: err_ctor
         error_proto
+        call_site_proto
         type_error_proto
         syntax_error_proto
         range_error_proto
@@ -1359,9 +1417,13 @@ pub fn Vm.new() -> Vm {
     }
 }
 
-priv fn eval_es_chunk_and_drain(mut vm: Vm, source: str) -> Value needs { HostBridge } fails { Error } {
+priv fn eval_es_chunk_named_and_drain(mut vm: Vm, source: str, source_name: str) -> Value needs { HostBridge } fails { Error } {
     let _ = vm.heap.delete_prop(vm.global_obj, "length")
-    let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    let chunk_id = if source_name.is_empty() {
+        compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    } else {
+        compile_source_named(source, source_name, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    }
     let gle = vm.global_lex_env
     let ge = vm.global_env
     let res = try run_chunk(mut vm, chunk_id, gle, ge)
@@ -1374,10 +1436,21 @@ priv fn eval_es_chunk_and_drain(mut vm: Vm, source: str) -> Value needs { HostBr
     val
 }
 
+priv fn eval_es_chunk_and_drain(mut vm: Vm, source: str) -> Value needs { HostBridge } fails { Error } {
+    eval_es_chunk_named_and_drain(mut vm, source, "")?
+}
+
 /// Evaluate standalone Pure ES JS (no host bridge attached, zero `Shared`/`Mutex`).
 pub fn Vm.eval_standalone(mut vm: Vm, source: str) -> Value fails { Error } {
     provide { HostBridge.None } {
-        eval_es_chunk_and_drain(mut vm, source)?
+        eval_es_chunk_named_and_drain(mut vm, source, "")?
+    }
+}
+
+/// Evaluate standalone Pure ES JS with an explicit script `source_name` for stack traces.
+pub fn Vm.eval_standalone_named(mut vm: Vm, source: str, source_name: str) -> Value fails { Error } {
+    provide { HostBridge.None } {
+        eval_es_chunk_named_and_drain(mut vm, source, source_name)?
     }
 }
 
@@ -1390,7 +1463,16 @@ pub fn Vm.drain_microtasks_es(mut vm: Vm) -> () fails { Error } {
 
 /// Evaluate JS source under a caller-provided `HostBridge` layer.
 pub fn Vm.eval_with_host(mut vm: Vm, source: str) -> Value needs { HostBridge } fails { Error } {
-    let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    vm.eval_with_host_named(source, "")?
+}
+
+/// Evaluate named JS source under a caller-provided `HostBridge` layer.
+pub fn Vm.eval_with_host_named(mut vm: Vm, source: str, source_name: str) -> Value needs { HostBridge } fails { Error } {
+    let chunk_id = if source_name.is_empty() {
+        compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    } else {
+        compile_source_named(source, source_name, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    }
     let gle = vm.global_lex_env
     let ge = vm.global_env
     let res = try run_chunk(mut vm, chunk_id, gle, ge)
@@ -1543,7 +1625,9 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         .Object(vm.string_iter_proto),
         .Object(vm.regexp_string_iter_proto),
         .Object(vm.json_obj),
+        .Function(vm.error_ctor),
         .Object(vm.error_proto),
+        .Object(vm.call_site_proto),
         .Object(vm.type_error_proto),
         .Object(vm.syntax_error_proto),
         .Object(vm.range_error_proto),
@@ -1575,7 +1659,9 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
     for er in extra_roots { roots.push(er) }
     for ee in extra_envs { env_roots.push(ee) }
 
-    vm.heap.collect_garbage_with_envs(roots, env_roots)
+    let stats = vm.heap.collect_garbage_with_envs(roots, env_roots)
+    sweep_dead_error_traces(mut vm)
+    stats
 }
 
 /// Run mark-and-sweep garbage collection rooted at the VM's live globals, queues,
@@ -1657,7 +1743,17 @@ priv fn collect_vm_queue_and_host_roots(
             env_roots.push(f.fn_env)
             for v in f.stack { roots.push(v) }
             for h in f.handlers { env_roots.push(h.env) }
+            if f.func is .Some(afid) { roots.push(.Function(afid)) }
+            roots.push(f.receiver)
         }
+    }
+    for tf in vm.trace_frames {
+        if tf.func is .Some(tfid) { roots.push(.Function(tfid)) }
+        roots.push(tf.receiver)
+    }
+    if vm.next_frame_meta.valid {
+        if vm.next_frame_meta.func is .Some(nfid) { roots.push(.Function(nfid)) }
+        roots.push(vm.next_frame_meta.receiver)
     }
 }
 
@@ -2063,9 +2159,14 @@ pub fn new_realm_js_error(mut vm: Vm, realm_global: Option<ObjId>, kind: str, ms
         vm.heap.set_prop_meta(oid, "name", PropMeta { writable: true, enumerable: false, configurable: true })
         vm.heap.set_prop(oid, "message", .Str(ms))
         vm.heap.set_prop_meta(oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
+        capture_error_stack_for_oid(mut vm, oid, .None)
         return .Object(oid)
     }
-    new_js_error(mut vm.heap, kind, msg)
+    let ev = new_js_error(mut vm.heap, kind, msg)
+    if ev is .Object(oid) {
+        capture_error_stack_for_oid(mut vm, oid, .None)
+    }
+    ev
 }
 
 priv fn alloc_object_literal(mut vm: Vm) -> ObjId {
@@ -2960,16 +3061,28 @@ priv fn construct_other_native(
     args: Vec<Value>,
     new_target: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    if nat >= NAT_SHADOW_REALM_BASE && nat <= NAT_SHADOW_REALM_END {
-        return construct_shadow_realm_native(mut vm, fid, nat, args, new_target)?
+    let res: Result<Value, ExecError> = try {
+        if nat >= NAT_SHADOW_REALM_BASE && nat <= NAT_SHADOW_REALM_END {
+            construct_shadow_realm_native(mut vm, fid, nat, args, new_target)?
+        } else if nat >= NAT_TEMPORAL_BASE && nat <= NAT_TEMPORAL_END {
+            construct_temporal_native(mut vm, fid, nat, args, new_target)?
+        } else if nat >= NAT_INTL_BASE && nat <= NAT_INTL_END {
+            construct_intl_ext_native(mut vm, fid, nat, args, new_target)?
+        } else {
+            construct_native_fallback(mut vm, fid, nat, args, new_target)?
+        }
     }
-    if nat >= NAT_TEMPORAL_BASE && nat <= NAT_TEMPORAL_END {
-        return construct_temporal_native(mut vm, fid, nat, args, new_target)?
+    match move res {
+        .Ok(v) => {
+            ensure_error_stack_captured(mut vm, v)
+            v
+        }
+        .Err(.JsThrow(thrown)) => {
+            ensure_error_stack_captured(mut vm, thrown)
+            fail ExecError.JsThrow(thrown)
+        }
+        .Err(e) => fail e
     }
-    if nat >= NAT_INTL_BASE && nat <= NAT_INTL_END {
-        return construct_intl_ext_native(mut vm, fid, nat, args, new_target)?
-    }
-    construct_native_fallback(mut vm, fid, nat, args, new_target)?
 }
 
 priv fn construct_value_with_new_target(
@@ -5880,6 +5993,7 @@ priv fn unwind_frames_to_handler(
     let has_realms = !vm.realm_by_env.is_empty()
     while frames.len() > h.frame_depth {
         if frames.try_pop() is .Some(fr) {
+            let _ = vm.trace_frames.try_pop()
             cid = fr.cid
             bp = fr.bp
             fn_env = fr.fn_env
@@ -5906,6 +6020,7 @@ priv fn handle_js_throw(
     mut result_slot: Value,
     mut pc: u64,
 ) fails { ExecError } {
+    ensure_error_stack_captured(mut vm, thrown)
     if handlers.try_pop() is .Some(h) {
         unwind_frames_to_handler(mut vm, h, mut frames, mut cid, mut bp, mut fn_env, mut result_slot)
         stack.truncate(h.stack_len)
@@ -6193,6 +6308,10 @@ priv fn run_chunk_from(
         let rv = exec_reg_chunk(mut vm, chunk_id, init_stack, start_env, fn_env, entry_call_depth)?
         return .Returned(rv)
     }
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, false)
+    let saved_trace_len = vm.trace_frames.len()
+    vm.trace_frames.push(entry_tf)
+    defer { vm.trace_frames.truncate(saved_trace_len) }
     let init_stack_was_empty = init_stack.is_empty()
     let stack: Vec<Value> = if init_stack_was_empty {
         vm.stack_pool.try_pop() ?? Vec.with_capacity(16)
@@ -6221,6 +6340,8 @@ priv fn run_chunk_from(
             fail ExecError.VmError(.FuelExhausted)
         }
         let op_pc = pc
+        let tf_top = vm.trace_frames.len() - 1u64
+        vm.trace_frames[tf_top].pc = op_pc.to_u32()
         let op = vm.chunks[cid].ops[op_pc]
         pc += 1
         match op {
@@ -7523,6 +7644,7 @@ priv fn run_chunk_from(
                     if a <= b {
                         let ret_val = stack[bp + ret_slot.to_u64()]
                         if frames.try_pop() is .Some(fr) {
+                            let _ = vm.trace_frames.try_pop()
                             vm.call_depth -= 1
                             if fr.cid != cid {
                                 cid = fr.cid
@@ -7550,6 +7672,7 @@ priv fn run_chunk_from(
                     .Ok(v) => if fast_is_truthy(v, vm.heap) {
                         let ret_val = stack[bp + ret_slot.to_u64()]
                         if frames.try_pop() is .Some(fr) {
+                            let _ = vm.trace_frames.try_pop()
                             vm.call_depth -= 1
                             if !vm.realm_by_env.is_empty() {
                                 vm.current_realm_global = fr.prev_realm
@@ -7659,6 +7782,16 @@ priv fn run_chunk_from(
                                     result_slot
                                     prev_realm: vm.current_realm_global
                                 })
+                                vm.trace_frames.push(ActiveTraceFrame {
+                                    cid: fn_cid.to_u32()
+                                    pc: 0u32
+                                    is_reg: false
+                                    is_native: false
+                                    is_constructor: false
+                                    is_toplevel: false
+                                    func: .Some(FnId { raw: fidx.to_u32() })
+                                    receiver: .Undefined
+                                })
                                 vm.call_depth += 1
                                 let num_params = vm.chunks[fn_cid].num_params.to_u64()
                                 let num_locals = vm.chunks[fn_cid].num_locals.to_u64()
@@ -7712,6 +7845,7 @@ priv fn run_chunk_from(
                     }
                 }
                 if frames.try_pop() is .Some(fr) {
+                    let _ = vm.trace_frames.try_pop()
                     vm.call_depth -= 1
                     if fr.cid != cid {
                         cid = fr.cid
@@ -7735,6 +7869,7 @@ priv fn run_chunk_from(
             .ReturnLocal(slot) => {
                 let ret_val = stack[bp + slot.to_u64()]
                 if frames.try_pop() is .Some(fr) {
+                    let _ = vm.trace_frames.try_pop()
                     vm.call_depth -= 1
                     if !vm.realm_by_env.is_empty() {
                         vm.current_realm_global = fr.prev_realm
@@ -8282,6 +8417,17 @@ priv fn run_chunk_from(
                                     result_slot
                                     prev_realm: saved_realm
                                 })
+                                let fast_recv_v: Value = if vm.chunks[fn_cid].is_strict { .Undefined } else { .Object(vm.current_realm_global ?? vm.global_obj) }
+                                vm.trace_frames.push(ActiveTraceFrame {
+                                    cid: fn_cid.to_u32()
+                                    pc: 0u32
+                                    is_reg: false
+                                    is_native: false
+                                    is_constructor: false
+                                    is_toplevel: false
+                                    func: .Some(fid)
+                                    receiver: fast_recv_v
+                                })
                                 vm.call_depth += 1
                                 let fn_parent_env = vm.heap.functions[fidx].env ?? vm.global_env
                                 if !vm.realm_by_env.is_empty() {
@@ -8413,6 +8559,16 @@ priv fn run_chunk_from(
                                             fn_env
                                             result_slot
                                             prev_realm: saved_realm
+                                        })
+                                        vm.trace_frames.push(ActiveTraceFrame {
+                                            cid: fn_cid.to_u32()
+                                            pc: 0u32
+                                            is_reg: false
+                                            is_native: false
+                                            is_constructor: false
+                                            is_toplevel: false
+                                            func: .Some(FnId { raw: fidx.to_u32() })
+                                            receiver: recv
                                         })
                                         vm.call_depth += 1
                                         let fn_parent_env = vm.heap.functions[fidx].env ?? vm.global_env
@@ -9469,6 +9625,7 @@ priv fn run_chunk_from(
                     if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].native_id == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
                         let ev_res = if t_args.is_empty() { Value.Undefined } else { js_eval_in_env(mut vm, t_args[0], cur_env, fn_env, vm.chunks[cid].is_strict, vm.chunks[cid].priv_scopes.clone())? }
                         if frames.try_pop() is .Some(fr) {
+                            let _ = vm.trace_frames.try_pop()
                             vm.call_depth -= 1
                             if !vm.realm_by_env.is_empty() { vm.current_realm_global = fr.prev_realm }
                             cid = fr.cid
@@ -9533,6 +9690,7 @@ priv fn run_chunk_from(
                 match move ret_res {
                     .Ok(ret_v) => {
                         if frames.try_pop() is .Some(fr) {
+                            let _ = vm.trace_frames.try_pop()
                             vm.call_depth -= 1
                             if !vm.realm_by_env.is_empty() { vm.current_realm_global = fr.prev_realm }
                             cid = fr.cid
@@ -9945,6 +10103,7 @@ priv fn run_chunk_from(
                 let slen = stack.len()
                 let ret_val = if slen > 0 { stack[slen - 1] } else { Value.Undefined }
                 if frames.try_pop() is .Some(fr) {
+                    let _ = vm.trace_frames.try_pop()
                     vm.call_depth -= 1
                     if !vm.realm_by_env.is_empty() {
                         vm.current_realm_global = fr.prev_realm
@@ -10252,8 +10411,15 @@ priv fn call_fn_js_with_env_nt(
         let copy_n = if args.len() < num_params { args.len() } else { num_params }
         for i in 0..copy_n { init_stack.push(args[i]) }
         pad_stack_undef(mut init_stack, num_locals)
+        let eff_this = compute_fast_this(mut vm, fid, cid, receiver)
         if vm.chunks[cid].this_slot is .Some(ts) {
-            init_stack[ts.to_u64()] = compute_fast_this(mut vm, fid, cid, receiver)
+            init_stack[ts.to_u64()] = eff_this
+        }
+        vm.next_frame_meta = NextFrameMeta {
+            valid: true
+            func: .Some(fid)
+            receiver: eff_this
+            is_constructor: !(new_target is .Undefined)
         }
         let outcome = run_chunk_from(
             mut vm,
@@ -10334,11 +10500,19 @@ priv fn call_fn_js_with_env_nt(
             cur_env: call_env
             fn_env: call_env
             promise: out_pid
+            func: .Some(fid)
+            receiver: vm.heap.env_get(call_env, "this") ?? receiver
         }
         run_async_frame(mut vm, move frame, .None, false)?
         return (.Promise(out_pid), call_env)
     }
 
+    vm.next_frame_meta = NextFrameMeta {
+        valid: true
+        func: .Some(fid)
+        receiver: vm.heap.env_get(call_env, "this") ?? receiver
+        is_constructor: !(new_target is .Undefined)
+    }
     let r = run_chunk(mut vm, chunk_id, call_env, call_env)?
     (r, call_env)
 }
@@ -12868,6 +13042,67 @@ priv fn exec_fast_leaf_cb(
 }
 
 priv fn call_native(
+    mut vm: Vm,
+    fid: FnId,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let push_trace = native_id != NAT_BOUND_FN
+        && native_id != NAT_ERROR_CTOR
+        && native_id != NAT_TYPE_ERROR_CTOR
+        && native_id != NAT_SYNTAX_ERROR_CTOR
+        && native_id != NAT_RANGE_ERROR_CTOR
+        && native_id != NAT_REF_ERROR_CTOR
+        && native_id != NAT_URI_ERROR_CTOR
+        && native_id != NAT_EVAL_ERROR_CTOR
+        && native_id != NAT_AGG_ERROR_CTOR
+        && native_id != NAT_SUPPRESSED_ERROR_CTOR
+        && native_id != NAT_REALM_ERROR_CTOR
+        && native_id != NAT_ERROR_CAPTURE_STACK_TRACE
+        && native_id != NAT_ERROR_STACK_GET
+        && native_id != NAT_ERROR_STACK_SET
+        && native_id != NAT_CAPTURED_STACK_GET
+        && native_id != NAT_CAPTURED_STACK_SET
+        && native_id != NAT_CALLSITE_METHOD
+        && native_id != NAT_EVAL
+        && native_id != NAT_REALM_EVAL
+        && native_id != NAT_EVAL_SCRIPT
+    let saved_trace_len = vm.trace_frames.len()
+    if push_trace {
+        vm.trace_frames.push(ActiveTraceFrame {
+            cid: 0xFFFF_FFFFu32
+            pc: 0u32
+            is_reg: false
+            is_native: true
+            is_constructor: false
+            is_toplevel: false
+            func: .Some(fid)
+            receiver
+        })
+    }
+    let res = try call_native_inner(mut vm, fid, native_id, receiver, args)
+    match move res {
+        .Ok(v) => {
+            vm.trace_frames.truncate(saved_trace_len)
+            if native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
+                ensure_error_stack_captured(mut vm, v)
+            }
+            v
+        }
+        .Err(.JsThrow(thrown)) => {
+            ensure_error_stack_captured(mut vm, thrown)
+            vm.trace_frames.truncate(saved_trace_len)
+            fail ExecError.JsThrow(thrown)
+        }
+        .Err(e) => {
+            vm.trace_frames.truncate(saved_trace_len)
+            fail e
+        }
+    }
+}
+
+priv fn call_native_inner(
     mut vm: Vm,
     fid: FnId,
     native_id: u32,
