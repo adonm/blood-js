@@ -98,6 +98,35 @@ pub fn Tier2Engine.close(move eng: Tier2Engine) needs { Tier2Loader } {
     }
 }
 
+priv fn Tier2Engine.ensure_prewarmed(
+    mut eng: Tier2Engine,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !eng.prewarmed && eng.config.use_persistent_db {
+        if (try prewarm_tier2_cache(eng.config)).is_ok() {
+            eng.prewarmed = true
+        }
+    }
+}
+
+priv fn Tier2Engine.register_artifact(
+    mut eng: Tier2Engine,
+    key: str,
+    so_path: str,
+    cache_hit: bool,
+) -> Option<(u64, str)> needs { Tier2Loader } {
+    if cache_hit {
+        eng.disk_cache_hits += 1u64
+    } else {
+        eng.tier2_compiles += 1u64
+    }
+    let mod_res = try load_module(so_path)
+    let .Ok(loaded) = move mod_res else { return .None }
+    let midx = eng.modules.len()
+    eng.modules.push(move loaded)
+    eng.key_to_mod.insert(key.clone(), midx)
+    .Some((midx, key.clone()))
+}
+
 priv fn Tier2Engine.load_or_compile_fn(
     mut eng: Tier2Engine,
     spec: FnSpec,
@@ -107,24 +136,10 @@ priv fn Tier2Engine.load_or_compile_fn(
         eng.mem_cache_hits += 1u64
         return .Some((midx, key))
     }
-    if !eng.prewarmed && eng.config.use_persistent_db {
-        if (try prewarm_tier2_cache(eng.config)).is_ok() {
-            eng.prewarmed = true
-        }
-    }
+    eng.ensure_prewarmed()
     let art_res = try compile_or_load_cached(spec, eng.config)
     let .Ok(art) = move art_res else { return .None }
-    if art.cache_hit {
-        eng.disk_cache_hits += 1u64
-    } else {
-        eng.tier2_compiles += 1u64
-    }
-    let mod_res = try load_module(art.so_path)
-    let .Ok(loaded) = move mod_res else { return .None }
-    let midx = eng.modules.len()
-    eng.modules.push(move loaded)
-    eng.key_to_mod.insert(key.clone(), midx)
-    .Some((midx, key))
+    eng.register_artifact(key, art.so_path, art.cache_hit)
 }
 
 priv fn Tier2Engine.load_or_compile_module(
@@ -136,24 +151,10 @@ priv fn Tier2Engine.load_or_compile_module(
         eng.mem_cache_hits += 1u64
         return .Some((midx, key))
     }
-    if !eng.prewarmed && eng.config.use_persistent_db {
-        if (try prewarm_tier2_cache(eng.config)).is_ok() {
-            eng.prewarmed = true
-        }
-    }
+    eng.ensure_prewarmed()
     let art_res = try compile_or_load_module_cached(mspec, eng.config)
     let .Ok(art) = move art_res else { return .None }
-    if art.cache_hit {
-        eng.disk_cache_hits += 1u64
-    } else {
-        eng.tier2_compiles += 1u64
-    }
-    let mod_res = try load_module(art.so_path)
-    let .Ok(loaded) = move mod_res else { return .None }
-    let midx = eng.modules.len()
-    eng.modules.push(move loaded)
-    eng.key_to_mod.insert(key.clone(), midx)
-    .Some((midx, key))
+    eng.register_artifact(key, art.so_path, art.cache_hit)
 }
 
 priv fn marshal_obj_into_slots(
@@ -382,6 +383,671 @@ priv fn Tier2Engine.exec_compiled_fn_call(
     }
 }
 
+priv struct LoopMarshalState {
+    t2_regs: Vec<u64>
+    slots: Vec<u64>
+    f64_buf: Vec<f64>
+    obj_to_base: Map<u32, u64>
+    base_to_obj: Map<u64, web_js.ObjId>
+    marshaled_objs: Vec<(web_js.ObjId, u64, u64)>
+    env_writebacks: Vec<(str, u32)>
+    f64_writebacks: Vec<(web_js.Uint8ArrayId, u32)>
+    u8_writebacks: Vec<(web_js.Uint8ArrayId, u32)>
+    writeback_objs: bool
+    dense_arr_writeback_id: Option<web_js.ArrId>
+    dense_arr_local_reg: Option<u32>
+    dense_arr_is_local_new: bool
+    map_writebacks: Vec<(web_js.MapId, u32, u32)>
+    set_writebacks: Vec<(web_js.SetId, u32, u32)>
+    map_key_prefixes: Vec<str>
+    use_bytes_call: bool
+    bytes_sid_opt: Option<web_js.StrId>
+}
+
+priv fn LoopMarshalState.new(reg_count: u64, orig_regs: u64, sess: web_js.RegSession) -> LoopMarshalState {
+    let t2_regs: Vec<u64> = Vec.with_capacity(reg_count)
+    for _ in 0u64..reg_count {
+        t2_regs.push(UNTOUCHED_REG_SENTINEL)
+    }
+    for r in 0u64..orig_regs {
+        if sess.bp + r < sess.regs.len() {
+            if nan_to_t2(sess.regs[sess.bp + r]) is .Some(bv) {
+                t2_regs[r] = bv
+            }
+        }
+    }
+    LoopMarshalState {
+        t2_regs
+        slots: []
+        f64_buf: []
+        obj_to_base: Map.new()
+        base_to_obj: Map.new()
+        marshaled_objs: []
+        env_writebacks: []
+        f64_writebacks: []
+        u8_writebacks: []
+        writeback_objs: false
+        dense_arr_writeback_id: .None
+        dense_arr_local_reg: .None
+        dense_arr_is_local_new: false
+        map_writebacks: []
+        set_writebacks: []
+        map_key_prefixes: []
+        use_bytes_call: false
+        bytes_sid_opt: .None
+    }
+}
+
+priv fn read_sess_reg_nan(sess: web_js.RegSession, reg: u32) -> Option<web_js.NanVal> {
+    let ru = reg.to_u64()
+    if sess.bp + ru < sess.regs.len() {
+        .Some(sess.regs[sess.bp + ru])
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_env_or_reg_nan(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    var_name: str,
+    reg_opt: Option<u32>,
+) -> Option<web_js.NanVal> {
+    if !var_name.is_empty() {
+        vm.read_env_var_nan(sess.cur_env, var_name)
+    } else if reg_opt is .Some(r) {
+        read_sess_reg_nan(sess, r)
+    } else {
+        .None
+    }
+}
+
+priv fn marshal_env_i32_vars(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    for (vn, sreg) in env_i32_vars {
+        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+        let .Some(bv) = nan_to_t2(nv) else { return false }
+        st.t2_regs[sreg.to_u64()] = bv
+        st.env_writebacks.push((vn.clone(), sreg))
+    }
+    true
+}
+
+priv fn marshal_f64_typed_array(
+    vm: web_js.Vm,
+    nv: web_js.NanVal,
+    expected_len: u32,
+    base_off: u32,
+    is_written: bool,
+    mut seen_bufs: Set<u32>,
+    mut st: LoopMarshalState,
+) -> bool {
+    if !nv.is_uint8_array() { return false }
+    let uid = nv.as_uint8_array()
+    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+    if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
+    if seen_bufs.contains(meta.buffer.raw) { return false }
+    seen_bufs.insert(meta.buffer.raw)
+    if st.f64_buf.len() != base_off.to_u64() { return false }
+    if !vm.read_f64_typed_array_into(uid, mut st.f64_buf) { return false }
+    if is_written {
+        st.f64_writebacks.push((uid, base_off))
+    }
+    true
+}
+
+priv fn marshal_u8_typed_array(
+    vm: web_js.Vm,
+    nv: web_js.NanVal,
+    expected_len: u32,
+    base_off: u32,
+    is_written: bool,
+    mut seen_bufs: Set<u32>,
+    mut st: LoopMarshalState,
+) -> bool {
+    if !nv.is_uint8_array() { return false }
+    let uid = nv.as_uint8_array()
+    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+    if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
+    if seen_bufs.contains(meta.buffer.raw) { return false }
+    seen_bufs.insert(meta.buffer.raw)
+    if st.slots.len() != base_off.to_u64() { return false }
+    let bidx = meta.buffer.raw.to_u64()
+    if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
+    let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
+    let off = meta.byte_offset
+    for i in 0u64..meta.length {
+        st.slots.push(box_int32(bytes[off + i].to_i32()))
+    }
+    if is_written {
+        st.u8_writebacks.push((uid, base_off))
+    }
+    true
+}
+
+priv fn marshal_obj_array_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    arr_var_name: str,
+    arr_reg: Option<u32>,
+    callee_mutates_objects: bool,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    st.writeback_objs = callee_mutates_objects
+    if !marshal_env_i32_vars(vm, sess, env_i32_vars, mut st) { return false }
+    let arr_nv_opt: Option<web_js.NanVal> = if arr_reg is .Some(ar) {
+        read_sess_reg_nan(sess, ar)
+    } else {
+        vm.read_env_var_nan(sess.cur_env, arr_var_name)
+    }
+    let .Some(arr_nv) = arr_nv_opt else { return false }
+    if !arr_nv.is_arr() { return false }
+    let aid = arr_nv.as_arr()
+    if !vm.array_is_dense_packed(aid) { return false }
+    let arr_len = vm.array_dense_len(aid)
+    st.slots.reserve(arr_len * 6u64)
+    for _ in 0u64..arr_len {
+        st.slots.push(0u64)
+    }
+    for i in 0u64..arr_len {
+        let ev = web_js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
+        if !ev.is_obj() { return false }
+        let .Some(obv) = marshal_obj_into_slots(
+            vm,
+            ev.as_obj(),
+            mut st.slots,
+            mut st.obj_to_base,
+            mut st.base_to_obj,
+            mut st.marshaled_objs,
+        ) else {
+            return false
+        }
+        st.slots[i] = obv
+    }
+    true
+}
+
+priv fn marshal_typedarray_simd_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    f64_vars: [(str, u32, u32, bool)],
+    u8_vars: [(str, u32, u32, bool)],
+    f64_regs: [(u32, u32, u32, bool)],
+    u8_regs: [(u32, u32, u32, bool)],
+    env_i32_vars: [(str, u32)],
+    live_in_f64_regs: [u32],
+    mut st: LoopMarshalState,
+) -> bool {
+    for fr in live_in_f64_regs {
+        if read_sess_reg_nan(sess, fr) is .Some(nv) && nv.is_number() {
+            st.t2_regs[fr.to_u64()] = box_float64(nv.as_num_f64())
+        }
+    }
+    if !marshal_env_i32_vars(vm, sess, env_i32_vars, mut st) { return false }
+    let total_f64: u64 = 0u64
+    for (_, elen, _, _) in f64_regs { total_f64 += elen.to_u64() }
+    for (_, elen, _, _) in f64_vars { total_f64 += elen.to_u64() }
+    st.f64_buf.reserve(total_f64)
+    let total_u8: u64 = 0u64
+    for (_, elen, _, _) in u8_regs { total_u8 += elen.to_u64() }
+    for (_, elen, _, _) in u8_vars { total_u8 += elen.to_u64() }
+    st.slots.reserve(total_u8)
+
+    let seen_bufs: Set<u32> = Set.new()
+    for (reg_i, expected_len, base_off, is_written) in f64_regs {
+        let .Some(nv) = read_sess_reg_nan(sess, reg_i) else { return false }
+        if !marshal_f64_typed_array(vm, nv, expected_len, base_off, is_written, mut seen_bufs, mut st) {
+            return false
+        }
+    }
+    for (vn, expected_len, base_off, is_written) in f64_vars {
+        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+        if !marshal_f64_typed_array(vm, nv, expected_len, base_off, is_written, mut seen_bufs, mut st) {
+            return false
+        }
+    }
+    for (reg_i, expected_len, base_off, is_written) in u8_regs {
+        let .Some(nv) = read_sess_reg_nan(sess, reg_i) else { return false }
+        if !marshal_u8_typed_array(vm, nv, expected_len, base_off, is_written, mut seen_bufs, mut st) {
+            return false
+        }
+    }
+    for (vn, expected_len, base_off, is_written) in u8_vars {
+        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+        if !marshal_u8_typed_array(vm, nv, expected_len, base_off, is_written, mut seen_bufs, mut st) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn marshal_proto_method_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    obj_vars: [(str, u32, u32, u32)],
+    proto_guards: [(u32, u32, u64)],
+    expected_proto_epoch: u32,
+    mutates_objects: bool,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    if vm.heap.proto_epoch != expected_proto_epoch { return false }
+    for (h_oid, h_slot, exp_fn_raw) in proto_guards {
+        let hidx = h_oid.to_u64()
+        let hsu = h_slot.to_u64()
+        if hidx >= vm.heap.objects.len()
+            || !vm.heap.objects[hidx].alive
+            || hsu >= vm.heap.obj_slot_len(hidx)
+            || vm.heap.obj_slot_raw(hidx, hsu) != exp_fn_raw
+        {
+            return false
+        }
+    }
+    st.writeback_objs = mutates_objects
+    for (vn, sreg, exp_shape, exp_proto) in obj_vars {
+        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+        if !nv.is_obj() { return false }
+        let oid = nv.as_obj()
+        let oidx = oid.raw.to_u64()
+        if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return false }
+        if vm.object_shape_raw(oid) != exp_shape { return false }
+        if vm.heap.objects[oidx].proto != .Some(web_js.ObjId { raw: exp_proto }) { return false }
+        let .Some(obv) = marshal_obj_into_slots(
+            vm,
+            oid,
+            mut st.slots,
+            mut st.obj_to_base,
+            mut st.base_to_obj,
+            mut st.marshaled_objs,
+        ) else {
+            return false
+        }
+        st.t2_regs[sreg.to_u64()] = obv
+    }
+    marshal_env_i32_vars(vm, sess, env_i32_vars, mut st)
+}
+
+priv fn marshal_dense_array_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    orig_regs: u64,
+    arr_local_reg: Option<u32>,
+    arr_var_name: str,
+    is_local_new: bool,
+    expected_proto_epoch: u32,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    if vm.heap.array_proto_has_indices || vm.heap.proto_epoch != expected_proto_epoch {
+        return false
+    }
+    st.dense_arr_local_reg = arr_local_reg
+    st.dense_arr_is_local_new = is_local_new
+    if !marshal_env_i32_vars(vm, sess, env_i32_vars, mut st) { return false }
+    if is_local_new {
+        // Pre-size deopt scratch buffer so mid-loop deopt can materialize `va0` back into `vm.heap.arrays`.
+        let cap = 2048u64
+        st.slots.reserve(cap)
+        for _ in 0u64..cap {
+            st.slots.push(0u64)
+        }
+        return true
+    }
+    let .Some(arr_nv) = resolve_env_or_reg_nan(vm, sess, arr_var_name, arr_local_reg) else { return false }
+    if !arr_nv.is_arr() { return false }
+    let aid = arr_nv.as_arr()
+    if !vm.array_is_dense_packed(aid) { return false }
+    let alen = vm.array_dense_len(aid)
+    let cap = alen + 2048u64
+    st.slots.reserve(cap)
+    for i in 0u64..alen {
+        let ev = web_js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
+        if !ev.is_smi() { return false }
+        st.slots.push(box_int32(ev.as_smi()))
+    }
+    for _ in alen..cap {
+        st.slots.push(0u64)
+    }
+    let len_reg = orig_regs + 3u64
+    if len_reg < st.t2_regs.len() {
+        st.t2_regs[len_reg] = box_int32(alen.to_i32())
+    }
+    st.dense_arr_writeback_id = .Some(aid)
+    true
+}
+
+priv fn marshal_single_map_ref(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    vn: str,
+    lreg: Option<u32>,
+    base_off: u32,
+    cap_e: u32,
+    mut st: LoopMarshalState,
+) -> bool {
+    let .Some(m_nv) = resolve_env_or_reg_nan(vm, sess, vn, lreg) else { return false }
+    if !m_nv.is_map() { return false }
+    let mid = web_js.MapId { raw: m_nv.raw.to_u32() }
+    let midx = mid.raw.to_u64()
+    if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive || vm.heap.maps[midx].custom_proto.is_some() {
+        return false
+    }
+    if vm.heap.maps[midx].live_count > cap_e.to_u64() { return false }
+    let bo = base_off.to_u64()
+    let written = 0u64
+    for ei in 0u64..vm.heap.maps[midx].entries.len() {
+        let ent = vm.heap.maps[midx].entries[ei]
+        if ent.key is .Uninitialized { continue }
+        let .Some(rk) = encode_js_map_key(vm, ent.key, st.map_key_prefixes) else { return false }
+        let vnv = ent.value.to_nan()
+        if !vnv.is_smi() { return false }
+        st.slots[bo + 1u64 + written * 2u64] = rk
+        st.slots[bo + 2u64 + written * 2u64] = box_int32(vnv.as_smi())
+        written += 1u64
+    }
+    st.slots[bo] = written
+    st.map_writebacks.push((mid, base_off, cap_e))
+    true
+}
+
+priv fn marshal_single_set_ref(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    vn: str,
+    lreg: Option<u32>,
+    base_off: u32,
+    cap_e: u32,
+    mut st: LoopMarshalState,
+) -> bool {
+    let .Some(s_nv) = resolve_env_or_reg_nan(vm, sess, vn, lreg) else { return false }
+    if !s_nv.is_set() { return false }
+    let sid = web_js.SetId { raw: s_nv.raw.to_u32() }
+    let sidx = sid.raw.to_u64()
+    if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive || vm.heap.sets[sidx].custom_proto.is_some() {
+        return false
+    }
+    if vm.heap.sets[sidx].live_count > cap_e.to_u64() { return false }
+    let bo = base_off.to_u64()
+    let written = 0u64
+    for ii in 0u64..vm.heap.sets[sidx].items.len() {
+        let it = vm.heap.sets[sidx].items[ii]
+        if it is .Uninitialized { continue }
+        let .Some(rk) = encode_js_map_key(vm, it, st.map_key_prefixes) else { return false }
+        st.slots[bo + 1u64 + written] = rk
+        written += 1u64
+    }
+    st.slots[bo] = written
+    st.set_writebacks.push((sid, base_off, cap_e))
+    true
+}
+
+priv fn marshal_map_set_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    map_refs: [(u32, str, Option<u32>, u32, u32)],
+    set_refs: [(u32, str, Option<u32>, u32, u32)],
+    key_prefixes: [str],
+    total_slots: u32,
+    expected_proto_epoch: u32,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    if vm.heap.proto_epoch != expected_proto_epoch { return false }
+    for pfx in key_prefixes {
+        st.map_key_prefixes.push(pfx.clone())
+    }
+    if !marshal_env_i32_vars(vm, sess, env_i32_vars, mut st) { return false }
+    let ts = total_slots.to_u64()
+    st.slots.reserve(ts)
+    for _ in 0u64..ts {
+        st.slots.push(0u64)
+    }
+    for (_, vn, lreg, base_off, cap_e) in map_refs {
+        if !marshal_single_map_ref(vm, sess, vn, lreg, base_off, cap_e, mut st) { return false }
+    }
+    for (_, vn, lreg, base_off, cap_e) in set_refs {
+        if !marshal_single_set_ref(vm, sess, vn, lreg, base_off, cap_e, mut st) { return false }
+    }
+    true
+}
+
+priv fn marshal_charcode_scan_loop(
+    mut vm: web_js.Vm,
+    sess: web_js.RegSession,
+    str_local_reg: Option<u32>,
+    str_var_name: str,
+    ascii_flag_reg: u32,
+    expected_proto_epoch: u32,
+    env_i32_vars: [(str, u32)],
+    mut st: LoopMarshalState,
+) -> bool {
+    if vm.heap.proto_epoch != expected_proto_epoch { return false }
+    if !marshal_env_i32_vars(vm, sess, env_i32_vars, mut st) { return false }
+    let .Some(str_nv) = resolve_env_or_reg_nan(vm, sess, str_var_name, str_local_reg) else { return false }
+    if !str_nv.is_str() { return false }
+    let sid = str_nv.as_str()
+    st.use_bytes_call = true
+    if vm.heap.str_ascii_len(sid).is_some() {
+        vm.heap.ensure_flat_str(sid)
+        st.t2_regs[ascii_flag_reg.to_u64()] = box_int32(1i32)
+        st.bytes_sid_opt = .Some(sid)
+    } else {
+        // Non-ASCII UTF-16 string: pass flag=0 so `GuardAscii` cleanly fires `.Deopt` back to Tier-0!
+        st.t2_regs[ascii_flag_reg.to_u64()] = box_int32(0i32)
+        st.bytes_sid_opt = .None
+    }
+    true
+}
+
+priv fn marshal_loop_inputs(
+    mut vm: web_js.Vm,
+    sess: web_js.RegSession,
+    orig_regs: u64,
+    kind: LiveLoopKind,
+    mut st: LoopMarshalState,
+) -> bool {
+    match kind {
+        .PureRegLoop { .. } => true
+        .ObjArrayCallLoop { arr_var_name, arr_reg, callee_mutates_objects, env_i32_vars, .. } => {
+            marshal_obj_array_loop(vm, sess, arr_var_name, arr_reg, callee_mutates_objects, env_i32_vars, mut st)
+        }
+        .TypedArraySimdLoop { f64_vars, u8_vars, f64_regs, u8_regs, env_i32_vars, live_in_f64_regs, .. } => {
+            marshal_typedarray_simd_loop(
+                vm,
+                sess,
+                f64_vars,
+                u8_vars,
+                f64_regs,
+                u8_regs,
+                env_i32_vars,
+                live_in_f64_regs,
+                mut st,
+            )
+        }
+        .ProtoMethodLoop { obj_vars, proto_guards, expected_proto_epoch, mutates_objects, env_i32_vars, .. } => {
+            marshal_proto_method_loop(
+                vm,
+                sess,
+                obj_vars,
+                proto_guards,
+                expected_proto_epoch,
+                mutates_objects,
+                env_i32_vars,
+                mut st,
+            )
+        }
+        .DenseArrayPushSumLoop { arr_local_reg, arr_var_name, is_local_new, expected_proto_epoch, env_i32_vars, .. } => {
+            marshal_dense_array_loop(
+                vm,
+                sess,
+                orig_regs,
+                arr_local_reg,
+                arr_var_name,
+                is_local_new,
+                expected_proto_epoch,
+                env_i32_vars,
+                mut st,
+            )
+        }
+        .MapSetLoop { map_refs, set_refs, key_prefixes, total_slots, expected_proto_epoch, env_i32_vars, .. } => {
+            marshal_map_set_loop(
+                vm,
+                sess,
+                map_refs,
+                set_refs,
+                key_prefixes,
+                total_slots,
+                expected_proto_epoch,
+                env_i32_vars,
+                mut st,
+            )
+        }
+        .CharCodeScanLoop { str_local_reg, str_var_name, ascii_flag_reg, expected_proto_epoch, env_i32_vars, .. } => {
+            marshal_charcode_scan_loop(
+                mut vm,
+                sess,
+                str_local_reg,
+                str_var_name,
+                ascii_flag_reg,
+                expected_proto_epoch,
+                env_i32_vars,
+                mut st,
+            )
+        }
+        .StrConcatLoop { expected_proto_epoch, env_i32_vars, .. } => {
+            if vm.heap.proto_epoch != expected_proto_epoch { return false }
+            marshal_env_i32_vars(vm, sess, env_i32_vars, mut st)
+        }
+    }
+}
+
+priv fn writeback_maps_and_sets(mut vm: web_js.Vm, st: LoopMarshalState) {
+    if (st.map_writebacks.is_empty() && st.set_writebacks.is_empty()) || st.slots.is_empty() || st.slots[0] != 1u64 {
+        return
+    }
+    for (mid, base_off, cap_e) in st.map_writebacks {
+        let bo = base_off.to_u64()
+        if bo >= st.slots.len() { continue }
+        let cnt = st.slots[bo]
+        if cnt > cap_e.to_u64() || bo + 1u64 + cnt * 2u64 > st.slots.len() { continue }
+        vm.heap.map_clear(mid)
+        for i in 0u64..cnt {
+            let rk = st.slots[bo + 1u64 + i * 2u64]
+            let vb = st.slots[bo + 2u64 + i * 2u64]
+            let kv = decode_js_map_key(mut vm, rk, st.map_key_prefixes)
+            let vv = if is_int32(vb) { web_js.Value.Number(unbox_int32(vb).to_f64()) } else { web_js.Value.Undefined }
+            vm.heap.map_set(mid, kv, vv)
+        }
+    }
+    for (sid, base_off, cap_e) in st.set_writebacks {
+        let bo = base_off.to_u64()
+        if bo >= st.slots.len() { continue }
+        let cnt = st.slots[bo]
+        if cnt > cap_e.to_u64() || bo + 1u64 + cnt > st.slots.len() { continue }
+        vm.heap.set_clear(sid)
+        for i in 0u64..cnt {
+            let rk = st.slots[bo + 1u64 + i]
+            let kv = decode_js_map_key(mut vm, rk, st.map_key_prefixes)
+            vm.heap.set_add(sid, kv)
+        }
+    }
+}
+
+priv fn writeback_u8_arrays(mut vm: web_js.Vm, st: LoopMarshalState) {
+    for (uid, base_off) in st.u8_writebacks {
+        let .Some(meta) = vm.typed_array_meta(uid) else { continue }
+        let bidx = meta.buffer.raw.to_u64()
+        if vm.heap.array_buffers[bidx].immutable || meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() {
+            continue
+        }
+        let off = meta.byte_offset
+        let bo = base_off.to_u64()
+        for i in 0u64..meta.length {
+            let sb = st.slots[bo + i]
+            vm.heap.array_buffers[bidx].bytes[off + i] = if is_int32(sb) { (unbox_int32(sb) & 255i32).to_u8() } else { 0u8 }
+        }
+    }
+}
+
+priv fn decode_slot_i32_array(slots: [u64]) -> Option<Vec<web_js.NanVal>> {
+    if slots.len == 0u64 || !is_int32(slots[0]) {
+        return .None
+    }
+    let new_len = unbox_int32(slots[0])
+    if new_len < 0i32 || (new_len.to_u64() + 1u64) > slots.len {
+        return .None
+    }
+    let items: Vec<web_js.NanVal> = Vec.with_capacity(new_len.to_u64())
+    for i in 0u64..new_len.to_u64() {
+        let sb = slots[1u64 + i]
+        items.push(if is_int32(sb) { web_js.NanVal.from_smi(unbox_int32(sb)) } else { web_js.NAN_UNDEF })
+    }
+    .Some(move items)
+}
+
+priv fn writeback_loop_outputs(
+    mut vm: web_js.Vm,
+    sess: web_js.RegSession,
+    orig_regs: u64,
+    st: LoopMarshalState,
+    is_deopt: bool,
+) -> Vec<u64> {
+    writeback_maps_and_sets(mut vm, st)
+    if st.writeback_objs && !st.marshaled_objs.is_empty() {
+        writeback_marshaled_objs(mut vm, st.slots, st.marshaled_objs, st.base_to_obj)
+    }
+    for (uid, base_off) in st.f64_writebacks {
+        let _ = vm.write_f64_typed_array_from(uid, st.f64_buf, base_off.to_u64())
+    }
+    writeback_u8_arrays(mut vm, st)
+    if st.dense_arr_writeback_id is .Some(aid) {
+        let aidx = aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+            if decode_slot_i32_array(st.slots) is .Some(items) {
+                vm.heap.arrays[aidx].items = move items
+            }
+        }
+    }
+    for (vn, sreg) in st.env_writebacks {
+        let bits = st.t2_regs[sreg.to_u64()]
+        if bits != UNTOUCHED_REG_SENTINEL {
+            if t2_to_nan(bits) is .Some(nv) {
+                let _ = vm.write_env_var_nan(sess.cur_env, vn, nv)
+            }
+        }
+    }
+
+    // Reconstruct active frame register window, preserving untouched non-numeric regs!
+    let live_raws: Vec<u64> = Vec.with_capacity(orig_regs)
+    for r in 0u64..orig_regs {
+        let orig_raw = if sess.bp + r < sess.regs.len() { sess.regs[sess.bp + r].raw } else { web_js.NAN_UNDEF.raw }
+        let bits = st.t2_regs[r]
+        if bits == UNTOUCHED_REG_SENTINEL {
+            live_raws.push(orig_raw)
+        } else if t2_to_nan_with_objs(bits, st.base_to_obj) is .Some(nv) {
+            live_raws.push(nv.raw)
+        } else {
+            live_raws.push(orig_raw)
+        }
+    }
+
+    // If a loop-local dense array deopted mid-loop, materialize `va0` from `slots` into a live `web_js.Array`!
+    if is_deopt && st.dense_arr_is_local_new {
+        if st.dense_arr_local_reg is .Some(ar) && ar.to_u64() < live_raws.len() {
+            if decode_slot_i32_array(st.slots) is .Some(items) {
+                let new_aid = vm.heap.alloc_array_with_nan(move items)
+                live_raws[ar.to_u64()] = web_js.NanVal.from_arr(new_aid).raw
+            }
+        }
+    }
+    live_raws
+}
+
 priv fn Tier2Engine.exec_compiled_loop(
     mut eng: Tier2Engine,
     mut vm: web_js.Vm,
@@ -398,502 +1064,27 @@ priv fn Tier2Engine.exec_compiled_loop(
     let orig_regs = entry_view.plan.num_regs.to_u64()
     let reg_count = entry_view.plan.mspec.fns[0].reg_count.to_u64()
     let mod_idx = entry_view.mod_idx
+    let kind = entry_view.plan.kind.clone()
 
-    let t2_regs: Vec<u64> = Vec.with_capacity(reg_count)
-    for _ in 0u64..reg_count {
-        t2_regs.push(UNTOUCHED_REG_SENTINEL)
-    }
-    for r in 0u64..orig_regs {
-        if sess.bp + r < sess.regs.len() {
-            if nan_to_t2(sess.regs[sess.bp + r]) is .Some(bv) {
-                t2_regs[r] = bv
-            }
-        }
+    let st = LoopMarshalState.new(reg_count, orig_regs, sess)
+    if !marshal_loop_inputs(mut vm, sess, orig_regs, kind, mut st) {
+        return false
     }
 
-    let slots: Vec<u64> = []
-    let f64_buf: Vec<f64> = []
-    let obj_to_base: Map<u32, u64> = Map.new()
-    let base_to_obj: Map<u64, web_js.ObjId> = Map.new()
-    let marshaled_objs: Vec<(web_js.ObjId, u64, u64)> = []
-    let env_writebacks: Vec<(str, u32)> = []
-    let f64_writebacks: Vec<(web_js.Uint8ArrayId, u32)> = []
-    let u8_writebacks: Vec<(web_js.Uint8ArrayId, u32)> = []
-    let writeback_objs = false
-    let dense_arr_writeback_id: Option<web_js.ArrId> = .None
-    let dense_arr_local_reg: Option<u32> = .None
-    let dense_arr_is_local_new = false
-    let map_writebacks: Vec<(web_js.MapId, u32, u32)> = []
-    let set_writebacks: Vec<(web_js.SetId, u32, u32)> = []
-    let map_key_prefixes: Vec<str> = []
-    let use_bytes_call = false
-    let bytes_sid_opt: Option<web_js.StrId> = .None
-
-    match entry_view.plan.kind {
-        .PureRegLoop { .. } => {}
-        .ObjArrayCallLoop { arr_var_name, arr_reg, callee_mutates_objects, env_i32_vars, .. } => {
-            writeback_objs = callee_mutates_objects
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-            let arr_nv_opt: Option<web_js.NanVal> = if arr_reg is .Some(ar) {
-                let aru = ar.to_u64()
-                if sess.bp + aru < sess.regs.len() { .Some(sess.regs[sess.bp + aru]) } else { .None }
-            } else {
-                vm.read_env_var_nan(sess.cur_env, arr_var_name)
-            }
-            let .Some(arr_nv) = arr_nv_opt else { return false }
-            if !arr_nv.is_arr() { return false }
-            let aid = arr_nv.as_arr()
-            if !vm.array_is_dense_packed(aid) { return false }
-            let arr_len = vm.array_dense_len(aid)
-            slots.reserve(arr_len * 6u64)
-            // Reserve slots[0..arr_len] for the dense object handle array.
-            for _ in 0u64..arr_len {
-                slots.push(0u64)
-            }
-            for i in 0u64..arr_len {
-                let ev = web_js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
-                if !ev.is_obj() { return false }
-                let .Some(obv) = marshal_obj_into_slots(vm, ev.as_obj(), mut slots, mut obj_to_base, mut base_to_obj, mut marshaled_objs) else {
-                    return false
-                }
-                slots[i] = obv
-            }
-        }
-        .TypedArraySimdLoop { f64_vars, u8_vars, f64_regs, u8_regs, env_i32_vars, live_in_f64_regs, .. } => {
-            for fr in live_in_f64_regs {
-                let fru = fr.to_u64()
-                if sess.bp + fru < sess.regs.len() {
-                    let nv = sess.regs[sess.bp + fru]
-                    if nv.is_number() {
-                        t2_regs[fru] = box_float64(nv.as_num_f64())
-                    }
-                }
-            }
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-            let total_f64: u64 = 0u64
-            for (_, elen, _, _) in f64_regs { total_f64 += elen.to_u64() }
-            for (_, elen, _, _) in f64_vars { total_f64 += elen.to_u64() }
-            f64_buf.reserve(total_f64)
-            let total_u8: u64 = 0u64
-            for (_, elen, _, _) in u8_regs { total_u8 += elen.to_u64() }
-            for (_, elen, _, _) in u8_vars { total_u8 += elen.to_u64() }
-            slots.reserve(total_u8)
-
-            let seen_bufs: Set<u32> = Set.new()
-            for (reg_i, expected_len, base_off, is_written) in f64_regs {
-                let ru = reg_i.to_u64()
-                if sess.bp + ru >= sess.regs.len() { return false }
-                let nv = sess.regs[sess.bp + ru]
-                if !nv.is_uint8_array() { return false }
-                let uid = nv.as_uint8_array()
-                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-                if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
-                if seen_bufs.contains(meta.buffer.raw) { return false }
-                seen_bufs.insert(meta.buffer.raw)
-                if f64_buf.len() != base_off.to_u64() { return false }
-                if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
-                if is_written {
-                    f64_writebacks.push((uid, base_off))
-                }
-            }
-            for (vn, expected_len, base_off, is_written) in f64_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                if !nv.is_uint8_array() { return false }
-                let uid = nv.as_uint8_array()
-                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-                if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
-                if seen_bufs.contains(meta.buffer.raw) { return false }
-                seen_bufs.insert(meta.buffer.raw)
-                if f64_buf.len() != base_off.to_u64() { return false }
-                if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
-                if is_written {
-                    f64_writebacks.push((uid, base_off))
-                }
-            }
-            for (reg_i, expected_len, base_off, is_written) in u8_regs {
-                let ru = reg_i.to_u64()
-                if sess.bp + ru >= sess.regs.len() { return false }
-                let nv = sess.regs[sess.bp + ru]
-                if !nv.is_uint8_array() { return false }
-                let uid = nv.as_uint8_array()
-                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-                if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
-                if seen_bufs.contains(meta.buffer.raw) { return false }
-                seen_bufs.insert(meta.buffer.raw)
-                if slots.len() != base_off.to_u64() { return false }
-                let bidx = meta.buffer.raw.to_u64()
-                if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
-                let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
-                let off = meta.byte_offset
-                for i in 0u64..meta.length {
-                    slots.push(box_int32(bytes[off + i].to_i32()))
-                }
-                if is_written {
-                    u8_writebacks.push((uid, base_off))
-                }
-            }
-            for (vn, expected_len, base_off, is_written) in u8_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                if !nv.is_uint8_array() { return false }
-                let uid = nv.as_uint8_array()
-                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-                if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
-                if seen_bufs.contains(meta.buffer.raw) { return false }
-                seen_bufs.insert(meta.buffer.raw)
-                if slots.len() != base_off.to_u64() { return false }
-                let bidx = meta.buffer.raw.to_u64()
-                if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
-                let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
-                let off = meta.byte_offset
-                for i in 0u64..meta.length {
-                    slots.push(box_int32(bytes[off + i].to_i32()))
-                }
-                if is_written {
-                    u8_writebacks.push((uid, base_off))
-                }
-            }
-        }
-        .ProtoMethodLoop { obj_vars, proto_guards, expected_proto_epoch, mutates_objects, env_i32_vars, .. } => {
-            if vm.heap.proto_epoch != expected_proto_epoch {
-                return false
-            }
-            for (h_oid, h_slot, exp_fn_raw) in proto_guards {
-                let hidx = h_oid.to_u64()
-                let hsu = h_slot.to_u64()
-                if hidx >= vm.heap.objects.len()
-                    || !vm.heap.objects[hidx].alive
-                    || hsu >= vm.heap.obj_slot_len(hidx)
-                    || vm.heap.obj_slot_raw(hidx, hsu) != exp_fn_raw
-                {
-                    return false
-                }
-            }
-            writeback_objs = mutates_objects
-            for (vn, sreg, exp_shape, exp_proto) in obj_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                if !nv.is_obj() { return false }
-                let oid = nv.as_obj()
-                let oidx = oid.raw.to_u64()
-                if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return false }
-                if vm.object_shape_raw(oid) != exp_shape { return false }
-                if vm.heap.objects[oidx].proto != .Some(web_js.ObjId { raw: exp_proto }) { return false }
-                let .Some(obv) = marshal_obj_into_slots(vm, oid, mut slots, mut obj_to_base, mut base_to_obj, mut marshaled_objs) else {
-                    return false
-                }
-                t2_regs[sreg.to_u64()] = obv
-            }
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-        }
-        .DenseArrayPushSumLoop { arr_local_reg, arr_var_name, is_local_new, expected_proto_epoch, env_i32_vars, .. } => {
-            if vm.heap.array_proto_has_indices || vm.heap.proto_epoch != expected_proto_epoch {
-                return false
-            }
-            dense_arr_local_reg = arr_local_reg
-            dense_arr_is_local_new = is_local_new
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-            if is_local_new {
-                // Pre-size deopt scratch buffer so mid-loop deopt can materialize `va0` back into `vm.heap.arrays`.
-                let cap = 2048u64
-                slots.reserve(cap)
-                for _ in 0u64..cap {
-                    slots.push(0u64)
-                }
-            } else {
-                let arr_nv_opt: Option<web_js.NanVal> = if !arr_var_name.is_empty() {
-                    vm.read_env_var_nan(sess.cur_env, arr_var_name)
-                } else if arr_local_reg is .Some(ar) {
-                    let aru = ar.to_u64()
-                    if sess.bp + aru < sess.regs.len() { .Some(sess.regs[sess.bp + aru]) } else { .None }
-                } else {
-                    .None
-                }
-                let .Some(arr_nv) = arr_nv_opt else { return false }
-                if !arr_nv.is_arr() { return false }
-                let aid = arr_nv.as_arr()
-                if !vm.array_is_dense_packed(aid) { return false }
-                let alen = vm.array_dense_len(aid)
-                let cap = alen + 2048u64
-                slots.reserve(cap)
-                for i in 0u64..alen {
-                    let ev = web_js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
-                    if !ev.is_smi() { return false }
-                    slots.push(box_int32(ev.as_smi()))
-                }
-                for _ in alen..cap {
-                    slots.push(0u64)
-                }
-                let len_reg = orig_regs + 3u64
-                if len_reg < t2_regs.len() {
-                    t2_regs[len_reg] = box_int32(alen.to_i32())
-                }
-                dense_arr_writeback_id = .Some(aid)
-            }
-        }
-        .MapSetLoop { map_refs, set_refs, key_prefixes, total_slots, expected_proto_epoch, env_i32_vars, .. } => {
-            if vm.heap.proto_epoch != expected_proto_epoch {
-                return false
-            }
-            for pfx in key_prefixes {
-                map_key_prefixes.push(pfx.clone())
-            }
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-            let ts = total_slots.to_u64()
-            slots.reserve(ts)
-            for _ in 0u64..ts {
-                slots.push(0u64)
-            }
-            for (_, vn, lreg, base_off, cap_e) in map_refs {
-                let m_nv_opt: Option<web_js.NanVal> = if !vn.is_empty() {
-                    vm.read_env_var_nan(sess.cur_env, vn)
-                } else if lreg is .Some(mr) {
-                    let mru = mr.to_u64()
-                    if sess.bp + mru < sess.regs.len() { .Some(sess.regs[sess.bp + mru]) } else { .None }
-                } else {
-                    .None
-                }
-                let .Some(m_nv) = m_nv_opt else { return false }
-                if !m_nv.is_map() { return false }
-                let mid = web_js.MapId { raw: m_nv.raw.to_u32() }
-                let midx = mid.raw.to_u64()
-                if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive || vm.heap.maps[midx].custom_proto.is_some() {
-                    return false
-                }
-                let live_cnt = vm.heap.maps[midx].live_count
-                if live_cnt > cap_e.to_u64() { return false }
-                let bo = base_off.to_u64()
-                let written = 0u64
-                for ei in 0u64..vm.heap.maps[midx].entries.len() {
-                    let ent = vm.heap.maps[midx].entries[ei]
-                    if ent.key is .Uninitialized { continue }
-                    let .Some(rk) = encode_js_map_key(vm, ent.key, map_key_prefixes) else { return false }
-                    let vnv = ent.value.to_nan()
-                    if !vnv.is_smi() { return false }
-                    slots[bo + 1u64 + written * 2u64] = rk
-                    slots[bo + 2u64 + written * 2u64] = box_int32(vnv.as_smi())
-                    written += 1u64
-                }
-                slots[bo] = written
-                map_writebacks.push((mid, base_off, cap_e))
-            }
-            for (_, vn, lreg, base_off, cap_e) in set_refs {
-                let s_nv_opt: Option<web_js.NanVal> = if !vn.is_empty() {
-                    vm.read_env_var_nan(sess.cur_env, vn)
-                } else if lreg is .Some(sr) {
-                    let sru = sr.to_u64()
-                    if sess.bp + sru < sess.regs.len() { .Some(sess.regs[sess.bp + sru]) } else { .None }
-                } else {
-                    .None
-                }
-                let .Some(s_nv) = s_nv_opt else { return false }
-                if !s_nv.is_set() { return false }
-                let sid = web_js.SetId { raw: s_nv.raw.to_u32() }
-                let sidx = sid.raw.to_u64()
-                if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive || vm.heap.sets[sidx].custom_proto.is_some() {
-                    return false
-                }
-                let live_cnt = vm.heap.sets[sidx].live_count
-                if live_cnt > cap_e.to_u64() { return false }
-                let bo = base_off.to_u64()
-                let written = 0u64
-                for ii in 0u64..vm.heap.sets[sidx].items.len() {
-                    let it = vm.heap.sets[sidx].items[ii]
-                    if it is .Uninitialized { continue }
-                    let .Some(rk) = encode_js_map_key(vm, it, map_key_prefixes) else { return false }
-                    slots[bo + 1u64 + written] = rk
-                    written += 1u64
-                }
-                slots[bo] = written
-                set_writebacks.push((sid, base_off, cap_e))
-            }
-        }
-        .CharCodeScanLoop { str_local_reg, str_var_name, ascii_flag_reg, expected_proto_epoch, env_i32_vars, .. } => {
-            if vm.heap.proto_epoch != expected_proto_epoch {
-                return false
-            }
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-            let str_nv_opt: Option<web_js.NanVal> = if !str_var_name.is_empty() {
-                vm.read_env_var_nan(sess.cur_env, str_var_name)
-            } else if str_local_reg is .Some(sr) {
-                let sru = sr.to_u64()
-                if sess.bp + sru < sess.regs.len() { .Some(sess.regs[sess.bp + sru]) } else { .None }
-            } else {
-                .None
-            }
-            let .Some(str_nv) = str_nv_opt else { return false }
-            if !str_nv.is_str() { return false }
-            let sid = str_nv.as_str()
-            use_bytes_call = true
-            if vm.heap.str_ascii_len(sid).is_some() {
-                vm.heap.ensure_flat_str(sid)
-                t2_regs[ascii_flag_reg.to_u64()] = box_int32(1i32)
-                bytes_sid_opt = .Some(sid)
-            } else {
-                // Non-ASCII UTF-16 string: pass flag=0 so `GuardAscii` cleanly fires `.Deopt` back to Tier-0!
-                t2_regs[ascii_flag_reg.to_u64()] = box_int32(0i32)
-                bytes_sid_opt = .None
-            }
-        }
-        .StrConcatLoop { expected_proto_epoch, env_i32_vars, .. } => {
-            if vm.heap.proto_epoch != expected_proto_epoch {
-                return false
-            }
-            for (vn, sreg) in env_i32_vars {
-                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
-                let .Some(bv) = nan_to_t2(nv) else { return false }
-                t2_regs[sreg.to_u64()] = bv
-                env_writebacks.push((vn.clone(), sreg))
-            }
-        }
-    }
-
-    let out = if use_bytes_call {
-        if bytes_sid_opt is .Some(sid) {
+    let out = if st.use_bytes_call {
+        if st.bytes_sid_opt is .Some(sid) {
             let sv = vm.heap.str_view(sid)
             let raw: [u8] = sv
-            call_module_bytes(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf, raw)
+            call_module_bytes(eng.modules[mod_idx], mut st.t2_regs, mut st.slots, mut st.f64_buf, raw)
         } else {
             let empty_b: Vec<u8> = []
-            call_module_bytes(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf, empty_b)
+            call_module_bytes(eng.modules[mod_idx], mut st.t2_regs, mut st.slots, mut st.f64_buf, empty_b)
         }
     } else {
-        call_module(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf)
+        call_module(eng.modules[mod_idx], mut st.t2_regs, mut st.slots, mut st.f64_buf)
     }
 
-    // Sync back any mutated heap objects, TypedArrays, dense arrays, Maps/Sets, and promoted env variables!
-    if (!map_writebacks.is_empty() || !set_writebacks.is_empty()) && !slots.is_empty() && slots[0] == 1u64 {
-        for (mid, base_off, cap_e) in map_writebacks {
-            let bo = base_off.to_u64()
-            if bo < slots.len() {
-                let cnt = slots[bo]
-                if cnt <= cap_e.to_u64() && bo + 1u64 + cnt * 2u64 <= slots.len() {
-                    vm.heap.map_clear(mid)
-                    for i in 0u64..cnt {
-                        let rk = slots[bo + 1u64 + i * 2u64]
-                        let vb = slots[bo + 2u64 + i * 2u64]
-                        let kv = decode_js_map_key(mut vm, rk, map_key_prefixes)
-                        let vv = if is_int32(vb) { web_js.Value.Number(unbox_int32(vb).to_f64()) } else { web_js.Value.Undefined }
-                        vm.heap.map_set(mid, kv, vv)
-                    }
-                }
-            }
-        }
-        for (sid, base_off, cap_e) in set_writebacks {
-            let bo = base_off.to_u64()
-            if bo < slots.len() {
-                let cnt = slots[bo]
-                if cnt <= cap_e.to_u64() && bo + 1u64 + cnt <= slots.len() {
-                    vm.heap.set_clear(sid)
-                    for i in 0u64..cnt {
-                        let rk = slots[bo + 1u64 + i]
-                        let kv = decode_js_map_key(mut vm, rk, map_key_prefixes)
-                        vm.heap.set_add(sid, kv)
-                    }
-                }
-            }
-        }
-    }
-    if writeback_objs && !marshaled_objs.is_empty() {
-        writeback_marshaled_objs(mut vm, slots, marshaled_objs, base_to_obj)
-    }
-    for (uid, base_off) in f64_writebacks {
-        let _ = vm.write_f64_typed_array_from(uid, f64_buf, base_off.to_u64())
-    }
-    for (uid, base_off) in u8_writebacks {
-        if vm.typed_array_meta(uid) is .Some(meta) {
-            let bidx = meta.buffer.raw.to_u64()
-            if !vm.heap.array_buffers[bidx].immutable && meta.byte_offset + meta.length <= vm.heap.array_buffers[bidx].bytes.len() {
-                let off = meta.byte_offset
-                let bo = base_off.to_u64()
-                for i in 0u64..meta.length {
-                    let sb = slots[bo + i]
-                    vm.heap.array_buffers[bidx].bytes[off + i] = if is_int32(sb) { (unbox_int32(sb) & 255i32).to_u8() } else { 0u8 }
-                }
-            }
-        }
-    }
-    if dense_arr_writeback_id is .Some(aid) && !slots.is_empty() && is_int32(slots[0]) {
-        let new_len = unbox_int32(slots[0])
-        if new_len >= 0i32 && (new_len.to_u64() + 1u64) <= slots.len() {
-            let aidx = aid.raw.to_u64()
-            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-                let items: Vec<web_js.NanVal> = Vec.with_capacity(new_len.to_u64())
-                for i in 0u64..new_len.to_u64() {
-                    let sb = slots[1u64 + i]
-                    items.push(if is_int32(sb) { web_js.NanVal.from_smi(unbox_int32(sb)) } else { web_js.NAN_UNDEF })
-                }
-                vm.heap.arrays[aidx].items = move items
-            }
-        }
-    }
-    for (vn, sreg) in env_writebacks {
-        let bits = t2_regs[sreg.to_u64()]
-        if bits != UNTOUCHED_REG_SENTINEL {
-            if t2_to_nan(bits) is .Some(nv) {
-                let _ = vm.write_env_var_nan(sess.cur_env, vn, nv)
-            }
-        }
-    }
-
-    // Reconstruct active frame register window, preserving untouched non-numeric regs!
-    let live_raws: Vec<u64> = Vec.with_capacity(orig_regs)
-    for r in 0u64..orig_regs {
-        let orig_raw = if sess.bp + r < sess.regs.len() { sess.regs[sess.bp + r].raw } else { web_js.NAN_UNDEF.raw }
-        let bits = t2_regs[r]
-        if bits == UNTOUCHED_REG_SENTINEL {
-            live_raws.push(orig_raw)
-        } else if t2_to_nan_with_objs(bits, base_to_obj) is .Some(nv) {
-            live_raws.push(nv.raw)
-        } else {
-            live_raws.push(orig_raw)
-        }
-    }
-
-    // If a loop-local dense array deopted mid-loop, materialize `va0` from `slots` into a live `web_js.Array`!
-    if out is .Deopt { .. } && dense_arr_is_local_new {
-        if dense_arr_local_reg is .Some(ar) && ar.to_u64() < live_raws.len() && !slots.is_empty() && is_int32(slots[0]) {
-            let new_len = unbox_int32(slots[0])
-            if new_len >= 0i32 && (new_len.to_u64() + 1u64) <= slots.len() {
-                let items: Vec<web_js.NanVal> = Vec.with_capacity(new_len.to_u64())
-                for i in 0u64..new_len.to_u64() {
-                    let sb = slots[1u64 + i]
-                    items.push(if is_int32(sb) { web_js.NanVal.from_smi(unbox_int32(sb)) } else { web_js.NAN_UNDEF })
-                }
-                let new_aid = vm.heap.alloc_array_with_nan(move items)
-                live_raws[ar.to_u64()] = web_js.NanVal.from_arr(new_aid).raw
-            }
-        }
-    }
-
+    let live_raws = writeback_loop_outputs(mut vm, sess, orig_regs, st, out is .Deopt { .. })
     match out {
         .Returned { .. } => {
             eng.tier2_hits += 1u64
@@ -911,6 +1102,194 @@ priv fn Tier2Engine.exec_compiled_loop(
             sess.skip_osr_key = sess_osr_key
             false
         }
+    }
+}
+
+priv fn compute_loop_cache_key(rc: web_js.RegChunk, hdr: u64, be: u64) -> u64 {
+    let (sh, ih) = hash_reg_chunk_code(rc, hdr, be + 1u64)
+    (sh ^ ih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (hdr << 1u64) ^ be
+}
+
+priv fn Tier2Engine.outer_loop_is_eligible(
+    mut eng: Tier2Engine,
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    cid: u64,
+    ohdr: u64,
+    obe: u64,
+    oexit: u64,
+) -> bool {
+    let outer_key = compute_loop_cache_key(vm.reg_chunks[cid], ohdr, obe)
+    if eng.ineligible_loops.contains(outer_key) {
+        return false
+    }
+    let ok = eng.loop_entries.contains(outer_key)
+        || eng.eligible_outer_loops.contains(outer_key)
+        || lower_live_reg_loop(vm, sess, cid, ohdr, obe, oexit).is_some()
+    if ok {
+        eng.eligible_outer_loops.insert(outer_key)
+    }
+    ok
+}
+
+priv fn Tier2Engine.should_defer_call_to_outer_loop(
+    mut eng: Tier2Engine,
+    mut vm: web_js.Vm,
+    mut sess: web_js.RegSession,
+    caller_cid: u64,
+    resume_pc: u64,
+    callee_cid: u64,
+) -> bool {
+    if callee_cid == caller_cid || caller_cid >= vm.reg_chunks.len() {
+        return false
+    }
+    let call_pc = if resume_pc > 0u64 { resume_pc - 1u64 } else { 0u64 }
+    let enclosing = find_enclosing_loops_at_pc(vm.reg_chunks[caller_cid], call_pc)
+    if enclosing.is_empty() {
+        return false
+    }
+    let (ohdr, obe, oexit) = enclosing[0]
+    if !eng.outer_loop_is_eligible(vm, sess, caller_cid, ohdr, obe, oexit) {
+        return false
+    }
+    vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
+    sess.loop_backedge_hits = eng.loop_threshold
+    if enclosing.len() > 1u64 {
+        let inner_hdr = enclosing[enclosing.len() - 1u64].0
+        sess.skip_osr_key = (caller_cid << 32u64) | inner_hdr
+    }
+    true
+}
+
+priv fn Tier2Engine.handle_tier2_call(
+    mut eng: Tier2Engine,
+    mut vm: web_js.Vm,
+    mut sess: web_js.RegSession,
+    caller_cid: u64,
+    resume_pc: u64,
+    callee_cid: u64,
+    dst_reg: u16,
+    arg_base: u16,
+    argc: u8,
+    recv_nan: Option<web_js.NanVal>,
+    inline_arg0: Option<web_js.NanVal>,
+    callee_env: web_js.EnvId,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } {
+    let t2_id = vm.chunk_tier2_id(callee_cid)
+    if t2_id == web_js.TIER2_NONE {
+        // Defer non-recursive leaf promotion when an enclosing caller loop can inline it.
+        if eng.should_defer_call_to_outer_loop(mut vm, mut sess, caller_cid, resume_pc, callee_cid) {
+            vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            return
+        }
+        let samples: Vec<web_js.NanVal> = []
+        if inline_arg0 is .Some(a0) {
+            samples.push(a0)
+        } else {
+            for k in 0u64..argc.to_u64() {
+                samples.push(sess.regs[sess.bp + arg_base.to_u64() + k])
+            }
+        }
+        t2_id = web_js.TIER2_INELIGIBLE
+        if lower_live_reg_fn(vm, callee_cid, callee_env, samples) is .Some(plan) {
+            if eng.load_or_compile_fn(plan.spec) is .Some((mod_idx, cache_key)) {
+                let idx = eng.fn_entries.len()
+                eng.fn_entries.push(CompiledFnEntry { plan, mod_idx, cache_key })
+                t2_id = idx.to_i32()
+            }
+        }
+        vm.set_chunk_tier2_id(callee_cid, t2_id)
+    }
+    if t2_id >= 0i32 && t2_id.to_u64() < eng.fn_entries.len() {
+        eng.exec_compiled_fn_call(
+            mut vm,
+            mut sess,
+            t2_id.to_u64(),
+            callee_cid,
+            dst_reg,
+            arg_base,
+            argc,
+            recv_nan,
+            inline_arg0,
+            callee_env,
+        )
+    } else {
+        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+    }
+}
+
+priv fn normalize_loop_backedge(rc: web_js.RegChunk, header_pc: u64, raw_be: u64, raw_exit: u64) -> (u64, u64) {
+    let backedge_pc = raw_be
+    let exit_pc = raw_exit
+    for k in (backedge_pc + 1u64)..rc.ops.len() {
+        let k_tgt: Option<u64> = match rc.ops[k] {
+            .IncRJump(_, t) | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
+            .Jump(t) => if !is_pass2_tail_jump(rc, k) { .Some(t.to_u64()) } else { .None }
+            _ => .None
+        }
+        if k_tgt is .Some(kt) && kt == header_pc {
+            backedge_pc = k
+            exit_pc = k + 1u64
+        }
+    }
+    (backedge_pc, exit_pc)
+}
+
+priv fn Tier2Engine.handle_tier2_loop(
+    mut eng: Tier2Engine,
+    mut vm: web_js.Vm,
+    mut sess: web_js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    raw_be: u64,
+    raw_exit: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } {
+    if cid < vm.reg_chunks.len() && is_pass2_tail_jump(vm.reg_chunks[cid], raw_be) {
+        sess.loop_backedge_hits = eng.loop_threshold
+        return
+    }
+    let (backedge_pc, exit_pc) = if cid < vm.reg_chunks.len() {
+        normalize_loop_backedge(vm.reg_chunks[cid], header_pc, raw_be, raw_exit)
+    } else {
+        (raw_be, raw_exit)
+    }
+    let sess_osr_key = (cid << 32u64) | header_pc
+    let loop_cache_key = compute_loop_cache_key(vm.reg_chunks[cid], header_pc, backedge_pc)
+    if eng.ineligible_loops.contains(loop_cache_key) {
+        sess.skip_osr_key = sess_osr_key
+        sess.loop_backedge_hits = 0u32
+        return
+    }
+    // Check for an eligible enclosing outer loop before compiling/running an inner loop.
+    if find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
+        if eng.outer_loop_is_eligible(vm, sess, cid, ohdr, obe, oexit) {
+            sess.skip_osr_key = sess_osr_key
+            sess.loop_backedge_hits = eng.loop_threshold
+            return
+        }
+    }
+    if !eng.loop_entries.contains(loop_cache_key) {
+        let compiled = if lower_live_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+            if eng.load_or_compile_module(plan.mspec) is .Some((mod_idx, cache_key)) {
+                eng.loop_entries.insert(loop_cache_key, CompiledLoopEntry { plan, mod_idx, cache_key })
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !compiled {
+            eng.ineligible_loops.insert(loop_cache_key)
+            sess.skip_osr_key = sess_osr_key
+            sess.loop_backedge_hits = 0u32
+            return
+        }
+    }
+    vm.set_chunk_tier2_id(cid, 0i32)
+    let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
+    if !ok {
+        sess.skip_osr_key = sess_osr_key
     }
 }
 
@@ -935,162 +1314,26 @@ priv fn Tier2Engine.run_session(
                 return val
             }
             .NeedTier2Call { caller_cid, resume_pc, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
-                let t2_id = vm.chunk_tier2_id(callee_cid)
-                if t2_id == web_js.TIER2_NONE {
-                    // If this non-recursive leaf call sits inside an enclosing caller loop that
-                    // Tier-2 can promote as a whole loop (e.g., `prop-ic-mono`, `prop-ic-poly`,
-                    // `proto-method-hot`), skip standalone leaf promotion so ONE outer-loop Tier-2
-                    // call inlines the callee and eliminates 48+ per-call marshaling round-trips!
-                    let defer_call_to_loop = false
-                    if callee_cid != caller_cid && caller_cid < vm.reg_chunks.len() {
-                        let call_pc = if resume_pc > 0u64 { resume_pc - 1u64 } else { 0u64 }
-                        let enclosing = find_enclosing_loops_at_pc(vm.reg_chunks[caller_cid], call_pc)
-                        if !enclosing.is_empty() {
-                            let (ohdr, obe, oexit) = enclosing[0]
-                            let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[caller_cid], ohdr, obe + 1u64)
-                            let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
-                            if !eng.ineligible_loops.contains(outer_cache_key) {
-                                let outer_ok = eng.loop_entries.contains(outer_cache_key)
-                                    || eng.eligible_outer_loops.contains(outer_cache_key)
-                                    || lower_live_reg_loop(vm, sess, caller_cid, ohdr, obe, oexit).is_some()
-                                if outer_ok {
-                                    eng.eligible_outer_loops.insert(outer_cache_key)
-                                    vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
-                                    sess.loop_backedge_hits = eng.loop_threshold
-                                    if enclosing.len() > 1u64 {
-                                        let inner_hdr = enclosing[enclosing.len() - 1u64].0
-                                        sess.skip_osr_key = (caller_cid << 32u64) | inner_hdr
-                                    }
-                                    defer_call_to_loop = true
-                                }
-                            }
-                        }
-                    }
-                    if defer_call_to_loop {
-                        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
-                        continue
-                    }
-
-                    let samples: Vec<web_js.NanVal> = []
-                    if inline_arg0 is .Some(a0) {
-                        samples.push(a0)
-                    } else {
-                        for k in 0u64..argc.to_u64() {
-                            samples.push(sess.regs[sess.bp + arg_base.to_u64() + k])
-                        }
-                    }
-                    if lower_live_reg_fn(vm, callee_cid, callee_env, samples) is .Some(plan) {
-                        if eng.load_or_compile_fn(plan.spec) is .Some((mod_idx, cache_key)) {
-                            let idx = eng.fn_entries.len()
-                            eng.fn_entries.push(CompiledFnEntry { plan, mod_idx, cache_key })
-                            vm.set_chunk_tier2_id(callee_cid, idx.to_i32())
-                            t2_id = idx.to_i32()
-                        } else {
-                            vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
-                            t2_id = web_js.TIER2_INELIGIBLE
-                        }
-                    } else {
-                        vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
-                        t2_id = web_js.TIER2_INELIGIBLE
-                    }
-                }
-                if t2_id >= 0i32 && t2_id.to_u64() < eng.fn_entries.len() {
-                    eng.exec_compiled_fn_call(
-                        mut vm,
-                        mut sess,
-                        t2_id.to_u64(),
-                        callee_cid,
-                        dst_reg,
-                        arg_base,
-                        argc,
-                        recv_nan,
-                        inline_arg0,
-                        callee_env,
-                    )
-                } else {
-                    vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
-                }
+                eng.handle_tier2_call(
+                    mut vm,
+                    mut sess,
+                    caller_cid,
+                    resume_pc,
+                    callee_cid,
+                    dst_reg,
+                    arg_base,
+                    argc,
+                    recv_nan,
+                    inline_arg0,
+                    callee_env,
+                )
             }
-            .NeedTier2Loop { cid, header_pc, backedge_pc: raw_be, exit_pc: raw_exit, .. } => {
-                let backedge_pc = raw_be
-                let exit_pc = raw_exit
-                if cid < vm.reg_chunks.len() && is_pass2_tail_jump(vm.reg_chunks[cid], backedge_pc) {
-                    sess.loop_backedge_hits = eng.loop_threshold
-                    continue
-                }
-                // If an early `continue` jump triggered OSR for `header_pc`, extend `(backedge_pc, exit_pc)`
-                // to the loop's final backedge targeting the exact same `header_pc` so we compile the full loop.
-                if cid < vm.reg_chunks.len() {
-                    let rc_norm = vm.reg_chunks[cid]
-                    for k in (backedge_pc + 1u64)..rc_norm.ops.len() {
-                        let k_tgt: Option<u64> = match rc_norm.ops[k] {
-                            .IncRJump(_, t) | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
-                            .Jump(t) => if !is_pass2_tail_jump(rc_norm, k) { .Some(t.to_u64()) } else { .None }
-                            _ => .None
-                        }
-                        if k_tgt is .Some(kt) && kt == header_pc {
-                            backedge_pc = k
-                            exit_pc = k + 1u64
-                        }
-                    }
-                }
-                let sess_osr_key = (cid << 32u64) | header_pc
-                let (lsh, lih) = hash_reg_chunk_code(vm.reg_chunks[cid], header_pc, backedge_pc + 1u64)
-                let loop_cache_key = (lsh ^ lih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (header_pc << 1u64) ^ backedge_pc
-                if eng.ineligible_loops.contains(loop_cache_key) {
-                    sess.skip_osr_key = sess_osr_key
-                    sess.loop_backedge_hits = 0u32
-                    continue
-                }
-                // ALWAYS check if this inner loop sits inside an enclosing outer loop that is eligible
-                // (e.g. prop-ic-mono, prop-ic-poly, typedarray-math, array-push-sum, matrix-dot-simd)
-                // BEFORE running any cached inner loop, so ONE Tier-2 call runs the full nest!
-                let defer_to_outer = false
-                if find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
-                    let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[cid], ohdr, obe + 1u64)
-                    let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
-                    if !eng.ineligible_loops.contains(outer_cache_key) {
-                        if eng.loop_entries.contains(outer_cache_key)
-                            || eng.eligible_outer_loops.contains(outer_cache_key)
-                            || lower_live_reg_loop(vm, sess, cid, ohdr, obe, oexit).is_some()
-                        {
-                            eng.eligible_outer_loops.insert(outer_cache_key)
-                            defer_to_outer = true
-                        }
-                    }
-                }
-                if defer_to_outer {
-                    sess.skip_osr_key = sess_osr_key
-                    sess.loop_backedge_hits = eng.loop_threshold
-                    continue
-                }
-                if !eng.loop_entries.contains(loop_cache_key) {
-                    if lower_live_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
-                        if eng.load_or_compile_module(plan.mspec) is .Some((mod_idx, cache_key)) {
-                            eng.loop_entries.insert(loop_cache_key, CompiledLoopEntry { plan, mod_idx, cache_key })
-                        } else {
-                            eng.ineligible_loops.insert(loop_cache_key)
-                            sess.skip_osr_key = sess_osr_key
-                            sess.loop_backedge_hits = 0u32
-                            continue
-                        }
-                    } else {
-                        eng.ineligible_loops.insert(loop_cache_key)
-                        sess.skip_osr_key = sess_osr_key
-                        sess.loop_backedge_hits = 0u32
-                        continue
-                    }
-                }
-                vm.set_chunk_tier2_id(cid, 0i32)
-                let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
-                if !ok {
-                    sess.skip_osr_key = sess_osr_key
-                }
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                eng.handle_tier2_loop(mut vm, mut sess, cid, header_pc, backedge_pc, exit_pc)
             }
         }
     }
 }
-
 /// Evaluate real JavaScript source on `vm` with live automatic Tier-0 -> Tier-2 promotion,
 /// BLAKE3-256 disk/memory caching, and spec-exact `DEOPT_AT(pc)` resumption.
 pub fn Tier2Engine.eval_js(
