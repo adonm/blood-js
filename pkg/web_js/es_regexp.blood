@@ -1550,11 +1550,161 @@ priv fn v_single_char_matches_rhs(ch: u32, rhs: str, ignore_case: bool) -> bool 
     if neg { !hit } else { hit }
 }
 
+priv fn is_re_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_re_class_ctrl_letter(b: u8) -> bool {
+    is_re_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn parse_re_legacy_octal(pat: str, pos: u64) -> (u32, u64) {
+    let n = pat.len()
+    let d0 = pat.byte(pos)
+    let val: u32 = (d0 - '0').to_u32()
+    let next = pos + 1
+    if next < n {
+        let d1 = pat.byte(next)
+        if d1 >= '0' && d1 <= '7' {
+            val = val * 8u32 + (d1 - '0').to_u32()
+            next += 1
+            if d0 <= '3' && next < n {
+                let d2 = pat.byte(next)
+                if d2 >= '0' && d2 <= '7' {
+                    val = val * 8u32 + (d2 - '0').to_u32()
+                    next += 1
+                }
+            }
+        }
+    }
+    (val, next)
+}
+
+priv fn push_re_escaped_cp(mut out: str, cp: u32) {
+    if cp < 128u32 {
+        out.push("\\x")
+        out.push(hex2_lower(cp))
+    } else {
+        std.text.push_scalar(mut out, cp)
+    }
+}
+
+priv fn is_re_special_class_letter(b: u8) -> bool {
+    b == 'd' || b == 'D' || b == 's' || b == 'S' || b == 'w' || b == 'W'
+        || b == 't' || b == 'n' || b == 'v' || b == 'f' || b == 'r'
+}
+
+priv fn is_re_special_atom_letter(b: u8) -> bool {
+    is_re_special_class_letter(b) || b == 'b' || b == 'B'
+}
+
+priv fn translate_escape_non_unicode(
+    pattern: str,
+    i: u64,
+    in_class: bool,
+    mut out: str,
+) -> u64 {
+    let n = pattern.len()
+    let nxt = pattern.byte(i + 1)
+    if nxt == 'c' {
+        let valid_ctrl = if i + 2 < n {
+            let cb = pattern.byte(i + 2)
+            if in_class { is_re_class_ctrl_letter(cb) } else { is_re_ascii_alpha(cb) }
+        } else {
+            false
+        }
+        if valid_ctrl {
+            push_re_escaped_cp(mut out, (pattern.byte(i + 2) % 32u8).to_u32())
+            return i + 3
+        }
+        // Annex B B.1.4: invalid \c -> literal '\', leaving 'c' for next atom
+        out.push("\\\\")
+        return i + 1
+    }
+    if in_class && nxt == 'b' {
+        out.push("\\x08")
+        return i + 2
+    }
+    if nxt >= '0' && nxt <= '7' {
+        let (oct_cp, next_i) = parse_re_legacy_octal(pattern, i + 1)
+        push_re_escaped_cp(mut out, oct_cp)
+        return next_i
+    }
+    if nxt == '8' || nxt == '9' {
+        std.text.push_scalar(mut out, nxt.to_u32())
+        return i + 2
+    }
+    if nxt == 'x' {
+        if i + 4 <= n {
+            if bt_parse_hex_digits(pattern, i + 2, 2) is .Some(v) {
+                push_re_escaped_cp(mut out, v)
+                return i + 4
+            }
+        }
+        out.push("x")
+        return i + 2
+    }
+    if nxt == 'u' {
+        if i + 6 <= n {
+            if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) {
+                if code >= 0xD800u32 && code <= 0xDFFFu32 {
+                    std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
+                } else {
+                    push_re_escaped_cp(mut out, code)
+                }
+                return i + 6
+            }
+        }
+        out.push("u")
+        return i + 2
+    }
+    let is_special = if in_class { is_re_special_class_letter(nxt) } else { is_re_special_atom_letter(nxt) }
+    if is_re_ascii_alpha(nxt) && !is_special {
+        std.text.push_scalar(mut out, nxt.to_u32())
+        return i + 2
+    }
+    if !in_class && (nxt == '<' || nxt == '>') {
+        std.text.push_scalar(mut out, nxt.to_u32())
+        return i + 2
+    }
+    let dec = std.text.decode_char(pattern, i + 1)
+    out.push("\\")
+    std.text.push_char(mut out, dec.c)
+    i + 1 + dec.len
+}
+
+priv fn try_push_unicode_surrogate_pair(pattern: str, i: u64, mut out: str) -> Option<u64> {
+    let n = pattern.len()
+    if i + 12 <= n && pattern.byte(i + 1) == 'u' && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u' {
+        if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi) && hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+            if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                std.text.push_scalar(mut out, combined)
+                return .Some(i + 12)
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_re_translated_char(c: std.text.Char, unicode: bool, unicode_sets: bool, mut out: str) {
+    if !unicode && !unicode_sets && c > 0xFFFFu32 {
+        let cp = c - 0x10000u32
+        let hi = 0xD800u32 + (cp >> 10u32)
+        let lo = 0xDC00u32 + (cp & 0x3FFu32)
+        std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
+        std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
+    } else {
+        std.text.push_char(mut out, c)
+    }
+}
+
 priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, unicode_sets: bool, ignore_case: bool) -> str {
     let n = pattern.len()
     let out = ""
     let i: u64 = 0
     let in_class: u32 = 0
+    let class_prev_kind: u8 = 0u8
     let dot_all_stack: Vec<bool> = [dot_all]
     let ic_stack: Vec<bool> = [ignore_case]
     while i < n {
@@ -1563,34 +1713,32 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
         let b = pattern.byte(i)
         if in_class > 0 {
             if b == '\\' && i + 1 < n {
-                let nxt = pattern.byte(i + 1)
-                if !unicode && !unicode_sets && nxt == 'u' && i + 6 <= n {
-                    if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) && code >= 0xD800u32 && code <= 0xDFFFu32 {
-                        std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
-                        i += 6
+                if !unicode && !unicode_sets {
+                    let nxt = pattern.byte(i + 1)
+                    if nxt == 'd' || nxt == 'D' || nxt == 's' || nxt == 'S' || nxt == 'w' || nxt == 'W' {
+                        out.push("\\")
+                        std.text.push_scalar(mut out, nxt.to_u32())
+                        class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 2u8 }
+                        i += 2
                         continue
                     }
+                    i = translate_escape_non_unicode(pattern, i, true, mut out)
+                    class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
+                    continue
                 }
-                if (unicode || unicode_sets) && nxt == 'u' && i + 6 <= n {
-                    if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi)
-                        && hi >= 0xD800u32 && hi <= 0xDBFFu32
-                        && i + 12 <= n && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u'
-                    {
-                        if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
-                            let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
-                            std.text.push_scalar(mut out, combined)
-                            i += 12
-                            continue
-                        }
-                    }
+                if try_push_unicode_surrogate_pair(pattern, i, mut out) is .Some(next_i) {
+                    i = next_i
+                    continue
                 }
-                let sv: view str = pattern[i..(i + 2)]
-                out.push(sv.to_owned())
-                i += 2
+                let dec = std.text.decode_char(pattern, i + 1)
+                out.push("\\")
+                std.text.push_char(mut out, dec.c)
+                i += 1 + dec.len
                 continue
             }
             if b == ']' {
                 in_class -= 1
+                class_prev_kind = 0u8
                 out.push("]")
                 i += 1
                 continue
@@ -1601,16 +1749,35 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                 i += 1
                 continue
             }
-            let dec = std.text.decode_char(pattern, i)
-            if !unicode && !unicode_sets && dec.c > 0xFFFFu32 {
-                let cp = dec.c - 0x10000u32
-                let hi = 0xD800u32 + (cp >> 10u32)
-                let lo = 0xDC00u32 + (cp & 0x3FFu32)
-                std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
-                std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
-            } else {
-                std.text.push_char(mut out, dec.c)
+            if !unicode && !unicode_sets && b == '-' {
+                if class_prev_kind == 2u8 && i + 1 < n && pattern.byte(i + 1) != ']' {
+                    out.push("\\-")
+                    class_prev_kind = 4u8
+                    i += 1
+                    continue
+                }
+                if class_prev_kind == 1u8 && i + 1 < n && pattern.byte(i + 1) != ']' {
+                    let next_is_cls = i + 2 < n && pattern.byte(i + 1) == '\\' && {
+                        let nb2 = pattern.byte(i + 2)
+                        nb2 == 'd' || nb2 == 'D' || nb2 == 's' || nb2 == 'S' || nb2 == 'w' || nb2 == 'W'
+                    }
+                    if next_is_cls {
+                        out.push("\\-")
+                    } else {
+                        out.push("-")
+                    }
+                    class_prev_kind = 3u8
+                    i += 1
+                    continue
+                }
+                out.push("\\-")
+                class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
+                i += 1
+                continue
             }
+            let dec = std.text.decode_char(pattern, i)
+            push_re_translated_char(dec.c, unicode, unicode_sets, mut out)
+            class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
             i += dec.len
             continue
         }
@@ -1930,16 +2097,21 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
         }
         if b == '[' {
             in_class = 1
+            class_prev_kind = 0u8
             out.push("[")
             i += 1
+            if i < n && pattern.byte(i) == '^' {
+                out.push("^")
+                i += 1
+            }
             continue
         }
-        if b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\z)") {
+        if (unicode || unicode_sets) && b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\z)") {
             out.push("\\z")
             i += 6
             continue
         }
-        if b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\A)") {
+        if (unicode || unicode_sets) && b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\A)") {
             out.push("\\A")
             i += 6
             continue
@@ -2027,25 +2199,13 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                     }
                 }
             }
-            if !unicode && !unicode_sets && nxt == 'u' && i + 6 <= n {
-                if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) && code >= 0xD800u32 && code <= 0xDFFFu32 {
-                    std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
-                    i += 6
-                    continue
-                }
+            if !unicode && !unicode_sets {
+                i = translate_escape_non_unicode(pattern, i, false, mut out)
+                continue
             }
-            if (unicode || unicode_sets) && nxt == 'u' && i + 6 <= n {
-                if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi)
-                    && hi >= 0xD800u32 && hi <= 0xDBFFu32
-                    && i + 12 <= n && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u'
-                {
-                    if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
-                        let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
-                        std.text.push_scalar(mut out, combined)
-                        i += 12
-                        continue
-                    }
-                }
+            if try_push_unicode_surrogate_pair(pattern, i, mut out) is .Some(next_i) {
+                i = next_i
+                continue
             }
             if nxt == '<' || nxt == '>' {
                 std.text.push_scalar(mut out, nxt.to_u32())
@@ -2071,15 +2231,7 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
             continue
         }
         let dec = std.text.decode_char(pattern, i)
-        if !unicode && !unicode_sets && dec.c > 0xFFFFu32 {
-            let cp = dec.c - 0x10000u32
-            let hi = 0xD800u32 + (cp >> 10u32)
-            let lo = 0xDC00u32 + (cp & 0x3FFu32)
-            std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
-            std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
-        } else {
-            std.text.push_char(mut out, dec.c)
-        }
+        push_re_translated_char(dec.c, unicode, unicode_sets, mut out)
         i += dec.len
     }
     out
@@ -3110,6 +3262,48 @@ priv struct BtParser {
     pos: u64 = 0
     opts: RegExpFlags
     prog: BtProgram = BtProgram {}
+    total_caps: u32 = 0
+    has_named_groups: bool = false
+}
+
+priv fn bt_scan_pattern_groups(pat: str) -> (u32, bool) {
+    let n = pat.len()
+    let i: u64 = 0
+    let in_class = false
+    let caps: u32 = 0
+    let has_named = false
+    while i < n {
+        let b = pat.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == ']' { in_class = false }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == '(' {
+            if i + 1 < n && pat.byte(i + 1) == '?' {
+                if i + 2 < n && pat.byte(i + 2) == '<' {
+                    let is_lb = i + 3 < n && (pat.byte(i + 3) == '=' || pat.byte(i + 3) == '!')
+                    if !is_lb {
+                        caps += 1
+                        has_named = true
+                    }
+                }
+            } else {
+                caps += 1
+            }
+        }
+        i += 1
+    }
+    (caps, has_named)
 }
 
 priv fn BtParser.add_node(mut p: BtParser, move node: BtNode) -> u32 {
@@ -3170,10 +3364,18 @@ priv fn bt_decode_escape_cp(mut p: BtParser) -> Option<u32> {
     if b == 't' { return .Some(9u32) }
     if b == 'f' { return .Some(12u32) }
     if b == 'v' { return .Some(11u32) }
-    if b == '0' { return .Some(0u32) }
+    let umode = p.opts.unicode || p.opts.unicode_sets
+    if b == '0' {
+        if !umode && p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '7' {
+            let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos - 1)
+            p.pos = next_pos
+            return .Some(oct_cp)
+        }
+        return .Some(0u32)
+    }
     if b == 'c' && p.pos < n {
         let cb = p.pat.byte(p.pos)
-        if (cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') {
+        if is_re_ascii_alpha(cb) {
             p.pos += 1
             return .Some((cb % 32u8).to_u32())
         }
@@ -3186,7 +3388,7 @@ priv fn bt_decode_escape_cp(mut p: BtParser) -> Option<u32> {
         return .Some(120u32)
     }
     if b == 'u' {
-        if p.pos < n && p.pat.byte(p.pos) == '{' {
+        if umode && p.pos < n && p.pat.byte(p.pos) == '{' {
             let j = p.pos + 1
             let acc: u32 = 0
             let cnt: u64 = 0
@@ -3219,6 +3421,41 @@ priv fn bt_decode_escape_cp(mut p: BtParser) -> Option<u32> {
     .Some(cp)
 }
 
+priv fn bt_decode_class_escape(mut p: BtParser, mut escapes: Vec<u8>) -> Option<u32> fails { Error } {
+    let n = p.pat.len()
+    if p.pos >= n { fail Error.Syntax("Unterminated escape in character class") }
+    let eb = p.pat.byte(p.pos)
+    let umode = p.opts.unicode || p.opts.unicode_sets
+    if eb == 'd' || eb == 'D' || eb == 'w' || eb == 'W' || eb == 's' || eb == 'S' {
+        escapes.push(eb)
+        p.pos += 1
+        return .None
+    }
+    if eb == 'b' {
+        p.pos += 1
+        return .Some(8u32)
+    }
+    if !umode && eb == 'c' {
+        if p.pos + 1 < n && is_re_class_ctrl_letter(p.pat.byte(p.pos + 1)) {
+            let cb = p.pat.byte(p.pos + 1)
+            p.pos += 2
+            return .Some((cb % 32u8).to_u32())
+        }
+        // Annex B B.1.4: invalid \c in class -> literal '\', leaving 'c' for next atom
+        return .Some(92u32)
+    }
+    if !umode && eb >= '0' && eb <= '7' {
+        let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos)
+        p.pos = next_pos
+        return .Some(oct_cp)
+    }
+    if !umode && (eb == '8' || eb == '9') {
+        p.pos += 1
+        return .Some(eb.to_u32())
+    }
+    bt_decode_escape_cp(mut p)
+}
+
 priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
     let n = p.pat.len()
     p.pos += 1 // skip '['
@@ -3232,18 +3469,7 @@ priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
     while p.pos < n && p.pat.byte(p.pos) != ']' {
         let lo_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
             p.pos += 1
-            if p.pos >= n { fail Error.Syntax("Unterminated escape in character class") }
-            let eb = p.pat.byte(p.pos)
-            if eb == 'd' || eb == 'D' || eb == 'w' || eb == 'W' || eb == 's' || eb == 'S' {
-                escapes.push(eb)
-                p.pos += 1
-                .None
-            } else if eb == 'b' {
-                p.pos += 1
-                .Some(8u32)
-            } else {
-                bt_decode_escape_cp(mut p)
-            }
+            bt_decode_class_escape(mut p, mut escapes)?
         } else {
             let dec = std.text.decode_char(p.pat, p.pos)
             p.pos += dec.len
@@ -3255,8 +3481,7 @@ priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
                 p.pos += 1 // skip '-'
                 let hi_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
                     p.pos += 1
-                    if p.pos >= n { fail Error.Syntax("Unterminated escape in character class range") }
-                    bt_decode_escape_cp(mut p)
+                    bt_decode_class_escape(mut p, mut escapes)?
                 } else {
                     let dec = std.text.decode_char(p.pat, p.pos)
                     p.pos += dec.len
@@ -3272,6 +3497,22 @@ priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
                 }
             } else {
                 ranges.push((lo, lo))
+            }
+        } else if p.pos + 1 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']' {
+            // Annex B B.1.4.1.1: class escape followed by '-' and atom -> union with '-'
+            p.pos += 1
+            ranges.push((45u32, 45u32))
+            let hi_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
+                p.pos += 1
+                bt_decode_class_escape(mut p, mut escapes)?
+            } else {
+                let dec = std.text.decode_char(p.pat, p.pos)
+                p.pos += dec.len
+                let cp: u32 = dec.c
+                .Some(cp)
+            }
+            if hi_cp is .Some(hi) {
+                ranges.push((hi, hi))
             }
         }
     }
@@ -3374,18 +3615,52 @@ priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
             p.pos += 1
             return p.add_node(.CharClass { negated: false, ranges: [], escapes: [eb] })
         }
-        if eb >= '1' && eb <= '9' {
-            let num: u32 = 0
-            while p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '9' {
-                num = num * 10u32 + (p.pat.byte(p.pos) - '0').to_u32()
-                p.pos += 1
+        if eb == 'c' {
+            if p.pos + 1 < n && is_re_ascii_alpha(p.pat.byte(p.pos + 1)) {
+                let cb = p.pat.byte(p.pos + 1)
+                p.pos += 2
+                return p.add_node(.Literal((cb % 32u8).to_u32()))
             }
-            return p.add_node(.BackRefNum(num))
+            if !umode {
+                // Annex B B.1.4: invalid \c outside [...] -> literal '\', leaving 'c' for next atom
+                return p.add_node(.Literal(92u32))
+            }
+            fail Error.Syntax("Invalid control escape")
         }
-        if eb == 'k' && p.pos + 1 < n && p.pat.byte(p.pos + 1) == '<' {
-            let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos + 2)?
-            p.pos = next_pos
-            return p.add_node(.BackRefName(move gname))
+        if eb >= '1' && eb <= '9' {
+            let scan = p.pos
+            let num: u32 = 0
+            while scan < n && p.pat.byte(scan) >= '0' && p.pat.byte(scan) <= '9' {
+                if num < 1000000u32 {
+                    num = num * 10u32 + (p.pat.byte(scan) - '0').to_u32()
+                }
+                scan += 1
+            }
+            if num <= p.total_caps {
+                p.pos = scan
+                return p.add_node(.BackRefNum(num))
+            }
+            if !umode {
+                if eb <= '7' {
+                    let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos)
+                    p.pos = next_pos
+                    return p.add_node(.Literal(oct_cp))
+                }
+                p.pos += 1
+                return p.add_node(.Literal(eb.to_u32()))
+            }
+            fail Error.Syntax("Invalid decimal escape")
+        }
+        if eb == 'k' {
+            if (umode || p.has_named_groups) && p.pos + 1 < n && p.pat.byte(p.pos + 1) == '<' {
+                let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos + 2)?
+                p.pos = next_pos
+                return p.add_node(.BackRefName(move gname))
+            }
+            if !umode && !p.has_named_groups {
+                p.pos += 1
+                return p.add_node(.Literal(107u32))
+            }
         }
         let .Some(cp) = bt_decode_escape_cp(mut p) else {
             fail Error.Syntax("Invalid escape sequence")
@@ -3515,7 +3790,8 @@ priv fn bt_parse_disjunction(mut p: BtParser) -> u32 fails { Error } {
 }
 
 priv fn bt_parse_pattern(pattern: str, opts: RegExpFlags) -> BtProgram fails { Error } {
-    let p = BtParser { pat: pattern.clone(), pos: 0, opts, prog: BtProgram {} }
+    let (total_caps, has_named_groups) = bt_scan_pattern_groups(pattern)
+    let p = BtParser { pat: pattern.clone(), pos: 0, opts, prog: BtProgram {}, total_caps, has_named_groups }
     let root = bt_parse_disjunction(mut p)?
     if p.pos != pattern.len() {
         fail Error.Syntax("Unexpected character in regular expression")
@@ -4308,7 +4584,11 @@ priv fn compile_ascii_fast_re(pattern: str, opts: RegExpFlags) -> Option<AsciiFa
                     c1 = cb
                     i += 1
                 }
-                if !is_esc_cls {
+                if is_esc_cls {
+                    if i + 1 < n && pattern.byte(i) == '-' && pattern.byte(i + 1) != ']' {
+                        return .None
+                    }
+                } else {
                     if i + 1 < n && pattern.byte(i) == '-' && pattern.byte(i + 1) != ']' {
                         i += 1
                         let c2: u8 = if pattern.byte(i) == '\\' {
@@ -4796,7 +5076,7 @@ priv fn exec_regexp_ascii_fast_nan(
     let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
     let ncaps = af.num_caps.to_u64()
-    let hit_opt = exec_ascii_fast_re_match_inline(af, heap.str_view(sid), start_byte, opts.sticky, !is_test, mut cap_lo, mut cap_hi, mut cap_set)
+    let hit_opt = exec_ascii_fast_re_match_inline(af, heap.str_view(sid), start_byte, opts.sticky, !is_test || ncaps > 0u64, mut cap_lo, mut cap_hi, mut cap_set)
     let .Some((lo0, hi0)) = hit_opt else {
         if is_stateful {
             heap.regexps[ridx].last_index = 0u64
@@ -4808,6 +5088,7 @@ priv fn exec_regexp_ascii_fast_nan(
         heap.regexps[ridx].last_index = hi0
         heap.regexps[ridx].last_index_val = .Number(hi0.to_f64())
     }
+    update_regexp_legacy_ascii(mut heap, sid, slen, lo0, hi0, ncaps, cap_lo, cap_hi, cap_set)
     if is_test {
         return .Some(NAN_TRUE)
     }
@@ -5060,34 +5341,12 @@ priv fn regexp_builtin_exec_spec(
             return if is_test { .Bool(false) } else { .Null }
         }
         if vm.heap.regexps[ridx].ascii_fast is .Some(af) {
-            if is_test {
-                let hit = exec_ascii_fast_re_test(af, input, eff_li, is_sticky)
-                let .Some((_, hi0)) = hit else {
-                    if is_global || is_sticky {
-                        if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                            vm.heap.regexps[ridx].last_index = 0
-                            vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-                        } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                        }
-                    }
-                    return .Bool(false)
-                }
-                if is_global || is_sticky {
-                    if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                        vm.heap.regexps[ridx].last_index = hi0
-                        vm.heap.regexps[ridx].last_index_val = .Number(hi0.to_f64())
-                    } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(hi0.to_f64()))? {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                    }
-                }
-                return .Bool(true)
-            }
             let ncaps = af.num_caps.to_u64()
             let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
             let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
             let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
-            let .Some((lo0, hi0)) = exec_ascii_fast_re_match_inline(af, input, eff_li, is_sticky, true, mut cap_lo, mut cap_hi, mut cap_set) else {
+            let want_caps = !is_test || (vm.heap.regexps[ridx].custom_proto.is_none() && ncaps > 0u64)
+            let .Some((lo0, hi0)) = exec_ascii_fast_re_match_inline(af, input, eff_li, is_sticky, want_caps, mut cap_lo, mut cap_hi, mut cap_set) else {
                 if is_global || is_sticky {
                     if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
                         vm.heap.regexps[ridx].last_index = 0
@@ -5096,7 +5355,7 @@ priv fn regexp_builtin_exec_spec(
                         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
                     }
                 }
-                return .Null
+                return if is_test { .Bool(false) } else { .Null }
             }
             if is_global || is_sticky {
                 if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
@@ -5107,6 +5366,10 @@ priv fn regexp_builtin_exec_spec(
                 }
             }
             let input_sid = vm.heap.alloc_str(input)
+            if vm.heap.regexps[ridx].custom_proto.is_none() {
+                update_regexp_legacy_ascii(mut vm.heap, input_sid, input.len(), lo0, hi0, ncaps, cap_lo, cap_hi, cap_set)
+            }
+            if is_test { return .Bool(true) }
             let input_sidx = input_sid.raw.to_u64()
             let input_nan = NanVal.from_str(input_sid)
             let items: Vec<NanVal> = Vec.with_capacity(ncaps + 1u64)
@@ -5164,6 +5427,16 @@ priv fn regexp_builtin_exec_spec(
                 } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(sp0.hi.to_f64()))? {
                     fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
                 }
+            }
+            if vm.heap.regexps[ridx].custom_proto.is_none() {
+                let leg_spans: Vec<Option<(u64, u64)>> = Vec.with_capacity(caps.len())
+                for g in 0..caps.len() {
+                    match caps.get(g) {
+                        .Some(sp) => leg_spans.push(.Some((sp.lo, sp.hi)))
+                        .None => leg_spans.push(.None)
+                    }
+                }
+                update_regexp_legacy_spans(mut vm.heap, input, input, false, leg_spans)
             }
             if is_test { return .Bool(true) }
             let input_val = Value.Str(vm.heap.alloc_str(input))
@@ -5233,6 +5506,9 @@ priv fn regexp_builtin_exec_spec(
         } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(end_u16.to_f64()))? {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
         }
+    }
+    if vm.heap.regexps[ridx].custom_proto.is_none() {
+        update_regexp_legacy_spans(mut vm.heap, input, match_input, use_pua, m.spans)
     }
     if is_test { return .Bool(true) }
     let items: Vec<Value> = Vec.with_capacity(m.spans.len())
