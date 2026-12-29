@@ -150,6 +150,49 @@ priv fn str_mul_rr(a: NanVal, b: NanVal) -> Option<NanVal> {
     else { .None }
 }
 
+@inline(always)
+priv fn str_to_i32_fast(v: NanVal) -> Option<i32> {
+    if v.is_smi() { .Some(v.as_smi()) }
+    else if v.is_f64() { .Some(nan_num_to_i32(v)) }
+    else if v.is_bool() { .Some(if v.raw == NAN_TRUE.raw { 1i32 } else { 0i32 }) }
+    else { .None }
+}
+
+@inline(always)
+priv fn str_resolve_ascii_span(
+    mut heap: Heap,
+    sid: StrId,
+    mut base_idx: u64,
+    mut off: u64,
+    mut len: u64,
+) -> bool {
+    let sf = heap.ensure_str_view_classified(sid)
+    let idx = sid.raw.to_u64()
+    if sf == STR_FLAG_FLAT_ASCII {
+        if idx >= heap.strings.len() { return false }
+        base_idx = idx
+        off = 0u64
+        len = heap.strings[idx].len()
+        return true
+    }
+    if sf == STR_FLAG_SLICE_ASCII && idx < heap.str_slice_idx.len() {
+        let sslot = heap.str_slice_idx[idx].to_u64()
+        if sslot < heap.str_slices.len() {
+            let sl = heap.str_slices[sslot]
+            let bidx = sl.base.raw.to_u64()
+            let o = sl.off.to_u64()
+            let l = sl.len.to_u64()
+            if bidx < heap.strings.len() && o + l <= heap.strings[bidx].len() {
+                base_idx = bidx
+                off = o
+                len = l
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Run a `StrProgram` window starting at its header until exit, bail, or fuel exhaustion.
 pub fn run_str_loop(
     prog: StrProgram,
@@ -167,9 +210,10 @@ pub fn run_str_loop(
     let ops = prog.ops
     let lpc: u64 = 0u64
     let ins = ins_in
-    // Cached flat ASCII string view for the scan source.
+    // Cached flat/slice ASCII string backing span (zero-alloc, zero-copy).
     let cache_sid: u32 = 4294967295u32
-    let cache_view: str = ""
+    let cache_base_idx: u64 = 0u64
+    let cache_off: u64 = 0u64
     let cache_len: u64 = 0u64
     let cache_ok: bool = false
     loop {
@@ -274,36 +318,31 @@ pub fn run_str_loop(
                 lpc += 1u64
             }
             .BitAndRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) & nan_num_to_i32(vb))
+                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                regs[bp + d.to_u64()] = NanVal.from_smi(ia & ib)
                 lpc += 1u64
             }
             .BitAndRI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) & imm)
+                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                regs[bp + d.to_u64()] = NanVal.from_smi(ia & imm)
                 lpc += 1u64
             }
             .BitOrRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) | nan_num_to_i32(vb))
+                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                regs[bp + d.to_u64()] = NanVal.from_smi(ia | ib)
                 lpc += 1u64
             }
             .BitOrRI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) | imm)
+                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                regs[bp + d.to_u64()] = NanVal.from_smi(ia | imm)
                 lpc += 1u64
             }
             .BitXorRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) ^ nan_num_to_i32(vb))
+                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
+                regs[bp + d.to_u64()] = NanVal.from_smi(ia ^ ib)
                 lpc += 1u64
             }
             .ShlRR(d, a, b) => {
@@ -510,11 +549,10 @@ pub fn run_str_loop(
                 if !v.is_str() { return .Bail(actual_pc, ins_before) }
                 let sid = v.as_str()
                 if cache_sid != sid.raw {
-                    let sf = heap.ensure_str_view_classified(sid)
-                    if !(sf == STR_FLAG_FLAT_ASCII || sf == STR_FLAG_SLICE_ASCII) { return .Bail(actual_pc, ins_before) }
+                    if !str_resolve_ascii_span(mut heap, sid, mut cache_base_idx, mut cache_off, mut cache_len) {
+                        return .Bail(actual_pc, ins_before)
+                    }
                     cache_sid = sid.raw
-                    cache_view = heap.get_str(sid)
-                    cache_len = cache_view.len()
                     cache_ok = true
                 }
                 if !cache_ok { return .Bail(actual_pc, ins_before) }
@@ -528,11 +566,10 @@ pub fn run_str_loop(
                 if !rv.is_str() { return .Bail(actual_pc, ins_before) }
                 let sid = rv.as_str()
                 if cache_sid != sid.raw {
-                    let sf = heap.ensure_str_view_classified(sid)
-                    if !(sf == STR_FLAG_FLAT_ASCII || sf == STR_FLAG_SLICE_ASCII) { return .Bail(actual_pc, ins_before) }
+                    if !str_resolve_ascii_span(mut heap, sid, mut cache_base_idx, mut cache_off, mut cache_len) {
+                        return .Bail(actual_pc, ins_before)
+                    }
                     cache_sid = sid.raw
-                    cache_view = heap.get_str(sid)
-                    cache_len = cache_view.len()
                     cache_ok = true
                 }
                 let arg = regs[bp + arg_base.to_u64()]
@@ -545,7 +582,7 @@ pub fn run_str_loop(
                 if idx_i < 0i32 || idx_i.to_u64() >= cache_len {
                     regs[bp + dst.to_u64()] = if is_char_code_at { NAN_NAN } else { NanVal.from_str(heap.empty_str_id()) }
                 } else {
-                    let b = cache_view.byte(idx_i.to_u64())
+                    let b = heap.strings[cache_base_idx].byte(cache_off + idx_i.to_u64())
                     if is_char_code_at {
                         regs[bp + dst.to_u64()] = NanVal.from_smi(b.to_i32())
                     } else {
