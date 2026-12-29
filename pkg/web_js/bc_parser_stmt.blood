@@ -1,0 +1,2094 @@
+namespace web_js
+
+// --- Parser ---
+
+priv const MAX_PARSE_DEPTH: u32 = 256u32
+
+priv fn compute_line_starts(src: str) -> Vec<u32> {
+    let starts: Vec<u32> = [0u32]
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            starts.push((i + 1u64).to_u32())
+            i += 1u64
+        } else if b >= 0x80u8 {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+            if is_unicode_line_term(dec.c) {
+                starts.push(i.to_u32())
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    starts
+}
+
+priv struct Parser {
+    src: str = ""
+    line_starts: Vec<u32> = []
+    tokens: Vec<Tok>
+    pos: u64
+    parse_depth: u32 = 0
+    in_function: bool = false
+    in_async: bool = false
+    disallow_await_expr: bool = false
+    in_generator: bool = false
+    disallow_yield_expr: bool = false
+    in_strict: bool = false
+    allow_new_target: bool = false
+    allow_super_call: bool = false
+    allow_super_prop: bool = false
+    in_field_init: bool = false
+    in_static_block: bool = false
+    no_in: bool = false
+    block_depth: u32 = 0
+    in_switch_clause: bool = false
+    allow_module_syntax: bool = false
+    in_module: bool = false
+    in_new_callee: bool = false
+}
+
+priv fn peek_start(p: Parser) -> u32 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].start } else { p.src.len().to_u32() }
+}
+
+priv fn peek_loc(p: Parser) -> u64 {
+    if p.pos >= p.tokens.len() { return 0u64 }
+    let tok = p.tokens[p.pos]
+    let line = tok.line
+    if line == 0u32 { return 0u64 }
+    let lidx = (line - 1u32).to_u64()
+    let line_start = if lidx < p.line_starts.len() { p.line_starts[lidx] } else { 0u32 }
+    let col = if tok.start >= line_start { (tok.start - line_start) + 1u32 } else { 1u32 }
+    pack_src_loc(line, col)
+}
+
+priv fn prev_end(p: Parser) -> u32 {
+    if p.pos > 0 && (p.pos - 1) < p.tokens.len() { p.tokens[p.pos - 1].end } else { 0u32 }
+}
+
+priv fn slice_source(p: Parser, start: u32, end: u32) -> str {
+    let s = start.to_u64()
+    let e = end.to_u64()
+    if s < e && e <= p.src.len() && p.src.is_char_boundary(s) && p.src.is_char_boundary(e) {
+        let v: view str = p.src[s..e]
+        return v.to_owned()
+    }
+    ""
+}
+
+priv fn peek_was_template(p: Parser) -> bool {
+    p.pos < p.tokens.len() && p.tokens[p.pos].was_template
+}
+
+priv fn peek_had_escape(p: Parser) -> bool {
+    p.pos < p.tokens.len() && p.tokens[p.pos].had_escape
+}
+
+priv fn peek_at_had_escape(p: Parser, offset: u64) -> bool {
+    let idx = p.pos + offset
+    idx < p.tokens.len() && p.tokens[idx].had_escape
+}
+
+priv fn peek_has_legacy_octal(p: Parser) -> bool {
+    p.pos < p.tokens.len() && p.tokens[p.pos].has_legacy_octal
+}
+
+priv fn peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind.clone() } else { .Eof }
+}
+
+priv fn peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind.clone() } else { .Eof }
+}
+
+priv fn peek_kw(p: Parser, kw: str) -> bool {
+    !peek_had_escape(p) && p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident(s) && s == kw
+}
+
+priv fn peek_at_kw(p: Parser, offset: u64, kw: str) -> bool {
+    let idx = p.pos + offset
+    !peek_at_had_escape(p, offset) && idx < p.tokens.len() && p.tokens[idx].kind is .Ident(s) && s == kw
+}
+
+priv fn peek_line(p: Parser) -> u32 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].line } else { 0 }
+}
+
+priv fn peek_line_at(p: Parser, offset: u64) -> u32 {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].line } else { 0 }
+}
+
+priv fn prev_end_line(p: Parser) -> u32 {
+    if p.pos > 0 && p.pos - 1 < p.tokens.len() {
+        let el = p.tokens[p.pos - 1].end_line
+        if el != 0 { el } else { p.tokens[p.pos - 1].line }
+    } else {
+        0
+    }
+}
+
+priv fn bump(mut p: Parser) -> Token {
+    let t = peek(p)
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+priv fn eat_semi(mut p: Parser) {
+    if peek(p) == .Semi { let _ = bump(mut p) }
+}
+
+priv fn expect_semi(mut p: Parser) -> () fails { Error } {
+    if peek(p) == .Semi {
+        let _ = bump(mut p)
+        return
+    }
+    let nxt = peek(p)
+    if nxt == .RBrace || nxt == .Eof || peek_line(p) > prev_end_line(p) {
+        return
+    }
+    fail Error.Syntax("Expected `;`")
+}
+
+priv fn expect(mut p: Parser, wanted: Token) -> () fails { Error } {
+    let got = bump(mut p)
+    if got != wanted { fail Error.Syntax("unexpected token") }
+}
+
+priv fn can_continue_expr_after_newline(tok: Tok) -> bool {
+    match tok.kind {
+        .Dot
+        | .QuestionDot
+        | .LParen
+        | .LBracket
+        | .TplNoSub { .. }
+        | .TplHead { .. }
+        | .Plus
+        | .Minus
+        | .Star
+        | .StarStar
+        | .Slash
+        | .Percent
+        | .LtLt
+        | .GtGt
+        | .GtGtGt
+        | .Lt
+        | .Le
+        | .Gt
+        | .Ge
+        | .EqEq
+        | .BangEq
+        | .EqEqEq
+        | .BangEqEq
+        | .Amp
+        | .Caret
+        | .Pipe
+        | .AndAnd
+        | .OrOr
+        | .QuestionQuestion
+        | .Question
+        | .Comma
+        | .Assign
+        | .PlusEq
+        | .MinusEq
+        | .StarEq
+        | .StarStarEq
+        | .SlashEq
+        | .PercentEq
+        | .LtLtEq
+        | .GtGtEq
+        | .GtGtGtEq
+        | .AmpEq
+        | .CaretEq
+        | .PipeEq
+        | .AndAndEq
+        | .OrOrEq
+        | .QuestionQuestionEq => true
+        .Ident(kw) => !tok.had_escape && (kw == "in" || kw == "instanceof")
+        _ => false
+    }
+}
+
+priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
+    let idx = start_idx
+    while idx < p.tokens.len() {
+        if p.tokens[idx].kind is .Str(s) {
+            let nxt_idx = idx + 1
+            let end_ln = if p.tokens[idx].end_line != 0 { p.tokens[idx].end_line } else { p.tokens[idx].line }
+            let is_stmt_end = if nxt_idx >= p.tokens.len() {
+                true
+            } else {
+                let nk = p.tokens[nxt_idx].kind.clone()
+                nk == .Semi
+                    || nk == .RBrace
+                    || nk == .Eof
+                    || (p.tokens[nxt_idx].line > end_ln
+                        && !can_continue_expr_after_newline(p.tokens[nxt_idx]))
+            }
+            if !is_stmt_end { break }
+            if !p.tokens[idx].had_escape && !p.tokens[idx].was_template && s == "use strict" {
+                return true
+            }
+            idx += 1
+            if idx < p.tokens.len() && p.tokens[idx].kind == .Semi { idx += 1 }
+            continue
+        }
+        break
+    }
+    false
+}
+
+priv fn validate_binding_ident(
+    name: str,
+    is_strict: bool,
+    is_lexical: bool,
+    in_async: bool,
+    in_generator: bool,
+) -> () fails { Error } {
+    if is_reserved_word(name) {
+        fail Error.Syntax("Unexpected reserved word `$name`")
+    }
+    if is_lexical && name == "let" {
+        fail Error.Syntax("`let` is disallowed as a lexically bound name")
+    }
+    if is_strict {
+        if is_strict_reserved_word(name) {
+            fail Error.Syntax("Unexpected strict mode reserved word `$name`")
+        }
+        if name == "eval" || name == "arguments" {
+            fail Error.Syntax("Unexpected `$name` in strict mode")
+        }
+    }
+    if in_async && name == "await" {
+        fail Error.Syntax("`await` cannot be used as an identifier in an async function")
+    }
+    if in_generator && name == "yield" {
+        fail Error.Syntax("`yield` cannot be used as an identifier in a generator function")
+    }
+}
+
+priv fn validate_ident_ref(p: Parser, name: str, had_escape: bool) -> () fails { Error } {
+    if name == "this" && !had_escape { return }
+    if is_reserved_word(name) {
+        fail Error.Syntax("Unexpected reserved word `$name`")
+    }
+    if p.in_strict && is_strict_reserved_word(name) {
+        fail Error.Syntax("Unexpected strict mode reserved word `$name`")
+    }
+    if p.in_static_block && name == "arguments" {
+        fail Error.Syntax("'arguments' is not allowed in class static initialization block")
+    }
+    if (p.in_async || p.in_static_block || p.disallow_await_expr) && name == "await" {
+        fail Error.Syntax("`await` cannot be used as an identifier in an async function")
+    }
+    if p.in_generator && name == "yield" {
+        fail Error.Syntax("`yield` cannot be used as an identifier in a generator function")
+    }
+}
+
+priv fn validate_label_ident(p: Parser, name: str) -> () fails { Error } {
+    if is_reserved_word(name) {
+        fail Error.Syntax("Unexpected reserved word `$name` as label")
+    }
+    if p.in_strict && is_strict_reserved_word(name) {
+        fail Error.Syntax("Unexpected strict mode reserved word `$name` as label")
+    }
+    if (p.in_async || p.in_static_block) && name == "await" {
+        fail Error.Syntax("`await` cannot be used as a label in an async function")
+    }
+    if p.in_generator && name == "yield" {
+        fail Error.Syntax("`yield` cannot be used as a label in a generator function")
+    }
+}
+
+priv fn validate_pat_bindings(
+    ast: AstArena,
+    pat: PatId,
+    is_strict: bool,
+    is_lexical: bool,
+    in_async: bool,
+    in_generator: bool,
+) -> () fails { Error } {
+    let names: Vec<str> = []
+    collect_pat_names(ast, pat, mut names)
+    for nm in names {
+        validate_binding_ident(nm, is_strict, is_lexical, in_async, in_generator)?
+    }
+}
+
+priv fn is_simple_param_list(ast: AstArena, params: Vec<Param>) -> bool {
+    for pr in params {
+        if pr.is_rest || pr.default_val.is_some() { return false }
+        if !(ast.pats[pr.pat.raw.to_u64()] is .Ident(_)) { return false }
+    }
+    true
+}
+
+priv fn validate_fn_params(
+    ast: AstArena,
+    params: Vec<Param>,
+    is_strict: bool,
+    forbid_dups: bool,
+    in_async: bool,
+    in_generator: bool,
+) -> () fails { Error } {
+    let seen: Vec<str> = []
+    for pr in params {
+        let pnames: Vec<str> = []
+        collect_pat_names(ast, pr.pat, mut pnames)
+        for nm in pnames {
+            validate_binding_ident(nm, is_strict, false, in_async, in_generator)?
+            if forbid_dups && seen.contains(nm) {
+                fail Error.Syntax("Duplicate parameter name `$nm`")
+            }
+            seen.push(nm.clone())
+        }
+    }
+}
+
+priv fn validate_assign_target_strict(ast: AstArena, eid: ExprId) -> () fails { Error } {
+    if ast.exprs[eid.raw.to_u64()] is .Ident(nm) {
+        if nm == "eval" || nm == "arguments" {
+            fail Error.Syntax("Assigning to `$nm` in strict mode")
+        }
+    }
+}
+
+priv fn validate_assign_pat_strict(ast: AstArena, pat: PatId) -> () fails { Error } {
+    let names: Vec<str> = []
+    collect_pat_names(ast, pat, mut names)
+    for nm in names {
+        if nm == "eval" || nm == "arguments" {
+            fail Error.Syntax("Assigning to `$nm` in strict mode")
+        }
+    }
+}
+
+priv fn parse_checked_fn_body(
+    mut p: Parser,
+    mut ast: AstArena,
+    fn_name: str,
+    params: Vec<Param>,
+    is_arrow: bool,
+    is_method: bool,
+    is_async: bool,
+    is_generator: bool,
+    allow_super_call: bool,
+    allow_super_prop: bool,
+    keep_field_init: bool,
+) -> (Vec<StmtId>, bool) fails { Error } {
+    let body_has_strict = peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1)
+    let eff_strict = p.in_strict || body_has_strict
+    let simple = is_simple_param_list(ast, params)
+    if body_has_strict && !simple {
+        fail Error.Syntax("Illegal 'use strict' directive in function with non-simple parameter list")
+    }
+    if !fn_name.is_empty() && !is_method {
+        validate_binding_ident(fn_name, eff_strict, false, is_async, is_generator)?
+    }
+    validate_fn_params(ast, params, eff_strict, eff_strict || is_arrow || is_method || !simple, is_async, is_generator)?
+    let prev_strict = p.in_strict
+    let prev_fn = p.in_function
+    let prev_nt = p.allow_new_target
+    let prev_async = p.in_async
+    let prev_no_await = p.disallow_await_expr
+    let prev_gen = p.in_generator
+    let prev_no_yield = p.disallow_yield_expr
+    let prev_sc = p.allow_super_call
+    let prev_sp = p.allow_super_prop
+    let prev_fi = p.in_field_init
+    let prev_sb = p.in_static_block
+    p.in_strict = eff_strict
+    p.in_function = true
+    if !is_arrow { p.allow_new_target = true }
+    p.in_async = is_async
+    p.disallow_await_expr = false
+    p.in_generator = is_generator
+    p.disallow_yield_expr = false
+    p.allow_super_call = allow_super_call
+    p.allow_super_prop = allow_super_prop
+    if !keep_field_init { p.in_field_init = false }
+    p.in_static_block = false
+    let body = parse_block_stmts(mut p, mut ast)?
+    p.in_strict = prev_strict
+    p.in_function = prev_fn
+    p.allow_new_target = prev_nt
+    p.in_async = prev_async
+    p.disallow_await_expr = prev_no_await
+    p.in_generator = prev_gen
+    p.disallow_yield_expr = prev_no_yield
+    p.allow_super_call = prev_sc
+    p.allow_super_prop = prev_sp
+    p.in_field_init = prev_fi
+    p.in_static_block = prev_sb
+    (body, eff_strict)
+}
+
+priv fn parse_program(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
+    if !p.in_strict && block_has_use_strict(p, p.pos) {
+        p.in_strict = true
+    }
+    let out: Vec<StmtId> = []
+    while peek(p) != .Eof {
+        if peek(p) == .Semi { let _ = bump(mut p); out.push(ast_add_stmt(mut ast, .Empty)); continue }
+        if p.allow_module_syntax && !peek_had_escape(p) {
+            if peek(p) is .Ident(kw) {
+                if kw == "import" {
+                    let nxt = peek_at(p, 1)
+                    if nxt != .LParen && nxt != .Dot {
+                        out.push(parse_import_decl(mut p, mut ast)?)
+                        continue
+                    }
+                } else if kw == "export" {
+                    out.push(parse_export_decl(mut p, mut ast)?)
+                    continue
+                }
+            }
+        }
+        let sid = parse_stmt(mut p, mut ast)?
+        check_dup_labels_stmt(ast, sid, [])?
+        out.push(sid)
+    }
+    out
+}
+
+priv fn parse_pattern(mut p: Parser, mut ast: AstArena) -> PatId fails { Error } {
+    let tok = peek(p)
+    if tok == .LBrace {
+        let _ = bump(mut p)
+        let entries: Vec<ObjPatEntry> = []
+        let rest: Option<PatId> = .None
+        while peek(p) != .RBrace && peek(p) != .Eof {
+            if peek(p) == .DotDotDot {
+                let _ = bump(mut p)
+                rest = .Some(parse_pattern(mut p, mut ast)?)
+                if peek(p) == .Comma {
+                    fail Error.Syntax("Rest element may not have a trailing comma")
+                }
+                break
+            }
+            if peek(p) == .LBracket {
+                let _ = bump(mut p)
+                let prev_no_in = p.no_in
+                p.no_in = false
+                let ke = parse_comma_expr(mut p, mut ast)?
+                p.no_in = prev_no_in
+                expect(mut p, .RBracket)?
+                expect(mut p, .Colon)?
+                let pat = parse_pattern(mut p, mut ast)?
+                let default_val: Option<ExprId> = if peek(p) == .Assign {
+                    let _ = bump(mut p)
+                    .Some(parse_expr(mut p, mut ast)?)
+                } else {
+                    .None
+                }
+                entries.push(ObjPatEntry { key: "", computed_key: .Some(ke), pat, default_val })
+                if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+                continue
+            }
+            let key_has_oct = peek_has_legacy_octal(p)
+            let key_tok = bump(mut p)
+            if key_has_oct && p.in_strict {
+                fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
+            }
+            let key_is_ident = key_tok is .Ident(_)
+            let key: str = match key_tok {
+                .Ident(k) | .Str(k) => k
+                .Number(n) => format_js_number(n)
+                .BigInt(raw) => raw
+                _ => fail Error.Syntax("expected property name in destructuring pattern")
+            }
+            let pat = if peek(p) == .Colon {
+                let _ = bump(mut p)
+                parse_pattern(mut p, mut ast)?
+            } else if key_is_ident {
+                validate_binding_ident(key, p.in_strict, false, p.in_async, p.in_generator)?
+                ast_add_pat(mut ast, .Ident(key.clone()))
+            } else {
+                fail Error.Syntax("expected `:` after non-identifier destructuring key")
+            }
+            let default_val: Option<ExprId> = if peek(p) == .Assign {
+                let _ = bump(mut p)
+                .Some(parse_expr(mut p, mut ast)?)
+            } else {
+                .None
+            }
+            entries.push(ObjPatEntry { key: move key, computed_key: .None, pat, default_val })
+            if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+        }
+        expect(mut p, .RBrace)?
+        return ast_add_pat(mut ast, .Object { entries: move entries, rest })
+    }
+    if tok == .LBracket {
+        let _ = bump(mut p)
+        let items: Vec<ArrPatEntry> = []
+        let rest: Option<PatId> = .None
+        while peek(p) != .RBracket && peek(p) != .Eof {
+            if peek(p) == .Comma {
+                let _ = bump(mut p)
+                items.push(ArrPatEntry {})
+                continue
+            }
+            if peek(p) == .DotDotDot {
+                let _ = bump(mut p)
+                rest = .Some(parse_pattern(mut p, mut ast)?)
+                if peek(p) == .Comma {
+                    fail Error.Syntax("Rest element may not have a trailing comma")
+                }
+                break
+            }
+            let sub_pat = parse_pattern(mut p, mut ast)?
+            let default_val: Option<ExprId> = if peek(p) == .Assign {
+                let _ = bump(mut p)
+                .Some(parse_expr(mut p, mut ast)?)
+            } else {
+                .None
+            }
+            items.push(ArrPatEntry { pat: .Some(sub_pat), default_val })
+            if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+        }
+        expect(mut p, .RBracket)?
+        return ast_add_pat(mut ast, .Array { items: move items, rest })
+    }
+    let .Ident(name) = bump(mut p) else { fail Error.Syntax("expected variable name") }
+    validate_binding_ident(name, p.in_strict, false, p.in_async, p.in_generator)?
+    ast_add_pat(mut ast, .Ident(move name))
+}
+
+priv fn parse_var_decl(mut p: Parser, mut ast: AstArena, kind: VarKind, eat_end_semi: bool) -> StmtId fails { Error } {
+    let is_lexical = is_lex_var_kind(kind)
+    let is_using = kind == .Using || kind == .AwaitUsing
+    let decls: Vec<VarInit> = []
+    loop {
+        if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+            fail Error.Syntax("Destructuring is not allowed in using declaration")
+        }
+        let pat = parse_pattern(mut p, mut ast)?
+        if is_lexical || p.in_static_block {
+            validate_pat_bindings(ast, pat, p.in_strict, is_lexical, p.in_async || p.in_static_block, p.in_generator)?
+        }
+        let init: Option<ExprId> = if peek(p) == .Assign {
+            let _ = bump(mut p)
+            .Some(parse_expr(mut p, mut ast)?)
+        } else {
+            if kind == .Const || is_using {
+                fail Error.Syntax("Missing initializer in const or using declaration")
+            }
+            if !(ast.pats[pat.raw.to_u64()] is .Ident(_)) {
+                fail Error.Syntax("destructuring declaration requires initializer")
+            }
+            .None
+        }
+        decls.push(VarInit { pat, init })
+        if peek(p) == .Comma {
+            let _ = bump(mut p)
+        } else {
+            break
+        }
+    }
+    if eat_end_semi { expect_semi(mut p)? }
+    ast_add_stmt(mut ast, .VarDecl { kind, decls: move decls })
+}
+
+priv fn parse_param_list(mut p: Parser, mut ast: AstArena) -> Vec<Param> fails { Error } {
+    expect(mut p, .LParen)?
+    let prev_sb = p.in_static_block
+    p.in_static_block = false
+    let params: Vec<Param> = []
+    while peek(p) != .RParen && peek(p) != .Eof {
+        if peek(p) == .DotDotDot {
+            let _ = bump(mut p)
+            let pat = parse_pattern(mut p, mut ast)?
+            params.push(Param { pat, is_rest: true })
+            if peek(p) == .Comma { p.in_static_block = prev_sb; fail Error.Syntax("rest parameter must be last") }
+            break
+        }
+        let pat = parse_pattern(mut p, mut ast)?
+        let default_val: Option<ExprId> = if peek(p) == .Assign {
+            let _ = bump(mut p)
+            .Some(parse_expr(mut p, mut ast)?)
+        } else {
+            .None
+        }
+        params.push(Param { pat, default_val })
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    p.in_static_block = prev_sb
+    expect(mut p, .RParen)?
+    params
+}
+
+priv fn parse_call_args(mut p: Parser, mut ast: AstArena) -> Vec<CallArg> fails { Error } {
+    expect(mut p, .LParen)?
+    let args: Vec<CallArg> = []
+    while peek(p) != .RParen && peek(p) != .Eof {
+        let is_spread = if peek(p) == .DotDotDot {
+            let _ = bump(mut p)
+            true
+        } else {
+            false
+        }
+        let expr = parse_expr(mut p, mut ast)?
+        args.push(CallArg { expr, is_spread })
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    expect(mut p, .RParen)?
+    args
+}
+
+priv struct ParsedClass {
+    name: str
+    class_id: u32
+    super_expr: Option<ExprId>
+    ctor_params: Option<Vec<Param>>
+    ctor_body: Option<Vec<StmtId>>
+    methods: Vec<ClassMethod>
+    fields: Vec<ClassField>
+    static_blocks: Vec<Vec<StmtId>>
+    static_block_orders: Vec<u32> = []
+    source_text: str = ""
+}
+
+priv fn check_dup_labels_stmt(ast: AstArena, sid: StmtId, active: Vec<str>) -> () fails { Error } {
+    match ast.stmts[sid.raw.to_u64()] {
+        .Labeled { label, body } => {
+            if active.contains(label) {
+                fail Error.Syntax("Label '$label' has already been declared")
+            }
+            let next_active = active.clone()
+            next_active.push(label.clone())
+            check_dup_labels_stmt(ast, body, next_active)?
+        }
+        .Block(stmts) => {
+            for s in stmts { check_dup_labels_stmt(ast, s, active)? }
+        }
+        .If { then_branch, else_branch, .. } => {
+            check_dup_labels_stmt(ast, then_branch, active)?
+            if else_branch is .Some(eb) { check_dup_labels_stmt(ast, eb, active)? }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .With { body, .. } => {
+            check_dup_labels_stmt(ast, body, active)?
+        }
+        .Switch { cases, .. } => {
+            for c in cases {
+                for s in c.stmts { check_dup_labels_stmt(ast, s, active)? }
+            }
+        }
+        .Try { try_body, catch_body, finally_body, .. } => {
+            for s in try_body { check_dup_labels_stmt(ast, s, active)? }
+            if catch_body is .Some(cb) {
+                for s in cb { check_dup_labels_stmt(ast, s, active)? }
+            }
+            if finally_body is .Some(fb) {
+                for s in fb { check_dup_labels_stmt(ast, s, active)? }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_class_modifier_followed_by_name(p: Parser) -> bool {
+    let nxt = peek_at(p, 1)
+    nxt != .LParen && nxt != .Assign && nxt != .Semi && nxt != .RBrace && nxt != .Eof
+}
+
+priv fn parse_decorator(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    expect(mut p, .At)?
+    if peek(p) == .LParen {
+        let _ = bump(mut p)
+        let prev_no_in = p.no_in
+        p.no_in = false
+        let e = parse_comma_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
+        expect(mut p, .RParen)?
+        return e
+    }
+    let had_esc = peek_had_escape(p)
+    let .Ident(base_nm) = bump(mut p) else {
+        fail Error.Syntax("expected identifier or `(` after `@` in decorator")
+    }
+    if !had_esc && is_reserved_word(base_nm) {
+        fail Error.Syntax("unexpected reserved word `$base_nm` in decorator")
+    }
+    if base_nm == "yield" && (p.in_generator || p.in_strict) {
+        fail Error.Syntax("unexpected `yield` in decorator")
+    }
+    if base_nm == "await" && (p.in_async || p.disallow_await_expr) {
+        fail Error.Syntax("unexpected `await` in decorator")
+    }
+    let expr = ast_add_expr(mut ast, .Ident(move base_nm))
+    while peek(p) == .Dot {
+        let _ = bump(mut p)
+        let prop = match bump(mut p) {
+            .Ident(nm) | .PrivateIdent(nm) => nm
+            _ => fail Error.Syntax("expected property name after `.` in decorator")
+        }
+        expr = ast_add_expr(mut ast, .Member { object: expr, property: move prop })
+    }
+    if peek(p) == .LParen {
+        let args = parse_call_args(mut p, mut ast)?
+        expr = ast_add_expr(mut ast, .Call { callee: expr, args: move args })
+    }
+    expr
+}
+
+priv fn parse_decorator_list(mut p: Parser, mut ast: AstArena) -> Vec<ExprId> fails { Error } {
+    let out: Vec<ExprId> = []
+    while peek(p) == .At {
+        out.push(parse_decorator(mut p, mut ast)?)
+    }
+    out
+}
+
+priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, class_start: u32) -> ParsedClass fails { Error } {
+    let prev_strict = p.in_strict
+    let prev_super_call = p.allow_super_call
+    p.in_strict = true
+    let name = if !peek_kw(p, "extends") && peek(p) is .Ident(nm) {
+        let _ = bump(mut p)
+        validate_binding_ident(nm, true, true, p.in_async || p.in_static_block, p.in_generator)?
+        nm
+    } else if require_name {
+        p.in_strict = prev_strict
+        fail Error.Syntax("expected class name")
+    } else {
+        ""
+    }
+    let super_expr: Option<ExprId> = if peek_kw(p, "extends") {
+        let _ = bump(mut p)
+        .Some(parse_postfix(mut p, mut ast)?)
+    } else {
+        .None
+    }
+    expect(mut p, .LBrace)?
+    p.allow_super_call = false
+    let ctor_params: Option<Vec<Param>> = .None
+    let ctor_body: Option<Vec<StmtId>> = .None
+    let methods: Vec<ClassMethod> = []
+    let fields: Vec<ClassField> = []
+    let static_blocks: Vec<Vec<StmtId>> = []
+    let static_block_orders: Vec<u32> = []
+    let static_seq: u32 = 0
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        if peek(p) == .Semi { let _ = bump(mut p); continue }
+        let member_decs: Vec<ExprId> = if peek(p) == .At {
+            parse_decorator_list(mut p, mut ast)?
+        } else {
+            []
+        }
+        let _ = member_decs
+        if peek_kw(p, "static") && peek_at(p, 1) == .LBrace {
+            let _ = bump(mut p)
+            let prev_fn = p.in_function
+            let prev_async = p.in_async
+            let prev_gen = p.in_generator
+            let prev_nt = p.allow_new_target
+            let prev_sp = p.allow_super_prop
+            let prev_fi = p.in_field_init
+            let prev_sb = p.in_static_block
+            p.in_function = false
+            p.in_async = false
+            p.in_generator = false
+            p.allow_new_target = true
+            p.allow_super_prop = true
+            p.in_field_init = false
+            p.in_static_block = true
+            let sb = parse_block_stmts(mut p, mut ast)?
+            p.in_function = prev_fn
+            p.in_async = prev_async
+            p.in_generator = prev_gen
+            p.allow_new_target = prev_nt
+            p.allow_super_prop = prev_sp
+            p.in_field_init = prev_fi
+            p.in_static_block = prev_sb
+            for s_item in sb {
+                check_dup_labels_stmt(ast, s_item, [])?
+            }
+            static_blocks.push(move sb)
+            static_block_orders.push(static_seq)
+            static_seq += 1
+            continue
+        }
+        let is_static = false
+        if peek_kw(p, "static") && is_class_modifier_followed_by_name(p) {
+            let _ = bump(mut p)
+            is_static = true
+        }
+        let m_start = peek_start(p)
+        let kind: ClassMethodKind = .Normal
+        if peek_kw(p, "get") && is_class_modifier_followed_by_name(p) && peek_at(p, 1) != .Star {
+            let _ = bump(mut p)
+            kind = .Getter
+        } else if peek_kw(p, "set") && is_class_modifier_followed_by_name(p) && peek_at(p, 1) != .Star {
+            let _ = bump(mut p)
+            kind = .Setter
+        }
+        let is_accessor_field = false
+        if kind == .Normal && peek_kw(p, "accessor") && is_class_modifier_followed_by_name(p) && peek_at(p, 1) != .Star && peek_line(p) == peek_line_at(p, 1) {
+            let _ = bump(mut p)
+            is_accessor_field = true
+        }
+        let is_async = false
+        if kind == .Normal && !is_accessor_field && peek_kw(p, "async") && is_class_modifier_followed_by_name(p) && peek_line(p) == peek_line_at(p, 1) {
+            let _ = bump(mut p)
+            is_async = true
+        }
+        let is_generator = false
+        if kind == .Normal && !is_accessor_field && peek(p) == .Star {
+            let _ = bump(mut p)
+            is_generator = true
+        }
+        let mname = ""
+        let computed_key: Option<ExprId> = .None
+        if peek(p) == .LBracket {
+            let _ = bump(mut p)
+            let prev_no_in = p.no_in
+            p.no_in = false
+            let ke = parse_expr(mut p, mut ast)?
+            p.no_in = prev_no_in
+            expect(mut p, .RBracket)?
+            computed_key = .Some(ke)
+        } else {
+            let m_has_oct = peek_has_legacy_octal(p)
+            mname = match bump(mut p) {
+                .Ident(k) | .PrivateIdent(k) | .Str(k) => k
+                .Number(n) => format_js_number(n)
+                .BigInt(raw) => bigint_raw_to_prop_key(raw)
+                _ => fail Error.Syntax("expected class member name")
+            }
+            if m_has_oct {
+                fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
+            }
+        }
+        if computed_key.is_none() && mname == "#constructor" {
+            fail Error.Syntax("Classes may not have a private element named '#constructor'")
+        }
+        if is_static && computed_key.is_none() && mname == "prototype" {
+            fail Error.Syntax("Classes may not have a static property named 'prototype'")
+        }
+        if !is_accessor_field && peek(p) == .LParen {
+            if !is_static && computed_key.is_none() && mname == "constructor" && (kind != .Normal || is_async || is_generator) {
+                fail Error.Syntax("Class constructor may not be an accessor, generator, or async method")
+            }
+            let is_ctor = computed_key.is_none() && !is_static && kind == .Normal && !is_async && !is_generator && mname == "constructor"
+            let prev_async = p.in_async
+            let prev_no_await = p.disallow_await_expr
+            let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
+            let prev_sc = p.allow_super_call
+            let prev_sp = p.allow_super_prop
+            let prev_fi = p.in_field_init
+            p.in_async = is_async
+            p.disallow_await_expr = is_async
+            p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
+            p.allow_super_call = is_ctor && super_expr.is_some()
+            p.allow_super_prop = true
+            p.in_field_init = false
+            let params = parse_param_list(mut p, mut ast)?
+            if kind == .Getter && !params.is_empty() {
+                fail Error.Syntax("Getter must not have any formal parameters")
+            }
+            if kind == .Setter && (params.len() != 1 || params[0].is_rest) {
+                fail Error.Syntax("Setter must have exactly one non-rest formal parameter")
+            }
+            let (body, _) = parse_checked_fn_body(
+                mut p,
+                mut ast,
+                mname,
+                params,
+                false,
+                true,
+                is_async,
+                is_generator,
+                is_ctor && super_expr.is_some(),
+                true,
+                false,
+            )?
+            p.in_async = prev_async
+            p.disallow_await_expr = prev_no_await
+            p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
+            p.allow_super_call = prev_sc
+            p.allow_super_prop = prev_sp
+            p.in_field_init = prev_fi
+            if is_ctor {
+                if ctor_body.is_some() {
+                    fail Error.Syntax("A class may only have one constructor")
+                }
+                ctor_params = .Some(move params)
+                ctor_body = .Some(move body)
+            } else {
+                let m_src = slice_source(p, m_start, prev_end(p))
+                methods.push(ClassMethod {
+                    name: move mname
+                    computed_key
+                    params: move params
+                    body: move body
+                    is_static
+                    is_async
+                    is_generator
+                    kind
+                    source_text: move m_src
+                })
+            }
+        } else {
+            if kind != .Normal || is_async || is_generator {
+                fail Error.Syntax("expected `(` for class method")
+            }
+            if computed_key.is_none() && (mname == "constructor" || (is_static && mname == "prototype")) {
+                fail Error.Syntax("Classes may not have a field named '$mname'")
+            }
+            let init: Option<ExprId> = if peek(p) == .Assign {
+                let _ = bump(mut p)
+                let prev_no_in = p.no_in
+                let prev_fn = p.in_function
+                let prev_async = p.in_async
+                let prev_gen = p.in_generator
+                let prev_sp = p.allow_super_prop
+                let prev_fi = p.in_field_init
+                p.no_in = false
+                p.in_function = false
+                p.in_async = false
+                p.in_generator = false
+                p.allow_super_prop = true
+                p.in_field_init = true
+                let ie = parse_expr(mut p, mut ast)?
+                p.no_in = prev_no_in
+                p.in_function = prev_fn
+                p.in_async = prev_async
+                p.in_generator = prev_gen
+                p.allow_super_prop = prev_sp
+                p.in_field_init = prev_fi
+                .Some(ie)
+            } else {
+                .None
+            }
+            expect_semi(mut p)?
+            let f_order: u32 = if is_static {
+                let o = static_seq
+                static_seq += 1
+                o
+            } else {
+                0u32
+            }
+            fields.push(ClassField {
+                name: move mname
+                computed_key
+                init
+                is_static
+                order: f_order
+            })
+        }
+    }
+    p.in_strict = prev_strict
+    p.allow_super_call = prev_super_call
+    expect(mut p, .RBrace)?
+
+    // Validate private name declarations (duplicate / mismatched static vs instance get/set).
+    let priv_info: Map<str, u8> = Map.new()
+    // bit 0 = has_get, bit 1 = has_set, bit 2 = has_other, bit 3 = is_static
+    for f in fields {
+        if f.name.starts_with("#") {
+            if priv_info.contains(f.name) {
+                fail Error.Syntax("Identifier '${f.name}' has already been declared")
+            }
+            let bits: u8 = 4u8 | (if f.is_static { 8u8 } else { 0u8 })
+            priv_info.insert(f.name.clone(), bits)
+        }
+    }
+    for m in methods {
+        if m.name.starts_with("#") {
+            let st_bit: u8 = if m.is_static { 8u8 } else { 0u8 }
+            let kind_bit: u8 = match m.kind {
+                .Getter => 1u8
+                .Setter => 2u8
+                .Normal => 4u8
+            }
+            if priv_info.lookup(m.name) is .Some(prev) {
+                if kind_bit == 4u8 || (prev & 4u8) != 0u8 {
+                    fail Error.Syntax("Identifier '${m.name}' has already been declared")
+                }
+                if (prev & kind_bit) != 0u8 {
+                    fail Error.Syntax("Identifier '${m.name}' has already been declared")
+                }
+                if (prev & 8u8) != st_bit {
+                    fail Error.Syntax("Private accessor '${m.name}' static/instance mismatch")
+                }
+                priv_info.insert(m.name.clone(), prev | kind_bit)
+            } else {
+                priv_info.insert(m.name.clone(), kind_bit | st_bit)
+            }
+        }
+    }
+
+    let class_id = ast.next_class_id
+    ast.next_class_id += 1
+    let cls_src = slice_source(p, class_start, prev_end(p))
+    ParsedClass {
+        name: move name
+        class_id
+        super_expr
+        ctor_params: move ctor_params
+        ctor_body: move ctor_body
+        methods: move methods
+        fields: move fields
+        static_blocks: move static_blocks
+        static_block_orders: move static_block_orders
+        source_text: move cls_src
+    }
+}
+
+priv fn is_let_decl_start(p: Parser) -> bool {
+    if !peek_kw(p, "let") { return false }
+    let nxt = peek_at(p, 1)
+    if nxt == .LBrace || nxt == .LBracket { return true }
+    if nxt is .Ident(nm) {
+        return !is_reserved_word(nm) || peek_at_had_escape(p, 1)
+    }
+    false
+}
+
+priv fn is_let_decl_start_in_single_stmt(p: Parser) -> bool {
+    if !peek_kw(p, "let") { return false }
+    let nxt = peek_at(p, 1)
+    if nxt == .LBrace {
+        if !p.in_strict && (p.pos + 1 < p.tokens.len()) && p.tokens[p.pos + 1].line != p.tokens[p.pos].line {
+            return false
+        }
+        return true
+    }
+    if nxt == .LBracket { return true }
+    if nxt is .Ident(nm) {
+        if !p.in_strict && (p.pos + 1 < p.tokens.len()) && p.tokens[p.pos + 1].line != p.tokens[p.pos].line {
+            return false
+        }
+        return !is_reserved_word(nm) || peek_at_had_escape(p, 1)
+    }
+    false
+}
+
+priv fn peek_at_line(p: Parser, offset: u64) -> u32 {
+    let i = p.pos + offset
+    if i < p.tokens.len() { p.tokens[i].line } else { 0u32 }
+}
+
+priv fn is_using_decl_start(p: Parser) -> bool {
+    if !peek_kw(p, "using") || peek_had_escape(p) { return false }
+    if peek_line(p) != peek_at_line(p, 1) { return false }
+    let nxt = peek_at(p, 1)
+    if nxt is .Ident(nm) {
+        if is_reserved_word(nm) && !peek_at_had_escape(p, 1) { return false }
+        if nm == "of" && !peek_at_had_escape(p, 1) {
+            let t2 = peek_at(p, 2)
+            if t2 != .Assign && t2 != .Ident("of") { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_await_using_decl_start(p: Parser) -> bool {
+    if !peek_kw(p, "await") || peek_had_escape(p) { return false }
+    if peek_line(p) != peek_at_line(p, 1) { return false }
+    if !peek_at_kw(p, 1, "using") || peek_at_had_escape(p, 1) { return false }
+    if peek_at_line(p, 1) != peek_at_line(p, 2) { return false }
+    let nxt = peek_at(p, 2)
+    if nxt is .Ident(nm) {
+        return !is_reserved_word(nm) || peek_at_had_escape(p, 2)
+    }
+    false
+}
+
+priv fn parse_labeled_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: bool) -> StmtId fails { Error } {
+    let .Ident(lbl) = bump(mut p) else { fail Error.Syntax("expected label") }
+    validate_label_ident(p, lbl)?
+    expect(mut p, .Colon)?
+    if peek(p) is .Ident(_) && peek_at(p, 1) == .Colon {
+        let body = parse_labeled_stmt(mut p, mut ast, allow_sloppy_fn)?
+        return ast_add_stmt(mut ast, .Labeled { label: move lbl, body })
+    }
+    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) || is_using_decl_start(p) || is_await_using_decl_start(p) {
+        fail Error.Syntax("Lexical declaration cannot appear in a labeled statement")
+    }
+    if peek_kw(p, "async") && peek_at_kw(p, 1, "function") && peek_line(p) == peek_at_line(p, 1) {
+        fail Error.Syntax("Async function declaration cannot appear in a labeled statement")
+    }
+    if peek_kw(p, "function") {
+        if peek_at(p, 1) == .Star {
+            fail Error.Syntax("Generator declaration cannot appear in a labeled statement")
+        }
+        if !allow_sloppy_fn || p.in_strict {
+            fail Error.Syntax("Function declaration cannot appear in a labeled statement")
+        }
+    }
+    if !p.in_strict && peek_kw(p, "let") && !is_let_decl_start_in_single_stmt(p) {
+        let e = parse_comma_expr(mut p, mut ast)?
+        expect_semi(mut p)?
+        let body = ast_add_stmt(mut ast, .Expr(e))
+        return ast_add_stmt(mut ast, .Labeled { label: move lbl, body })
+    }
+    let body = parse_stmt(mut p, mut ast)?
+    ast_add_stmt(mut ast, .Labeled { label: move lbl, body })
+}
+
+priv fn parse_non_decl_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: bool) -> StmtId fails { Error } {
+    if peek(p) is .Ident(_) && peek_at(p, 1) == .Colon {
+        return parse_labeled_stmt(mut p, mut ast, false)?
+    }
+    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) || is_using_decl_start(p) || is_await_using_decl_start(p) {
+        fail Error.Syntax("Lexical declaration cannot appear in a single-statement context")
+    }
+    if peek_kw(p, "async") && peek_at_kw(p, 1, "function") && peek_line(p) == peek_at_line(p, 1) {
+        fail Error.Syntax("Async function declaration cannot appear in a single-statement context")
+    }
+    if peek_kw(p, "function") {
+        if peek_at(p, 1) == .Star {
+            fail Error.Syntax("Generator declaration cannot appear in a single-statement context")
+        }
+        if !allow_sloppy_fn || p.in_strict {
+            fail Error.Syntax("Function declaration cannot appear in a single-statement context")
+        }
+    }
+    if !p.in_strict && peek_kw(p, "let") && !is_let_decl_start_in_single_stmt(p) {
+        let e = parse_comma_expr(mut p, mut ast)?
+        expect_semi(mut p)?
+        return ast_add_stmt(mut ast, .Expr(e))
+    }
+    let stmt = parse_stmt(mut p, mut ast)?
+    if allow_sloppy_fn && !p.in_strict && ast.stmts[stmt.raw.to_u64()] is .FnDecl { is_async: false, is_generator: false, .. } {
+        return ast_add_stmt(mut ast, .Block([stmt]))
+    }
+    stmt
+}
+
+priv fn has_lone_surrogate(s: str) -> bool {
+    for cp: u32 in s.chars() {
+        if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || (cp >= 0x10F000u32 && cp <= 0x10F7FFu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_export_name_str(s: str) -> () fails { Error } {
+    if has_lone_surrogate(s) {
+        fail Error.Syntax("Module export name must be a well-formed Unicode string")
+    }
+}
+
+priv fn parse_import_attributes(mut p: Parser) -> str fails { Error } {
+    if peek_had_escape(p) || !peek_kw(p, "with") {
+        return ""
+    }
+    let _ = bump(mut p)
+    expect(mut p, .LBrace)?
+    let seen_keys: Vec<str> = []
+    let attr_type = ""
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        let key: str = match bump(mut p) {
+            .Ident(k) => k
+            .Str(k) => k
+            _ => fail Error.Syntax("Expected import attribute key")
+        }
+        if seen_keys.contains(key) {
+            fail Error.Syntax("Duplicate import attribute '$key'")
+        }
+        seen_keys.push(key.clone())
+        expect(mut p, .Colon)?
+        let .Str(val) = bump(mut p) else {
+            fail Error.Syntax("Expected string literal for import attribute value")
+        }
+        if key == "type" {
+            attr_type = val
+        }
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    expect(mut p, .RBrace)?
+    attr_type
+}
+
+priv fn parse_named_import_list(mut p: Parser, mut specs: Vec<ImportSpec>) -> () fails { Error } {
+    expect(mut p, .LBrace)?
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        let tok_had_esc = peek_had_escape(p)
+        let (imported, was_str) = match bump(mut p) {
+            .Ident(nm) => (nm, false)
+            .Str(nm) => {
+                validate_export_name_str(nm)?
+                (nm, true)
+            }
+            _ => fail Error.Syntax("expected import binding name")
+        }
+        let local = if !peek_had_escape(p) && peek_kw(p, "as") {
+            let _ = bump(mut p)
+            let .Ident(ln) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+            validate_binding_ident(ln, true, true, true, false)?
+            ln
+        } else {
+            if was_str {
+                fail Error.Syntax("string literal import specifier requires `as <binding>`")
+            }
+            let _ = tok_had_esc
+            validate_binding_ident(imported, true, true, true, false)?
+            imported.clone()
+        }
+        specs.push(ImportSpec { imported: move imported, local: move local })
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    expect(mut p, .RBrace)?
+}
+
+priv fn parse_import_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    let _ = bump(mut p) // consume 'import'
+    let specs: Vec<ImportSpec> = []
+    if peek(p) is .Str(spec_s) {
+        let _ = bump(mut p)
+        let attr_type = parse_import_attributes(mut p)?
+        expect_semi(mut p)?
+        return ast_add_stmt(mut ast, .ImportDecl { specs: [], specifier: move spec_s, attr_type: move attr_type })
+    }
+    let is_defer = false
+    let is_source = false
+    if !peek_had_escape(p) && peek_kw(p, "defer") && peek_line(p) == peek_line_at(p, 1) && peek_at(p, 1) == .Star {
+        let _ = bump(mut p) // consume 'defer'
+        let _ = bump(mut p) // consume '*'
+        is_defer = true
+        if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `import defer *`") }
+        let _ = bump(mut p)
+        let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+        validate_binding_ident(local, true, true, true, false)?
+        specs.push(ImportSpec { imported: "*", local: move local })
+    } else if !peek_had_escape(p) && peek_kw(p, "source") && peek_at(p, 1) is .Ident(_) && !peek_at_had_escape(p, 2) && peek_at(p, 2) is .Ident(fkw) && fkw == "from" {
+        let _ = bump(mut p) // consume 'source'
+        is_source = true
+        let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `import source`") }
+        validate_binding_ident(local, true, true, true, false)?
+        specs.push(ImportSpec { imported: "\0source", local: move local })
+    } else if peek(p) == .Star {
+        let _ = bump(mut p)
+        if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `import *`") }
+        let _ = bump(mut p)
+        let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+        validate_binding_ident(local, true, true, true, false)?
+        specs.push(ImportSpec { imported: "*", local: move local })
+    } else if peek(p) == .LBrace {
+        parse_named_import_list(mut p, mut specs)?
+    } else if peek(p) is .Ident(def_nm) {
+        let _ = bump(mut p)
+        validate_binding_ident(def_nm, true, true, true, false)?
+        specs.push(ImportSpec { imported: "default", local: move def_nm })
+        if peek(p) == .Comma {
+            let _ = bump(mut p)
+            if peek(p) == .Star {
+                let _ = bump(mut p)
+                if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `*`") }
+                let _ = bump(mut p)
+                let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+                validate_binding_ident(local, true, true, true, false)?
+                specs.push(ImportSpec { imported: "*", local: move local })
+            } else if peek(p) == .LBrace {
+                parse_named_import_list(mut p, mut specs)?
+            } else {
+                fail Error.Syntax("expected `*` or `{` after default import comma")
+            }
+        }
+    } else {
+        fail Error.Syntax("unexpected token after `import`")
+    }
+    if peek_had_escape(p) || !peek_kw(p, "from") { fail Error.Syntax("expected `from` in import declaration") }
+    let _ = bump(mut p)
+    let .Str(specifier) = bump(mut p) else { fail Error.Syntax("expected module specifier string after `from`") }
+    let attr_type = parse_import_attributes(mut p)?
+    expect_semi(mut p)?
+    ast_add_stmt(mut ast, .ImportDecl { specs: move specs, specifier: move specifier, is_defer, is_source, attr_type: move attr_type })
+}
+
+priv fn parse_export_default_fn_decl(mut p: Parser, mut ast: AstArena, is_async: bool) -> (StmtId, str, bool) fails { Error } {
+    let fn_start = peek_start(p)
+    if is_async { let _ = bump(mut p) }
+    let _ = bump(mut p) // consume 'function'
+    let is_generator = if peek(p) == .Star { let _ = bump(mut p); true } else { false }
+    let (name, is_anon) = if peek(p) is .Ident(nm) {
+        let _ = bump(mut p)
+        validate_binding_ident(nm, true, true, true, false)?
+        (nm, false)
+    } else {
+        ("\0default", true)
+    }
+    let prev_async = p.in_async
+    let prev_no_await = p.disallow_await_expr
+    let prev_gen = p.in_generator
+    let prev_no_yield = p.disallow_yield_expr
+    let prev_sc = p.allow_super_call
+    let prev_sp = p.allow_super_prop
+    let prev_fi = p.in_field_init
+    p.in_async = is_async
+    p.disallow_await_expr = is_async
+    p.in_generator = is_generator
+    p.disallow_yield_expr = is_generator
+    p.allow_super_call = false
+    p.allow_super_prop = false
+    p.in_field_init = false
+    let params = parse_param_list(mut p, mut ast)?
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false)?
+    p.in_async = prev_async
+    p.disallow_await_expr = prev_no_await
+    p.in_generator = prev_gen
+    p.disallow_yield_expr = prev_no_yield
+    p.allow_super_call = prev_sc
+    p.allow_super_prop = prev_sp
+    p.in_field_init = prev_fi
+    let fn_src = slice_source(p, fn_start, prev_end(p))
+    let local_name = name.clone()
+    let sid = ast_add_stmt(mut ast, .FnDecl {
+        name: move name
+        params: move params
+        body: move body
+        is_async
+        is_generator
+        is_strict
+        source_text: move fn_src
+    })
+    (sid, local_name, is_anon)
+}
+
+priv fn parse_export_default_class_decl(mut p: Parser, mut ast: AstArena) -> (StmtId, str, bool) fails { Error } {
+    let cls_start = peek_start(p)
+    let decs: Vec<ExprId> = if peek(p) == .At {
+        parse_decorator_list(mut p, mut ast)?
+    } else {
+        []
+    }
+    if !peek_kw(p, "class") {
+        fail Error.Syntax("decorators are only valid before class declarations")
+    }
+    let _ = bump(mut p)
+    let cls = parse_class_parts(mut p, mut ast, false, cls_start)?
+    let is_anon = cls.name.is_empty()
+    let local_name = if is_anon { "\0default" } else { cls.name.clone() }
+    let sid = ast_add_stmt(mut ast, .ClassDecl {
+        name: if is_anon { "\0default" } else { move cls.name }
+        class_id: cls.class_id
+        super_expr: cls.super_expr
+        ctor_params: move cls.ctor_params
+        ctor_body: move cls.ctor_body
+        methods: move cls.methods
+        fields: move cls.fields
+        static_blocks: move cls.static_blocks
+        static_block_orders: move cls.static_block_orders
+        decorators: move decs
+        source_text: move cls.source_text
+    })
+    (sid, local_name, is_anon)
+}
+
+priv fn parse_export_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    let _ = bump(mut p) // consume 'export'
+    if peek(p) == .Star {
+        let _ = bump(mut p)
+        let alias: Option<str> = if !peek_had_escape(p) && peek_kw(p, "as") {
+            let _ = bump(mut p)
+            let nm: str = match bump(mut p) {
+                .Ident(s) => s
+                .Str(s) => {
+                    validate_export_name_str(s)?
+                    s
+                }
+                _ => fail Error.Syntax("expected identifier or string after `export * as`")
+            }
+            .Some(move nm)
+        } else {
+            .None
+        }
+        if peek_had_escape(p) || !peek_kw(p, "from") { fail Error.Syntax("expected `from` after `export *`") }
+        let _ = bump(mut p)
+        let .Str(specifier) = bump(mut p) else { fail Error.Syntax("expected module specifier string") }
+        let attr_type = parse_import_attributes(mut p)?
+        expect_semi(mut p)?
+        return ast_add_stmt(mut ast, .ExportAll { alias: move alias, specifier: move specifier, attr_type: move attr_type })
+    }
+    if peek(p) == .LBrace {
+        let _ = bump(mut p)
+        let specs: Vec<ExportSpec> = []
+        let local_was_str: Vec<bool> = []
+        while peek(p) != .RBrace && peek(p) != .Eof {
+            let (local, was_str) = match bump(mut p) {
+                .Ident(nm) => (nm, false)
+                .Str(nm) => {
+                    validate_export_name_str(nm)?
+                    (nm, true)
+                }
+                _ => fail Error.Syntax("expected export binding name")
+            }
+            let exported = if !peek_had_escape(p) && peek_kw(p, "as") {
+                let _ = bump(mut p)
+                match bump(mut p) {
+                    .Ident(en) => en
+                    .Str(en) => {
+                        validate_export_name_str(en)?
+                        en
+                    }
+                    _ => fail Error.Syntax("expected export name after `as`")
+                }
+            } else {
+                local.clone()
+            }
+            specs.push(ExportSpec { local: move local, exported: move exported })
+            local_was_str.push(was_str)
+            if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+        }
+        expect(mut p, .RBrace)?
+        let from_spec: Option<str> = if !peek_had_escape(p) && peek_kw(p, "from") {
+            let _ = bump(mut p)
+            let .Str(s) = bump(mut p) else { fail Error.Syntax("expected module specifier string after `from`") }
+            .Some(move s)
+        } else {
+            .None
+        }
+        if from_spec.is_none() {
+            for i in 0..specs.len() {
+                if local_was_str[i] {
+                    fail Error.Syntax("string literal cannot be used as local export binding without `from`")
+                }
+                validate_ident_ref(p, specs[i].local, false)?
+            }
+        }
+        let attr_type = if from_spec.is_some() { parse_import_attributes(mut p)? } else { "" }
+        expect_semi(mut p)?
+        return ast_add_stmt(mut ast, .ExportNamed { specs: move specs, from_specifier: move from_spec, attr_type: move attr_type })
+    }
+    if !peek_had_escape(p) && peek_kw(p, "default") {
+        let _ = bump(mut p)
+        if !peek_had_escape(p) && peek_kw(p, "function") {
+            let (sid, local_name, is_anon) = parse_export_default_fn_decl(mut p, mut ast, false)?
+            return ast_add_stmt(mut ast, .ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_fn: is_anon })
+        }
+        if !peek_had_escape(p) && peek_kw(p, "async") && peek_line(p) == peek_line_at(p, 1) && peek_at_kw(p, 1, "function") {
+            let (sid, local_name, is_anon) = parse_export_default_fn_decl(mut p, mut ast, true)?
+            return ast_add_stmt(mut ast, .ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_fn: is_anon })
+        }
+        if (!peek_had_escape(p) && peek_kw(p, "class")) || peek(p) == .At {
+            let (sid, local_name, is_anon) = parse_export_default_class_decl(mut p, mut ast)?
+            return ast_add_stmt(mut ast, .ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_class: is_anon })
+        }
+        let prev_no_in = p.no_in
+        p.no_in = false
+        let expr = parse_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
+        expect_semi(mut p)?
+        return ast_add_stmt(mut ast, .ExportDefault { expr: .Some(expr), stmt: .None, local_name: "\0default" })
+    }
+    if (!peek_had_escape(p) && (peek_kw(p, "const") || peek_kw(p, "let") || peek_kw(p, "var")
+        || peek_kw(p, "function") || peek_kw(p, "class")
+        || (peek_kw(p, "async") && peek_line(p) == peek_line_at(p, 1) && peek_at_kw(p, 1, "function"))))
+        || peek(p) == .At
+    {
+        let sid = parse_stmt(mut p, mut ast)?
+        let names: Vec<str> = []
+        match ast.stmts[sid.raw.to_u64()] {
+            .VarDecl { decls, .. } => for d in decls { collect_pat_names(ast, d.pat, mut names) }
+            .FnDecl { name, .. } => names.push(name.clone())
+            .ClassDecl { name, .. } => names.push(name.clone())
+            _ => {}
+        }
+        return ast_add_stmt(mut ast, .ExportDecl { stmt: sid, names: move names })
+    }
+    fail Error.Syntax("unexpected token after `export`")
+}
+
+priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    let loc = peek_loc(p)
+    let prev_loc = ast.cur_loc
+    if loc != 0u64 { ast.cur_loc = loc }
+    defer { ast.cur_loc = prev_loc }
+    let sid = parse_stmt_inner(mut p, mut ast)?
+    ast_set_stmt_loc(mut ast, sid, loc)
+    sid
+}
+
+priv fn parse_stmt_inner(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    if p.parse_depth >= MAX_PARSE_DEPTH {
+        fail Error.Runtime("RangeError: Maximum call stack size exceeded")
+    }
+    p.parse_depth += 1u32
+    defer { p.parse_depth -= 1u32 }
+    let tok = peek(p)
+    if tok == .Semi {
+        let _ = bump(mut p)
+        return ast_add_stmt(mut ast, .Empty)
+    }
+    if tok == .At {
+        let cls_start = peek_start(p)
+        let decs = parse_decorator_list(mut p, mut ast)?
+        if !peek_kw(p, "class") {
+            fail Error.Syntax("decorators are only valid before class declarations")
+        }
+        let _ = bump(mut p)
+        let cls = parse_class_parts(mut p, mut ast, true, cls_start)?
+        return ast_add_stmt(mut ast, .ClassDecl {
+            name: move cls.name
+            class_id: cls.class_id
+            super_expr: cls.super_expr
+            ctor_params: move cls.ctor_params
+            ctor_body: move cls.ctor_body
+            methods: move cls.methods
+            fields: move cls.fields
+            static_blocks: move cls.static_blocks
+            static_block_orders: move cls.static_block_orders
+            decorators: move decs
+            source_text: move cls.source_text
+        })
+    }
+    if tok is .Ident(kw) {
+        let had_esc = peek_had_escape(p)
+        if !had_esc && is_await_using_decl_start(p) {
+            if !p.in_async {
+                fail Error.Syntax("'await using' declaration is only allowed in async functions")
+            }
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0 && !p.in_module) {
+                fail Error.Syntax("'await using' declaration is not allowed here")
+            }
+            let _ = bump(mut p)
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .AwaitUsing, true)?
+        }
+        if !had_esc && is_using_decl_start(p) {
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0 && !p.in_module) {
+                fail Error.Syntax("'using' declaration is not allowed here")
+            }
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .Using, true)?
+        }
+        if !had_esc && is_let_decl_start(p) {
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .Let, true)?
+        }
+        if !had_esc && kw == "const" {
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .Const, true)?
+        }
+        if !had_esc && kw == "var" {
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .Var, true)?
+        }
+        if !had_esc && kw == "async" && peek_at_kw(p, 1, "function") && peek_line(p) == peek_at_line(p, 1) {
+            let fn_start = peek_start(p)
+            let _ = bump(mut p)
+            let _ = bump(mut p)
+            let is_generator = if peek(p) == .Star { let _ = bump(mut p); true } else { false }
+            let .Ident(name) = bump(mut p) else { fail Error.Syntax("expected function name") }
+            validate_binding_ident(name, p.in_strict, false, p.in_async || p.in_static_block, p.in_generator)?
+            let prev_async = p.in_async
+            let prev_no_await = p.disallow_await_expr
+            let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
+            let prev_sc = p.allow_super_call
+            let prev_sp = p.allow_super_prop
+            let prev_fi = p.in_field_init
+            p.in_async = true
+            p.disallow_await_expr = true
+            p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
+            p.allow_super_call = false
+            p.allow_super_prop = false
+            p.in_field_init = false
+            let params = parse_param_list(mut p, mut ast)?
+            if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
+                validate_binding_ident(name, true, false, prev_async, prev_gen)?
+            }
+            let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, true, is_generator, false, false, false)?
+            p.in_async = prev_async
+            p.disallow_await_expr = prev_no_await
+            p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
+            p.allow_super_call = prev_sc
+            p.allow_super_prop = prev_sp
+            p.in_field_init = prev_fi
+            let fn_src = slice_source(p, fn_start, prev_end(p))
+            return ast_add_stmt(mut ast, .FnDecl {
+                name: move name
+                params: move params
+                body: move body
+                is_async: true
+                is_generator
+                is_strict
+                source_text: move fn_src
+            })
+        }
+        if !had_esc && kw == "function" {
+            let fn_start = peek_start(p)
+            let _ = bump(mut p)
+            let is_generator = if peek(p) == .Star { let _ = bump(mut p); true } else { false }
+            let .Ident(name) = bump(mut p) else { fail Error.Syntax("expected function name") }
+            validate_binding_ident(name, p.in_strict, false, p.in_async || p.in_static_block, p.in_generator)?
+            let prev_async = p.in_async
+            let prev_no_await = p.disallow_await_expr
+            let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
+            let prev_sc = p.allow_super_call
+            let prev_sp = p.allow_super_prop
+            let prev_fi = p.in_field_init
+            p.in_async = false
+            p.disallow_await_expr = false
+            p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
+            p.allow_super_call = false
+            p.allow_super_prop = false
+            p.in_field_init = false
+            let params = parse_param_list(mut p, mut ast)?
+            if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
+                validate_binding_ident(name, true, false, prev_async, prev_gen)?
+            }
+            let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, false, is_generator, false, false, false)?
+            p.in_async = prev_async
+            p.disallow_await_expr = prev_no_await
+            p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
+            p.allow_super_call = prev_sc
+            p.allow_super_prop = prev_sp
+            p.in_field_init = prev_fi
+            let fn_src = slice_source(p, fn_start, prev_end(p))
+            return ast_add_stmt(mut ast, .FnDecl {
+                name: move name
+                params: move params
+                body: move body
+                is_async: false
+                is_generator
+                is_strict
+                source_text: move fn_src
+            })
+        }
+        if !had_esc && kw == "class" {
+            let cls_start = peek_start(p)
+            let _ = bump(mut p)
+            let cls = parse_class_parts(mut p, mut ast, true, cls_start)?
+            return ast_add_stmt(mut ast, .ClassDecl {
+                name: move cls.name
+                class_id: cls.class_id
+                super_expr: cls.super_expr
+                ctor_params: move cls.ctor_params
+                ctor_body: move cls.ctor_body
+                methods: move cls.methods
+                fields: move cls.fields
+                static_blocks: move cls.static_blocks
+                static_block_orders: move cls.static_block_orders
+                source_text: move cls.source_text
+            })
+        }
+        if !had_esc && kw == "with" {
+            if p.in_strict {
+                fail Error.Syntax("Strict mode code may not include a with statement")
+            }
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let object = parse_comma_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            let body = parse_non_decl_stmt(mut p, mut ast, false)?
+            return ast_add_stmt(mut ast, .With { object, body })
+        }
+        if !had_esc && kw == "return" {
+            if !p.in_function {
+                fail Error.Syntax("Illegal return statement")
+            }
+            let kw_line = peek_line(p)
+            let _ = bump(mut p)
+            let nxt = peek(p)
+            let expr: Option<ExprId> = if nxt == .Semi || nxt == .RBrace || nxt == .Eof || peek_line(p) != kw_line {
+                .None
+            } else {
+                .Some(parse_comma_expr(mut p, mut ast)?)
+            }
+            expect_semi(mut p)?
+            return ast_add_stmt(mut ast, .Return(expr))
+        }
+        if !had_esc && kw == "break" {
+            let kw_line = peek_line(p)
+            let _ = bump(mut p)
+            let lbl: Option<str> = if peek_line(p) == kw_line {
+                if peek(p) is .Ident(name) {
+                    let _ = bump(mut p)
+                    validate_label_ident(p, name)?
+                    .Some(move name)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            expect_semi(mut p)?
+            return ast_add_stmt(mut ast, .Break(move lbl))
+        }
+        if !had_esc && kw == "continue" {
+            let kw_line = peek_line(p)
+            let _ = bump(mut p)
+            let lbl: Option<str> = if peek_line(p) == kw_line {
+                if peek(p) is .Ident(name) {
+                    let _ = bump(mut p)
+                    validate_label_ident(p, name)?
+                    .Some(move name)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            expect_semi(mut p)?
+            return ast_add_stmt(mut ast, .Continue(move lbl))
+        }
+        if !had_esc && kw == "throw" {
+            let kw_line = peek_line(p)
+            let _ = bump(mut p)
+            if peek_line(p) != kw_line {
+                fail Error.Syntax("Illegal newline after throw")
+            }
+            let expr = parse_comma_expr(mut p, mut ast)?
+            expect_semi(mut p)?
+            return ast_add_stmt(mut ast, .Throw(expr))
+        }
+        if !had_esc && kw == "if" {
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let cond = parse_comma_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            let then_branch = parse_non_decl_stmt(mut p, mut ast, true)?
+            let else_branch: Option<StmtId> = if peek_kw(p, "else") {
+                let _ = bump(mut p)
+                .Some(parse_non_decl_stmt(mut p, mut ast, true)?)
+            } else {
+                .None
+            }
+            return ast_add_stmt(mut ast, .If { cond, then_branch, else_branch })
+        }
+        if !had_esc && kw == "switch" {
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let disc = parse_comma_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            expect(mut p, .LBrace)?
+            let cases: Vec<SwitchCase> = []
+            let seen_default = false
+            while peek(p) != .RBrace && peek(p) != .Eof {
+                let match_expr: Option<ExprId> = if peek_kw(p, "case") {
+                    let _ = bump(mut p)
+                    let e = parse_comma_expr(mut p, mut ast)?
+                    expect(mut p, .Colon)?
+                    .Some(e)
+                } else if peek_kw(p, "default") {
+                    if seen_default { fail Error.Syntax("More than one default clause in switch statement") }
+                    seen_default = true
+                    let _ = bump(mut p)
+                    expect(mut p, .Colon)?
+                    .None
+                } else {
+                    fail Error.Syntax("expected `case` or `default` inside switch")
+                }
+                let stmts: Vec<StmtId> = []
+                let prev_sw = p.in_switch_clause
+                p.in_switch_clause = true
+                while peek(p) != .RBrace
+                    && peek(p) != .Eof
+                    && !peek_kw(p, "case")
+                    && !peek_kw(p, "default")
+                {
+                    if peek(p) == .Semi { let _ = bump(mut p); continue }
+                    stmts.push(parse_stmt(mut p, mut ast)?)
+                }
+                p.in_switch_clause = prev_sw
+                cases.push(SwitchCase { match_expr, stmts: move stmts })
+            }
+            expect(mut p, .RBrace)?
+            return ast_add_stmt(mut ast, .Switch { disc, cases: move cases })
+        }
+        if !had_esc && kw == "while" {
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let cond = parse_comma_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            let body = parse_non_decl_stmt(mut p, mut ast, false)?
+            return ast_add_stmt(mut ast, .While { cond, body })
+        }
+        if !had_esc && kw == "do" {
+            let _ = bump(mut p)
+            let body = parse_non_decl_stmt(mut p, mut ast, false)?
+            if !peek_kw(p, "while") { fail Error.Syntax("expected `while` after `do`") }
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let cond = parse_comma_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            eat_semi(mut p)
+            return ast_add_stmt(mut ast, .DoWhile { body, cond })
+        }
+        if !had_esc && kw == "for" {
+            let _ = bump(mut p)
+            let is_await = if peek_kw(p, "await") {
+                if !p.in_async {
+                    fail Error.Syntax("for await...of is only valid in async functions and async generators")
+                }
+                let _ = bump(mut p)
+                true
+            } else {
+                false
+            }
+            expect(mut p, .LParen)?
+            let decl_kind: Option<VarKind> = if is_await_using_decl_start(p) {
+                if !p.in_async {
+                    fail Error.Syntax("'await using' is only allowed in async functions")
+                }
+                let _ = bump(mut p)
+                let _ = bump(mut p)
+                .Some(.AwaitUsing)
+            } else if is_using_decl_start(p) && !(peek_at_kw(p, 1, "of") && !peek_at_had_escape(p, 1) && peek_at(p, 2) != .Assign) {
+                let _ = bump(mut p)
+                .Some(.Using)
+            } else if is_let_decl_start(p) {
+                let _ = bump(mut p)
+                .Some(.Let)
+            } else if peek_kw(p, "const") {
+                let _ = bump(mut p)
+                .Some(.Const)
+            } else if peek_kw(p, "var") {
+                let _ = bump(mut p)
+                .Some(.Var)
+            } else {
+                .None
+            }
+            let init: Option<StmtId> = if decl_kind is .Some(kind) {
+                let is_lexical = is_lex_var_kind(kind)
+                let is_using = kind == .Using || kind == .AwaitUsing
+                if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+                    fail Error.Syntax("Destructuring is not allowed in using declaration")
+                }
+                let first_pat = parse_pattern(mut p, mut ast)?
+                if is_lexical {
+                    validate_pat_bindings(ast, first_pat, p.in_strict, true, p.in_async, p.in_generator)?
+                }
+                if is_await {
+                    if !peek_kw(p, "of") {
+                        fail Error.Syntax("for-await-of loop requires 'of'")
+                    }
+                    let _ = bump(mut p)
+                    let rhs_expr = parse_expr(mut p, mut ast)?
+                    expect(mut p, .RParen)?
+                    let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                    return ast_add_stmt(mut ast, .ForOf {
+                        target: .Decl { kind, pat: first_pat }
+                        iterable: rhs_expr
+                        body
+                        is_await: true
+                    })
+                }
+                if peek_kw(p, "of") || peek_kw(p, "in") {
+                    let is_in = bump(mut p) == .Ident("in")
+                    if is_in && is_using {
+                        fail Error.Syntax("'using' declaration is not allowed in for-in loop")
+                    }
+                    let rhs_expr = if is_in { parse_comma_expr(mut p, mut ast)? } else { parse_expr(mut p, mut ast)? }
+                    expect(mut p, .RParen)?
+                    let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                    return if is_in {
+                        ast_add_stmt(mut ast, .ForIn {
+                            target: .Decl { kind, pat: first_pat }
+                            object: rhs_expr
+                            body
+                        })
+                    } else {
+                        ast_add_stmt(mut ast, .ForOf {
+                            target: .Decl { kind, pat: first_pat }
+                            iterable: rhs_expr
+                            body
+                            is_await: false
+                        })
+                    }
+                }
+                let prev_no_in = p.no_in
+                p.no_in = true
+                let decls: Vec<VarInit> = []
+                let first_init: Option<ExprId> = if peek(p) == .Assign {
+                    let _ = bump(mut p)
+                    let init_e = parse_expr(mut p, mut ast)?
+                    if kind == .Var && !p.in_strict && ast.pats[first_pat.raw.to_u64()] is .Ident(_) && peek_kw(p, "in") {
+                        p.no_in = prev_no_in
+                        let _ = bump(mut p)
+                        let rhs_expr = parse_comma_expr(mut p, mut ast)?
+                        expect(mut p, .RParen)?
+                        let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                        return ast_add_stmt(mut ast, .ForIn {
+                            target: .Decl { kind, pat: first_pat }
+                            init: .Some(init_e)
+                            object: rhs_expr
+                            body
+                        })
+                    }
+                    .Some(init_e)
+                } else {
+                    if kind == .Const || is_using {
+                        fail Error.Syntax("Missing initializer in const or using declaration")
+                    }
+                    if !(ast.pats[first_pat.raw.to_u64()] is .Ident(_)) {
+                        fail Error.Syntax("destructuring declaration requires initializer")
+                    }
+                    .None
+                }
+                decls.push(VarInit { pat: first_pat, init: first_init })
+                while peek(p) == .Comma {
+                    let _ = bump(mut p)
+                    if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+                        fail Error.Syntax("Destructuring is not allowed in using declaration")
+                    }
+                    let pat = parse_pattern(mut p, mut ast)?
+                    if is_lexical {
+                        validate_pat_bindings(ast, pat, p.in_strict, true, p.in_async, p.in_generator)?
+                    }
+                    let iv: Option<ExprId> = if peek(p) == .Assign {
+                        let _ = bump(mut p)
+                        .Some(parse_expr(mut p, mut ast)?)
+                    } else {
+                        if kind == .Const || is_using {
+                            fail Error.Syntax("Missing initializer in const or using declaration")
+                        }
+                        if !(ast.pats[pat.raw.to_u64()] is .Ident(_)) {
+                            fail Error.Syntax("destructuring declaration requires initializer")
+                        }
+                        .None
+                    }
+                    decls.push(VarInit { pat, init: iv })
+                }
+                p.no_in = prev_no_in
+                .Some(ast_add_stmt(mut ast, .VarDecl { kind, decls: move decls }))
+            } else if !is_await && peek(p) == .Semi {
+                .None
+            } else {
+                let saved_pos = p.pos
+                let prev_no_in = p.no_in
+                p.no_in = true
+                let e = parse_comma_expr(mut p, mut ast)?
+                p.no_in = prev_no_in
+                if peek_kw(p, "of") || (!is_await && peek_kw(p, "in")) {
+                    let is_in = peek_kw(p, "in")
+                    if !is_in && !is_await && p.pos == saved_pos + 1 && p.tokens[saved_pos].kind == .Ident("async") && !p.tokens[saved_pos].had_escape {
+                        fail Error.Syntax("The left-hand side of a for-of loop may not be 'async'")
+                    }
+                    let target: ForOfTarget = if is_assign_target(ast, e) || is_web_compat_assign_target(ast, e, p.in_strict) {
+                        if p.in_strict { validate_assign_target_strict(ast, e)? }
+                        .Assign(e)
+                    } else if ast.exprs[e.raw.to_u64()] is .ArrayLit(_)
+                        || ast.exprs[e.raw.to_u64()] is .ObjectLit(_)
+                    {
+                        let .Some(pat) = expr_to_assign_pattern(mut ast, e) else {
+                            fail Error.Syntax("invalid left-hand side in for loop")
+                        }
+                        if p.in_strict { validate_assign_pat_strict(ast, pat)? }
+                        .AssignPat(pat)
+                    } else {
+                        fail Error.Syntax("invalid left-hand side in for loop")
+                    }
+                    let _ = bump(mut p)
+                    let rhs_expr = if is_in { parse_comma_expr(mut p, mut ast)? } else { parse_expr(mut p, mut ast)? }
+                    expect(mut p, .RParen)?
+                    let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                    return if is_in {
+                        ast_add_stmt(mut ast, .ForIn {
+                            target
+                            object: rhs_expr
+                            body
+                        })
+                    } else {
+                        ast_add_stmt(mut ast, .ForOf {
+                            target
+                            iterable: rhs_expr
+                            body
+                            is_await
+                        })
+                    }
+                }
+                if is_await {
+                    fail Error.Syntax("for-await-of loop requires 'of'")
+                }
+                .Some(ast_add_stmt(mut ast, .Expr(e)))
+            }
+            expect(mut p, .Semi)?
+            let cond: Option<ExprId> = if peek(p) == .Semi {
+                .None
+            } else {
+                .Some(parse_comma_expr(mut p, mut ast)?)
+            }
+            expect(mut p, .Semi)?
+            let update: Option<ExprId> = if peek(p) == .RParen {
+                .None
+            } else {
+                .Some(parse_comma_expr(mut p, mut ast)?)
+            }
+            expect(mut p, .RParen)?
+            let body = parse_non_decl_stmt(mut p, mut ast, false)?
+            return ast_add_stmt(mut ast, .For { init, cond, update, body })
+        }
+        if !had_esc && kw == "try" {
+            let _ = bump(mut p)
+            let try_body = parse_block_stmts(mut p, mut ast)?
+            let catch_param: Option<PatId> = .None
+            let catch_body: Option<Vec<StmtId>> = .None
+            let finally_body: Option<Vec<StmtId>> = .None
+            if peek_kw(p, "catch") {
+                let _ = bump(mut p)
+                if peek(p) == .LParen {
+                    let _ = bump(mut p)
+                    let cp = parse_pattern(mut p, mut ast)?
+                    validate_pat_bindings(ast, cp, p.in_strict, false, p.in_async || p.in_static_block, p.in_generator)?
+                    catch_param = .Some(cp)
+                    expect(mut p, .RParen)?
+                }
+                catch_body = .Some(parse_block_stmts(mut p, mut ast)?)
+            }
+            if peek_kw(p, "finally") {
+                let _ = bump(mut p)
+                finally_body = .Some(parse_block_stmts(mut p, mut ast)?)
+            }
+            if catch_body.is_none() && finally_body.is_none() {
+                fail Error.Syntax("expected `catch` or `finally` after `try`")
+            }
+            return ast_add_stmt(mut ast, .Try {
+                try_body: move try_body
+                catch_param
+                catch_body: move catch_body
+                finally_body: move finally_body
+            })
+        }
+        if !had_esc && kw == "debugger" {
+            let _ = bump(mut p)
+            expect_semi(mut p)?
+            return ast_add_stmt(mut ast, .Empty)
+        }
+        if peek_at(p, 1) == .Colon {
+            return parse_labeled_stmt(mut p, mut ast, !p.in_strict)?
+        }
+    }
+    if tok == .LBrace {
+        let stmts = parse_block_stmts(mut p, mut ast)?
+        return ast_add_stmt(mut ast, .Block(move stmts))
+    }
+    let expr = parse_comma_expr(mut p, mut ast)?
+    expect_semi(mut p)?
+    ast_add_stmt(mut ast, .Expr(expr))
+}
+
+priv fn parse_block_stmts(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
+    expect(mut p, .LBrace)?
+    p.block_depth += 1
+    let prev_sw = p.in_switch_clause
+    p.in_switch_clause = false
+    let stmts: Vec<StmtId> = []
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        if peek(p) == .Semi { let _ = bump(mut p); stmts.push(ast_add_stmt(mut ast, .Empty)); continue }
+        stmts.push(parse_stmt(mut p, mut ast)?)
+    }
+    p.in_switch_clause = prev_sw
+    p.block_depth -= 1
+    expect(mut p, .RBrace)?
+    stmts
+}
