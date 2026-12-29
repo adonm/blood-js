@@ -93,6 +93,7 @@ priv enum ModuleKind {
     Json
     Bytes
     Text
+    Source
 }
 
 @derive(Copy, Eq)
@@ -108,6 +109,7 @@ priv enum ModuleStatus {
 priv enum ResolvedExport {
     Binding { mod_id: u32, local_name: str }
     Namespace(u32)
+    Source(u32)
     Ambiguous
 }
 
@@ -142,6 +144,7 @@ priv struct ModuleRecord {
     eval_error: Option<Value> = .None
     top_level_capability: Option<PromiseId> = .None
     synthetic_default: Value = .Undefined
+    module_source: Option<Value> = .None
     exported_names_sorted: Vec<str> = []
     has_exported_names: bool = false
 }
@@ -168,6 +171,8 @@ pub struct Vm {
     pub has_exotic_arrays: bool = false
     priv module_sources: Map<str, str> = Map.new()
     priv module_raw_bytes: Map<str, Vec<u8>> = Map.new()
+    priv abstract_module_source_ctor: Option<FnId> = .None
+    priv abstract_module_source_proto: Option<ObjId> = .None
     priv module_records: Vec<ModuleRecord> = []
     priv module_by_key: Map<str, u32> = Map.new()
     priv module_indirect_bindings: Map<u32, Map<str, IndirectBindingTarget>> = Map.new()
@@ -1567,8 +1572,11 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
         if mr.eval_error is .Some(ev) { roots.push(ev) }
         if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
+        if mr.module_source is .Some(ms) { roots.push(ms) }
         roots.push(mr.synthetic_default)
     }
+    if vm.abstract_module_source_ctor is .Some(ams_c) { roots.push(.Function(ams_c)) }
+    if vm.abstract_module_source_proto is .Some(ams_p) { roots.push(.Object(ams_p)) }
     vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
     vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
     let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
@@ -1687,8 +1695,11 @@ priv fn run_safepoint_gc(
         if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
         if mr.eval_error is .Some(ev) { roots.push(ev) }
         if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
+        if mr.module_source is .Some(ms) { roots.push(ms) }
         roots.push(mr.synthetic_default)
     }
+    if vm.abstract_module_source_ctor is .Some(ams_c) { roots.push(.Function(ams_c)) }
+    if vm.abstract_module_source_proto is .Some(ams_p) { roots.push(.Object(ams_p)) }
     if vm.has_host {
         HostBridge.host_collect_gc_roots(vm, mut roots)
     }
@@ -1724,6 +1735,24 @@ pub fn Vm.register_module(mut vm: Vm, specifier: str, source: str) {
 /// Register raw bytes for a module specifier (used for binary `with { type: "bytes" }` modules).
 pub fn Vm.register_module_bytes(mut vm: Vm, specifier: str, bytes: Vec<u8>) {
     vm.module_raw_bytes.insert(specifier.clone(), bytes.clone())
+}
+
+/// Return the intrinsic `%AbstractModuleSource%` constructor (not exposed on globalThis).
+pub fn Vm.abstract_module_source(mut vm: Vm) -> Value {
+    let (ctor, _) = ensure_abstract_module_source(mut vm)
+    .Function(ctor)
+}
+
+/// Register a host-provided module with a `[[ModuleSource]]` object under `specifier`.
+pub fn Vm.register_module_source(mut vm: Vm, specifier: str, source_name: str) -> Value {
+    register_module_source_record(mut vm, specifier, source_name)
+}
+
+/// Allocate an Annex B `[[IsHTMLDDA]]` callable object (e.g., for Test262 `$262.IsHTMLDDA`).
+pub fn Vm.alloc_html_dda(mut vm: Vm) -> Value {
+    let fid = vm.heap.alloc_native_fn_meta(NAT_ANNEX_B_HTML_DDA, "", 0, false)
+    vm.heap.functions[fid.raw.to_u64()].is_html_dda = true
+    .Function(fid)
 }
 
 /// Create an isolated JS Realm global object with distinct intrinsic constructors & prototypes.
@@ -2774,6 +2803,7 @@ priv fn validate_global_declaration_instantiation(
     if vm.chunks[cid].script_lex_names.is_empty()
         && vm.chunks[cid].script_var_names.is_empty()
         && vm.chunks[cid].script_fn_names.is_empty()
+        && vm.chunks[cid].script_annex_b_fns.is_empty()
     {
         return
     }
@@ -2819,9 +2849,17 @@ priv fn validate_global_declaration_instantiation(
             fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
         }
     }
-    if realm.is_some() && !vars.is_empty() {
+    let ab_fns = vm.chunks[cid].script_annex_b_fns.clone()
+    if realm.is_some() && (!vars.is_empty() || !ab_fns.is_empty()) {
         let names = vm.realm_var_names.remove(global.raw) ?? Set.new()
         for name in vars { let _ = names.insert(name.clone()) }
+        for name in ab_fns {
+            if !vm.heap.envs[lexical.raw.to_u64()].bindings.contains(name)
+                && (extensible || script_global_has_own(vm, global, name))
+            {
+                let _ = names.insert(name.clone())
+            }
+        }
         vm.realm_var_names.insert(global.raw, move names)
     }
 }
@@ -2954,6 +2992,9 @@ priv fn construct_other_native(
     args: Vec<Value>,
     new_target: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
+    if nat == NAT_MOD_ABSTRACT_SOURCE_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "AbstractModuleSource cannot be called or constructed"))
+    }
     if nat >= NAT_SHADOW_REALM_BASE && nat <= NAT_SHADOW_REALM_END {
         return construct_shadow_realm_native(mut vm, fid, nat, args, new_target)?
     }
@@ -3181,6 +3222,9 @@ priv fn construct_value_with_new_target(
     }
     if nat == NAT_WEAK_SET_CTOR {
         return construct_weak_set(mut vm, args)?
+    }
+    if nat == NAT_MOD_ABSTRACT_SOURCE_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "AbstractModuleSource cannot be called or constructed"))
     }
     if nat >= HOST_NATIVE_BASE {
         return HostBridge.call_host_native(mut vm, fid, nat, .Undefined, args, true, new_target)?
@@ -4508,7 +4552,7 @@ priv fn exec_fallible_op(
                     fail ExecError.JsThrow(new_realm_js_error(mut vm, realm_global_of_env(vm, cur_env), "ReferenceError", "Cannot access '$name' before initialization"))
                 }
                 .Some((v, _)) => {
-                    let t = if v is .Proxy(_) && is_callable_proxy(vm, v) { "function" } else { v.type_of() }
+                    let t = if v.is_html_dda(vm.heap) { "undefined" } else if v is .Proxy(_) && is_callable_proxy(vm, v) { "function" } else { v.type_of() }
                     .Some(.Str(vm.heap.alloc_str(t)))
                 }
                 .None => {
@@ -4516,7 +4560,7 @@ priv fn exec_fallible_op(
                         return .Some(.Str(vm.heap.alloc_str("object")))
                     }
                     if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
-                        let t = if gv is .Proxy(_) && is_callable_proxy(vm, gv) { "function" } else { gv.type_of() }
+                        let t = if gv.is_html_dda(vm.heap) { "undefined" } else if gv is .Proxy(_) && is_callable_proxy(vm, gv) { "function" } else { gv.type_of() }
                         .Some(.Str(vm.heap.alloc_str(t)))
                     } else if eff_global_obj == vm.global_obj && vm.has_host && HostBridge.host_lookup_global_fallback(mut vm, name).is_some() {
                         .Some(.Str(vm.heap.alloc_str("object")))
@@ -4745,6 +4789,7 @@ priv fn exec_fallible_op(
                     } else if super_proto_v is .Function(sp_fid) {
                         let sp = vm.heap.ensure_fn_props(sp_fid)
                         vm.heap.set_proto(proto_oid, .Some(sp))
+                        vm.heap.objects[proto_oid.raw.to_u64()].proto_val = .Some(super_proto_v)
                     } else {
                         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Class extends value does not have valid prototype property"))
                     }
@@ -5856,7 +5901,8 @@ priv fn fast_is_truthy(v: Value, heap: Heap) -> bool {
         .Bool(b) => b
         .Number(n) => n != 0.0 && !std.f64.is_nan(n)
         .Undefined | .Null | .Uninitialized => false
-        .Object(_) | .Array(_) | .Function(_) | .RegExp(_) | .Promise(_) | .Map(_) | .Set(_) | .Symbol(_) | .Proxy(_) => true
+        .Function(_) => !v.is_html_dda(heap)
+        .Object(_) | .Array(_) | .RegExp(_) | .Promise(_) | .Map(_) | .Set(_) | .Symbol(_) | .Proxy(_) => true
         _ => v.is_truthy(heap)
     }
 }
@@ -8694,6 +8740,104 @@ priv fn run_chunk_from(
             .PushEnv => {
                 cur_env = vm.heap.alloc_env(.Some(cur_env))
             }
+            .PushSimpleCatchEnv => {
+                cur_env = vm.heap.alloc_env(.Some(cur_env))
+                vm.heap.envs[cur_env.raw.to_u64()].is_simple_catch = true
+            }
+            .AnnexBHoistFn(ni) => {
+                let name = vm.chunks[cid].names[ni.to_u64()].clone()
+                let is_eval_chunk = vm.chunks[cid].is_eval
+                if is_eval_chunk && vm.heap.env_get(cur_env, "\0ab_skip:$name").is_some() {
+                    continue
+                }
+                if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                    let (lexical, _) = script_envs(vm, .Some(global))
+                    if vm.heap.envs[lexical.raw.to_u64()].bindings.contains(name) { continue }
+                    if vm.heap.get_own_prop(global, name).is_none() && vm.heap.objects[global.raw.to_u64()].extensible {
+                        vm.heap.set_prop(global, name, .Undefined)
+                        vm.heap.set_prop_meta(global, name, PropMeta {
+                            writable: true
+                            enumerable: true
+                            configurable: is_eval_chunk
+                        })
+                    }
+                    continue
+                }
+                if fn_env == vm.global_env {
+                    if vm.heap.envs[vm.global_lex_env.raw.to_u64()].bindings.contains(name) { continue }
+                    if !global_obj_has_own(vm, name) && vm.heap.objects[vm.global_obj.raw.to_u64()].extensible {
+                        vm.heap.env_define(vm.global_env, name, .Undefined)
+                        vm.heap.set_prop_meta(vm.global_obj, name, PropMeta {
+                            writable: true
+                            enumerable: true
+                            configurable: is_eval_chunk
+                        })
+                    }
+                    continue
+                }
+                let fidx = fn_env.raw.to_u64()
+                if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive && !vm.heap.envs[fidx].bindings.contains(name) {
+                    if is_eval_chunk {
+                        vm.heap.env_mark_configurable(fn_env, name)
+                    }
+                    vm.heap.env_define(fn_env, name, .Undefined)
+                }
+            }
+            .AnnexBUpdateFn(ni) => {
+                let name = vm.chunks[cid].names[ni.to_u64()].clone()
+                let is_eval_chunk = vm.chunks[cid].is_eval
+                if is_eval_chunk && vm.heap.env_get(cur_env, "\0ab_skip:$name").is_some() {
+                    continue
+                }
+                let cidx = cur_env.raw.to_u64()
+                let fobj: Value = if cidx < vm.heap.envs.len() && vm.heap.envs[cidx].alive {
+                    match vm.heap.envs[cidx].bindings.lookup(name) {
+                        .Some(nv) => nv.to_value()
+                        .None => vm.heap.env_get(cur_env, name) ?? .Undefined
+                    }
+                } else {
+                    .Undefined
+                }
+                if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                    let (lexical, _) = script_envs(vm, .Some(global))
+                    if vm.heap.envs[lexical.raw.to_u64()].bindings.contains(name) { continue }
+                    if vm.heap.get_own_prop(global, name).is_none() && !vm.heap.objects[global.raw.to_u64()].extensible { continue }
+                    let sres: Result<bool, ExecError> = try {
+                        set_object_prop_with_accessors(mut vm, global, .Object(global), name, fobj)?
+                    }
+                    if sres is .Err(err) {
+                        handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                    }
+                    continue
+                }
+                if fn_env == vm.global_env {
+                    if vm.heap.envs[vm.global_lex_env.raw.to_u64()].bindings.contains(name) { continue }
+                    let gidx = vm.global_env.raw.to_u64()
+                    if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive && vm.heap.envs[gidx].bindings.contains(name) {
+                        let writable = match vm.heap.get_prop_meta(vm.global_obj, name) {
+                            .Some(gm) => gm.writable
+                            .None => true
+                        }
+                        if writable {
+                            let nval = fobj.to_nan()
+                            vm.heap.write_barrier_env_nan(vm.global_env, nval)
+                            vm.heap.envs[gidx].bindings.insert(name.clone(), nval)
+                        }
+                    } else if vm.heap.has_prop(vm.global_obj, name) {
+                        let gobj = vm.global_obj
+                        let sres: Result<bool, ExecError> = try {
+                            set_object_prop_with_accessors(mut vm, gobj, .Object(gobj), name, fobj)?
+                        }
+                        if sres is .Err(err) {
+                            handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                        }
+                    } else if vm.heap.objects[vm.global_obj.raw.to_u64()].extensible {
+                        vm.heap.env_define(vm.global_env, name, fobj)
+                    }
+                    continue
+                }
+                vm.heap.env_define(fn_env, name, fobj)
+            }
             .PushVarEnv => {
                 let next_e = vm.heap.alloc_env(.Some(cur_env))
                 vm.heap.env_set_var(next_e)
@@ -8838,7 +8982,7 @@ priv fn run_chunk_from(
             }
             .TypeOf => {
                 let v = stack.try_pop() ?? .Undefined
-                let t = if v is .Proxy(_) && is_callable_proxy(vm, v) { "function" } else { v.type_of() }
+                let t = if v.is_html_dda(vm.heap) { "undefined" } else if v is .Proxy(_) && is_callable_proxy(vm, v) { "function" } else { v.type_of() }
                 let sid = vm.heap.alloc_str(t)
                 stack.push(.Str(sid))
             }
@@ -9361,6 +9505,7 @@ priv fn run_chunk_from(
             | .YieldStarThrowPrep(_)
             | .YieldStarReturnPrep(_)
             | .ThrowNoThrowMethod
+            | .ThrowInvalidLhs
             | .NewDisposeScope
             | .AddDisposable(_)
             | .DisposeScopeSync(_)
@@ -12922,7 +13067,7 @@ priv fn call_native(
         return box_primitive_object_in_realm(mut vm, args[0], rg)
     }
     if native_id >= NAT_MOD_INTERNAL_BASE && native_id <= NAT_MOD_INTERNAL_END {
-        return call_module_internal_native(mut vm, fid, native_id, args)?
+        return call_module_internal_native(mut vm, fid, native_id, receiver, args)?
     }
     if native_id >= HOST_NATIVE_BASE {
         return HostBridge.call_host_native(mut vm, fid, native_id, receiver, args, false, .Undefined)?
@@ -16003,6 +16148,9 @@ priv fn exec_async_iter_op(
         }
         .ThrowNoThrowMethod => {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "The iterator does not provide a 'throw' method"))
+        }
+        .ThrowInvalidLhs => {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "ReferenceError", "Invalid left-hand side in assignment"))
         }
         .NewDisposeScope | .AddDisposable(_) | .DisposeScopeSync(_) | .DisposeScopeAsync(_, _) => {
             exec_dispose_op(mut vm, op, mut stack)?
