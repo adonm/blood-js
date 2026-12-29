@@ -18,6 +18,14 @@ priv fn test_path(path: str) -> bool {
     !leaf.contains("_FIXTURE")
 }
 
+priv fn valid_rule_path(path: str) -> bool {
+    if path.ends_with("/") {
+        let base: view str = path[0..path.len() - 1u64]
+        return path.starts_with("test/") && relative_path(base)
+    }
+    test_path(path)
+}
+
 priv fn read_manifest(file: str) -> Manifest needs { std.sys.Fs } fails { RunnerError } {
     let text = match read_text(file) {
         .Ok(s) => s
@@ -33,11 +41,7 @@ priv fn read_manifest(file: str) -> Manifest needs { std.sys.Fs } fails { Runner
             out.count = number(tail(line, 6u64), "manifest path count", std.u64.MAX)?
         } else if line.starts_with("+ ") || line.starts_with("- ") {
             let path = tail(line, 2u64)
-            let directory = if path.ends_with("/") {
-                let base: view str = path[0..path.len() - 1u64]
-                path.starts_with("test/") && relative_path(base)
-            } else { false }
-            if !(directory || test_path(path)) || out.rules.contains(path) {
+            if !valid_rule_path(path) || out.rules.contains(path) {
                 fail RunnerError { message: "$file: invalid or duplicated rule $line" }
             }
             out.rules.insert(path, line.starts_with("+ "))
@@ -75,15 +79,20 @@ priv fn selected_by(manifest: Manifest, path: str) -> bool {
     found
 }
 
-priv fn select_paths(manifest: Manifest, corpus: str, filter: str) -> Vec<str> needs { std.sys.Process } fails { RunnerError } {
+priv fn list_corpus_tracked(corpus: str, expected_rev: str) -> (str, str) needs { std.sys.Process } fails { RunnerError } {
     let revision = git(corpus, ["rev-parse", "HEAD"])?.trim()
-    if revision != manifest.revision {
-        fail RunnerError { message: "expected Test262 ${manifest.revision}, found $revision" }
+    if !expected_rev.is_empty() && revision != expected_rev {
+        fail RunnerError { message: "expected Test262 $expected_rev, found $revision" }
     }
     if !git(corpus, ["status", "--porcelain", "--untracked-files=no", "--", "test", "harness"])?.is_empty() {
         fail RunnerError { message: "Test262 test/ or harness/ has tracked modifications" }
     }
-    let tracked = git(corpus, ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", revision, "--", "test"])?
+    let tracked = git(corpus, ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", revision.clone(), "--", "test"])?
+    (revision, tracked)
+}
+
+priv fn select_paths(manifest: Manifest, corpus: str, filter: str) -> Vec<str> needs { std.sys.Process } fails { RunnerError } {
+    let (_, tracked) = list_corpus_tracked(corpus, manifest.revision)?
     let selected: Vec<str> = []
     let count: u64 = 0
     for path in tracked.lines() {
@@ -100,4 +109,22 @@ priv fn select_paths(manifest: Manifest, corpus: str, filter: str) -> Vec<str> n
     }
     selected.sort()
     selected
+}
+
+priv fn select_paths_from_prefixes(prefixes: Vec<str>, corpus: str, filter: str) -> (str, Vec<str>) needs { std.sys.Process } fails { RunnerError } {
+    let (revision, tracked) = list_corpus_tracked(corpus, "")?
+    let rules: Map<str, bool> = Map.new()
+    for prefix in prefixes { rules.insert(prefix.clone(), true) }
+    let synthetic = Manifest { revision: revision.clone(), count: 0, rules }
+    let selected: Vec<str> = []
+    for path in tracked.lines() {
+        if test_path(path) && selected_by(synthetic, path) {
+            if filter.is_empty() || path.contains(filter) { selected.push(path.clone()) }
+        }
+    }
+    if selected.is_empty() {
+        fail RunnerError { message: "no Test262 paths matched the requested --path selection" }
+    }
+    selected.sort()
+    (revision, selected)
 }
