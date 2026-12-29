@@ -2,7 +2,7 @@ namespace dev
 
 test "usage_text documents all commands" {
     let u = usage_text()
-    for cmd in ["fetch", "check", "lint", "test-fast", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "worktree", "worktree-clean", "bench-build", "bench", "bench-all", "verify", "test262", "--pgo", "--single", "--single-pgo", "--lto"] {
+    for cmd in ["fetch", "check", "lint", "test-fast", "test-budget", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "worktree", "worktree-clean", "bench-build", "bench", "bench-all", "verify", "test262", "--pgo", "--single", "--single-pgo", "--lto"] {
         assert(u.contains(cmd))
     }
 }
@@ -16,7 +16,7 @@ test "package groups partition pure VM and native/AOT packages" {
     assert(pure.contains("pkg/wasm"))
     assert(pure.contains("pkg/wasm_js"))
     assert(pure.contains("pkg/js_aot_core"))
-    assert(vm.len() == 3u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm_js") && vm.contains("pkg/js_aot_core"))
+    assert(vm.len() == 4u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm") && vm.contains("pkg/wasm_js") && vm.contains("pkg/js_aot_core"))
     assert(io.len() == 2u64 && io.contains("pkg/js_aot_dl") && io.contains("pkg/js_blood_aot"))
 }
 
@@ -27,7 +27,9 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     assert(fast.contains("--all-reaching"))
     assert(fast.contains("--skip-tag"))
     assert(fast.contains("slow-aot"))
+    assert(fast.contains("budget"))
     assert(fast.contains("pkg/web_js"))
+    assert(fast.contains("pkg/wasm"))
 
     let fast_extra = build_test_fast_args(["--frozen", "--failed", "-k", "host"])
     assert(fast_extra[0] == "--frozen")
@@ -35,20 +37,22 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     assert(fast_extra.contains("-k"))
     assert(fast_extra.contains("host"))
 
+    let budget = build_test_budget_args(["--slowest", "5"])
+    assert(budget[0] == "--frozen")
+    assert(budget[1] == "test")
+    assert(budget.contains("--engine"))
+    assert(budget.contains("native"))
+    assert(budget.contains("--tag"))
+    assert(budget.contains("budget"))
+    assert(budget.contains("pkg/web_js"))
+    assert(budget.contains("--slowest"))
+
     let native = build_test_native_args([])
     assert(native[0] == "--frozen")
     assert(native[1] == "test")
-    assert(native.contains("pkg/wasm"))
+    assert(native.contains("tools"))
     assert(native.contains("slow-aot"))
     assert(!native.contains("--engine"))
-
-    let verify_native = build_verify_native_args([])
-    assert(verify_native[0] == "--frozen")
-    assert(verify_native[1] == "test")
-    assert(verify_native.contains("pkg/wasm"))
-    assert(verify_native.contains("tools"))
-    assert(verify_native.contains("slow-aot"))
-    assert(!verify_native.contains("--engine"))
 
     let aot = build_test_aot_args([])
     assert(aot[0] == "--frozen")
@@ -56,6 +60,14 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     assert(aot.contains("pkg/js_aot_dl"))
     assert(aot.contains("pkg/js_blood_aot"))
     assert(!aot.contains("--skip-tag"))
+
+    let slow_aot = build_test_slow_aot_args()
+    assert(slow_aot[0] == "--frozen")
+    assert(slow_aot[1] == "test")
+    assert(slow_aot.contains("--tag"))
+    assert(slow_aot.contains("slow-aot"))
+    assert(slow_aot.contains("pkg/wasm"))
+    assert(slow_aot.contains("tools/js-bench"))
 }
 
 test "build_workspace_env does not pin BLOOD_DAEMON, BLOOD_JOBS, or BLOOD_THREADS" {
@@ -416,4 +428,226 @@ test "audit-safety: parse_audit_args handles --json and errors" {
     assert(c2.json_out == "/tmp/a2.json")
     assert(parse_audit_args(["--json"]).is_err())
     assert(parse_audit_args(["--bogus"]).is_err())
+}
+
+test "audit-safety: audit_workspace passes clean MemFs workspace and catches injected unsafe/extern" {
+    provide { std.sys.MemFs() } {
+        let root = "/ws"
+        assert((try std.sys.Fs.make_dir_all("$root/pkg/web_js")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("$root/pkg/js_aot_dl")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("$root/pkg/js_blood_aot")).is_ok())
+
+        assert((try std.sys.write_text(
+            "$root/pkg/web_js/package.blood",
+            "Package {\n    name: \"web_js\"\n    caps: []\n}\n",
+        )).is_ok())
+        assert((try std.sys.write_text(
+            "$root/pkg/web_js/lib.blood",
+            "namespace web_js\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )).is_ok())
+
+        assert((try std.sys.write_text(
+            "$root/pkg/js_aot_dl/package.blood",
+            "Package {\n    name: \"js_aot_dl\"\n    caps: []\n    ffi: Ffi {\n        common: Link { c_sources: [\"c/dl_loader.c\"] }\n    }\n}\n",
+        )).is_ok())
+        assert((try std.sys.write_text(
+            "$root/pkg/js_aot_dl/loader.blood",
+            "namespace js_aot_dl\npub extern \"C\" fn dl_open() -> i32\n",
+        )).is_ok())
+
+        assert((try std.sys.write_text(
+            "$root/pkg/js_blood_aot/package.blood",
+            "Package {\n    name: \"js_blood_aot\"\n    caps: [.Env, .Fs, .Process]\n}\n",
+        )).is_ok())
+        assert((try std.sys.write_text(
+            "$root/pkg/js_blood_aot/driver.blood",
+            "namespace js_blood_aot\npub fn ok() -> bool { true }\n",
+        )).is_ok())
+
+        let .Ok(clean) = audit_workspace(root) else {
+            assert(false)
+            return
+        }
+        assert(clean.ok)
+        assert(clean.total_packages == 3u64)
+        assert(clean.pure_packages == 1u64)
+        assert(clean.total_unsafe == 0u64)
+        assert(clean.total_extern == 1u64)
+
+        // Inject forbidden unsafe block into pure web_js package
+        assert((try std.sys.write_text(
+            "$root/pkg/web_js/lib.blood",
+            "namespace web_js\npub fn bad() -> u64 {\n    unsafe { 1u64 }\n}\n",
+        )).is_ok())
+        let .Ok(dirty) = audit_workspace(root) else {
+            assert(false)
+            return
+        }
+        assert(!dirty.ok)
+        assert(dirty.failed_packages == 1u64)
+        assert(dirty.total_unsafe == 1u64)
+    }
+}
+
+test "build_workspace_env augments PATH and seeds BLOOD_DB under Env.Test and MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/fakehome")
+        std.sys.Env.Test.set("PATH", "/custom/bin")
+
+        assert((try std.sys.Fs.make_dir_all("/fakehome/.local/bin")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("/repo/.tmp")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("/warm/blood-db")).is_ok())
+        assert((try std.sys.write_text("/repo/.tmp/blood-db.path", "/warm/blood-db\n")).is_ok())
+
+        let env = build_workspace_env("/repo")
+        let path_val = env.lookup("PATH") ?? ""
+        assert(path_val.contains("/custom/bin"))
+        assert(path_val.contains("/fakehome/.local/bin"))
+        assert((env.lookup("BLOOD_DB") ?? "") == "/warm/blood-db")
+
+        // Explicit BLOOD_DB in Env.Test is preserved over .tmp/blood-db.path
+        std.sys.Env.Test.set("BLOOD_DB", "/override/db")
+        let env2 = build_workspace_env("/repo")
+        assert((env2.lookup("BLOOD_DB") ?? "") == "/override/db")
+    }
+}
+
+priv struct RecordedCmd {
+    pub program: str
+    pub args: Vec<str>
+    pub has_vm_env: bool
+}
+
+priv shareable service RecordedCmdControl {
+    fn take_cmds() -> Vec<RecordedCmd>
+}
+
+priv layer RecordingProcess: std.sys.Process, RecordedCmdControl {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<RecordedCmd>>> =
+        std.sync.Shared.new_mutex<Vec<RecordedCmd>>(Vec.new<RecordedCmd>())
+    fn take_cmds() -> Vec<RecordedCmd> {
+        std.sync.Shared.with_mutex<Vec<RecordedCmd>, Vec<RecordedCmd>>(log, |mut entries: Vec<RecordedCmd>| {
+            std.mem.replace(mut entries, [])
+        })
+    }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let has_vm_env = match cmd.env {
+            .Some(envs) => envs.contains("BLOOD_TEST_VM=1")
+            .None => false
+        }
+        let rec = RecordedCmd {
+            program: cmd.program.clone()
+            args: cmd.args.clone()
+            has_vm_env
+        }
+        std.sync.Shared.with_mutex<Vec<RecordedCmd>, ()>(log, |mut entries: Vec<RecordedCmd>| {
+            entries.push(move rec)
+        })
+        if cmd.program.ends_with("/js-cli") && cmd.args.contains("--js-file") {
+            let is_err = false
+            for a in cmd.args {
+                if a.contains("smoke-error") {
+                    is_err = true
+                }
+            }
+            if is_err {
+                return std.sys.Output {
+                    status: .Code { code: 1u8 }
+                    stdout: ""
+                    stderr: "Error: expected failure\n"
+                }
+            }
+            return std.sys.Output {
+                status: .Code { code: 0u8 }
+                stdout: "js-cli-ok\n"
+                stderr: ""
+            }
+        }
+        std.sys.Output {
+            status: .Code { code: 0u8 }
+            stdout: ""
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/fake/dev" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "dispatch routes test lanes and verify under fake Process, MemFs, Env, Clock, and Stdio" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        RecordingProcess,
+    } {
+        std.sys.Clock.Test.set_step(std.time.millis(5i64))
+        // Seed BLOOD_TEST_VM=1 in ambient env to verify native/budget/aot lanes strip it.
+        std.sys.Env.Test.set("BLOOD_TEST_VM", "1")
+        let root = resolve_workspace_root()
+        let web_dir = std.path.join(root, "pkg/web_js")
+        assert((try std.sys.Fs.make_dir_all(web_dir)).is_ok())
+        assert((try std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace {}\n")).is_ok())
+        assert((try std.sys.write_text(
+            std.path.join(web_dir, "package.blood"),
+            "Package {\n    name: \"web_js\"\n    caps: []\n}\n",
+        )).is_ok())
+        assert((try std.sys.write_text(
+            std.path.join(web_dir, "lib.blood"),
+            "namespace web_js\npub fn ok() -> bool { true }\n",
+        )).is_ok())
+
+        assert(dispatch(["--help"]) == 0u8)
+        assert(dispatch(["unknown-cmd"]) == 2u8)
+        assert(RecordedCmdControl.take_cmds().is_empty())
+
+        assert(dispatch(["test-fast"]) == 0u8)
+        let fast_cmds = RecordedCmdControl.take_cmds()
+        assert(fast_cmds.len() == 1u64)
+        assert(fast_cmds[0].has_vm_env)
+        assert(fast_cmds[0].args.contains("budget"))
+        assert(fast_cmds[0].args.contains("pkg/wasm"))
+
+        assert(dispatch(["test-budget"]) == 0u8)
+        let budget_cmds = RecordedCmdControl.take_cmds()
+        assert(budget_cmds.len() == 1u64)
+        assert(!budget_cmds[0].has_vm_env)
+        assert(budget_cmds[0].args.contains("--engine"))
+        assert(budget_cmds[0].args.contains("native"))
+        assert(budget_cmds[0].args.contains("budget"))
+
+        let budget_list = build_test_budget_args(["--list"])
+        assert(!budget_list.contains("--engine"))
+        assert(budget_list.contains("--list"))
+        assert(budget_list.contains("budget"))
+
+        assert(dispatch(["test-native"]) == 0u8)
+        let native_cmds = RecordedCmdControl.take_cmds()
+        assert(native_cmds.len() == 1u64)
+        assert(!native_cmds[0].has_vm_env)
+        assert(native_cmds[0].args.contains("tools"))
+
+        assert(dispatch(["test-aot"]) == 0u8)
+        let aot_cmds = RecordedCmdControl.take_cmds()
+        assert(aot_cmds.len() == 2u64)
+        assert(!aot_cmds[0].has_vm_env && aot_cmds[0].args.contains("pkg/js_blood_aot"))
+        assert(!aot_cmds[1].has_vm_env && aot_cmds[1].args.contains("tools/js-bench"))
+
+        assert(dispatch(["test"]) == 0u8)
+        assert(RecordedCmdControl.take_cmds().len() == 3u64)
+
+        assert(dispatch(["test-all"]) == 0u8)
+        assert(RecordedCmdControl.take_cmds().len() == 5u64)
+
+        assert(dispatch(["verify"]) == 0u8)
+        let verify_cmds = RecordedCmdControl.take_cmds()
+        // version, fetch, check, lint, bandage, test-fast, test-budget, test-native, build js-cli, smoke ok, smoke err
+        assert(verify_cmds.len() == 11u64)
+        assert(verify_cmds[5].has_vm_env && verify_cmds[5].args.contains("pkg/wasm"))
+        assert(!verify_cmds[6].has_vm_env && verify_cmds[6].args.contains("budget"))
+        assert(!verify_cmds[7].has_vm_env && verify_cmds[7].args.contains("tools"))
+    }
 }

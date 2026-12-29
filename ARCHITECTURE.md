@@ -82,9 +82,10 @@ Keeping the shim in Vixen preserves its purity (`caps: []`) and keeps `web_js` i
 
 ## Testing lanes
 
-- **Fast/VM lane:** `BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/web_js pkg/wasm_js pkg/js_aot_core` opts the pure engine, Wasm-JS bridge, and pure Tier-2 compiler suites into Blood's VM test runner, with Blood's native fallback for long-running cases.
-- **Native lane:** `dev verify` runs `pkg/wasm` and tool tests. Blood uses native execution by default and routes tape-backed property tests to the VM. This lane skips the `slow-aot` Wasm emission tests and live Tier-2 benchmark fuzzer.
-- **AOT lane:** `pkg/js_aot_dl` (3 loader tests) + `pkg/js_blood_aot` (27 live cdylib/cache/benchmark/parity tests) require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
+- **Fast/VM lane (`dev test-fast`):** `BLOOD_TEST_VM=1 blood --frozen test --all-reaching --skip-tag slow-aot --skip-tag budget pkg/web_js pkg/wasm pkg/wasm_js pkg/js_aot_core` runs all four pure packages on Blood's VM lane.
+- **Budget lane (`dev test-budget`):** `blood --frozen test --engine native --all-reaching --tag budget pkg/web_js` runs the 15 `@budget(max_heap_allocs, max_buffer_copies)` gates natively so `std.rt` enforces both allocation and buffer-copy budgets.
+- **Native/tools lane (`dev test-native`):** `blood --frozen test --all-reaching --skip-tag slow-aot tools` runs `tools/dev`, `tools/js-cli`, `tools/js-bench`, and `tools/test262` (using fake `MemFs`/`Env.Test`/`Clock.Test`/`Stdio.Capture` layers where OS/subprocess I/O is not required), skipping the `slow-aot` live differential fuzzer.
+- **AOT lane (`dev test-aot`):** `pkg/js_aot_dl` (3 loader tests) + `pkg/js_blood_aot` (27 live cdylib/cache/benchmark/parity tests; 26 tagged `slow-aot`) + `@tag("slow-aot")` tests in `pkg/wasm` (2 live emission tests) and `tools/js-bench` (1 live differential fuzzer) require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job.
 - **Bench/fuzz:** `js_bench` covers 12 core JS workloads, 8 real-world workloads, differential fuzzing (Tier-0 vs live Tier-2 vs optional Node), and comparative engine runs without any DOM workloads.
 
 ## Test262

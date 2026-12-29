@@ -28,7 +28,7 @@ Pure packages (`web_js`, `js_aot_core`, `wasm`, `wasm_js`) declare `caps: []`, c
 
 | Directory | Package | Entry | Caps | Purpose |
 |---|---|---|---|---|
-| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test`, `test-native`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262`. |
+| `tools/dev` | `dev` | `dev.main` | `[.Env, .Fs, .Process, .Stdio, .Clock]` | Workspace CLI: `fetch`, `check`, `lint`, `test-fast`/`test-budget`/`test-native`/`test`, `test-aot`/`test-all`, `audit-safety`, `quality`/`quality-baseline`, `bench-build`/`bench`/`bench-all`, `verify`, `test262`. |
 | `tools/js-cli` | `js_cli` | `js_cli.main` | `[.Env, .Fs, .Stdio]` | Standalone `web_js.Vm` Script evaluator: `--js-file <paths...>`, `--js-prelude <path\|str>`, `--prelude-str`, `--eval`, `--max-instructions`, `--console`, `--print-result`, `--version`. |
 | `tools/js-bench` | `js_bench` | `js_bench.main` | `[.Env, .Fs, .Process, .Stdio]` | 12 pure-JS core workloads, 8 real-world workloads, differential fuzzer (Tier-0 vs Tier-2 vs optional Node), comparative harness (Node/Bun/Deno/QJS), Tier-2 AOT driver. |
 | `tools/test262` | `test262_runner` | `test262_runner.main` | `[.Env, .Fs, .Process, .Stdio]` | Test262 Script runner with a pinned [ES2025-core selection and smoke suite](conformance/README.md). |
@@ -105,13 +105,14 @@ blood --frozen build --dev dev.main -o .tmp/blood-js-dev
 ./.tmp/blood-js-dev verify
 ```
 
-`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits all six workspace packages, checks the bandage baseline, runs the pure VM-lane tests (`web_js`, `wasm_js`, `js_aot_core`) and native Wasm/tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
+`dev verify` prints the compiler version and fetches locked dependencies, runs frozen workspace check/lint, audits all six workspace packages, checks the bandage baseline, runs the pure VM-lane tests (`web_js`, `wasm`, `wasm_js`, `js_aot_core`, skipping `slow-aot` and `budget`), runs the `@tag("budget")` allocation/buffer-copy gates natively (`--engine native`), runs workspace tool tests (skipping `slow-aot`), and builds and smoke-tests `js_cli`. CI runs the AOT tests and benchmarks separately.
 
 Additional commands:
 
 ```sh
-./.tmp/blood-js-dev test-aot            # pkg/js_aot_dl + pkg/js_blood_aot (includes slow AOT tests; needs Clang)
-./.tmp/blood-js-dev test-all            # fast + native + AOT lanes
+./.tmp/blood-js-dev test-budget         # @tag("budget") hot-path alloc/copy gates natively (--engine native)
+./.tmp/blood-js-dev test-aot            # pkg/js_aot_dl + pkg/js_blood_aot + slow-aot wasm/js-bench tests (needs Clang)
+./.tmp/blood-js-dev test-all            # fast + budget + native + AOT lanes
 ./.tmp/blood-js-dev bench-build --release
 ./.tmp/blood-js-dev bench --suite
 ./.tmp/blood-js-dev bench --realworld
