@@ -2243,7 +2243,7 @@ priv fn get_function_realm_global(mut vm: Vm, val: Value) -> Option<ObjId> fails
             .Function(fid) => {
                 let idx = fid.raw.to_u64()
                 if idx < vm.heap.functions.len() && vm.heap.functions[idx].alive {
-                    if vm.heap.functions[idx].native_id == NAT_BOUND_FN {
+                    if vm.heap.functions[idx].legacy_native_id() == NAT_BOUND_FN {
                         if vm.heap.functions[idx].bound_data is .Some(.Object(soid)) {
                             cur = vm.heap.get_prop(soid, "fn")
                             steps += 1
@@ -2519,7 +2519,7 @@ priv fn try_call_map_set_method(
                     .Some(m) => m.is_accessor
                     .None => false
                 }
-                if !is_acc && mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].native_id == expect_nat {
+                if !is_acc && mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].legacy_native_id() == expect_nat {
                     vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].kind = IC_KIND_NATIVE_CALL
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].shape0 = vm.map_proto.raw
                     vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = expect_nat
@@ -2575,7 +2575,7 @@ priv fn try_call_map_set_method(
                     .Some(m) => m.is_accessor
                     .None => false
                 }
-                if !is_acc && sfidx < vm.heap.functions.len() && vm.heap.functions[sfidx].native_id == expect_nat {
+                if !is_acc && sfidx < vm.heap.functions.len() && vm.heap.functions[sfidx].legacy_native_id() == expect_nat {
                     vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].kind = IC_KIND_NATIVE_CALL
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].shape0 = vm.set_proto.raw
                     vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = expect_nat
@@ -3093,21 +3093,25 @@ pub fn construct_value(
 priv fn construct_other_native(
     mut vm: Vm,
     fid: FnId,
-    nat: u32,
+    native: NativeFn,
     args: Vec<Value>,
     new_target: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let res: Result<Value, ExecError> = try {
-        if nat == NAT_MOD_ABSTRACT_SOURCE_CTOR {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "AbstractModuleSource cannot be called or constructed"))
-        } else if nat >= NAT_SHADOW_REALM_BASE && nat <= NAT_SHADOW_REALM_END {
-            construct_shadow_realm_native(mut vm, fid, nat, args, new_target)?
-        } else if nat >= NAT_TEMPORAL_BASE && nat <= NAT_TEMPORAL_END {
-            construct_temporal_native(mut vm, fid, nat, args, new_target)?
-        } else if nat >= NAT_INTL_BASE && nat <= NAT_INTL_END {
-            construct_intl_ext_native(mut vm, fid, nat, args, new_target)?
-        } else {
-            construct_native_fallback(mut vm, fid, nat, args, new_target)?
+        match native {
+            .Host(host_id) => HostBridge.call_host_native(mut vm, fid, host_id, .Undefined, args, true, new_target)?
+            .Module(mod_fn) => construct_module_native(mut vm, mod_fn)?
+            .ShadowRealm(sr_fn) => construct_shadow_realm_native(mut vm, fid, sr_fn, args, new_target)?
+            .Atomics(af) => construct_sab_native(mut vm, fid, af, args, new_target)?
+            .Legacy(nat) => {
+                if nat >= NAT_TEMPORAL_BASE && nat <= NAT_TEMPORAL_END {
+                    construct_temporal_native(mut vm, fid, nat, args, new_target)?
+                } else if nat >= NAT_INTL_BASE && nat <= NAT_INTL_END {
+                    construct_intl_ext_native(mut vm, fid, nat, args, new_target)?
+                } else {
+                    construct_native_fallback(mut vm, fid, nat, args, new_target)?
+                }
+            }
         }
     }
     match move res {
@@ -3144,7 +3148,11 @@ priv fn construct_value_with_new_target(
         let err = new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "${callee.to_display(vm.heap)} is not a constructor")
         fail ExecError.JsThrow(err)
     }
-    let nat = vm.heap.functions[idx].native_id
+    let nat: u32 = match vm.heap.functions[idx].native {
+        .None => 0u32
+        .Some(.Legacy(id)) => id
+        .Some(native) => return construct_other_native(mut vm, fid, native, args, new_target)?
+    }
     if nat == NAT_OBJECT_CTOR || nat == NAT_REALM_OBJECT_CTOR {
         let default_obj_proto = if nat == NAT_REALM_OBJECT_CTOR {
             realm_ctor_proto(vm, fid) ?? vm.object_proto
@@ -3164,7 +3172,7 @@ priv fn construct_value_with_new_target(
     }
     if nat == NAT_ARRAY_CTOR || nat == NAT_REALM_ARRAY_CTOR {
         let arr_v = if nat == NAT_REALM_ARRAY_CTOR {
-            call_native(mut vm, fid, NAT_REALM_ARRAY_CTOR, .Undefined, args)?
+            call_native(mut vm, fid, .Legacy(NAT_REALM_ARRAY_CTOR), .Undefined, args)?
         } else {
             call_es_native(mut vm, fid, NAT_ARRAY_CTOR, .Undefined, args)? ?? .Array(vm.heap.alloc_array())
         }
@@ -3339,12 +3347,7 @@ priv fn construct_value_with_new_target(
     if nat == NAT_WEAK_SET_CTOR {
         return construct_weak_set(mut vm, args)?
     }
-    if nat == NAT_MOD_ABSTRACT_SOURCE_CTOR {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "AbstractModuleSource cannot be called or constructed"))
-    }
-    if nat >= HOST_NATIVE_BASE {
-        return HostBridge.call_host_native(mut vm, fid, nat, .Undefined, args, true, new_target)?
-    }
+
     if nat == NAT_DATE_CTOR {
         let p_val: Value = if !new_target.strict_eq(.Function(fid), vm.heap) {
             get_prototype_from_constructor(mut vm, new_target, "Date", .Object(vm.date_proto))?
@@ -3367,8 +3370,11 @@ priv fn construct_value_with_new_target(
     if nat == NAT_SYMBOL_CTOR || nat == NAT_BIGINT_CTOR {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "${vm.heap.functions[idx].name} is not a constructor"))
     }
-    if construct_buffer_or_sab_ctor(mut vm, nat, args, new_target)? is .Some(v) {
-        return v
+    if nat == NAT_ARRAY_BUFFER_CTOR {
+        return construct_array_buffer_v2(mut vm, args, new_target)?
+    }
+    if nat == NAT_DV_CTOR {
+        return construct_data_view(mut vm, args, new_target)?
     }
     if nat == NAT_TA_BASE_CTOR {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Abstract class TypedArray not directly constructable"))
@@ -3461,7 +3467,7 @@ priv fn construct_value_with_new_target(
         }
     }
     if nat != 0 {
-        return construct_other_native(mut vm, fid, nat, args, new_target)?
+        return construct_other_native(mut vm, fid, .Legacy(nat), args, new_target)?
     }
 
     let is_derived = vm.heap.functions[idx].super_ctor.is_some() || vm.heap.functions[idx].is_derived_ctor
@@ -3522,7 +3528,7 @@ priv fn do_super_call(
     let is_native_super: bool = match super_val {
         .Function(super_fid) => {
             let sidx = super_fid.raw.to_u64()
-            sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive && vm.heap.functions[sidx].native_id != 0
+            sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive && vm.heap.functions[sidx].is_native()
         }
         _ => false
     }
@@ -5647,7 +5653,7 @@ priv fn exec_fallible_op(
             let callee = stack.try_pop() ?? .Undefined
             if callee is .Function(cfid) {
                 let cidx = cfid.raw.to_u64()
-                if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].native_id == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
+                if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].legacy_native_id() == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
                     if args.is_empty() { return .Some(.Undefined) }
                     return .Some(js_eval_in_env(mut vm, args[0], cur_env, fn_env, vm.chunks[cid].is_strict, vm.chunks[cid].priv_scopes.clone())?)
                 }
@@ -5659,7 +5665,7 @@ priv fn exec_fallible_op(
             let callee = stack.try_pop() ?? .Undefined
             if callee is .Function(cfid) {
                 let cidx = cfid.raw.to_u64()
-                if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].native_id == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
+                if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].legacy_native_id() == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
                     if args.is_empty() { return .Some(.Undefined) }
                     return .Some(js_eval_in_env(mut vm, args[0], cur_env, fn_env, vm.chunks[cid].is_strict, vm.chunks[cid].priv_scopes.clone())?)
                 }
@@ -5780,7 +5786,7 @@ priv fn exec_fallible_op(
             if val is .Function(vfid) {
                 let vfidx = vfid.raw.to_u64()
                 if vfidx < vm.heap.functions.len() && vm.heap.functions[vfidx].alive
-                    && vm.heap.functions[vfidx].native_id == 0
+                    && !vm.heap.functions[vfidx].is_native()
                     && vm.heap.functions[vfidx].name.is_empty()
                 {
                     let inferred: str = match key_val {
@@ -7342,7 +7348,7 @@ priv fn run_chunk_from(
                                 .Some(m) => m.is_accessor
                                 .None => false
                             }
-                            !is_acc && pfidx < vm.heap.functions.len() && vm.heap.functions[pfidx].native_id == NAT_ARRAY_PUSH
+                            !is_acc && pfidx < vm.heap.functions.len() && vm.heap.functions[pfidx].legacy_native_id() == NAT_ARRAY_PUSH
                         } else {
                             false
                         }
@@ -7794,7 +7800,7 @@ priv fn run_chunk_from(
                         let fidx = fid.raw.to_u64()
                         if fidx < vm.heap.functions.len()
                             && vm.heap.functions[fidx].alive
-                            && vm.heap.functions[fidx].native_id == 0
+                            && !vm.heap.functions[fidx].is_native()
                             && !vm.heap.functions[fidx].is_class_ctor
                             && !vm.heap.functions[fidx].is_async
                             && !vm.heap.functions[fidx].is_generator
@@ -8453,7 +8459,7 @@ priv fn run_chunk_from(
                         let fidx = fid.raw.to_u64()
                         if fidx < vm.heap.functions.len()
                             && vm.heap.functions[fidx].alive
-                            && vm.heap.functions[fidx].native_id == 0
+                            && !vm.heap.functions[fidx].is_native()
                             && !vm.heap.functions[fidx].is_class_ctor
                             && !vm.heap.functions[fidx].is_async
                             && !vm.heap.functions[fidx].is_generator
@@ -8583,7 +8589,7 @@ priv fn run_chunk_from(
                             if callee_val is .Some(.Function(fid)) {
                                 let fidx = fid.raw.to_u64()
                                 if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].alive {
-                                    let fn_nid = vm.heap.functions[fidx].native_id
+                                    let fn_nid = vm.heap.functions[fidx].legacy_native_id()
                                     if fn_nid == NAT_MATH_IMUL && argc_u == 2 {
                                         if stack[recv_pos + 1] is .Number(a) && stack[recv_pos + 2] is .Number(b) {
                                             let ua = std.i32.cast_unsigned(nan_f64_to_i32(a))
@@ -8596,7 +8602,7 @@ priv fn run_chunk_from(
                                 }
                                 if fidx < vm.heap.functions.len()
                                     && vm.heap.functions[fidx].alive
-                                    && vm.heap.functions[fidx].native_id == 0
+                                    && !vm.heap.functions[fidx].is_native()
                                     && !vm.heap.functions[fidx].is_class_ctor
                                     && !vm.heap.functions[fidx].is_async
                                     && !vm.heap.functions[fidx].is_generator
@@ -8693,7 +8699,7 @@ priv fn run_chunk_from(
                                         .Some(m) => m.is_accessor
                                         .None => false
                                     }
-                                    if !is_acc && pfidx < vm.heap.functions.len() && vm.heap.functions[pfidx].native_id == NAT_ARRAY_PUSH {
+                                    if !is_acc && pfidx < vm.heap.functions.len() && vm.heap.functions[pfidx].legacy_native_id() == NAT_ARRAY_PUSH {
                                         vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].kind = IC_KIND_NATIVE_CALL
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].shape0 = vm.array_proto.raw
                                         vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = NAT_ARRAY_PUSH
@@ -8788,7 +8794,7 @@ priv fn run_chunk_from(
                                         .Some(m) => m.is_accessor
                                         .None => false
                                     }
-                                    if !is_acc && efidx < vm.heap.functions.len() && vm.heap.functions[efidx].native_id == NAT_REGEXP_EXEC {
+                                    if !is_acc && efidx < vm.heap.functions.len() && vm.heap.functions[efidx].legacy_native_id() == NAT_REGEXP_EXEC {
                                         let s_len = vm.heap.strings[sidx_chk].len()
                                         let is_ascii = for bi in 0..s_len {
                                             if vm.heap.strings[sidx_chk].byte(bi) >= 0x80u8 { break false }
@@ -8816,7 +8822,7 @@ priv fn run_chunk_from(
                                         .Some(m) => m.is_accessor
                                         .None => false
                                     }
-                                    if !is_acc && tfidx < vm.heap.functions.len() && vm.heap.functions[tfidx].native_id == NAT_REGEXP_TEST {
+                                    if !is_acc && tfidx < vm.heap.functions.len() && vm.heap.functions[tfidx].legacy_native_id() == NAT_REGEXP_TEST {
                                         let s_len = vm.heap.strings[sidx_chk].len()
                                         let is_ascii = for bi in 0..s_len {
                                             if vm.heap.strings[sidx_chk].byte(bi) >= 0x80u8 { break false }
@@ -8879,7 +8885,7 @@ priv fn run_chunk_from(
                                         .None => false
                                     }
                                     if !is_acc && sfidx < vm.heap.functions.len() {
-                                        let cand = vm.heap.functions[sfidx].native_id
+                                        let cand = vm.heap.functions[sfidx].legacy_native_id()
                                         if is_fast_str_native_id(cand) {
                                             vm.chunks[cid].ics[ic_u].kind = IC_KIND_NATIVE_CALL
                                             vm.chunks[cid].ics[ic_u].shape0 = vm.string_proto.raw
@@ -9797,7 +9803,7 @@ priv fn run_chunk_from(
                 }
                 if is_direct_eval && t_callee is .Function(cfid) {
                     let cidx = cfid.raw.to_u64()
-                    if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].native_id == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
+                    if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].legacy_native_id() == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
                         let ev_res = if t_args.is_empty() { Value.Undefined } else { js_eval_in_env(mut vm, t_args[0], cur_env, fn_env, vm.chunks[cid].is_strict, vm.chunks[cid].priv_scopes.clone())? }
                         if frames.try_pop() is .Some(fr) {
                             let _ = vm.trace_frames.try_pop()
@@ -9821,7 +9827,7 @@ priv fn run_chunk_from(
                     let tidx = tfid.raw.to_u64()
                     if tidx < vm.heap.functions.len()
                         && vm.heap.functions[tidx].alive
-                        && vm.heap.functions[tidx].native_id == 0
+                        && !vm.heap.functions[tidx].is_native()
                         && !vm.heap.functions[tidx].is_class_ctor
                         && !vm.heap.functions[tidx].is_async
                         && !vm.heap.functions[tidx].is_generator
@@ -10375,9 +10381,8 @@ pub fn call_fn(
         let err = new_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "Class constructor cannot be invoked without 'new'")
         fail ExecError.JsThrow(err)
     }
-    let native_id = vm.heap.functions[idx].native_id
-    if native_id != 0 {
-        return call_native(mut vm, fid, native_id, receiver, args)?
+    if vm.heap.functions[idx].native is .Some(native) {
+        return call_native(mut vm, fid, native, receiver, args)?
     }
     call_fn_js(mut vm, fid, receiver, .None, args)?
 }
@@ -11186,7 +11191,7 @@ pub fn get_member(
                     }
                 }
                 if prop == "prototype"
-                    && vm.heap.functions[idx].native_id == 0
+                    && !vm.heap.functions[idx].is_native()
                     && !vm.heap.functions[idx].is_arrow
                     && (vm.heap.functions[idx].is_constructor || vm.heap.functions[idx].is_generator)
                 {
@@ -11216,7 +11221,7 @@ pub fn get_member(
                     return .Number(lv.to_f64())
                 }
                 if (prop == "caller" || prop == "arguments")
-                    && vm.heap.functions[idx].native_id == 0
+                    && !vm.heap.functions[idx].is_native()
                     && !vm.heap.functions[idx].is_arrow
                     && !vm.heap.functions[idx].is_async
                     && !vm.heap.functions[idx].is_generator
@@ -11902,7 +11907,7 @@ priv fn call_method(
                 }
             }
             if id == vm.console_obj && method == "log" {
-                return call_native(mut vm, FnId { raw: 0 }, NAT_CONSOLE_LOG, target, args)?
+                return call_native(mut vm, FnId { raw: 0 }, .Legacy(NAT_CONSOLE_LOG), target, args)?
             }
             let prop_v = lookup_object_prop_with_accessors(mut vm, id, target, method)?
             if prop_v is .Undefined && vm.heap.objects[id.raw.to_u64()].proto_val is .Some(pv) {
@@ -13224,30 +13229,33 @@ priv fn ensure_leaf_stack_for_fallback(mut leaf_st: Vec<Value>, idx: u64, len: u
 priv fn call_native(
     mut vm: Vm,
     fid: FnId,
-    native_id: u32,
+    native: NativeFn,
     receiver: Value,
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let push_trace = native_id != NAT_BOUND_FN
-        && native_id != NAT_ERROR_CTOR
-        && native_id != NAT_TYPE_ERROR_CTOR
-        && native_id != NAT_SYNTAX_ERROR_CTOR
-        && native_id != NAT_RANGE_ERROR_CTOR
-        && native_id != NAT_REF_ERROR_CTOR
-        && native_id != NAT_URI_ERROR_CTOR
-        && native_id != NAT_EVAL_ERROR_CTOR
-        && native_id != NAT_AGG_ERROR_CTOR
-        && native_id != NAT_SUPPRESSED_ERROR_CTOR
-        && native_id != NAT_REALM_ERROR_CTOR
-        && native_id != NAT_ERROR_CAPTURE_STACK_TRACE
-        && native_id != NAT_ERROR_STACK_GET
-        && native_id != NAT_ERROR_STACK_SET
-        && native_id != NAT_CAPTURED_STACK_GET
-        && native_id != NAT_CAPTURED_STACK_SET
-        && native_id != NAT_CALLSITE_METHOD
-        && native_id != NAT_EVAL
-        && native_id != NAT_REALM_EVAL
-        && native_id != NAT_EVAL_SCRIPT
+    let push_trace = match native {
+        .Legacy(native_id) => native_id != NAT_BOUND_FN
+            && native_id != NAT_ERROR_CTOR
+            && native_id != NAT_TYPE_ERROR_CTOR
+            && native_id != NAT_SYNTAX_ERROR_CTOR
+            && native_id != NAT_RANGE_ERROR_CTOR
+            && native_id != NAT_REF_ERROR_CTOR
+            && native_id != NAT_URI_ERROR_CTOR
+            && native_id != NAT_EVAL_ERROR_CTOR
+            && native_id != NAT_AGG_ERROR_CTOR
+            && native_id != NAT_SUPPRESSED_ERROR_CTOR
+            && native_id != NAT_REALM_ERROR_CTOR
+            && native_id != NAT_ERROR_CAPTURE_STACK_TRACE
+            && native_id != NAT_ERROR_STACK_GET
+            && native_id != NAT_ERROR_STACK_SET
+            && native_id != NAT_CAPTURED_STACK_GET
+            && native_id != NAT_CAPTURED_STACK_SET
+            && native_id != NAT_CALLSITE_METHOD
+            && native_id != NAT_EVAL
+            && native_id != NAT_REALM_EVAL
+            && native_id != NAT_EVAL_SCRIPT
+        .ShadowRealm(_) | .Module(_) | .Atomics(_) | .Host(_) => true
+    }
     let res = {
         let tf_guard = trace_frames_enter(vm)
         defer { trace_frames_leave(move tf_guard, mut vm) }
@@ -13263,7 +13271,15 @@ priv fn call_native(
                 receiver
             })
         }
-        let r = try call_native_inner(mut vm, fid, native_id, receiver, args)
+        let r = try {
+            match native {
+                .Host(host_id) => HostBridge.call_host_native(mut vm, fid, host_id, receiver, args, false, .Undefined)?
+                .Module(mod_fn) => call_module_internal_native(mut vm, fid, mod_fn, receiver, args)?
+                .ShadowRealm(sr_fn) => call_shadow_realm_native(mut vm, fid, sr_fn, receiver, args)?
+                .Atomics(af) => call_atomics_native(mut vm, fid, af, receiver, args)?
+                .Legacy(native_id) => call_native_inner(mut vm, fid, native_id, receiver, args)?
+            }
+        }
         if r is .Err(.JsThrow(thrown)) {
             ensure_error_stack_captured(mut vm, thrown)
         }
@@ -13271,7 +13287,7 @@ priv fn call_native(
     }
     match move res {
         .Ok(v) => {
-            if native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
+            if native is .Legacy(native_id) && native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
                 ensure_error_stack_captured(mut vm, v)
             }
             v
@@ -13340,22 +13356,8 @@ priv fn call_native_inner(
         let rg = fn_realm_global(vm, fid)
         return box_primitive_object_in_realm(mut vm, args[0], rg)
     }
-    if native_id >= NAT_MOD_INTERNAL_BASE && native_id <= NAT_MOD_INTERNAL_END {
-        return call_module_internal_native(mut vm, fid, native_id, receiver, args)?
-    }
-    if native_id >= HOST_NATIVE_BASE {
-        return HostBridge.call_host_native(mut vm, fid, native_id, receiver, args, false, .Undefined)?
-    }
     if native_id >= NAT_ANNEX_B_BASE && native_id <= NAT_ANNEX_B_END {
         if call_annex_b_native(mut vm, fid, native_id, receiver, args)? is .Some(v) { return v }
-        return .Undefined
-    }
-    if native_id >= NAT_SHADOW_REALM_BASE && native_id <= NAT_SHADOW_REALM_END {
-        if call_shadow_realm_native(mut vm, fid, native_id, receiver, args)? is .Some(v) { return v }
-        return .Undefined
-    }
-    if native_id >= NAT_ATOMICS_BASE && native_id <= NAT_ATOMICS_END {
-        if call_atomics_native(mut vm, fid, native_id, receiver, args)? is .Some(v) { return v }
         return .Undefined
     }
     if native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
@@ -13382,7 +13384,7 @@ priv fn call_native_inner(
                 && !vm.heap.arrays[aidx].proto_is_null
                 && cfidx < vm.heap.functions.len()
                 && vm.heap.functions[cfidx].alive
-                && vm.heap.functions[cfidx].native_id == 0
+                && !vm.heap.functions[cfidx].is_native()
                 && !vm.heap.functions[cfidx].is_class_ctor
                 && !vm.heap.functions[cfidx].is_async
                 && !vm.heap.functions[cfidx].is_generator
@@ -14006,7 +14008,7 @@ priv fn call_native_inner(
                     if vm.heap.functions[fidx].props is .Some(pid) && vm.heap.has_prop(pid, "prototype") {
                         return .Bool(true)
                     }
-                    let has_default_proto = vm.heap.functions[fidx].native_id == 0
+                    let has_default_proto = !vm.heap.functions[fidx].is_native()
                         && !vm.heap.functions[fidx].is_arrow
                         && (vm.heap.functions[fidx].is_constructor || vm.heap.functions[fidx].is_generator)
                     return .Bool(has_default_proto)
