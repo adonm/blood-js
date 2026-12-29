@@ -180,9 +180,8 @@ pub service WasmBridge default WasmBridge.None {
     ) -> Vec<WasmVal> fails { WasmBridgeError }
     fn wasm_memory_new(initial: u32, maximum: Option<u32>) -> WasmMemoryHandle fails { WasmBridgeError }
     fn wasm_memory_byte_length(handle: WasmMemoryHandle) -> u64 fails { WasmBridgeError }
-    fn wasm_memory_grow(handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError }
-    fn wasm_memory_read(handle: WasmMemoryHandle, offset: u64, len: u64) -> Vec<u8> fails { WasmBridgeError }
-    fn wasm_memory_write(handle: WasmMemoryHandle, offset: u64, bytes: [u8]) fails { WasmBridgeError }
+    fn wasm_memory_grow(mut vm: Vm, handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError }
+    fn wasm_memory_lend_buffer(mut vm: Vm, handle: WasmMemoryHandle) -> BufferId fails { WasmBridgeError }
     fn wasm_table_new(element: WasmValType, initial: u32, maximum: Option<u32>) -> WasmTableHandle fails { WasmBridgeError }
     fn wasm_table_length(handle: WasmTableHandle) -> u32 fails { WasmBridgeError }
     fn wasm_table_get(handle: WasmTableHandle, index: u32) -> WasmVal fails { WasmBridgeError }
@@ -246,23 +245,16 @@ pub layer WasmBridge.None: WasmBridge {
         fail .RuntimeError("WebAssembly runtime bridge is not attached")
     }
 
-    fn wasm_memory_grow(handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError } {
+    fn wasm_memory_grow(mut vm: Vm, handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError } {
+        let _ = vm
         let _ = handle
         let _ = delta
         fail .RuntimeError("WebAssembly runtime bridge is not attached")
     }
 
-    fn wasm_memory_read(handle: WasmMemoryHandle, offset: u64, len: u64) -> Vec<u8> fails { WasmBridgeError } {
+    fn wasm_memory_lend_buffer(mut vm: Vm, handle: WasmMemoryHandle) -> BufferId fails { WasmBridgeError } {
+        let _ = vm
         let _ = handle
-        let _ = offset
-        let _ = len
-        fail .RuntimeError("WebAssembly runtime bridge is not attached")
-    }
-
-    fn wasm_memory_write(handle: WasmMemoryHandle, offset: u64, bytes: [u8]) fails { WasmBridgeError } {
-        let _ = handle
-        let _ = offset
-        let _ = bytes
         fail .RuntimeError("WebAssembly runtime bridge is not attached")
     }
 
@@ -827,76 +819,15 @@ priv fn wasm_find_memory_obj(vm: Vm, handle: WasmMemoryHandle) -> Option<ObjId> 
     .None
 }
 
-/// Returns all `(WasmMemoryHandle, BufferId)` pairs currently backed by a live
-/// JS `ArrayBuffer` (used by `pkg/wasm_js` to sync around host callbacks).
-pub fn wasm_list_live_memory_buffers(vm: Vm) -> Vec<(WasmMemoryHandle, BufferId)> {
-    let out: Vec<(WasmMemoryHandle, BufferId)> = []
-    if vm.heap.get_own_prop(vm.global_obj, "\0wasm_mem_list") is .Some(.Array(aid)) {
-        let n = vm.heap.array_len(aid)
-        for i in 0..n {
-            if vm.heap.array_get(aid, i) is .Object(oid) {
-                if wasm_read_u32_slot(vm, oid, "\0wasm_mem_id") is .Some(id) {
-                    if vm.heap.get_own_prop(oid, "\0wasm_mem_buf") is .Some(.ArrayBuffer(bid)) {
-                        let bidx = bid.raw.to_u64()
-                        if bidx < vm.heap.array_buffers.len()
-                            && vm.heap.array_buffers[bidx].alive
-                            && !vm.heap.array_buffers[bidx].detached
-                        {
-                            out.push((WasmMemoryHandle { raw: id }, bid))
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Applies Wasm linear memory bytes into a JS `WebAssembly.Memory`'s cached
-/// `ArrayBuffer` (in-place if unchanged size, or detaching on growth).
-pub fn wasm_apply_memory_snapshot(mut vm: Vm, handle: WasmMemoryHandle, bid: BufferId, bytes: [u8]) {
+/// Updates the cached `ArrayBuffer` slot on the JS `WebAssembly.Memory` wrapper
+/// for `handle` after an O(1) zero-copy grow or refresh.
+pub fn wasm_set_memory_buffer(mut vm: Vm, handle: WasmMemoryHandle, bid: BufferId) {
     let bidx = bid.raw.to_u64()
-    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive {
-        return
+    if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
+        vm.heap.array_buffers[bidx].non_detachable = true
     }
-    let cur_len = vm.heap.array_buffers[bidx].bytes.len()
-    if cur_len == bytes.len() {
-        if !bytes.is_empty() {
-            vm.heap.array_buffers[bidx].bytes.copy_from_slice(0, bytes, 0, bytes.len())
-        }
-    } else {
-        vm.heap.array_buffers[bidx].detached = true
-        vm.heap.array_buffers[bidx].bytes.clear()
-        if wasm_find_memory_obj(vm, handle) is .Some(oid) {
-            vm.heap.set_prop(oid, "\0wasm_mem_buf", .Undefined)
-        }
-    }
-}
-
-priv fn wasm_sync_all_js_to_bridge(vm: Vm) needs { WasmBridge } {
-    let live = wasm_list_live_memory_buffers(vm)
-    for pair in live {
-        let (handle, bid) = pair
-        let bidx = bid.raw.to_u64()
-        let bytes = vm.heap.array_buffers[bidx].bytes
-        match try WasmBridge.wasm_memory_write(handle, 0, bytes) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
-    }
-}
-
-priv fn wasm_sync_all_bridge_to_js(mut vm: Vm) needs { WasmBridge } {
-    let live = wasm_list_live_memory_buffers(vm)
-    for pair in live {
-        let (handle, bid) = pair
-        let len_res = try WasmBridge.wasm_memory_byte_length(handle)
-        if len_res is .Ok(mem_len) {
-            let rd = try WasmBridge.wasm_memory_read(handle, 0, mem_len)
-            if rd is .Ok(bytes) {
-                wasm_apply_memory_snapshot(mut vm, handle, bid, bytes)
-            }
-        }
+    if wasm_find_memory_obj(vm, handle) is .Some(oid) {
+        vm.heap.set_prop(oid, "\0wasm_mem_buf", .ArrayBuffer(bid))
     }
 }
 
@@ -1224,9 +1155,7 @@ priv fn wasm_instantiate_module_obj(
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Module"))
     }
     let imports = wasm_collect_imports(mut vm, mod_oid, import_obj)?
-    wasm_sync_all_js_to_bridge(vm)
     let inst_res = try WasmBridge.wasm_instantiate(mut vm, WasmModuleHandle { raw: mod_id }, imports)
-    wasm_sync_all_bridge_to_js(mut vm)
     let inst = match move inst_res {
         .Ok(r) => r
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
@@ -1284,9 +1213,7 @@ priv fn wasm_call_exported_func(
             wasm_args.push(wasm_js_to_val(mut vm, arg_v, wasm_valtype_from_tag(tag))?)
         }
     }
-    wasm_sync_all_js_to_bridge(vm)
     let call_res = try WasmBridge.wasm_call_export(mut vm, WasmInstanceHandle { raw: inst_id }, export_idx, wasm_args)
-    wasm_sync_all_bridge_to_js(mut vm)
     let results = match move call_res {
         .Ok(r) => r
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
@@ -1362,11 +1289,14 @@ priv fn wasm_memory_buffer_get(mut vm: Vm, receiver: Value) -> Value needs { Was
             return .ArrayBuffer(bid)
         }
     }
-    let bytes = match try WasmBridge.wasm_memory_read(handle, 0, byte_len) {
-        .Ok(b) => b
+    let new_bid = match try WasmBridge.wasm_memory_lend_buffer(mut vm, handle) {
+        .Ok(bid) => bid
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
-    let new_bid = vm.heap.alloc_array_buffer_with(move bytes)
+    let nbidx = new_bid.raw.to_u64()
+    if nbidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[nbidx].alive {
+        vm.heap.array_buffers[nbidx].non_detachable = true
+    }
     vm.heap.set_prop(oid, "\0wasm_mem_buf", .ArrayBuffer(new_bid))
     .ArrayBuffer(new_bid)
 }
@@ -1381,31 +1311,10 @@ priv fn wasm_memory_grow_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -
     let delta_val = args.get_cloned(0) ?? .Undefined
     let delta = wasm_to_u32_limit(mut vm, delta_val, WASM_MAX_MEMORY_PAGES, "delta")?
     let handle = WasmMemoryHandle { raw: mid }
-
-    // Flush JS writes into Wasm memory before growing
-    if vm.heap.get_own_prop(oid, "\0wasm_mem_buf") is .Some(.ArrayBuffer(bid)) {
-        let bidx = bid.raw.to_u64()
-        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive && !vm.heap.array_buffers[bidx].detached {
-            let cur_bytes = vm.heap.array_buffers[bidx].bytes
-            match try WasmBridge.wasm_memory_write(handle, 0, cur_bytes) {
-                .Ok(_) => {}
-                .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
-            }
-        }
-    }
-    let prev = match try WasmBridge.wasm_memory_grow(handle, delta) {
+    let prev = match try WasmBridge.wasm_memory_grow(mut vm, handle, delta) {
         .Ok(p) => p
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
-    // Detach old ArrayBuffer per W3C spec
-    if vm.heap.get_own_prop(oid, "\0wasm_mem_buf") is .Some(.ArrayBuffer(old_bid)) {
-        let bidx = old_bid.raw.to_u64()
-        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
-            vm.heap.array_buffers[bidx].detached = true
-            vm.heap.array_buffers[bidx].bytes.clear()
-        }
-    }
-    vm.heap.set_prop(oid, "\0wasm_mem_buf", .Undefined)
     .Number(prev.to_f64())
 }
 
