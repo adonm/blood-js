@@ -1,0 +1,753 @@
+namespace js_aot_core
+
+// ============================================================================
+// Live JS Function & Method Tier-2 Lowering
+// ============================================================================
+
+priv fn is_self_recursive_call_var(
+    vm: web_js.Vm,
+    ch: web_js.Chunk,
+    rc: web_js.RegChunk,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    name_i: u16,
+    ic_i: u16,
+) -> bool {
+    let ic_u = ic_i.to_u64()
+    if ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == LIVE_IC_ENV_FAST_FN && ic.slot1.to_u64() == cid {
+            return true
+        }
+    }
+    let ni = name_i.to_u64()
+    if ni >= ch.names.len() {
+        return false
+    }
+    let name: view str = ch.names[ni]
+    if vm.read_env_var_nan(callee_env, name) is .Some(nv) {
+        if vm.resolve_fn_chunk(nv.to_value()) is .Some((target_cid, _)) {
+            return target_cid.to_u64() == cid
+        }
+    }
+    false
+}
+
+priv struct GeneralSsaFnScan {
+    mutates_objects: bool
+    uses_math: bool
+    math_regs: Set<u32>
+    math_method_regs: Map<u32, str>
+    math_methods_used: Set<str>
+    ic_obj_shapes: Map<u32, u64>
+}
+
+priv fn scan_general_ssa_fn_op(
+    vm: web_js.Vm,
+    rc: web_js.RegChunk,
+    ch: web_js.Chunk,
+    orig_regs: u32,
+    n_ops: u64,
+    op: web_js.RegOp,
+    mut st: GeneralSsaFnScan,
+) -> bool {
+    if is_general_ssa_core_op(op) { return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) {
+        return tu < n_ops
+    }
+    match op {
+        .LoadNull(_) | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) | .NewObjectR(_) => true
+        .Move(d, s) => {
+            move_math_reg_tracking(d.to_u32(), s.to_u32(), mut st.math_regs, mut st.math_method_regs)
+            true
+        }
+        .GetVarR(dst, ni, _) => {
+            let du = dst.to_u32()
+            let _ = st.math_regs.remove(du)
+            let _ = st.math_method_regs.remove(du)
+            if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "Math" {
+                st.math_regs.insert(du)
+                st.uses_math = true
+                true
+            } else {
+                false
+            }
+        }
+        .LoadConst(_, ci) => {
+            let cidx = ci.to_u64()
+            cidx < rc.consts.len() && (rc.consts[cidx].is_smi() || rc.consts[cidx].is_number())
+        }
+        .GetPropR(dst, obj_r, ni, ic_i) => {
+            let du = dst.to_u32()
+            let ou = obj_r.to_u32()
+            let ou_is_math = st.math_regs.contains(ou)
+            let _ = st.math_regs.remove(du)
+            let _ = st.math_method_regs.remove(du)
+            if ou_is_math && ni.to_u64() < ch.names.len() {
+                st.math_method_regs.insert(du, ch.names[ni.to_u64()].clone())
+                return true
+            }
+            record_mono_own_ic_shape(rc, orig_regs, ou, ic_i, mut st.ic_obj_shapes)
+        }
+        .SetPropR(obj_r, _, _, ic_i) => {
+            st.mutates_objects = true
+            record_mono_own_ic_shape(rc, orig_regs, obj_r.to_u32(), ic_i, mut st.ic_obj_shapes)
+        }
+        .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
+            check_general_ssa_math_call(vm, ch, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used)
+        }
+        _ => false
+    }
+}
+
+priv fn record_mono_own_ic_shape(
+    rc: web_js.RegChunk,
+    orig_regs: u32,
+    ou: u32,
+    ic_i: u16,
+    mut ic_obj_shapes: Map<u32, u64>,
+) -> bool {
+    let ic_u = ic_i.to_u64()
+    let ok = ou < orig_regs
+        && ic_u < rc.ics.len()
+        && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP
+        && rc.ics[ic_u].count == 1u8
+    if ok && !ic_obj_shapes.contains(ou) {
+        ic_obj_shapes.insert(ou, rc.ics[ic_u].shape0.to_u64())
+    }
+    ok
+}
+
+priv fn build_general_ssa_fn_entry_hints(
+    vm: web_js.Vm,
+    rc: web_js.RegChunk,
+    num_params: u32,
+    orig_regs: u32,
+    arg_samples: [web_js.NanVal],
+    ic_obj_shapes: Map<u32, u64>,
+) -> Option<(Map<u32, RegInitHint>, Vec<IcGuard>, Vec<u32>)> {
+    let reg_hints: Map<u32, RegInitHint> = Map.new()
+    let ic_guards: Vec<IcGuard> = []
+    let live_in_regs: Vec<u32> = []
+    for p in 0u32..num_params {
+        live_in_regs.push(p)
+        let pu = p.to_u64()
+        if pu < arg_samples.len {
+            if !apply_arg_sample_hint(vm, p, arg_samples[pu], mut reg_hints, mut ic_guards) {
+                return .None
+            }
+        } else if ic_obj_shapes.get_cloned(p) is .Some(shape) {
+            reg_hints.insert(p, .Object { shape })
+            ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
+        }
+    }
+    let read_before_write = collect_read_before_write(rc, 0u64, rc.ops.len())
+    for r in read_before_write.items_view() {
+        if r >= num_params && r < orig_regs && !og_contains_u32(live_in_regs, r) {
+            live_in_regs.push(r)
+        }
+    }
+    .Some((reg_hints, ic_guards, live_in_regs))
+}
+
+priv fn apply_arg_sample_hint(
+    vm: web_js.Vm,
+    p: u32,
+    av: web_js.NanVal,
+    mut reg_hints: Map<u32, RegInitHint>,
+    mut ic_guards: Vec<IcGuard>,
+) -> bool {
+    if av.is_smi() {
+        reg_hints.insert(p, .Int32)
+        ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
+        true
+    } else if av.is_f64() {
+        reg_hints.insert(p, .Float64)
+        ic_guards.push(IcGuard { kind: .Float64, reg: p, deopt_pc: 0u32 })
+        true
+    } else if av.is_obj() {
+        let oid = av.as_obj()
+        if !vm.object_is_plain_dense(oid) { return false }
+        let shape = vm.object_shape_raw(oid).to_u64()
+        reg_hints.insert(p, .Object { shape })
+        ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
+        true
+    } else {
+        av.is_bool() || av.is_null() || av.is_undef()
+    }
+}
+
+priv fn build_math_guards(
+    vm: web_js.Vm,
+    env: web_js.EnvId,
+    uses_math: bool,
+    math_methods_used: Set<str>,
+) -> Option<(Vec<(str, str)>, Vec<(str, u64)>)> {
+    let builtin_method_guards: Vec<(str, str)> = []
+    let global_binding_guards: Vec<(str, u64)> = []
+    if uses_math {
+        let .Some(m_raw) = verify_unshadowed_global_binding(vm, env, "Math") else { return .None }
+        global_binding_guards.push(("Math", m_raw))
+        for mn in math_methods_used.items_view() {
+            builtin_method_guards.push(("Math", mn.clone()))
+        }
+    }
+    .Some((builtin_method_guards, global_binding_guards))
+}
+
+priv fn run_t2_opt_and_lower(mut t2: T2Fn, ic_guards: Vec<IcGuard>) -> Option<FnSpec> {
+    let av = analyze_av(t2)
+    let _ = apply_av_rewrites(mut t2, av)
+    let _ = run_pea(mut t2)
+    let _ = plan_vectorize_t2fn(mut t2, av)
+    if (try verify_t2fn(t2)).is_err() { return .None }
+    let .Some(spec) = lower_t2fn_to_fn_spec(t2, ic_guards) else { return .None }
+    if (try verify_fn(spec)).is_err() { return .None }
+    .Some(spec)
+}
+
+/// General CFG-SSA whole-function Tier-2 lowerer.
+priv fn try_lower_general_ssa_fn(
+    vm: web_js.Vm,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    arg_samples: [web_js.NanVal],
+) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() { return .None }
+    let orig_regs = rc.num_regs.to_u32()
+    let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 || num_params > orig_regs { return .None }
+
+    let st = GeneralSsaFnScan {
+        mutates_objects: false
+        uses_math: false
+        math_regs: Set.new()
+        math_method_regs: Map.new()
+        math_methods_used: Set.new()
+        ic_obj_shapes: Map.new()
+    }
+    for pc in 0u64..n_ops {
+        if !scan_general_ssa_fn_op(vm, rc, ch, orig_regs, n_ops, rc.ops[pc], mut st) {
+            return .None
+        }
+    }
+    let .Some((builtin_method_guards, global_binding_guards)) = build_math_guards(
+        vm, callee_env, st.uses_math, st.math_methods_used,
+    ) else { return .None }
+
+    let .Some((reg_hints, ic_guards, live_in_regs)) = build_general_ssa_fn_entry_hints(
+        vm, rc, num_params, orig_regs, arg_samples, st.ic_obj_shapes,
+    ) else { return .None }
+
+    let empty_env_regs: Map<u16, u32> = Map.new()
+    let empty_env_f64: Map<u16, (u32, u32)> = Map.new()
+    let (src_h, ic_h) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let fn_name = sanitize_t2_ident("live_fn_", ch.name, cid)
+    let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
+        fn_name, rc, ch.names, st.uses_math, 0u64, n_ops - 1u64, n_ops, orig_regs,
+        reg_hints, empty_env_regs, empty_env_f64, live_in_regs, [], src_h, ic_h, true, num_params,
+    ) else { return .None }
+
+    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards) else { return .None }
+    let obj_param_regs: Vec<u32> = []
+    for p in 0u32..num_params {
+        if reg_hints.get_cloned(p) is .Some(.Object { .. }) {
+            obj_param_regs.push(p)
+        }
+    }
+    .Some(LiveFnPlan {
+        spec
+        cid
+        num_regs: orig_regs
+        num_params
+        obj_param_regs
+        mutates_objects: st.mutates_objects
+        is_self_recursive: false
+        has_this_param: false
+        returns_object: false
+        expected_proto_epoch: if st.uses_math { .Some(vm.heap.proto_epoch) } else { .None }
+        builtin_method_guards
+        global_binding_guards
+    })
+}
+
+/// Automatically lower a real live `web_js.Vm` `RegChunk` (with warmed `IcEntry` feedback)
+/// into a verified Tier-2 `FnSpec` + `LiveFnPlan`.
+/// Returns `.None` cleanly for unsupported opcodes (closures, DOM, exceptions, cold ICs).
+pub fn lower_live_reg_fn(
+    vm: web_js.Vm,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    arg_samples: [web_js.NanVal],
+) -> Option<LiveFnPlan> {
+    if lower_live_reg_fn_impl(vm, cid, callee_env, arg_samples, false, 0u64) is .Some(plan) {
+        return .Some(plan)
+    }
+    if try_lower_general_ssa_fn(vm, cid, callee_env, arg_samples) is .Some(plan) {
+        return .Some(plan)
+    }
+    try_lower_str_transform_fn(vm, cid, callee_env, arg_samples)
+}
+
+/// Lower a monomorphic class/prototype method `RegChunk` (with `this_slot`) into a Tier-2 `FnSpec`
+/// whose final argument (`arg_idx = num_params`) receives the `this` object handle.
+pub fn lower_live_reg_method(
+    vm: web_js.Vm,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    recv_shape_hint: u64,
+) -> Option<LiveFnPlan> {
+    let empty_samples: Vec<web_js.NanVal> = []
+    lower_live_reg_fn_impl(vm, cid, callee_env, empty_samples, true, recv_shape_hint)
+}
+
+priv struct LiveFnScan {
+    obj_regs: Set<u32>
+    mono_shapes: Map<u32, u64>
+    mutates_objects: bool
+    is_self_recursive: bool
+    has_any_jump: bool
+    poly_reads: Vec<(u64, u32, u32, u16)>
+}
+
+priv fn is_live_fn_simple_op(op: web_js.RegOp) -> bool {
+    if reg_op_arith_dst(op).is_some()
+        || reg_op_basic_bit_dst(op).is_some()
+        || reg_op_shift_dst(op).is_some()
+        || reg_op_is_inc_dec(op)
+    {
+        return true
+    }
+    match op {
+        .LoadSmi(_, _) | .LtRR(_, _, _) | .LeRR(_, _, _) | .StrictEqRR(_, _, _)
+        | .AddReturnR(_, _) | .ReturnR(_) | .ReturnUndef
+        | .CheckInit(_) | .SetResult(_) => true
+        _ => false
+    }
+}
+
+priv fn scan_live_fn_prop_op(
+    rc: web_js.RegChunk,
+    pc: u64,
+    num_params: u32,
+    this_slot_u: Option<u32>,
+    op: web_js.RegOp,
+    mut st: LiveFnScan,
+) -> bool {
+    match op {
+        .GetPropR(dst, obj_r, _, ic_i) => {
+            let or_u = obj_r.to_u32()
+            if !(or_u < num_params || this_slot_u == .Some(or_u)) { return false }
+            let ic_u = ic_i.to_u64()
+            if ic_u >= rc.ics.len() { return false }
+            let ic = rc.ics[ic_u]
+            if ic.kind != web_js.IC_KIND_OWN_PROP || ic.count == 0u8 { return false }
+            st.obj_regs.insert(or_u)
+            if ic.count == 1u8 {
+                if st.mono_shapes.get_cloned(or_u) is .Some(prev) {
+                    if prev != ic.shape0.to_u64() { let _ = st.mono_shapes.remove(or_u) }
+                } else {
+                    st.mono_shapes.insert(or_u, ic.shape0.to_u64())
+                }
+            } else {
+                let _ = st.mono_shapes.remove(or_u)
+                st.poly_reads.push((pc, dst.to_u32(), or_u, ic_i))
+            }
+            true
+        }
+        .SetPropR(obj_r, _, _, ic_i) => {
+            let or_u = obj_r.to_u32()
+            if !(or_u < num_params || this_slot_u == .Some(or_u)) { return false }
+            let ic_u = ic_i.to_u64()
+            if ic_u >= rc.ics.len() { return false }
+            let ic = rc.ics[ic_u]
+            if ic.kind != web_js.IC_KIND_OWN_PROP || ic.count != 1u8 { return false }
+            st.obj_regs.insert(or_u)
+            st.mono_shapes.insert(or_u, ic.shape0.to_u64())
+            st.mutates_objects = true
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn scan_live_fn_op(
+    vm: web_js.Vm,
+    ch: web_js.Chunk,
+    rc: web_js.RegChunk,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    pc: u64,
+    num_params: u32,
+    this_slot_u: Option<u32>,
+    mut st: LiveFnScan,
+) -> bool {
+    let op = rc.ops[pc]
+    if is_live_fn_simple_op(op) { return true }
+    if reg_op_branch_target(op, false, true).is_some() {
+        st.has_any_jump = true
+        return true
+    }
+    match op {
+        .Move(d, s) => {
+            if st.obj_regs.contains(s.to_u32()) { st.obj_regs.insert(d.to_u32()) }
+            true
+        }
+        .LoadConst(_, ci) => {
+            let cidx = ci.to_u64()
+            cidx < rc.consts.len() && rc.consts[cidx].is_smi()
+        }
+        .GetPropR(_, _, _, _) | .SetPropR(_, _, _, _) => {
+            scan_live_fn_prop_op(rc, pc, num_params, this_slot_u, op, mut st)
+        }
+        .CallVar1SubRI(_, name_i, _, _, ic_i) => {
+            if num_params != 1u32 || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+                return false
+            }
+            st.is_self_recursive = true
+            true
+        }
+        .CallVarR(_, name_i, _, argc, ic_i) => {
+            if argc.to_u32() != num_params || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+                return false
+            }
+            st.is_self_recursive = true
+            true
+        }
+        _ => false
+    }
+}
+
+priv struct HoistedPolyInfo {
+    hoisted_map: Map<u64, u32>
+    hoisted_obj: Option<u32>
+    hoisted_dsts: Vec<u32>
+    hoisted_arms: Vec<PolyShapeMultiArm>
+}
+
+priv fn poly_reads_share_shapes(
+    rc: web_js.RegChunk,
+    poly_reads: [(u64, u32, u32, u16)],
+    first_obj: u32,
+    first_arms: [PolyShapeArm],
+) -> bool {
+    if first_arms.is_empty() { return false }
+    for pr in poly_reads {
+        if pr.2 != first_obj { return false }
+        let pr_arms = ic_own_arms(rc.ics[pr.3.to_u64()])
+        if pr_arms.len() != first_arms.len { return false }
+        for fa in first_arms {
+            if find_slot_for_shape(pr_arms, fa.expected_shape).is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn try_hoist_poly_reads(
+    rc: web_js.RegChunk,
+    st: LiveFnScan,
+    mut next_tmp: u32,
+) -> HoistedPolyInfo {
+    let info = HoistedPolyInfo {
+        hoisted_map: Map.new()
+        hoisted_obj: .None
+        hoisted_dsts: []
+        hoisted_arms: []
+    }
+    if st.has_any_jump || st.mutates_objects || st.poly_reads.len() < 2u64 {
+        return info
+    }
+    let first_obj = st.poly_reads[0].2
+    let first_arms = ic_own_arms(rc.ics[st.poly_reads[0].3.to_u64()])
+    if !poly_reads_share_shapes(rc, st.poly_reads, first_obj, first_arms) {
+        return info
+    }
+    info.hoisted_obj = .Some(first_obj)
+    for pr in st.poly_reads {
+        let sreg = next_tmp
+        next_tmp += 1u32
+        info.hoisted_map.insert(pr.0, sreg)
+        info.hoisted_dsts.push(sreg)
+    }
+    for fa in first_arms {
+        let offs: Vec<u32> = []
+        for pr in st.poly_reads {
+            let pr_arms = ic_own_arms(rc.ics[pr.3.to_u64()])
+            offs.push(find_slot_for_shape(pr_arms, fa.expected_shape) ?? 0u32)
+        }
+        info.hoisted_arms.push(PolyShapeMultiArm { expected_shape: fa.expected_shape, slot_offsets: offs })
+    }
+    info
+}
+
+@derive(Copy)
+priv struct LiveFnTemps {
+    alu: LoopEmitTemps
+    tmp_box: u32
+    tmp_arg: u32
+    tmp_ret: u32
+}
+
+priv fn emit_live_fn_op(
+    rc: web_js.RegChunk,
+    pc: u64,
+    temps: LiveFnTemps,
+    obj_regs: Set<u32>,
+    hoisted_poly_map: Map<u64, u32>,
+    mut returns_object: bool,
+    mut instrs: Vec<RegInstr>,
+) -> bool {
+    let op = rc.ops[pc]
+    let pc32 = pc.to_u32()
+    if emit_i32_common_op(mut instrs, op, temps.alu, 0u64, pc, pc32) {
+        return true
+    }
+    match op {
+        .LoadSmi(dst, iv) => {
+            instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
+            true
+        }
+        .LoadConst(dst, ci) => {
+            instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() } })
+            true
+        }
+        .Move(dst, src) => {
+            let su = src.to_u32()
+            let du = dst.to_u32()
+            if obj_regs.contains(su) {
+                instrs.push(.EmitOp { op: .Move { dst: du, src: su } })
+            } else {
+                instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+            }
+            true
+        }
+        .GetPropR(dst, obj_r, _, ic_i) => {
+            let du = dst.to_u32()
+            let ou = obj_r.to_u32()
+            if hoisted_poly_map.get_cloned(pc) is .Some(sreg) {
+                instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: sreg, deopt_pc: pc32 } })
+            } else {
+                let ic = rc.ics[ic_i.to_u64()]
+                if ic.count == 1u8 {
+                    instrs.push(.EmitOp { op: .GuardShape { obj_reg: ou, expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 } })
+                    instrs.push(.EmitOp { op: .LoadSlot { dst: du, obj_reg: ou, slot_offset: ic.slot0, deopt_pc: pc32 } })
+                    instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: du, deopt_pc: pc32 } })
+                } else {
+                    let arms = ic_own_arms(ic)
+                    instrs.push(.GetPropPoly { dst: du, obj_reg: ou, tmp_cmp_reg: temps.alu.tmp_cmp, arms, deopt_pc: pc32 })
+                    instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: du, deopt_pc: pc32 } })
+                }
+            }
+            true
+        }
+        .SetPropR(obj_r, _, val_r, ic_i) => {
+            let ic = rc.ics[ic_i.to_u64()]
+            instrs.push(.EmitOp { op: .GuardShape { obj_reg: obj_r.to_u32(), expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 } })
+            instrs.push(.EmitOp { op: .BoxInt32 { dst: temps.tmp_box, src: val_r.to_u32() } })
+            instrs.push(.EmitOp { op: .StoreSlot { obj_reg: obj_r.to_u32(), slot_offset: ic.slot0, src: temps.tmp_box, deopt_pc: pc32 } })
+            true
+        }
+        .CallVar1SubRI(dst, arg_r, sub_imm, _, _) => {
+            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.alu.tmp_imm0, val: sub_imm } })
+            instrs.push(.EmitOp { op: .SubI32Ovf { dst: temps.tmp_arg, lhs: arg_r.to_u32(), rhs: temps.alu.tmp_imm0, deopt_pc: pc32 } })
+            instrs.push(.EmitOp { op: .CallSelf { dst: dst.to_u32(), arg_regs: [temps.tmp_arg], i32_fast: true, deopt_pc: pc32 } })
+            true
+        }
+        .CallVarR(dst, _, arg_base, argc, _) => {
+            let a_regs: Vec<u32> = []
+            for k in 0u32..argc.to_u32() {
+                a_regs.push(arg_base.to_u32() + k)
+            }
+            instrs.push(.EmitOp { op: .CallSelf { dst: dst.to_u32(), arg_regs: a_regs, i32_fast: true, deopt_pc: pc32 } })
+            true
+        }
+        .AddReturnR(a, b) => {
+            instrs.push(.EmitOp { op: .AddI32Ovf { dst: temps.tmp_ret, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            instrs.push(.Return { reg: temps.tmp_ret, kind: .Int32 })
+            true
+        }
+        .ReturnR(r) => {
+            let ru = r.to_u32()
+            if obj_regs.contains(ru) {
+                returns_object = true
+                instrs.push(.Return { reg: ru, kind: .Tagged })
+            } else {
+                instrs.push(.Return { reg: ru, kind: .Int32 })
+            }
+            true
+        }
+        .ReturnUndef => {
+            instrs.push(.EmitOp { op: .ConstTagged { dst: temps.tmp_ret, bits: VAL_UNDEFINED } })
+            instrs.push(.Return { reg: temps.tmp_ret, kind: .Tagged })
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn verify_live_fn_arg_samples(
+    num_params: u32,
+    arg_samples: [web_js.NanVal],
+    obj_regs: Set<u32>,
+) -> bool {
+    for p in 0u32..num_params {
+        let pu = p.to_u64()
+        if pu >= arg_samples.len { continue }
+        let av = arg_samples[pu]
+        if obj_regs.contains(p) {
+            if !av.is_obj() { return false }
+        } else if !av.is_smi() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn emit_live_fn_param_guards(
+    num_params: u32,
+    this_slot_u: Option<u32>,
+    obj_regs: Set<u32>,
+    mono_shapes: Map<u32, u64>,
+    mut obj_param_regs: Vec<u32>,
+    mut ic_guards: Vec<IcGuard>,
+    mut instrs: Vec<RegInstr>,
+) {
+    for p in 0u32..num_params {
+        if obj_regs.contains(p) {
+            obj_param_regs.push(p)
+            if mono_shapes.get_cloned(p) is .Some(sh) {
+                ic_guards.push(IcGuard { kind: .Shape { expected_shape: sh }, reg: p, deopt_pc: 0u32 })
+            }
+        } else {
+            ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: p, src: p, deopt_pc: 0u32 } })
+        }
+    }
+    if this_slot_u is .Some(ts_u) {
+        obj_param_regs.push(num_params)
+        if mono_shapes.get_cloned(ts_u) is .Some(sh) {
+            ic_guards.push(IcGuard { kind: .Shape { expected_shape: sh }, reg: num_params, deopt_pc: 0u32 })
+        }
+        if ts_u != num_params {
+            instrs.push(.EmitOp { op: .Move { dst: ts_u, src: num_params } })
+        }
+    }
+}
+
+priv fn lower_live_reg_fn_impl(
+    vm: web_js.Vm,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    arg_samples: [web_js.NanVal],
+    allow_this: bool,
+    recv_shape_hint: u64,
+) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || (!allow_this && rc.this_slot.is_some()) { return .None }
+    let this_slot_u: Option<u32> = if allow_this {
+        match rc.this_slot {
+            .Some(ts) => .Some(ts.to_u32())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let orig_regs = rc.num_regs.to_u32()
+    let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 { return .None }
+    let has_this_param = this_slot_u.is_some()
+    let tier2_arg_count = if has_this_param { num_params + 1u32 } else { num_params }
+    let min_regs = if tier2_arg_count > orig_regs { tier2_arg_count } else { orig_regs }
+
+    let st = LiveFnScan {
+        obj_regs: Set.new()
+        mono_shapes: Map.new()
+        mutates_objects: false
+        is_self_recursive: false
+        has_any_jump: false
+        poly_reads: []
+    }
+    if this_slot_u is .Some(ts_u) {
+        st.obj_regs.insert(ts_u)
+        if recv_shape_hint != 0u64 { st.mono_shapes.insert(ts_u, recv_shape_hint) }
+    }
+    for pc in 0u64..n_ops {
+        if !scan_live_fn_op(vm, ch, rc, cid, callee_env, pc, num_params, this_slot_u, mut st) {
+            return .None
+        }
+    }
+    if !verify_live_fn_arg_samples(num_params, arg_samples, st.obj_regs) { return .None }
+
+    let next_tmp = min_regs + 6u32
+    let hoisted = try_hoist_poly_reads(rc, st, mut next_tmp)
+    let temps = LiveFnTemps {
+        alu: LoopEmitTemps { tmp_imm0: min_regs, tmp_imm1: min_regs + 1u32, tmp_cmp: min_regs + 2u32 }
+        tmp_box: min_regs + 3u32
+        tmp_arg: min_regs + 4u32
+        tmp_ret: min_regs + 5u32
+    }
+    if next_tmp > MAX_REGS { return .None }
+
+    let obj_param_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+    emit_live_fn_param_guards(
+        num_params, this_slot_u, st.obj_regs, st.mono_shapes,
+        mut obj_param_regs, mut ic_guards, mut instrs,
+    )
+    if hoisted.hoisted_obj is .Some(hobj) {
+        instrs.push(.GetPropsPoly {
+            dst_regs: hoisted.hoisted_dsts
+            obj_reg: hobj
+            tmp_cmp_reg: temps.alu.tmp_cmp
+            arms: hoisted.hoisted_arms
+            deopt_pc: 0u32
+        })
+    }
+
+    let returns_object = false
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(n_ops + 1u64)
+    for pc in 0u64..n_ops {
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_live_fn_op(rc, pc, temps, st.obj_regs, hoisted.hoisted_map, mut returns_object, mut instrs) {
+            return .None
+        }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    instrs.push(.EmitOp { op: .ConstTagged { dst: temps.tmp_ret, bits: VAL_UNDEFINED } })
+    instrs.push(.Return { reg: temps.tmp_ret, kind: .Tagged })
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("fn_", ch.name, cid)
+        reg_count: next_tmp
+        arg_count: tier2_arg_count
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash
+    }
+    let spec_res = try lower_reg_chunk(snap)
+    let .Ok(spec) = move spec_res else { return .None }
+    if (try verify_fn(spec)).is_err() { return .None }
+
+    .Some(LiveFnPlan {
+        spec
+        cid
+        num_regs: orig_regs
+        num_params
+        obj_param_regs
+        mutates_objects: st.mutates_objects
+        is_self_recursive: st.is_self_recursive
+        has_this_param
+        returns_object
+    })
+}
