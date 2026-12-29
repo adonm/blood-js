@@ -262,9 +262,9 @@ pub fn pure_pkgs() -> Vec<str> {
     ["pkg/web_js", "pkg/wasm", "pkg/wasm_js", "pkg/js_aot_core"]
 }
 
-/// Packages whose tests run on Blood's VM lane.
+/// Packages whose non-`slow-aot`, non-`budget` tests run on Blood's VM lane.
 pub fn vm_pkgs() -> Vec<str> {
-    ["pkg/web_js", "pkg/wasm_js", "pkg/js_aot_core"]
+    pure_pkgs()
 }
 
 /// Native/IO & FFI packages (isolated dlopen leaf + opt-in AOT driver; tested separately from the VM lane).
@@ -280,11 +280,12 @@ Workspace commands:
   fetch                  Fetch locked Blood workspace packages (blood pkg fetch)
   check                  Type-check all workspace packages using the lockfile
   lint                   Lint all workspace packages using the lockfile
-  test-fast [args...]    Run pure VM-lane pkgs (web_js, wasm_js, js_aot_core) with BLOOD_TEST_VM=1 (--all-reaching --skip-tag slow-aot)
-  test-native [args...]  Run pkg/wasm tests natively (--all-reaching --skip-tag slow-aot)
-  test-aot [args...]     Run pkg/js_aot_dl + pkg/js_blood_aot AOT tests natively (includes slow-aot tests)
-  test [args...]         Run fast + native lanes (web_js VM + wasm)
-  test-all [args...]     Run fast + native + AOT lanes
+  test-fast [args...]    Run all 4 pure VM-lane pkgs (web_js, wasm, wasm_js, js_aot_core) with BLOOD_TEST_VM=1 (--skip-tag slow-aot --skip-tag budget)
+  test-budget [args...]  Run @tag("budget") allocation & buffer-copy gates natively (--engine native --tag budget pkg/web_js)
+  test-native [args...]  Run workspace tools tests natively (--all-reaching --skip-tag slow-aot tools)
+  test-aot [args...]     Run pkg/js_aot_dl + pkg/js_blood_aot and @tag("slow-aot") wasm/js-bench tests natively
+  test [args...]         Run fast + budget + native lanes
+  test-all [args...]     Run fast + budget + native + AOT lanes
   audit-safety [--json PATH]
                          Workspace-wide capability & unsafe/FFI security auditor across pkg/*
   quality [args...]      Run bandage against bandage.toml (uses bandage-baseline.json if present)
@@ -295,7 +296,7 @@ Workspace commands:
   worktree-clean <name> [--force]
                          Remove worktree, cloned Blood DB, and branch
   verify                 Full CI gate: version, fetch, check, lint, audit-safety, quality,
-                         test-fast, test-native, tool tests (excluding slow-aot), and js_cli smoke
+                         test-fast, test-budget, test-native (tools), and js_cli smoke
 
 Benchmark commands:
   bench-build [--dev|--fast|--release|--pgo|--single|--single-pgo] [--lto thin|full|off] [--no-order] [--profdata PATH]
@@ -312,46 +313,58 @@ Other:
 // Test lane argument builders
 // ---------------------------------------------------------------------------
 
-pub fn build_test_fast_args(extra_args: Vec<str>) -> Vec<str> {
-    let args: Vec<str> = ["--frozen", "test", "--all-reaching", "--skip-tag", "slow-aot"]
-    for p in vm_pkgs() { args.push(p.clone()) }
+priv fn append_extra_test_args(mut args: Vec<str>, extra_args: Vec<str>) {
     for a in extra_args {
         if a != "--all-reaching" && a != "--frozen" {
             args.push(a.clone())
         }
     }
+}
+
+pub fn build_test_fast_args(extra_args: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "--frozen",
+        "test",
+        "--all-reaching",
+        "--skip-tag",
+        "slow-aot",
+        "--skip-tag",
+        "budget",
+    ]
+    for p in vm_pkgs() { args.push(p.clone()) }
+    append_extra_test_args(mut args, extra_args)
+    args
+}
+
+pub fn build_test_budget_args(extra_args: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--frozen", "test"]
+    if !extra_args.contains("--list") {
+        args.push("--engine")
+        args.push("native")
+    }
+    args.push("--all-reaching")
+    args.push("--tag")
+    args.push("budget")
+    args.push("pkg/web_js")
+    append_extra_test_args(mut args, extra_args)
     args
 }
 
 pub fn build_test_native_args(extra_args: Vec<str>) -> Vec<str> {
-    let args: Vec<str> = ["--frozen", "test", "--all-reaching", "--skip-tag", "slow-aot", "pkg/wasm"]
-    for a in extra_args {
-        if a != "--all-reaching" && a != "--frozen" {
-            args.push(a.clone())
-        }
-    }
-    args
-}
-
-pub fn build_verify_native_args(extra_args: Vec<str>) -> Vec<str> {
-    let args: Vec<str> = ["--frozen", "test", "--all-reaching", "--skip-tag", "slow-aot", "pkg/wasm", "tools"]
-    for a in extra_args {
-        if a != "--all-reaching" && a != "--frozen" {
-            args.push(a.clone())
-        }
-    }
+    let args: Vec<str> = ["--frozen", "test", "--all-reaching", "--skip-tag", "slow-aot", "tools"]
+    append_extra_test_args(mut args, extra_args)
     args
 }
 
 pub fn build_test_aot_args(extra_args: Vec<str>) -> Vec<str> {
     let args: Vec<str> = ["--frozen", "test", "--all-reaching"]
     for p in io_pkgs() { args.push(p.clone()) }
-    for a in extra_args {
-        if a != "--all-reaching" && a != "--frozen" {
-            args.push(a.clone())
-        }
-    }
+    append_extra_test_args(mut args, extra_args)
     args
+}
+
+pub fn build_test_slow_aot_args() -> Vec<str> {
+    ["--frozen", "test", "--all-reaching", "--tag", "slow-aot", "pkg/wasm", "tools/js-bench"]
 }
 
 // Keep Blood's automatic routing for tests that require the VM, such as tape-backed properties.
@@ -359,24 +372,40 @@ priv fn without_vm_preference(env_list: Vec<str>) -> Vec<str> {
     [entry.clone() for entry in env_list if !entry.starts_with("BLOOD_TEST_VM=")]
 }
 
+priv fn run_test_lane(
+    label: str,
+    args: Vec<str>,
+    root: str,
+    env_list: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let rc = run_inherit("blood", args, root, env_list)
+    let t1 = std.sys.Clock.now()
+    let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
+    if rc == 0u8 {
+        write_out("ok: $label in ${format_fixed_2(elapsed_s)}s\n")
+    } else {
+        write_err("[$label] failed (exit=$rc) in ${format_fixed_2(elapsed_s)}s")
+    }
+    rc
+}
+
 priv fn run_test_fast(
     root: str,
     env_list: Vec<str>,
     extra_args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let args = build_test_fast_args(extra_args)
     let vm_env = without_vm_preference(env_list)
     vm_env.push("BLOOD_TEST_VM=1")
-    let t0 = std.sys.Clock.now()
-    let rc = run_inherit("blood", args, root, vm_env)
-    let t1 = std.sys.Clock.now()
-    let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
-    if rc == 0u8 {
-        write_out("ok: test-fast (${vm_pkgs().len()} VM pkg) in ${format_fixed_2(elapsed_s)}s\n")
-    } else {
-        write_err("[test-fast] failed (exit=$rc) in ${format_fixed_2(elapsed_s)}s")
-    }
-    rc
+    run_test_lane("test-fast (${vm_pkgs().len()} VM pkgs)", build_test_fast_args(extra_args), root, vm_env)
+}
+
+priv fn run_test_budget(
+    root: str,
+    env_list: Vec<str>,
+    extra_args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    run_test_lane("test-budget (native @budget)", build_test_budget_args(extra_args), root, without_vm_preference(env_list))
 }
 
 priv fn run_test_native(
@@ -384,17 +413,7 @@ priv fn run_test_native(
     env_list: Vec<str>,
     extra_args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let args = build_test_native_args(extra_args)
-    let t0 = std.sys.Clock.now()
-    let rc = run_inherit("blood", args, root, without_vm_preference(env_list))
-    let t1 = std.sys.Clock.now()
-    let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
-    if rc == 0u8 {
-        write_out("ok: test-native (wasm) in ${format_fixed_2(elapsed_s)}s\n")
-    } else {
-        write_err("[test-native] failed (exit=$rc) in ${format_fixed_2(elapsed_s)}s")
-    }
-    rc
+    run_test_lane("test-native (tools)", build_test_native_args(extra_args), root, without_vm_preference(env_list))
 }
 
 priv fn run_test_aot(
@@ -402,17 +421,22 @@ priv fn run_test_aot(
     env_list: Vec<str>,
     extra_args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let args = build_test_aot_args(extra_args)
-    let t0 = std.sys.Clock.now()
-    let rc = run_inherit("blood", args, root, without_vm_preference(env_list))
-    let t1 = std.sys.Clock.now()
-    let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
-    if rc == 0u8 {
-        write_out("ok: test-aot (js_aot_dl + js_blood_aot) in ${format_fixed_2(elapsed_s)}s\n")
-    } else {
-        write_err("[test-aot] failed (exit=$rc) in ${format_fixed_2(elapsed_s)}s")
-    }
-    rc
+    let native_env = without_vm_preference(env_list)
+    let rc = run_test_lane("test-aot (js_aot_dl + js_blood_aot)", build_test_aot_args(extra_args), root, native_env)
+    if rc != 0u8 || !extra_args.is_empty() { return rc }
+    run_test_lane("test-aot (wasm + js_bench slow-aot)", build_test_slow_aot_args(), root, native_env)
+}
+
+priv fn run_test_suite(
+    root: str,
+    env_list: Vec<str>,
+    extra_args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let rc = run_test_fast(root, env_list, extra_args)
+    if rc != 0u8 { return rc }
+    rc = run_test_budget(root, env_list, extra_args)
+    if rc != 0u8 { return rc }
+    run_test_native(root, env_list, extra_args)
 }
 
 // ---------------------------------------------------------------------------
@@ -975,9 +999,7 @@ priv fn cmd_verify(
     if rc != 0u8 { return rc }
     rc = cmd_quality(root, env_list, [])
     if rc != 0u8 { return rc }
-    rc = run_test_fast(root, env_list, [])
-    if rc != 0u8 { return rc }
-    rc = run_inherit("blood", build_verify_native_args([]), root, without_vm_preference(env_list))
+    rc = run_test_suite(root, env_list, [])
     if rc != 0u8 { return rc }
     rc = run_js_cli_smoke(root, env_list)
     if rc != 0u8 { return rc }
@@ -1004,74 +1026,40 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         }
     }
 
-    if cmd == "-h" || cmd == "--help" || cmd == "help" {
-        write_out("${usage_text()}\n")
-        return 0u8
+    match cmd {
+        "-h" | "--help" | "help" => {
+            write_out("${usage_text()}\n")
+            0u8
+        }
+        "fetch" => run_inherit("blood", ["pkg", "fetch"], root, env_list)
+        "check" => run_inherit("blood", ["--frozen", "check", "--all-errors", "pkg", "tools"], root, env_list)
+        "lint" => run_inherit("blood", ["--frozen", "lint", "pkg", "tools"], root, env_list)
+        "test-fast" => run_test_fast(root, env_list, rest)
+        "test-budget" => run_test_budget(root, env_list, rest)
+        "test-native" => run_test_native(root, env_list, rest)
+        "test-aot" => run_test_aot(root, env_list, rest)
+        "test" => run_test_suite(root, env_list, rest)
+        "test-all" => {
+            let rc = run_test_suite(root, env_list, rest)
+            if rc != 0u8 { return rc }
+            run_test_aot(root, env_list, rest)
+        }
+        "audit-safety" => cmd_audit_safety(root, rest)
+        "quality" => cmd_quality(root, env_list, rest)
+        "quality-baseline" => cmd_quality_baseline(root, env_list)
+        "test262" => cmd_test262(root, env_map, env_list, rest)
+        "worktree" => cmd_worktree(root, env_map, env_list, rest)
+        "worktree-clean" => cmd_worktree_clean(root, env_list, rest)
+        "bench-build" => cmd_bench_build(root, env_map, env_list, rest)
+        "bench" => cmd_bench(root, env_map, env_list, rest)
+        "bench-all" => cmd_bench_all(root, env_map, env_list, rest)
+        "verify" => cmd_verify(root, env_list)
+        _ => {
+            write_err("unknown command: $cmd")
+            write_err(usage_text())
+            2u8
+        }
     }
-    if cmd == "fetch" {
-        return run_inherit("blood", ["pkg", "fetch"], root, env_list)
-    }
-    if cmd == "check" {
-        return run_inherit("blood", ["--frozen", "check", "--all-errors", "pkg", "tools"], root, env_list)
-    }
-    if cmd == "lint" {
-        return run_inherit("blood", ["--frozen", "lint", "pkg", "tools"], root, env_list)
-    }
-    if cmd == "test-fast" {
-        return run_test_fast(root, env_list, rest)
-    }
-    if cmd == "test-native" {
-        return run_test_native(root, env_list, rest)
-    }
-    if cmd == "test-aot" {
-        return run_test_aot(root, env_list, rest)
-    }
-    if cmd == "test" {
-        let rc = run_test_fast(root, env_list, rest)
-        if rc != 0u8 { return rc }
-        return run_test_native(root, env_list, rest)
-    }
-    if cmd == "test-all" {
-        let rc = run_test_fast(root, env_list, rest)
-        if rc != 0u8 { return rc }
-        rc = run_test_native(root, env_list, rest)
-        if rc != 0u8 { return rc }
-        return run_test_aot(root, env_list, rest)
-    }
-    if cmd == "audit-safety" {
-        return cmd_audit_safety(root, rest)
-    }
-    if cmd == "quality" {
-        return cmd_quality(root, env_list, rest)
-    }
-    if cmd == "quality-baseline" {
-        return cmd_quality_baseline(root, env_list)
-    }
-    if cmd == "test262" {
-        return cmd_test262(root, env_map, env_list, rest)
-    }
-    if cmd == "worktree" {
-        return cmd_worktree(root, env_map, env_list, rest)
-    }
-    if cmd == "worktree-clean" {
-        return cmd_worktree_clean(root, env_list, rest)
-    }
-    if cmd == "bench-build" {
-        return cmd_bench_build(root, env_map, env_list, rest)
-    }
-    if cmd == "bench" {
-        return cmd_bench(root, env_map, env_list, rest)
-    }
-    if cmd == "bench-all" {
-        return cmd_bench_all(root, env_map, env_list, rest)
-    }
-    if cmd == "verify" {
-        return cmd_verify(root, env_list)
-    }
-
-    write_err("unknown command: $cmd")
-    write_err(usage_text())
-    2u8
 }
 
 pub fn main() -> u8 {

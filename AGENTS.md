@@ -31,12 +31,14 @@ A standalone pure-Blood JavaScript engine (`pkg/web_js`), strictly-layered opt-i
 ## Commands
 
 - **Inner loop (fast VM lane for pure packages):**
-  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/web_js/`
-  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/js_aot_core/ tools/dev/`
-  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/wasm/ pkg/wasm_js/ tools/test262/`
+  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test --skip-tag slow-aot --skip-tag budget pkg/web_js/`
+  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test --skip-tag slow-aot pkg/wasm/ pkg/wasm_js/ pkg/js_aot_core/`
+  - `~/.blood/bin/blood --frozen test --skip-tag slow-aot tools/`
   - Single file or filter: `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/web_js/es_intl_tests.blood`
-- **Native lane (AOT & CLI):**
-  - `~/.blood/bin/blood --frozen test pkg/js_aot_dl/ pkg/js_blood_aot/ tools/js-cli/`
+- **Native lanes (allocation/copy budgets & AOT):**
+  - `~/.blood/bin/blood --frozen test --engine native --tag budget pkg/web_js/` (enforces `@budget(max_heap_allocs, max_buffer_copies)` via `std.rt`)
+  - `~/.blood/bin/blood --frozen test pkg/js_aot_dl/ pkg/js_blood_aot/`
+  - `~/.blood/bin/blood --frozen test --tag slow-aot pkg/wasm/ tools/js-bench/`
 - **Finish gate (run once before committing):**
   - `~/.blood/bin/blood --frozen check`
   - `~/.blood/bin/blood --frozen lint`
@@ -52,5 +54,5 @@ A standalone pure-Blood JavaScript engine (`pkg/web_js`), strictly-layered opt-i
 - **`match` and `is` bind views.** Clone or copy values out of a `view` before mutating the owning container (`s.clone()`, `.to_owned()`).
 - **Zero-copy moves.** Use `std.mem.replace(mut slot, empty)` to move vectors/buffers out of structs or `Mutex` state without cloning.
 - **Avoid `needless_clone` and `swappable_str_params` lints.** Pass borrowed `str` directly to read-only parameters; group 4+ related string arguments into a small named struct.
-- **Linear temp dirs in tests.** Always use `std.r#test.TempDir.with_prefix(...)` + `defer std.r#test.TempDir.close_quiet(move temp)` so tests never leak directories under `/tmp`.
+- **Fake test layers & linear temp dirs.** Prefer fake test layers (`std.sys.MemFs()`, `std.sys.Env.Test`, `std.sys.Clock.Test`, `std.sys.Stdio.Capture`) for unit tests; when a test needs real OS files or subprocesses, use `std.r#test.TempDir.with_prefix(...)` + `defer std.r#test.TempDir.close_quiet(move temp)` so tests never leak under `/tmp`.
 - **Typed `NativeFn` & legacy `NAT_*` IDs.** Prefer adding typed variants to `NativeFn` in `pkg/web_js/native_ids.blood` (`Host`, `Module`, `ShadowRealm`, `Atomics`, and future migrated domains). Check `pkg/web_js/native_ids.blood` before touching legacy `NAT_*` ranges (e.g., `NAT_TEMPORAL` occupies `286..=299`).

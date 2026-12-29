@@ -5,7 +5,8 @@ priv fn run_captured(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { 
         assert false
         return (2u8, "", "parse_args failed")
     }
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.set_step(std.time.millis(12i64))
         if !stdin_text.is_empty() {
             std.sys.Stdio.Capture.feed_text(stdin_text)
         }
@@ -63,6 +64,8 @@ test "parse_args handles flags, files, positional scripts, modules, stdin, and e
     assert o.max_instructions == 1234u64
     assert o.console
     assert o.print_result
+    assert !o.help
+    assert !o.version
 
     let .Ok(short_m) = parse_args(["-m", "entry.js"]) else {
         assert false
@@ -72,11 +75,30 @@ test "parse_args handles flags, files, positional scripts, modules, stdin, and e
     assert short_m.scripts.len() == 1u64
     assert short_m.scripts[0] is .File("entry.js")
 
+    let .Ok(h) = parse_args(["--help"]) else {
+        assert false
+        return
+    }
+    assert h.help
+
     let .Ok(v) = parse_args(["--version"]) else {
         assert false
         return
     }
     assert v.version
+
+    let .Ok(short_v) = parse_args(["-V"]) else {
+        assert false
+        return
+    }
+    assert short_v.version
+
+    let .Ok(e) = parse_args(["-e", "42"]) else {
+        assert false
+        return
+    }
+    assert e.scripts.len() == 1u64
+    assert e.scripts[0] is .Source("--eval", "42")
 
     assert parse_args(["--js-file"]).is_err()
     assert parse_args(["--js-file", "--console"]).is_err()
@@ -115,13 +137,9 @@ test "usage text mentions all public flags" {
 }
 
 test "run evaluates positional script file and stdin with prelude and console" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-script") else {
-            assert false
-            return
-        }
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let dir = temp.path()
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-script"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         let script_path = std.path.join(dir, "hello.js")
         write_file(script_path, "console.log('hi ' + globalThis.who); 21 * 2;")
 
@@ -156,13 +174,8 @@ test "run evaluates positional script file and stdin with prelude and console" {
 }
 
 test "run evaluates ES modules with relative imports, nested dirs, re-exports, caching, and promises" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-mod") else {
-            assert false
-            return
-        }
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let dir = temp.path()
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-mod"
         let sub_dir = std.path.join(dir, "sub")
         assert (try std.sys.Fs.make_dir_all(sub_dir)).is_ok()
 
@@ -223,13 +236,9 @@ test "run evaluates ES modules with relative imports, nested dirs, re-exports, c
 }
 
 test "run reports missing module imports and strict-mode module errors cleanly" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-err") else {
-            assert false
-            return
-        }
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let dir = temp.path()
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-err"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
 
         let missing_imp = std.path.join(dir, "bad_import.mjs")
         write_file(missing_imp, "import { nope } from './does_not_exist.mjs';\nconsole.log(nope);\n")
@@ -264,13 +273,9 @@ test "parse_args handles --time and format_elapsed_ns formats units" {
 }
 
 test "run supports WebAssembly in scripts, async instantiate, and ES modules with --time" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-wasm") else {
-            assert false
-            return
-        }
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let dir = temp.path()
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-wasm"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
 
         // Minimal Wasm module exporting add(i32, i32) -> i32
         let wasm_src = """
@@ -295,7 +300,7 @@ test "run supports WebAssembly in scripts, async instantiate, and ES modules wit
         )
         assert rc1 == 0u8
         assert out1 == "sync=42\nasync=123\n42\n"
-        assert err1.contains("js_cli: elapsed ")
+        assert err1.contains("js_cli: elapsed 12.00ms")
 
         // ES module using WebAssembly
         let mod_path = std.path.join(dir, "calc.mjs")
@@ -321,7 +326,7 @@ test "run supports WebAssembly in scripts, async instantiate, and ES modules wit
 }
 
 test "run formats thrown errors, syntax errors, budget exhaustion, and uncaught microtask errors" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.MemFs() } {
         let (rc1, _, err1) = run_captured(["-e", "throw new TypeError('bad input')"], "")
         assert rc1 == 1u8
         assert err1.contains("TypeError: bad input")
@@ -342,12 +347,8 @@ test "run formats thrown errors, syntax errors, budget exhaustion, and uncaught 
         assert err4.contains("RangeError: async boom")
         assert err4.contains("    at ")
 
-        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-stack") else {
-            assert false
-            return
-        }
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let dir = temp.path()
+        let dir = "/work/js-cli-stack"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         let script_path = std.path.join(dir, "crash.js")
         write_file(
             script_path,
