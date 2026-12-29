@@ -3905,3 +3905,86 @@ test "Wave 3: charAt scan loop zero-deopt and ASCII string-transform fn (escHtml
         assert eng.tier2_hits > hits_e
     }
 }
+
+@tag("slow-aot")
+test "Structured CFG break/continue and labeled outer break/continue Tier-0 == Live Tier-2 parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let cache_td = make_temp_cache_dir("structured_break_cont")?
+        let cache_dir = std.r#test.TempDir.path(cache_td)
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_thresholds(cache_dir, .Dev, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+
+        let workloads = [
+            // Single while loop with mid-loop break and continue inside a nested if
+            """
+            function scanWhile(n, skip, stop) {
+                let i = 0;
+                let acc = 0;
+                while (i < n) {
+                    i = i + 1;
+                    if (i < stop) {
+                        if (i === skip) continue;
+                        acc = (acc + 1) | 0;
+                    } else {
+                        if (i === stop + 2) break;
+                    }
+                    acc = (acc + i) | 0;
+                }
+                return acc;
+            }
+            let total = 0;
+            for (let k = 0; k < 24; k++) {
+                total = (total + scanWhile(20 + (k & 7), 3 + (k & 3), 10 + (k & 3))) | 0;
+            }
+            total;
+            """,
+            // Nested for loops with inner continue and compound if (a && b) break
+            """
+            let total = 0;
+            for (let i = 0; i < 16; i++) {
+                let sub = 0;
+                for (let j = 0; j < 18; j++) {
+                    if ((j % 3) === 0) continue;
+                    if (i > 4 && j >= 9) break;
+                    sub = (sub + i * 5 + j * 3) | 0;
+                }
+                total = (total + sub) | 0;
+            }
+            total;
+            """,
+            // Labeled outer break and outer continue (must fall back to state machine cleanly)
+            """
+            function labeledLoops(n, m, brkI, brkJ) {
+                let acc = 0;
+                outer: for (let i = 0; i < n; i++) {
+                    for (let j = 0; j < m; j++) {
+                        if (j === 2 && (i & 1) === 0) continue outer;
+                        if (i === brkI && j === brkJ) break outer;
+                        acc = (acc + i * 7 + j) | 0;
+                    }
+                    acc = (acc + 100) | 0;
+                }
+                return acc;
+            }
+            let sum = 0;
+            for (let k = 0; k < 24; k++) {
+                sum = (sum + labeledLoops(10, 8, 6, 4 + (k & 1))) | 0;
+            }
+            sum;
+            """,
+        ]
+
+        for src in workloads {
+            let vm0 = web_js.Vm.new()
+            let .Ok(v0) = try vm0.eval_standalone(src) else { assert false; return }
+            let expect = vm0.display(v0)
+            let hits_before = eng.tier2_hits
+            let vm2 = web_js.Vm.new()
+            let .Ok(v2) = try eng.eval_js(mut vm2, src) else { assert false; return }
+            let got = vm2.display(v2)
+            assert got == expect
+            assert eng.tier2_hits > hits_before
+        }
+    }
+}
