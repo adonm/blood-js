@@ -72,6 +72,29 @@ pub fn Heap.chain_probe_way_checked(h: Heap, obj: ObjId, oidx: u64, obj_shape: u
     h.chain_probe_way_checked_cold(obj, oidx, way)
 }
 
+@inline(always)
+priv fn Heap.chain_proto_node_ok(h: Heap, cidx: u64, want_shape: u32) -> bool {
+    if cidx >= h.objects.len() || !h.objects[cidx].alive { return false }
+    h.objects[cidx].shape.raw == want_shape
+        && !h.objects[cidx].is_exotic
+        && !h.obj_has_prop_meta(cidx)
+        && h.objects[cidx].proto_proxy.is_none()
+        && h.objects[cidx].proto_arr.is_none()
+        && h.objects[cidx].proto_val.is_none()
+}
+
+@inline(always)
+priv fn Heap.chain_probe_terminal(h: Heap, cid: ObjId, cidx: u64, slot: u32, absent: bool) -> ChainProbe {
+    if absent {
+        if h.objects[cidx].proto.is_none() { return .Missing }
+        return .Miss
+    }
+    if slot.to_u64() < h.obj_slot_len(cidx) {
+        return .Hit(cid, slot)
+    }
+    .Miss
+}
+
 /// Out-of-line depth 0-absent / depth >= 1 / full-chain validation path.
 @cold
 priv fn Heap.chain_probe_way_checked_cold(h: Heap, obj: ObjId, oidx: u64, way: ChainWay) -> ChainProbe {
@@ -79,65 +102,23 @@ priv fn Heap.chain_probe_way_checked_cold(h: Heap, obj: ObjId, oidx: u64, way: C
     let depth = (meta >> 4u32) & 7u32
     let absent = (meta & CHAIN_F_MISSING) != 0u32
     if depth == 0u32 {
-        if absent {
-            if h.objects[oidx].proto.is_none() { return .Missing }
-            return .Miss
-        }
-        let su = way.slot.to_u64()
-        if su < h.obj_slot_len(oidx) {
-            return .Hit(obj, way.slot)
-        }
-        return .Miss
+        return h.chain_probe_terminal(obj, oidx, way.slot, absent)
     }
     if depth == 1u32 {
         let .Some(cid) = h.objects[oidx].proto else { return .Miss }
         let cidx = cid.raw.to_u64()
-        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .Miss }
-        if h.objects[cidx].shape.raw != way.proto_shape0
-            || h.objects[cidx].is_exotic
-            || h.obj_has_prop_meta(cidx)
-            || h.objects[cidx].proto_proxy.is_some()
-            || h.objects[cidx].proto_arr.is_some()
-            || h.objects[cidx].proto_val.is_some()
-        {
-            return .Miss
-        }
-        if absent {
-            if h.objects[cidx].proto.is_none() { return .Missing }
-            return .Miss
-        }
-        let su = way.slot.to_u64()
-        if su < h.obj_slot_len(cidx) {
-            return .Hit(cid, way.slot)
-        }
-        return .Miss
+        if !h.chain_proto_node_ok(cidx, way.proto_shape0) { return .Miss }
+        return h.chain_probe_terminal(cid, cidx, way.slot, absent)
     }
     let cur = h.objects[oidx].proto
     let level: u32 = 0u32
     while level < depth {
         let .Some(cid) = cur else { return .Miss }
         let cidx = cid.raw.to_u64()
-        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .Miss }
-        if h.objects[cidx].shape.raw != chain_way_proto_shape(way, level)
-            || h.objects[cidx].is_exotic
-            || h.obj_has_prop_meta(cidx)
-            || h.objects[cidx].proto_proxy.is_some()
-            || h.objects[cidx].proto_arr.is_some()
-            || h.objects[cidx].proto_val.is_some()
-        {
-            return .Miss
-        }
+        if !h.chain_proto_node_ok(cidx, chain_way_proto_shape(way, level)) { return .Miss }
         let next_level = level + 1u32
         if next_level == depth {
-            if absent {
-                if h.objects[cidx].proto.is_none() { return .Missing }
-                return .Miss
-            }
-            let su = way.slot.to_u64()
-            if su < h.obj_slot_len(cidx) {
-                return .Hit(cid, way.slot)
-            }
-            return .Miss
+            return h.chain_probe_terminal(cid, cidx, way.slot, absent)
         }
         cur = h.objects[cidx].proto
         level = next_level
