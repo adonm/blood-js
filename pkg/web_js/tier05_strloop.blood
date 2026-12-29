@@ -28,6 +28,24 @@ pub enum StrLoopYield {
     Fuel(u64)
 }
 
+@derive(Copy)
+priv struct StrSpanCache {
+    sid: u32 = 4294967295u32
+    base_idx: u64 = 0u64
+    off: u64 = 0u64
+    len: u64 = 0u64
+    ok: bool = false
+}
+
+@derive(Copy)
+priv enum StrJumpStep {
+    Next
+    Jump(u64)
+    Done(u64)
+    Fuel
+    Bail
+}
+
 priv fn str_op_supported(op: RegOp) -> bool {
     match op {
         .LoadSmi(_, _) | .LoadConst(_, _) | .LoadUndef(_) | .LoadNull(_) | .LoadBool(_, _) | .LoadUninit(_)
@@ -46,6 +64,37 @@ priv fn str_op_supported(op: RegOp) -> bool {
         .CallMethodR(_, _, _, _, _, _) => true,
         _ => false,
     }
+}
+
+priv fn str_window_valid(chunk: Chunk, ops: [RegOp], tgt_count: [u32], hdr: u64, be: u64) -> bool {
+    // No external jump may enter the window interior.
+    for k in (hdr + 1u64)..(be + 1u64) {
+        if tgt_count[k] != 0u32 { return false }
+    }
+    let has_char = false
+    for k in hdr..(be + 1u64) {
+        let op = ops[k]
+        if !str_op_supported(op) { return false }
+        match op {
+            .GetPropR(_, _, ni, _) => {
+                if ni.to_u64() >= chunk.name_atoms.len() || chunk.name_atoms[ni.to_u64()] != ATOM_LENGTH {
+                    return false
+                }
+            }
+            .CallMethodR(_, _, ni, _, argc, _) => {
+                if argc != 1u8 || ni.to_u64() >= chunk.name_atoms.len() {
+                    return false
+                }
+                let atom = chunk.name_atoms[ni.to_u64()]
+                if atom != ATOM_CHAR_CODE_AT && chunk.names[ni.to_u64()] != "charAt" {
+                    return false
+                }
+                has_char = true
+            }
+            _ => {}
+        }
+    }
+    has_char
 }
 
 /// Build string-scan loop programs for every eligible `IncRJump` back-edge.
@@ -69,41 +118,7 @@ pub fn build_str_programs(chunk: Chunk, ops: [RegOp], max_regs: u16) -> (Vec<Str
         let .IncRJump(_, hdr_u32) = ops[be] else { continue }
         let hdr = hdr_u32.to_u64()
         if hdr >= be || be - hdr > STR_MAX_WINDOW { continue }
-        // No external jump may enter the window interior.
-        let ok = for k in (hdr + 1u64)..(be + 1u64) {
-            if tgt_count[k] != 0u32 { break false }
-        } else { true }
-        if !ok { continue }
-        let has_char = false
-        for k in hdr..(be + 1u64) {
-            let op = ops[k]
-            if !str_op_supported(op) { ok = false; break }
-            match op {
-                .GetPropR(_, _, ni, _) => {
-                    if ni.to_u64() >= chunk.name_atoms.len() || chunk.name_atoms[ni.to_u64()] != ATOM_LENGTH {
-                        ok = false
-                        break
-                    }
-                }
-                .CallMethodR(_, _, ni, _, argc, _) => {
-                    if argc != 1u8 || ni.to_u64() >= chunk.name_atoms.len() {
-                        ok = false
-                        break
-                    }
-                    let atom = chunk.name_atoms[ni.to_u64()]
-                    if atom == ATOM_CHAR_CODE_AT {
-                        has_char = true
-                    } else if chunk.names[ni.to_u64()] == "charAt" {
-                        has_char = true
-                    } else {
-                        ok = false
-                        break
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !ok || !has_char { continue }
+        if !str_window_valid(chunk, ops, tgt_count, hdr, be) { continue }
         let wops: Vec<RegOp> = Vec.with_capacity(be - hdr + 1u64)
         for k in hdr..(be + 1u64) { wops.push(ops[k]) }
         let pid = progs.len().to_u16()
@@ -193,6 +208,423 @@ priv fn str_resolve_ascii_span(
     false
 }
 
+@inline(always)
+priv fn str_ensure_span(mut heap: Heap, mut cache: StrSpanCache, sid: StrId) -> bool {
+    if cache.sid == sid.raw { return cache.ok }
+    let bi: u64 = 0u64
+    let of: u64 = 0u64
+    let ln: u64 = 0u64
+    if !str_resolve_ascii_span(mut heap, sid, mut bi, mut of, mut ln) {
+        return false
+    }
+    cache.sid = sid.raw
+    cache.base_idx = bi
+    cache.off = of
+    cache.len = ln
+    cache.ok = true
+    true
+}
+
+@inline(always)
+priv fn str_step_load_move(op: RegOp, chunk: Chunk, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .LoadSmi(d, imm) => { regs[bp + d.to_u64()] = NanVal.from_smi(imm); true }
+        .LoadConst(d, ci) => {
+            let cu = ci.to_u64()
+            if cu >= chunk.consts.len() { return false }
+            regs[bp + d.to_u64()] = chunk.consts[cu].to_nan()
+            true
+        }
+        .LoadUndef(d) => { regs[bp + d.to_u64()] = NAN_UNDEF; true }
+        .LoadNull(d) => { regs[bp + d.to_u64()] = NAN_NULL; true }
+        .LoadBool(d, bv) => { regs[bp + d.to_u64()] = NanVal.from_bool(bv); true }
+        .LoadUninit(d) => { regs[bp + d.to_u64()] = NAN_UNINIT; true }
+        .Move(d, s) => { regs[bp + d.to_u64()] = regs[bp + s.to_u64()]; true }
+        .CheckInit(s) => !regs[bp + s.to_u64()].is_uninit()
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_step_arith_basic(op: RegOp, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .AddRR(d, a, b) => {
+            let .Some(r) = str_add_rr(regs[bp + a.to_u64()], regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = r
+            true
+        }
+        .AddRI(d, a, imm) => {
+            let va = regs[bp + a.to_u64()]
+            regs[bp + d.to_u64()] = if va.is_smi() { nan_add_smi(va.as_smi(), imm) }
+                else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() + imm.to_f64()) }
+                else { return false }
+            true
+        }
+        .SubRR(d, a, b) => {
+            let .Some(r) = str_sub_rr(regs[bp + a.to_u64()], regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = r
+            true
+        }
+        .SubRI(d, a, imm) => {
+            let va = regs[bp + a.to_u64()]
+            regs[bp + d.to_u64()] = if va.is_smi() { nan_sub_smi(va.as_smi(), imm) }
+                else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() - imm.to_f64()) }
+                else { return false }
+            true
+        }
+        .MulRR(d, a, b) => {
+            let .Some(r) = str_mul_rr(regs[bp + a.to_u64()], regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = r
+            true
+        }
+        .MulRI(d, a, imm) => {
+            let va = regs[bp + a.to_u64()]
+            regs[bp + d.to_u64()] = if va.is_smi() { nan_mul_smi(va.as_smi(), imm) }
+                else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() * imm.to_f64()) }
+                else { return false }
+            true
+        }
+        .DivRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            regs[bp + d.to_u64()] = NanVal.from_f64_raw(va.as_num_f64() / vb.as_num_f64())
+            true
+        }
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_step_arith_i32_unary(op: RegOp, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .AddI32RR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)).wrapping_add(std.i32.cast_unsigned(nan_num_to_i32(vb))))
+            regs[bp + d.to_u64()] = NanVal.from_smi(r)
+            true
+        }
+        .AddI32RI(d, a, imm) => {
+            let va = regs[bp + a.to_u64()]
+            if !va.is_number() { return false }
+            let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)).wrapping_add(std.i32.cast_unsigned(imm)))
+            regs[bp + d.to_u64()] = NanVal.from_smi(r)
+            true
+        }
+        .MulAddI32RI(d, a, k1, k2) => {
+            let va = regs[bp + a.to_u64()]
+            if !va.is_number() { return false }
+            let x = std.i32.cast_unsigned(nan_num_to_i32(va))
+            let r = std.u32.cast_signed(x.wrapping_mul(std.i32.cast_unsigned(k1)).wrapping_add(std.i32.cast_unsigned(k2)))
+            regs[bp + d.to_u64()] = NanVal.from_smi(r)
+            true
+        }
+        .NegR(d, a) => {
+            let va = regs[bp + a.to_u64()]
+            if va.is_smi() {
+                let s = va.as_smi()
+                if s == -2147483648i32 { return false }
+                regs[bp + d.to_u64()] = NanVal.from_smi(-s)
+                return true
+            }
+            if va.is_f64() {
+                regs[bp + d.to_u64()] = NanVal.from_f64_raw(-va.as_f64())
+                return true
+            }
+            false
+        }
+        .IncR(d) => {
+            let idx = bp + d.to_u64()
+            let v = regs[idx]
+            regs[idx] = if v.is_smi() { nan_add_smi(v.as_smi(), 1i32) }
+                else if v.is_f64() { NanVal.from_f64_raw(v.as_f64() + 1.0) }
+                else { return false }
+            true
+        }
+        .DecR(d) => {
+            let idx = bp + d.to_u64()
+            let v = regs[idx]
+            regs[idx] = if v.is_smi() { nan_sub_smi(v.as_smi(), 1i32) }
+                else if v.is_f64() { NanVal.from_f64_raw(v.as_f64() - 1.0) }
+                else { return false }
+            true
+        }
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_step_bit_logic(op: RegOp, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .BitAndRR(d, a, b) => {
+            let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return false }
+            let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(ia & ib)
+            true
+        }
+        .BitAndRI(d, a, imm) => {
+            let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(ia & imm)
+            true
+        }
+        .BitOrRR(d, a, b) => {
+            let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return false }
+            let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(ia | ib)
+            true
+        }
+        .BitOrRI(d, a, imm) => {
+            let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(ia | imm)
+            true
+        }
+        .BitXorRR(d, a, b) => {
+            let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return false }
+            let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(ia ^ ib)
+            true
+        }
+        .BitNotR(d, a) => {
+            let va = regs[bp + a.to_u64()]
+            if !va.is_number() { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(~nan_num_to_i32(va))
+            true
+        }
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_step_shift(op: RegOp, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .ShlRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            let sh = std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32
+            let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)) << sh)
+            regs[bp + d.to_u64()] = NanVal.from_smi(r)
+            true
+        }
+        .ShrRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            let sh = (std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32).to_i32()
+            regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) >> sh)
+            true
+        }
+        .UshrRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            let sh = std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32
+            let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> sh
+            if u > 0x7FFF_FFFFu32 { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(u.to_i32())
+            true
+        }
+        .UshrRI(d, a, sh) => {
+            let va = regs[bp + a.to_u64()]
+            if !va.is_number() { return false }
+            let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> (sh.to_u32() & 31u32)
+            if u > 0x7FFF_FFFFu32 { return false }
+            regs[bp + d.to_u64()] = NanVal.from_smi(u.to_i32())
+            true
+        }
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_step_cmp(op: RegOp, heap: Heap, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .NotR(d, a) => {
+            regs[bp + d.to_u64()] = NanVal.from_bool(!nan_is_truthy(regs[bp + a.to_u64()], heap))
+            true
+        }
+        .LtRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            regs[bp + d.to_u64()] = NanVal.from_bool(nan_lt_num(va, vb))
+            true
+        }
+        .LeRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            regs[bp + d.to_u64()] = NanVal.from_bool(nan_le_num(va, vb))
+            true
+        }
+        .GtRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            regs[bp + d.to_u64()] = NanVal.from_bool(nan_gt_num(va, vb))
+            true
+        }
+        .GeRR(d, a, b) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            if !nan_both_num(va, vb) { return false }
+            regs[bp + d.to_u64()] = NanVal.from_bool(nan_ge_num(va, vb))
+            true
+        }
+        .StrictEqRR(d, a, b) => {
+            regs[bp + d.to_u64()] = NanVal.from_bool(nan_strict_eq(regs[bp + a.to_u64()], regs[bp + b.to_u64()], heap))
+            true
+        }
+        .StrictNeRR(d, a, b) => {
+            regs[bp + d.to_u64()] = NanVal.from_bool(!nan_strict_eq(regs[bp + a.to_u64()], regs[bp + b.to_u64()], heap))
+            true
+        }
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn str_take_jump(t: u32, hdr: u64, be: u64, actual_pc: u64, ins: u64, max_ins: u64) -> StrJumpStep {
+    let tu = t.to_u64()
+    if tu < hdr || tu > be { return .Done(tu) }
+    if tu <= actual_pc && ins > max_ins { return .Fuel }
+    .Jump(tu - hdr)
+}
+
+@inline(always)
+priv fn str_step_branch(
+    op: RegOp,
+    heap: Heap,
+    mut regs: [NanVal],
+    bp: u64,
+    hdr: u64,
+    be: u64,
+    actual_pc: u64,
+    ins: u64,
+    max_ins: u64,
+) -> StrJumpStep {
+    match op {
+        .Jump(t) => str_take_jump(t, hdr, be, actual_pc, ins, max_ins)
+        .JumpIfFalse(c, t) => {
+            if !nan_is_truthy(regs[bp + c.to_u64()], heap) { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) }
+            else { .Next }
+        }
+        .JumpIfTrue(c, t) => {
+            if nan_is_truthy(regs[bp + c.to_u64()], heap) { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) }
+            else { .Next }
+        }
+        .LtRIJumpFalse(a, imm, t) => {
+            let va = regs[bp + a.to_u64()]
+            let cond = if va.is_smi() { va.as_smi() < imm }
+                else if va.is_f64() { va.as_f64() < imm.to_f64() }
+                else { return .Bail }
+            if !cond { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) } else { .Next }
+        }
+        .LeRIJumpFalse(a, imm, t) => {
+            let va = regs[bp + a.to_u64()]
+            let cond = if va.is_smi() { va.as_smi() <= imm }
+                else if va.is_f64() { va.as_f64() <= imm.to_f64() }
+                else { return .Bail }
+            if !cond { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) } else { .Next }
+        }
+        .LtRRJumpFalse(a, b, t) => {
+            let va = regs[bp + a.to_u64()]
+            let vb = regs[bp + b.to_u64()]
+            let cond = if nan_both_smi(va, vb) { va.as_smi() < vb.as_smi() }
+                else if nan_both_num(va, vb) { va.as_num_f64() < vb.as_num_f64() }
+                else { return .Bail }
+            if !cond { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) } else { .Next }
+        }
+        .StrictEqRIJumpFalse(a, imm, t) => {
+            let va = regs[bp + a.to_u64()]
+            let eq = if va.is_smi() { va.as_smi() == imm }
+                else if va.is_f64() { va.as_f64() == imm.to_f64() }
+                else { false }
+            if !eq { str_take_jump(t, hdr, be, actual_pc, ins, max_ins) } else { .Next }
+        }
+        .IncRJump(reg, t) => {
+            let idx = bp + reg.to_u64()
+            let v = regs[idx]
+            regs[idx] = if v.is_smi() { nan_add_smi(v.as_smi(), 1i32) }
+                else if v.is_f64() { NanVal.from_f64_raw(v.as_f64() + 1.0) }
+                else { return .Bail }
+            str_take_jump(t, hdr, be, actual_pc, ins, max_ins)
+        }
+        _ => .Bail
+    }
+}
+
+@inline(always)
+priv fn str_step_get_length(
+    mut heap: Heap,
+    mut cache: StrSpanCache,
+    mut regs: [NanVal],
+    bp: u64,
+    dst: u16,
+    obj_r: u16,
+) -> bool {
+    let v = regs[bp + obj_r.to_u64()]
+    if !v.is_str() { return false }
+    if !str_ensure_span(mut heap, mut cache, v.as_str()) { return false }
+    regs[bp + dst.to_u64()] = if cache.len <= 2147483647u64 {
+        NanVal.from_smi(cache.len.to_i32())
+    } else {
+        NanVal.from_f64_raw(cache.len.to_f64())
+    }
+    true
+}
+
+@inline(always)
+priv fn str_step_char_call(
+    chunk: Chunk,
+    mut heap: Heap,
+    mut cache: StrSpanCache,
+    mut regs: [NanVal],
+    bp: u64,
+    dst: u16,
+    recv_r: u16,
+    ni: u16,
+    arg_base: u16,
+) -> bool {
+    let rv = regs[bp + recv_r.to_u64()]
+    if !rv.is_str() { return false }
+    if !str_ensure_span(mut heap, mut cache, rv.as_str()) { return false }
+    let .Some(idx_i) = str_smi_or_f64_i32(regs[bp + arg_base.to_u64()]) else { return false }
+    let is_char_code_at = ni.to_u64() < chunk.name_atoms.len()
+        && chunk.name_atoms[ni.to_u64()] == ATOM_CHAR_CODE_AT
+    if idx_i < 0i32 || idx_i.to_u64() >= cache.len {
+        regs[bp + dst.to_u64()] = if is_char_code_at { NAN_NAN } else { NanVal.from_str(heap.empty_str_id()) }
+        return true
+    }
+    let b = heap.strings[cache.base_idx].byte(cache.off + idx_i.to_u64())
+    regs[bp + dst.to_u64()] = if is_char_code_at {
+        NanVal.from_smi(b.to_i32())
+    } else {
+        NanVal.from_str(heap.ascii_char_id(b))
+    }
+    true
+}
+
+@inline(always)
+priv fn str_step_value_op(op: RegOp, chunk: Chunk, heap: Heap, mut regs: [NanVal], bp: u64) -> bool {
+    match op {
+        .LoadSmi(_, _) | .LoadConst(_, _) | .LoadUndef(_) | .LoadNull(_)
+        | .LoadBool(_, _) | .LoadUninit(_) | .Move(_, _) | .CheckInit(_) => str_step_load_move(op, chunk, mut regs, bp)
+        .AddRR(_, _, _) | .AddRI(_, _, _) | .SubRR(_, _, _) | .SubRI(_, _, _)
+        | .MulRR(_, _, _) | .MulRI(_, _, _) | .DivRR(_, _, _) => str_step_arith_basic(op, mut regs, bp)
+        .AddI32RR(_, _, _) | .AddI32RI(_, _, _) | .MulAddI32RI(_, _, _, _)
+        | .NegR(_, _) | .IncR(_) | .DecR(_) => str_step_arith_i32_unary(op, mut regs, bp)
+        .BitAndRR(_, _, _) | .BitAndRI(_, _, _) | .BitOrRR(_, _, _) | .BitOrRI(_, _, _)
+        | .BitXorRR(_, _, _) | .BitNotR(_, _) => str_step_bit_logic(op, mut regs, bp)
+        .ShlRR(_, _, _) | .ShrRR(_, _, _) | .UshrRR(_, _, _) | .UshrRI(_, _, _) => str_step_shift(op, mut regs, bp)
+        .NotR(_, _) | .LtRR(_, _, _) | .LeRR(_, _, _) | .GtRR(_, _, _)
+        | .GeRR(_, _, _) | .StrictEqRR(_, _, _) | .StrictNeRR(_, _, _) => str_step_cmp(op, heap, mut regs, bp)
+        _ => false
+    }
+}
+
 /// Run a `StrProgram` window starting at its header until exit, bail, or fuel exhaustion.
 pub fn run_str_loop(
     prog: StrProgram,
@@ -210,12 +642,7 @@ pub fn run_str_loop(
     let ops = prog.ops
     let lpc: u64 = 0u64
     let ins = ins_in
-    // Cached flat/slice ASCII string backing span (zero-alloc, zero-copy).
-    let cache_sid: u32 = 4294967295u32
-    let cache_base_idx: u64 = 0u64
-    let cache_off: u64 = 0u64
-    let cache_len: u64 = 0u64
-    let cache_ok: bool = false
+    let cache = StrSpanCache {}
     loop {
         if lpc >= n_ops { return .Done(prog.exit_pc.to_u64(), ins) }
         let actual_pc = hdr + lpc
@@ -223,375 +650,35 @@ pub fn run_str_loop(
         let ins_before = ins
         ins += 1u64
         match op {
-            .LoadSmi(d, imm) => { regs[bp + d.to_u64()] = NanVal.from_smi(imm); lpc += 1u64 }
-            .LoadConst(d, ci) => {
-                let cu = ci.to_u64()
-                if cu >= chunk.consts.len() { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = chunk.consts[cu].to_nan()
-                lpc += 1u64
-            }
-            .LoadUndef(d) => { regs[bp + d.to_u64()] = NAN_UNDEF; lpc += 1u64 }
-            .LoadNull(d) => { regs[bp + d.to_u64()] = NAN_NULL; lpc += 1u64 }
-            .LoadBool(d, bv) => { regs[bp + d.to_u64()] = NanVal.from_bool(bv); lpc += 1u64 }
-            .LoadUninit(d) => { regs[bp + d.to_u64()] = NAN_UNINIT; lpc += 1u64 }
-            .Move(d, s) => { regs[bp + d.to_u64()] = regs[bp + s.to_u64()]; lpc += 1u64 }
-            .CheckInit(s) => {
-                if regs[bp + s.to_u64()].is_uninit() { return .Bail(actual_pc, ins_before) }
-                lpc += 1u64
-            }
-            .AddRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                match str_add_rr(va, vb) {
-                    .Some(r) => { regs[bp + d.to_u64()] = r; lpc += 1u64 }
-                    .None => return .Bail(actual_pc, ins_before)
+            .Jump(_) | .JumpIfFalse(_, _) | .JumpIfTrue(_, _)
+            | .LtRIJumpFalse(_, _, _) | .LeRIJumpFalse(_, _, _) | .LtRRJumpFalse(_, _, _)
+            | .StrictEqRIJumpFalse(_, _, _) | .IncRJump(_, _) => {
+                match str_step_branch(op, heap, mut regs, bp, hdr, be, actual_pc, ins, max_ins) {
+                    .Next => lpc += 1u64
+                    .Jump(next_lpc) => lpc = next_lpc
+                    .Done(tu) => return .Done(tu, ins)
+                    .Fuel => return .Fuel(ins)
+                    .Bail => return .Bail(actual_pc, ins_before)
                 }
             }
-            .AddRI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                let r = if va.is_smi() { nan_add_smi(va.as_smi(), imm) }
-                    else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() + imm.to_f64()) }
-                    else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = r
-                lpc += 1u64
-            }
-            .AddI32RR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)).wrapping_add(std.i32.cast_unsigned(nan_num_to_i32(vb))))
-                regs[bp + d.to_u64()] = NanVal.from_smi(r)
-                lpc += 1u64
-            }
-            .AddI32RI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)).wrapping_add(std.i32.cast_unsigned(imm)))
-                regs[bp + d.to_u64()] = NanVal.from_smi(r)
-                lpc += 1u64
-            }
-            .MulAddI32RI(d, a, k1, k2) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                let x = std.i32.cast_unsigned(nan_num_to_i32(va))
-                let r = std.u32.cast_signed(x.wrapping_mul(std.i32.cast_unsigned(k1)).wrapping_add(std.i32.cast_unsigned(k2)))
-                regs[bp + d.to_u64()] = NanVal.from_smi(r)
-                lpc += 1u64
-            }
-            .SubRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                match str_sub_rr(va, vb) {
-                    .Some(r) => { regs[bp + d.to_u64()] = r; lpc += 1u64 }
-                    .None => return .Bail(actual_pc, ins_before)
-                }
-            }
-            .SubRI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                let r = if va.is_smi() { nan_sub_smi(va.as_smi(), imm) }
-                    else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() - imm.to_f64()) }
-                    else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = r
-                lpc += 1u64
-            }
-            .MulRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                match str_mul_rr(va, vb) {
-                    .Some(r) => { regs[bp + d.to_u64()] = r; lpc += 1u64 }
-                    .None => return .Bail(actual_pc, ins_before)
-                }
-            }
-            .MulRI(d, a, imm) => {
-                let va = regs[bp + a.to_u64()]
-                let r = if va.is_smi() { nan_mul_smi(va.as_smi(), imm) }
-                    else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() * imm.to_f64()) }
-                    else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = r
-                lpc += 1u64
-            }
-            .DivRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_f64_raw(va.as_num_f64() / vb.as_num_f64())
-                lpc += 1u64
-            }
-            .BitAndRR(d, a, b) => {
-                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(ia & ib)
-                lpc += 1u64
-            }
-            .BitAndRI(d, a, imm) => {
-                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(ia & imm)
-                lpc += 1u64
-            }
-            .BitOrRR(d, a, b) => {
-                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(ia | ib)
-                lpc += 1u64
-            }
-            .BitOrRI(d, a, imm) => {
-                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(ia | imm)
-                lpc += 1u64
-            }
-            .BitXorRR(d, a, b) => {
-                let .Some(ia) = str_to_i32_fast(regs[bp + a.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                let .Some(ib) = str_to_i32_fast(regs[bp + b.to_u64()]) else { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(ia ^ ib)
-                lpc += 1u64
-            }
-            .ShlRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                let sh = std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32
-                let r = std.u32.cast_signed(std.i32.cast_unsigned(nan_num_to_i32(va)) << sh)
-                regs[bp + d.to_u64()] = NanVal.from_smi(r)
-                lpc += 1u64
-            }
-            .ShrRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                let sh = (std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32).to_i32()
-                regs[bp + d.to_u64()] = NanVal.from_smi(nan_num_to_i32(va) >> sh)
-                lpc += 1u64
-            }
-            .UshrRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                let sh = std.i32.cast_unsigned(nan_num_to_i32(vb)) & 31u32
-                let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> sh
-                if u > 0x7FFF_FFFFu32 { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(u.to_i32())
-                lpc += 1u64
-            }
-            .UshrRI(d, a, sh) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> (sh.to_u32() & 31u32)
-                if u > 0x7FFF_FFFFu32 { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(u.to_i32())
-                lpc += 1u64
-            }
-            .NegR(d, a) => {
-                let va = regs[bp + a.to_u64()]
-                if va.is_smi() {
-                    let s = va.as_smi()
-                    if s == -2147483648i32 { return .Bail(actual_pc, ins_before) }
-                    regs[bp + d.to_u64()] = NanVal.from_smi(-s)
-                } else if va.is_f64() {
-                    regs[bp + d.to_u64()] = NanVal.from_f64_raw(-va.as_f64())
-                } else { return .Bail(actual_pc, ins_before) }
-                lpc += 1u64
-            }
-            .NotR(d, a) => {
-                let va = regs[bp + a.to_u64()]
-                regs[bp + d.to_u64()] = NanVal.from_bool(!nan_is_truthy(va, heap))
-                lpc += 1u64
-            }
-            .BitNotR(d, a) => {
-                let va = regs[bp + a.to_u64()]
-                if !va.is_number() { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_smi(~nan_num_to_i32(va))
-                lpc += 1u64
-            }
-            .LtRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_bool(nan_lt_num(va, vb))
-                lpc += 1u64
-            }
-            .LeRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_bool(nan_le_num(va, vb))
-                lpc += 1u64
-            }
-            .GtRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_bool(nan_gt_num(va, vb))
-                lpc += 1u64
-            }
-            .GeRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                if !nan_both_num(va, vb) { return .Bail(actual_pc, ins_before) }
-                regs[bp + d.to_u64()] = NanVal.from_bool(nan_ge_num(va, vb))
-                lpc += 1u64
-            }
-            .StrictEqRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                regs[bp + d.to_u64()] = NanVal.from_bool(nan_strict_eq(va, vb, heap))
-                lpc += 1u64
-            }
-            .StrictNeRR(d, a, b) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                regs[bp + d.to_u64()] = NanVal.from_bool(!nan_strict_eq(va, vb, heap))
-                lpc += 1u64
-            }
-            .Jump(t) => {
-                let tu = t.to_u64()
-                if tu < hdr || tu > be { return .Done(tu, ins) }
-                if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                lpc = tu - hdr
-            }
-            .JumpIfFalse(c, t) => {
-                if !nan_is_truthy(regs[bp + c.to_u64()], heap) {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .JumpIfTrue(c, t) => {
-                if nan_is_truthy(regs[bp + c.to_u64()], heap) {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .LtRIJumpFalse(a, imm, t) => {
-                let va = regs[bp + a.to_u64()]
-                let cond = if va.is_smi() { va.as_smi() < imm }
-                    else if va.is_f64() { va.as_f64() < imm.to_f64() }
-                    else { return .Bail(actual_pc, ins_before) }
-                if !cond {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .LeRIJumpFalse(a, imm, t) => {
-                let va = regs[bp + a.to_u64()]
-                let cond = if va.is_smi() { va.as_smi() <= imm }
-                    else if va.is_f64() { va.as_f64() <= imm.to_f64() }
-                    else { return .Bail(actual_pc, ins_before) }
-                if !cond {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .LtRRJumpFalse(a, b, t) => {
-                let va = regs[bp + a.to_u64()]
-                let vb = regs[bp + b.to_u64()]
-                let cond = if nan_both_smi(va, vb) { va.as_smi() < vb.as_smi() }
-                    else if nan_both_num(va, vb) { va.as_num_f64() < vb.as_num_f64() }
-                    else { return .Bail(actual_pc, ins_before) }
-                if !cond {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .StrictEqRIJumpFalse(a, imm, t) => {
-                let va = regs[bp + a.to_u64()]
-                let eq = if va.is_smi() { va.as_smi() == imm }
-                    else if va.is_f64() { va.as_f64() == imm.to_f64() }
-                    else { false }
-                if !eq {
-                    let tu = t.to_u64()
-                    if tu < hdr || tu > be { return .Done(tu, ins) }
-                    if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                    lpc = tu - hdr
-                } else { lpc += 1u64 }
-            }
-            .IncRJump(reg, t) => {
-                let idx = bp + reg.to_u64()
-                let v = regs[idx]
-                if v.is_smi() {
-                    regs[idx] = nan_add_smi(v.as_smi(), 1i32)
-                } else if v.is_f64() {
-                    regs[idx] = NanVal.from_f64_raw(v.as_f64() + 1.0)
-                } else {
+            .GetPropR(dst, obj_r, _, _) => {
+                if !str_step_get_length(mut heap, mut cache, mut regs, bp, dst, obj_r) {
                     return .Bail(actual_pc, ins_before)
                 }
-                let tu = t.to_u64()
-                if tu < hdr || tu > be { return .Done(tu, ins) }
-                if tu <= actual_pc && ins > max_ins { return .Fuel(ins) }
-                lpc = tu - hdr
-            }
-            .IncR(d) => {
-                let idx = bp + d.to_u64()
-                let v = regs[idx]
-                if v.is_smi() { regs[idx] = nan_add_smi(v.as_smi(), 1i32) }
-                else if v.is_f64() { regs[idx] = NanVal.from_f64_raw(v.as_f64() + 1.0) }
-                else { return .Bail(actual_pc, ins_before) }
                 lpc += 1u64
             }
-            .DecR(d) => {
-                let idx = bp + d.to_u64()
-                let v = regs[idx]
-                if v.is_smi() { regs[idx] = nan_sub_smi(v.as_smi(), 1i32) }
-                else if v.is_f64() { regs[idx] = NanVal.from_f64_raw(v.as_f64() - 1.0) }
-                else { return .Bail(actual_pc, ins_before) }
-                lpc += 1u64
-            }
-            .GetPropR(dst, obj_r, ni, _) => {
-                let v = regs[bp + obj_r.to_u64()]
-                if !v.is_str() { return .Bail(actual_pc, ins_before) }
-                let sid = v.as_str()
-                if cache_sid != sid.raw {
-                    if !str_resolve_ascii_span(mut heap, sid, mut cache_base_idx, mut cache_off, mut cache_len) {
-                        return .Bail(actual_pc, ins_before)
-                    }
-                    cache_sid = sid.raw
-                    cache_ok = true
-                }
-                if !cache_ok { return .Bail(actual_pc, ins_before) }
-                let _ = ni
-                regs[bp + dst.to_u64()] = if cache_len <= 2147483647u64 { NanVal.from_smi(cache_len.to_i32()) } else { NanVal.from_f64_raw(cache_len.to_f64()) }
-                lpc += 1u64
-            }
-            .CallMethodR(dst, recv_r, ni, arg_base, argc, _) => {
-                let _ = argc
-                let rv = regs[bp + recv_r.to_u64()]
-                if !rv.is_str() { return .Bail(actual_pc, ins_before) }
-                let sid = rv.as_str()
-                if cache_sid != sid.raw {
-                    if !str_resolve_ascii_span(mut heap, sid, mut cache_base_idx, mut cache_off, mut cache_len) {
-                        return .Bail(actual_pc, ins_before)
-                    }
-                    cache_sid = sid.raw
-                    cache_ok = true
-                }
-                let arg = regs[bp + arg_base.to_u64()]
-                let idx_i: i32 = match str_smi_or_f64_i32(arg) {
-                    .Some(iv) => iv,
-                    .None => return .Bail(actual_pc, ins_before)
-                }
-                let is_char_code_at = ni.to_u64() < chunk.name_atoms.len()
-                    && chunk.name_atoms[ni.to_u64()] == ATOM_CHAR_CODE_AT
-                if idx_i < 0i32 || idx_i.to_u64() >= cache_len {
-                    regs[bp + dst.to_u64()] = if is_char_code_at { NAN_NAN } else { NanVal.from_str(heap.empty_str_id()) }
-                } else {
-                    let b = heap.strings[cache_base_idx].byte(cache_off + idx_i.to_u64())
-                    if is_char_code_at {
-                        regs[bp + dst.to_u64()] = NanVal.from_smi(b.to_i32())
-                    } else {
-                        regs[bp + dst.to_u64()] = NanVal.from_str(heap.ascii_char_id(b))
-                    }
+            .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+                if !str_step_char_call(chunk, mut heap, mut cache, mut regs, bp, dst, recv_r, ni, arg_base) {
+                    return .Bail(actual_pc, ins_before)
                 }
                 lpc += 1u64
             }
-            _ => return .Bail(actual_pc, ins_before)
+            _ => {
+                if !str_step_value_op(op, chunk, heap, mut regs, bp) {
+                    return .Bail(actual_pc, ins_before)
+                }
+                lpc += 1u64
+            }
         }
     }
 }

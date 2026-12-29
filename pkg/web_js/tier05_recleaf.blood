@@ -74,6 +74,25 @@ pub struct RecProgram {
     pub fk_rec_steps: u8 = 0u8
 }
 
+@derive(Copy)
+priv struct RecRegs {
+    r0: i64 = 0i64
+    r1: i64 = 0i64
+    r2: i64 = 0i64
+    r3: i64 = 0i64
+    r4: i64 = 0i64
+    r5: i64 = 0i64
+    r6: i64 = 0i64
+    r7: i64 = 0i64
+}
+
+@derive(Copy)
+priv enum RecCmpFuse {
+    NotCmp
+    Reject
+    Fused(RecInstr)
+}
+
 @inline(always)
 priv fn rec_i32_ok(v: i64) -> bool {
     v >= -2147483648i64 && v <= 2147483647i64
@@ -85,41 +104,30 @@ priv fn rec_to_i32_i64(v: i64) -> i64 {
 }
 
 @inline(always)
-priv fn rec_reg_get(r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64, r7: i64, idx: u8) -> i64 {
+priv fn rec_reg_get(regs: RecRegs, idx: u8) -> i64 {
     match idx {
-        0u8 => r0
-        1u8 => r1
-        2u8 => r2
-        3u8 => r3
-        4u8 => r4
-        5u8 => r5
-        6u8 => r6
-        _ => r7
+        0u8 => regs.r0
+        1u8 => regs.r1
+        2u8 => regs.r2
+        3u8 => regs.r3
+        4u8 => regs.r4
+        5u8 => regs.r5
+        6u8 => regs.r6
+        _ => regs.r7
     }
 }
 
 @inline(always)
-priv fn rec_reg_set(
-    mut r0: i64,
-    mut r1: i64,
-    mut r2: i64,
-    mut r3: i64,
-    mut r4: i64,
-    mut r5: i64,
-    mut r6: i64,
-    mut r7: i64,
-    idx: u8,
-    v: i64,
-) {
+priv fn rec_reg_set(mut regs: RecRegs, idx: u8, v: i64) {
     match idx {
-        0u8 => r0 = v
-        1u8 => r1 = v
-        2u8 => r2 = v
-        3u8 => r3 = v
-        4u8 => r4 = v
-        5u8 => r5 = v
-        6u8 => r6 = v
-        _ => r7 = v
+        0u8 => regs.r0 = v
+        1u8 => regs.r1 = v
+        2u8 => regs.r2 = v
+        3u8 => regs.r3 = v
+        4u8 => regs.r4 = v
+        5u8 => regs.r5 = v
+        6u8 => regs.r6 = v
+        _ => regs.r7 = v
     }
 }
 
@@ -146,6 +154,209 @@ priv fn rec_eval_cmp(kind: u8, va: i64, vb: i64) -> bool {
     }
 }
 
+priv fn rec_mark_jump_targets(ops: [RegOp], mut is_tgt: [bool; 32]) -> bool {
+    let n = ops.len
+    for i in 0u64..n {
+        if reg_op_jump_target(ops[i]) is .Some(t) {
+            let tu = t.to_u64()
+            if tu >= n { return false }
+            is_tgt[tu] = true
+        }
+    }
+    true
+}
+
+priv fn rec_try_fuse_cmp_branch(ops: [RegOp], is_tgt: [bool; 32], i: u64) -> RecCmpFuse {
+    if i + 1u64 >= ops.len || is_tgt[i + 1u64] { return .NotCmp }
+    let .Some((ck, cd, ca, cb)) = rec_cmp_kind(ops[i]) else { return .NotCmp }
+    if cd >= 8u16 || ca >= 8u16 || cb >= 8u16 { return .Reject }
+    match ops[i + 1u64] {
+        .JumpIfFalse(cr, tgt) if cr == cd => {
+            .Fused(RecInstr { tag: REC_OP_CMP_JF, a: ca.to_u8(), b: cb.to_u8(), c: ck, imm: tgt.to_i32() })
+        }
+        .JumpIfTrue(cr, tgt) if cr == cd => {
+            .Fused(RecInstr { tag: REC_OP_CMP_JT, a: ca.to_u8(), b: cb.to_u8(), c: ck, imm: tgt.to_i32() })
+        }
+        _ => .Reject
+    }
+}
+
+priv fn rec_record_self_call(
+    ni: u16,
+    ic_i: u16,
+    mut has_self_call: bool,
+    mut self_ni: u16,
+    mut self_ic: u16,
+) -> bool {
+    if !has_self_call {
+        has_self_call = true
+        self_ni = ni
+        self_ic = ic_i
+        return true
+    }
+    ni == self_ni
+}
+
+priv fn rec_ins_rr(tag: u8, d: u16, a: u16, b: u16) -> Option<RecInstr> {
+    if d < 8u16 && a < 8u16 && b < 8u16 {
+        .Some(RecInstr { tag, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
+    } else { .None }
+}
+
+priv fn rec_ins_ri(tag: u8, d: u16, a: u16, imm: i32) -> Option<RecInstr> {
+    if d < 8u16 && a < 8u16 {
+        .Some(RecInstr { tag, a: d.to_u8(), b: a.to_u8(), imm })
+    } else { .None }
+}
+
+priv fn rec_ins_r1(tag: u8, d: u16, imm: i32) -> Option<RecInstr> {
+    if d < 8u16 { .Some(RecInstr { tag, a: d.to_u8(), imm }) } else { .None }
+}
+
+priv fn rec_lower_alu_op(op: RegOp, consts: [NanVal]) -> Option<RecInstr> {
+    match op {
+        .LoadConst(d, ci) => {
+            let cidx = ci.to_u64()
+            if cidx < consts.len && consts[cidx].is_smi() {
+                rec_ins_r1(REC_OP_LOAD_SMI, d, consts[cidx].as_smi())
+            } else { .None }
+        }
+        .LoadSmi(d, imm) => rec_ins_r1(REC_OP_LOAD_SMI, d, imm)
+        .Move(d, s) => rec_ins_ri(REC_OP_MOVE, d, s, 0i32)
+        .AddRR(d, a, b) => rec_ins_rr(REC_OP_ADD_RR, d, a, b)
+        .AddRI(d, a, imm) => rec_ins_ri(REC_OP_ADD_RI, d, a, imm)
+        .AddI32RR(d, a, b) => rec_ins_rr(REC_OP_ADD_I32_RR, d, a, b)
+        .AddI32RI(d, a, imm) => rec_ins_ri(REC_OP_ADD_I32_RI, d, a, imm)
+        .SubRR(d, a, b) => rec_ins_rr(REC_OP_SUB_RR, d, a, b)
+        .SubRI(d, a, imm) => rec_ins_ri(REC_OP_SUB_RI, d, a, imm)
+        .MulRR(d, a, b) => rec_ins_rr(REC_OP_MUL_RR, d, a, b)
+        .MulRI(d, a, imm) => rec_ins_ri(REC_OP_MUL_RI, d, a, imm)
+        .BitAndRR(d, a, b) => rec_ins_rr(REC_OP_BIT_AND_RR, d, a, b)
+        .BitAndRI(d, a, imm) => rec_ins_ri(REC_OP_BIT_AND_RI, d, a, imm)
+        .BitOrRR(d, a, b) => rec_ins_rr(REC_OP_BIT_OR_RR, d, a, b)
+        .BitOrRI(d, a, imm) => rec_ins_ri(REC_OP_BIT_OR_RI, d, a, imm)
+        .BitXorRR(d, a, b) => rec_ins_rr(REC_OP_BIT_XOR_RR, d, a, b)
+        .NegR(d, a) => rec_ins_ri(REC_OP_NEG_R, d, a, 0i32)
+        .IncR(d) => rec_ins_r1(REC_OP_INC_R, d, 0i32)
+        .DecR(d) => rec_ins_r1(REC_OP_DEC_R, d, 0i32)
+        _ => .None
+    }
+}
+
+priv fn rec_lower_ctrl_op(
+    op: RegOp,
+    num_params: u32,
+    mut has_self_call: bool,
+    mut self_ni: u16,
+    mut self_ic: u16,
+) -> Option<RecInstr> {
+    match op {
+        .Jump(t) => .Some(RecInstr { tag: REC_OP_JUMP, imm: t.to_i32() })
+        .LtRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_LT_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
+        .LeRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_LE_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
+        .LtRRJumpFalse(a, b, t) if a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_LT_RR_JF, a: a.to_u8(), b: b.to_u8(), imm: t.to_i32() })
+        .StrictEqRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_EQ_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
+        .CallVar1SubRI(d, arg_r, sub_imm, ni, ic_i) if d < 8u16 && arg_r < 8u16 && num_params == 1u32 => {
+            if !rec_record_self_call(ni, ic_i, mut has_self_call, mut self_ni, mut self_ic) { return .None }
+            .Some(RecInstr { tag: REC_OP_SELF_CALL1_SUB, a: d.to_u8(), b: arg_r.to_u8(), imm: sub_imm })
+        }
+        .CallVarR(d, ni, arg_base, argc, ic_i) if d < 8u16 && argc.to_u32() == num_params => {
+            if !rec_record_self_call(ni, ic_i, mut has_self_call, mut self_ni, mut self_ic) { return .None }
+            if argc == 1u8 && arg_base < 8u16 {
+                .Some(RecInstr { tag: REC_OP_SELF_CALL1, a: d.to_u8(), b: arg_base.to_u8() })
+            } else if argc == 2u8 && arg_base + 1u16 < 8u16 {
+                .Some(RecInstr { tag: REC_OP_SELF_CALL2, a: d.to_u8(), b: arg_base.to_u8(), c: (arg_base + 1u16).to_u8() })
+            } else { .None }
+        }
+        .ReturnR(a) if a < 8u16 => .Some(RecInstr { tag: REC_OP_RETURN, a: a.to_u8() })
+        .AddReturnR(a, b) if a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_RETURN, a: a.to_u8(), b: b.to_u8() })
+        _ => .None
+    }
+}
+
+priv fn rec_remap_jumps(mut out_ops: [RecInstr; 32], out_len: u64, n: u64, pc_map: [u8; 32]) -> bool {
+    for j in 0u64..out_len {
+        let tag = out_ops[j].tag
+        if tag == REC_OP_JUMP || tag == REC_OP_LT_RR_JF || tag == REC_OP_CMP_JF || tag == REC_OP_CMP_JT {
+            let old_t = out_ops[j].imm.to_u64()
+            if old_t >= n { return false }
+            out_ops[j].imm = pc_map[old_t].to_i32()
+        } else if tag == REC_OP_LT_RI_JF || tag == REC_OP_LE_RI_JF || tag == REC_OP_EQ_RI_JF {
+            let old_t = out_ops[j].b.to_u64()
+            if old_t >= n { return false }
+            out_ops[j].b = pc_map[old_t]
+        }
+    }
+    true
+}
+
+priv fn rec_match_bin_add_tail(out_vec: [RecInstr], rec_pc: u64, r1: u8, r2: u8) -> u8 {
+    let tail = out_vec[rec_pc + 2u64]
+    if tail.tag == REC_OP_ADD_RETURN
+        && ((tail.a == r1 && tail.b == r2) || (tail.a == r2 && tail.b == r1))
+    {
+        return 4u8
+    }
+    if rec_pc + 4u64 <= out_vec.len
+        && tail.tag == REC_OP_ADD_RR
+        && ((tail.b == r1 && tail.c == r2) || (tail.b == r2 && tail.c == r1))
+        && out_vec[rec_pc + 3u64].tag == REC_OP_RETURN
+        && out_vec[rec_pc + 3u64].a == tail.a
+    {
+        return 5u8
+    }
+    0u8
+}
+
+/// Recognize direct 1-param binary additive recurrence:
+///   if (n < K | n <= K) return (n | C);
+///   return self(n - d1) + self(n - d2);
+/// Uses zero-dispatch native Blood recursion with identical step budget, depth, and i32 guards.
+priv fn rec_detect_bin_add_fast(out_vec: [RecInstr], num_params: u32, mut prog: RecProgram) {
+    let out_len = out_vec.len
+    if num_params != 1u32 || out_len < 5u64 { return }
+    let op0 = out_vec[0]
+    if (op0.tag != REC_OP_LT_RI_JF && op0.tag != REC_OP_LE_RI_JF) || op0.a != 0u8 { return }
+    let rec_pc = op0.b.to_u64()
+    if rec_pc + 3u64 > out_len { return }
+
+    let fk_base_const = false
+    let fk_base_val: i32 = 0i32
+    let fk_base_steps: u8 = 0u8
+    if rec_pc == 2u64 && out_vec[1].tag == REC_OP_RETURN && out_vec[1].a == 0u8 {
+        fk_base_steps = 2u8
+    } else if rec_pc == 3u64
+        && out_vec[1].tag == REC_OP_LOAD_SMI
+        && out_vec[2].tag == REC_OP_RETURN
+        && out_vec[2].a == out_vec[1].a
+    {
+        fk_base_const = true
+        fk_base_val = out_vec[1].imm
+        fk_base_steps = 3u8
+    } else {
+        return
+    }
+
+    let c1 = out_vec[rec_pc]
+    let c2 = out_vec[rec_pc + 1u64]
+    if c1.tag != REC_OP_SELF_CALL1_SUB || c1.b != 0u8 || c1.a == 0u8
+        || c2.tag != REC_OP_SELF_CALL1_SUB || c2.b != 0u8 || c2.a == c1.a
+    {
+        return
+    }
+    let rec_steps = rec_match_bin_add_tail(out_vec, rec_pc, c1.a, c2.a)
+    if rec_steps == 0u8 { return }
+    prog.fast_kind = 1u8
+    prog.fk_le = op0.tag == REC_OP_LE_RI_JF
+    prog.fk_base_const = fk_base_const
+    prog.fk_thresh = op0.imm
+    prog.fk_base_val = fk_base_val
+    prog.fk_d1 = c1.imm
+    prog.fk_d2 = c2.imm
+    prog.fk_base_steps = fk_base_steps
+    prog.fk_rec_steps = rec_steps
+}
+
 /// Compile a `RegChunk` into a `RecProgram` if it is a pure small-int self-recursive function.
 pub fn detect_rec_leaf(chunk: Chunk, ops: [RegOp], consts: [NanVal], num_locals: u16, max_regs: u16) -> Option<RecProgram> {
     if !chunk.is_fast_frame || chunk.this_slot.is_some() || !chunk.self_name.is_empty() {
@@ -159,15 +370,8 @@ pub fn detect_rec_leaf(chunk: Chunk, ops: [RegOp], consts: [NanVal], num_locals:
         return .None
     }
 
-    // Track jump targets so fused cmp+branch does not skip a jump target.
     let is_tgt: [bool; 32] = [false; 32]
-    for i in 0u64..n {
-        if reg_op_jump_target(ops[i]) is .Some(t) {
-            let tu = t.to_u64()
-            if tu >= n { return .None }
-            is_tgt[tu] = true
-        }
-    }
+    if !rec_mark_jump_targets(ops, mut is_tgt) { return .None }
 
     let out_ops: [RecInstr; 32] = [RecInstr {}; 32]
     let pc_map: [u8; 32] = [0u8; 32]
@@ -179,194 +383,42 @@ pub fn detect_rec_leaf(chunk: Chunk, ops: [RegOp], consts: [NanVal], num_locals:
     let i: u64 = 0u64
     while i < n {
         pc_map[i] = out_len.to_u8()
-        // Fuse compare + JumpIfFalse / JumpIfTrue so booleans never enter i64 registers.
-        if i + 1u64 < n && !is_tgt[i + 1u64] {
-            if rec_cmp_kind(ops[i]) is .Some((ck, cd, ca, cb)) {
-                if cd >= 8u16 || ca >= 8u16 || cb >= 8u16 { return .None }
-                if ops[i + 1u64] is .JumpIfFalse(cr, tgt) && cr == cd {
-                    pc_map[i + 1u64] = out_len.to_u8()
-                    out_ops[out_len] = RecInstr { tag: REC_OP_CMP_JF, a: ca.to_u8(), b: cb.to_u8(), c: ck, imm: tgt.to_i32() }
-                    out_len += 1u64
-                    i += 2u64
-                    continue
-                }
-                if ops[i + 1u64] is .JumpIfTrue(cr, tgt) && cr == cd {
-                    pc_map[i + 1u64] = out_len.to_u8()
-                    out_ops[out_len] = RecInstr { tag: REC_OP_CMP_JT, a: ca.to_u8(), b: cb.to_u8(), c: ck, imm: tgt.to_i32() }
-                    out_len += 1u64
-                    i += 2u64
-                    continue
-                }
-                return .None
+        match rec_try_fuse_cmp_branch(ops, is_tgt, i) {
+            .Fused(fins) => {
+                pc_map[i + 1u64] = out_len.to_u8()
+                out_ops[out_len] = fins
+                out_len += 1u64
+                i += 2u64
+                continue
             }
+            .Reject => return .None
+            .NotCmp => {}
         }
-        let instr: Option<RecInstr> = match ops[i] {
-            .LoadConst(d, ci) => {
-                let cidx = ci.to_u64()
-                if d < 8u16 && cidx < consts.len && consts[cidx].is_smi() {
-                    .Some(RecInstr { tag: REC_OP_LOAD_SMI, a: d.to_u8(), imm: consts[cidx].as_smi() })
-                } else { .None }
-            }
-            .LoadSmi(d, imm) if d < 8u16 => .Some(RecInstr { tag: REC_OP_LOAD_SMI, a: d.to_u8(), imm })
-            .Move(d, s) if d < 8u16 && s < 8u16 => .Some(RecInstr { tag: REC_OP_MOVE, a: d.to_u8(), b: s.to_u8() })
-            .AddRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .AddRI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .AddI32RR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_I32_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .AddI32RI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_I32_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .SubRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_SUB_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .SubRI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_SUB_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .MulRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_MUL_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .MulRI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_MUL_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .BitAndRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_BIT_AND_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .BitAndRI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_BIT_AND_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .BitOrRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_BIT_OR_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .BitOrRI(d, a, imm) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_BIT_OR_RI, a: d.to_u8(), b: a.to_u8(), imm })
-            .BitXorRR(d, a, b) if d < 8u16 && a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_BIT_XOR_RR, a: d.to_u8(), b: a.to_u8(), c: b.to_u8() })
-            .NegR(d, a) if d < 8u16 && a < 8u16 => .Some(RecInstr { tag: REC_OP_NEG_R, a: d.to_u8(), b: a.to_u8() })
-            .IncR(d) if d < 8u16 => .Some(RecInstr { tag: REC_OP_INC_R, a: d.to_u8() })
-            .DecR(d) if d < 8u16 => .Some(RecInstr { tag: REC_OP_DEC_R, a: d.to_u8() })
-            .Jump(t) => .Some(RecInstr { tag: REC_OP_JUMP, imm: t.to_i32() })
-            .LtRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_LT_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
-            .LeRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_LE_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
-            .LtRRJumpFalse(a, b, t) if a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_LT_RR_JF, a: a.to_u8(), b: b.to_u8(), imm: t.to_i32() })
-            .StrictEqRIJumpFalse(a, imm, t) if a < 8u16 => .Some(RecInstr { tag: REC_OP_EQ_RI_JF, a: a.to_u8(), b: t.to_u8(), imm })
-            .CallVar1SubRI(d, arg_r, sub_imm, ni, ic_i) if d < 8u16 && arg_r < 8u16 && chunk.num_params == 1u32 => {
-                if !has_self_call {
-                    has_self_call = true
-                    self_ni = ni
-                    self_ic = ic_i
-                } else if ni != self_ni {
-                    return .None
-                }
-                .Some(RecInstr { tag: REC_OP_SELF_CALL1_SUB, a: d.to_u8(), b: arg_r.to_u8(), imm: sub_imm })
-            }
-            .CallVarR(d, ni, arg_base, argc, ic_i) if d < 8u16 && argc.to_u32() == chunk.num_params => {
-                if !has_self_call {
-                    has_self_call = true
-                    self_ni = ni
-                    self_ic = ic_i
-                } else if ni != self_ni {
-                    return .None
-                }
-                if argc == 1u8 && arg_base < 8u16 {
-                    .Some(RecInstr { tag: REC_OP_SELF_CALL1, a: d.to_u8(), b: arg_base.to_u8() })
-                } else if argc == 2u8 && arg_base + 1u16 < 8u16 {
-                    .Some(RecInstr { tag: REC_OP_SELF_CALL2, a: d.to_u8(), b: arg_base.to_u8(), c: (arg_base + 1u16).to_u8() })
-                } else { .None }
-            }
-            .ReturnR(a) if a < 8u16 => .Some(RecInstr { tag: REC_OP_RETURN, a: a.to_u8() })
-            .AddReturnR(a, b) if a < 8u16 && b < 8u16 => .Some(RecInstr { tag: REC_OP_ADD_RETURN, a: a.to_u8(), b: b.to_u8() })
-            _ => .None
+        let ins_opt: Option<RecInstr> = match rec_lower_alu_op(ops[i], consts) {
+            .Some(ins) => .Some(ins)
+            .None => rec_lower_ctrl_op(ops[i], chunk.num_params, mut has_self_call, mut self_ni, mut self_ic)
         }
-        let .Some(ins) = instr else { return .None }
+        let .Some(ins) = ins_opt else { return .None }
         out_ops[out_len] = ins
         out_len += 1u64
         i += 1u64
     }
 
-    if !has_self_call || out_len == 0u64 {
-        return .None
-    }
-    // Remap all jump targets through pc_map.
-    for j in 0u64..out_len {
-        let tag = out_ops[j].tag
-        if tag == REC_OP_JUMP || tag == REC_OP_LT_RR_JF || tag == REC_OP_CMP_JF || tag == REC_OP_CMP_JT {
-            let old_t = out_ops[j].imm.to_u64()
-            if old_t >= n { return .None }
-            out_ops[j].imm = pc_map[old_t].to_i32()
-        } else if tag == REC_OP_LT_RI_JF || tag == REC_OP_LE_RI_JF || tag == REC_OP_EQ_RI_JF {
-            let old_t = out_ops[j].b.to_u64()
-            if old_t >= n { return .None }
-            out_ops[j].b = pc_map[old_t]
-        }
-    }
+    if !has_self_call || out_len == 0u64 { return .None }
+    if !rec_remap_jumps(mut out_ops, out_len, n, pc_map) { return .None }
 
     let out_vec: Vec<RecInstr> = Vec.with_capacity(out_len)
     for j in 0u64..out_len { out_vec.push(out_ops[j]) }
 
-    // Recognize direct 1-param binary additive recurrence:
-    //   if (n < K | n <= K) return (n | C);
-    //   return self(n - d1) + self(n - d2);
-    // Uses zero-dispatch native Blood recursion with identical step budget, depth, and i32 guards.
-    let fast_kind: u8 = 0u8
-    let fk_le = false
-    let fk_base_const = false
-    let fk_thresh: i32 = 0i32
-    let fk_base_val: i32 = 0i32
-    let fk_d1: i32 = 0i32
-    let fk_d2: i32 = 0i32
-    let fk_base_steps: u8 = 0u8
-    let fk_rec_steps: u8 = 0u8
-    if chunk.num_params == 1u32 && out_len >= 5u64 {
-        let op0 = out_vec[0]
-        if (op0.tag == REC_OP_LT_RI_JF || op0.tag == REC_OP_LE_RI_JF) && op0.a == 0u8 {
-            let rec_pc = op0.b.to_u64()
-            let base_ok = false
-            if rec_pc == 2u64 && out_vec[1].tag == REC_OP_RETURN && out_vec[1].a == 0u8 {
-                base_ok = true
-                fk_base_const = false
-                fk_base_steps = 2u8
-            } else if rec_pc == 3u64
-                && out_vec[1].tag == REC_OP_LOAD_SMI
-                && out_vec[2].tag == REC_OP_RETURN
-                && out_vec[2].a == out_vec[1].a
-            {
-                base_ok = true
-                fk_base_const = true
-                fk_base_val = out_vec[1].imm
-                fk_base_steps = 3u8
-            }
-            if base_ok && rec_pc + 3u64 <= out_len {
-                let c1 = out_vec[rec_pc]
-                let c2 = out_vec[rec_pc + 1u64]
-                if c1.tag == REC_OP_SELF_CALL1_SUB && c1.b == 0u8 && c1.a != 0u8
-                    && c2.tag == REC_OP_SELF_CALL1_SUB && c2.b == 0u8 && c2.a != c1.a
-                {
-                    let tail = out_vec[rec_pc + 2u64]
-                    let rec_ok = if tail.tag == REC_OP_ADD_RETURN
-                        && ((tail.a == c1.a && tail.b == c2.a) || (tail.a == c2.a && tail.b == c1.a))
-                    {
-                        fk_rec_steps = 4u8
-                        true
-                    } else if rec_pc + 4u64 <= out_len
-                        && tail.tag == REC_OP_ADD_RR
-                        && ((tail.b == c1.a && tail.c == c2.a) || (tail.b == c2.a && tail.c == c1.a))
-                        && out_vec[rec_pc + 3u64].tag == REC_OP_RETURN
-                        && out_vec[rec_pc + 3u64].a == tail.a
-                    {
-                        fk_rec_steps = 5u8
-                        true
-                    } else {
-                        false
-                    }
-                    if rec_ok {
-                        fast_kind = 1u8
-                        fk_le = op0.tag == REC_OP_LE_RI_JF
-                        fk_thresh = op0.imm
-                        fk_d1 = c1.imm
-                        fk_d2 = c2.imm
-                    }
-                }
-            }
-        }
-    }
-
-    .Some(RecProgram {
+    let prog = RecProgram {
         ops: move out_vec
         op_count: out_len.to_u8()
         num_params: chunk.num_params.to_u8()
         self_name_idx: self_ni
         self_ic_idx: self_ic
-        fast_kind
-        fk_le
-        fk_base_const
-        fk_thresh
-        fk_base_val
-        fk_d1
-        fk_d2
-        fk_base_steps
-        fk_rec_steps
-    })
+    }
+    rec_detect_bin_add_fast(prog.ops, chunk.num_params, mut prog)
+    .Some(move prog)
 }
 
 /// Verify that `self_name` in `fn_parent_env` resolves directly (with no `with` scope)
@@ -417,6 +469,105 @@ priv fn verify_rec_self_binding(
     false
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn rec_store_checked(mut regs: RecRegs, dst: u8, v: i64) -> bool {
+    if !rec_i32_ok(v) { return false }
+    rec_reg_set(mut regs, dst, v)
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rec_store_mul(mut regs: RecRegs, dst: u8, va: i64, vb: i64) -> bool {
+    if (va == 0i64 && vb < 0i64) || (vb == 0i64 && va < 0i64) { return false }
+    let p = va * vb
+    if !rec_i32_ok(p) { return false }
+    rec_reg_set(mut regs, dst, p)
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rec_store_neg(mut regs: RecRegs, dst: u8, va: i64) -> bool {
+    if va == 0i64 || va == -2147483648i64 { return false }
+    rec_reg_set(mut regs, dst, -va)
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rec_take_branch(cond: bool, tgt: u8, mut pc: u8, mut local_steps: u64, mut steps: u64, budget: u64) -> bool {
+    if !cond { return true }
+    if tgt < pc {
+        steps += local_steps
+        local_steps = 0u64
+        if steps > budget { return false }
+    }
+    pc = tgt
+    true
+}
+
+@derive(Copy)
+priv enum RecStep {
+    Cont
+    Call(i64, i64)
+    Ret(i64)
+    Bail
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rec_step_one(
+    ins: RecInstr,
+    mut regs: RecRegs,
+    mut pc: u8,
+    mut local_steps: u64,
+    mut steps: u64,
+    budget: u64,
+) -> RecStep {
+    let ok: bool = match ins.tag {
+        1u8 => { rec_reg_set(mut regs, ins.a, ins.imm.to_i64()); true }
+        2u8 => { rec_reg_set(mut regs, ins.a, rec_reg_get(regs, ins.b)); true }
+        3u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.b) + rec_reg_get(regs, ins.c))
+        4u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.b) + ins.imm.to_i64())
+        5u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) + rec_reg_get(regs, ins.c))); true }
+        6u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) + ins.imm.to_i64())); true }
+        7u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.b) - rec_reg_get(regs, ins.c))
+        8u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.b) - ins.imm.to_i64())
+        9u8 => rec_store_mul(mut regs, ins.a, rec_reg_get(regs, ins.b), rec_reg_get(regs, ins.c))
+        10u8 => rec_store_mul(mut regs, ins.a, rec_reg_get(regs, ins.b), ins.imm.to_i64())
+        11u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) & rec_reg_get(regs, ins.c))); true }
+        12u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) & ins.imm.to_i64())); true }
+        13u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) | rec_reg_get(regs, ins.c))); true }
+        14u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) | ins.imm.to_i64())); true }
+        15u8 => { rec_reg_set(mut regs, ins.a, rec_to_i32_i64(rec_reg_get(regs, ins.b) ^ rec_reg_get(regs, ins.c))); true }
+        16u8 => rec_store_neg(mut regs, ins.a, rec_reg_get(regs, ins.b))
+        17u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.a) + 1i64)
+        18u8 => rec_store_checked(mut regs, ins.a, rec_reg_get(regs, ins.a) - 1i64)
+        19u8 => rec_take_branch(true, ins.imm.to_u8(), mut pc, mut local_steps, mut steps, budget)
+        20u8 => rec_take_branch(!(rec_reg_get(regs, ins.a) < ins.imm.to_i64()), ins.b, mut pc, mut local_steps, mut steps, budget)
+        21u8 => rec_take_branch(!(rec_reg_get(regs, ins.a) <= ins.imm.to_i64()), ins.b, mut pc, mut local_steps, mut steps, budget)
+        22u8 => rec_take_branch(!(rec_reg_get(regs, ins.a) < rec_reg_get(regs, ins.b)), ins.imm.to_u8(), mut pc, mut local_steps, mut steps, budget)
+        23u8 => rec_take_branch(rec_reg_get(regs, ins.a) != ins.imm.to_i64(), ins.b, mut pc, mut local_steps, mut steps, budget)
+        24u8 => rec_take_branch(!rec_eval_cmp(ins.c, rec_reg_get(regs, ins.a), rec_reg_get(regs, ins.b)), ins.imm.to_u8(), mut pc, mut local_steps, mut steps, budget)
+        25u8 => rec_take_branch(rec_eval_cmp(ins.c, rec_reg_get(regs, ins.a), rec_reg_get(regs, ins.b)), ins.imm.to_u8(), mut pc, mut local_steps, mut steps, budget)
+        26u8 => {
+            let nv = rec_reg_get(regs, ins.b) - ins.imm.to_i64()
+            return if rec_i32_ok(nv) { .Call(nv, 0i64) } else { .Bail }
+        }
+        27u8 => return .Call(rec_reg_get(regs, ins.b), 0i64)
+        28u8 => return .Call(rec_reg_get(regs, ins.b), rec_reg_get(regs, ins.c))
+        29u8 => return .Ret(rec_reg_get(regs, ins.a))
+        30u8 => {
+            let s = rec_reg_get(regs, ins.a) + rec_reg_get(regs, ins.b)
+            return if rec_i32_ok(s) { .Ret(s) } else { .Bail }
+        }
+        _ => false
+    }
+    if ok { .Cont } else { .Bail }
+}
+
 /// Bounded native-stack evaluator for one `RecProgram` frame.
 @overflow(wrap)
 priv fn rec_eval_frame(
@@ -428,14 +579,7 @@ priv fn rec_eval_frame(
     mut steps: u64,
     budget: u64,
 ) -> Option<i64> {
-    let r0 = a0
-    let r1 = a1
-    let r2: i64 = 0i64
-    let r3: i64 = 0i64
-    let r4: i64 = 0i64
-    let r5: i64 = 0i64
-    let r6: i64 = 0i64
-    let r7: i64 = 0i64
+    let regs = RecRegs { r0: a0, r1: a1 }
     let pc: u8 = 0u8
     let local_steps: u64 = 0u64
 
@@ -443,202 +587,20 @@ priv fn rec_eval_frame(
         local_steps += 1u64
         let ins = ops[pc.to_u64()]
         pc += 1u8
-        match ins.tag {
-            1u8 => rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, ins.imm.to_i64())
-            2u8 => {
-                let v = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            3u8 => {
-                let s = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) + rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c)
-                if !rec_i32_ok(s) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            4u8 => {
-                let s = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) + ins.imm.to_i64()
-                if !rec_i32_ok(s) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            5u8 => {
-                let s = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) + rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c))
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            6u8 => {
-                let s = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) + ins.imm.to_i64())
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            7u8 => {
-                let s = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) - rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c)
-                if !rec_i32_ok(s) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            8u8 => {
-                let s = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) - ins.imm.to_i64()
-                if !rec_i32_ok(s) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, s)
-            }
-            9u8 => {
-                let va = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                let vb = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c)
-                if (va == 0i64 && vb < 0i64) || (vb == 0i64 && va < 0i64) { return .None }
-                let p = va * vb
-                if !rec_i32_ok(p) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, p)
-            }
-            10u8 => {
-                let va = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                let vb = ins.imm.to_i64()
-                if (va == 0i64 && vb < 0i64) || (vb == 0i64 && va < 0i64) { return .None }
-                let p = va * vb
-                if !rec_i32_ok(p) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, p)
-            }
-            11u8 => {
-                let v = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) & rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c))
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            12u8 => {
-                let v = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) & ins.imm.to_i64())
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            13u8 => {
-                let v = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) | rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c))
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            14u8 => {
-                let v = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) | ins.imm.to_i64())
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            15u8 => {
-                let v = rec_to_i32_i64(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) ^ rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c))
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            16u8 => {
-                let va = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                if va == 0i64 || va == -2147483648i64 { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, -va)
-            }
-            17u8 => {
-                let v = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) + 1i64
-                if !rec_i32_ok(v) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            18u8 => {
-                let v = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) - 1i64
-                if !rec_i32_ok(v) { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, v)
-            }
-            19u8 => {
-                let tgt = ins.imm.to_u8()
-                if tgt < pc {
-                    steps += local_steps
-                    local_steps = 0u64
-                    if steps > budget { return .None }
-                }
-                pc = tgt
-            }
-            20u8 => {
-                if !(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) < ins.imm.to_i64()) {
-                    if ins.b < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = ins.b
-                }
-            }
-            21u8 => {
-                if !(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) <= ins.imm.to_i64()) {
-                    if ins.b < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = ins.b
-                }
-            }
-            22u8 => {
-                if !(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) < rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)) {
-                    let tgt = ins.imm.to_u8()
-                    if tgt < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = tgt
-                }
-            }
-            23u8 => {
-                if rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) != ins.imm.to_i64() {
-                    if ins.b < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = ins.b
-                }
-            }
-            24u8 => {
-                let cond = rec_eval_cmp(ins.c, rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a), rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b))
-                if !cond {
-                    let tgt = ins.imm.to_u8()
-                    if tgt < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = tgt
-                }
-            }
-            25u8 => {
-                let cond = rec_eval_cmp(ins.c, rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a), rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b))
-                if cond {
-                    let tgt = ins.imm.to_u8()
-                    if tgt < pc {
-                        steps += local_steps
-                        local_steps = 0u64
-                        if steps > budget { return .None }
-                    }
-                    pc = tgt
-                }
-            }
-            26u8 => {
+        match rec_step_one(ins, mut regs, mut pc, mut local_steps, mut steps, budget) {
+            .Cont => {}
+            .Call(nv0, nv1) => {
                 steps += local_steps
                 local_steps = 0u64
                 if depth_left == 0u32 || steps > budget { return .None }
-                let nv = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b) - ins.imm.to_i64()
-                if !rec_i32_ok(nv) { return .None }
-                let .Some(rv) = rec_eval_frame(ops, op_count, nv, 0i64, depth_left - 1u32, mut steps, budget) else { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, rv)
-            }
-            27u8 => {
-                steps += local_steps
-                local_steps = 0u64
-                if depth_left == 0u32 || steps > budget { return .None }
-                let nv = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                let .Some(rv) = rec_eval_frame(ops, op_count, nv, 0i64, depth_left - 1u32, mut steps, budget) else { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, rv)
-            }
-            28u8 => {
-                steps += local_steps
-                local_steps = 0u64
-                if depth_left == 0u32 || steps > budget { return .None }
-                let nv0 = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                let nv1 = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.c)
                 let .Some(rv) = rec_eval_frame(ops, op_count, nv0, nv1, depth_left - 1u32, mut steps, budget) else { return .None }
-                rec_reg_set(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, ins.a, rv)
+                rec_reg_set(mut regs, ins.a, rv)
             }
-            29u8 => {
+            .Ret(rv) => {
                 steps += local_steps
-                return .Some(rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a))
+                return .Some(rv)
             }
-            30u8 => {
-                steps += local_steps
-                let s = rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.a) + rec_reg_get(r0, r1, r2, r3, r4, r5, r6, r7, ins.b)
-                if !rec_i32_ok(s) { return .None }
-                return .Some(s)
-            }
-            _ => return .None
+            .Bail => return .None
         }
     }
     .None
