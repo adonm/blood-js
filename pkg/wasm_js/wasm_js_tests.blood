@@ -818,3 +818,215 @@ test "wasm_js e2e multi-value host callback validation custom sections and wasm-
     )?
     assert out == "true|31|true|true|true|1|true|131072|7777"
 }
+
+/// Edge-case module for zero-copy memory lending:
+/// - imports: `env.mem` (min 1, max 256), `env.cb() -> ()`
+/// - exports:
+///   - `write_and_trap(off: i32, val: i32)`: writes val at off, then traps
+///   - `grow_write_and_trap(off: i32, val: i32)`: grows by 1 page, writes val at off, then traps
+///   - `cb_then_read(off: i32, init_val: i32) -> i32`: stores init_val at 0, calls cb(), returns (pages << 16) | load(off)
+///   - `bump_at(off: i32) -> i32`: increments i32 at off in place and returns new value
+priv fn build_zero_copy_lend_module() -> Vec<u8> {
+    let out = wasm_header()
+    // Types:
+    // 0: () -> ()
+    // 1: (i32, i32) -> ()
+    // 2: (i32, i32) -> (i32)
+    // 3: (i32) -> (i32)
+    push_section(mut out, 1u8, [
+        4u8,
+        0x60u8, 0u8, 0u8,
+        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 0u8,
+        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // Imports: env.mem (min 1, max 256), env.cb (func 0, type 0)
+    let imps: Vec<u8> = [2u8]
+    push_name(mut imps, "env")
+    push_name(mut imps, "mem")
+    imps.push(0x02u8)
+    imps.push(0x01u8)
+    push_uleb(mut imps, 1u32)
+    push_uleb(mut imps, 256u32)
+    push_name(mut imps, "env")
+    push_name(mut imps, "cb")
+    imps.push(0x00u8)
+    imps.push(0u8)
+    push_section(mut out, 2u8, imps)
+
+    // Funcs: 1=type 1, 2=type 1, 3=type 2, 4=type 3
+    push_section(mut out, 3u8, [4u8, 1u8, 1u8, 2u8, 3u8])
+
+    // Exports
+    let exps: Vec<u8> = [4u8]
+    push_name(mut exps, "write_and_trap")
+    exps.push(0x00u8)
+    exps.push(1u8)
+    push_name(mut exps, "grow_write_and_trap")
+    exps.push(0x00u8)
+    exps.push(2u8)
+    push_name(mut exps, "cb_then_read")
+    exps.push(0x00u8)
+    exps.push(3u8)
+    push_name(mut exps, "bump_at")
+    exps.push(0x00u8)
+    exps.push(4u8)
+    push_section(mut out, 7u8, exps)
+
+    let code: Vec<u8> = [4u8]
+    // func 1: write_and_trap
+    let b1: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
+        0x00u8,
+        0x0Bu8,
+    ]
+    push_uleb(mut code, b1.len().to_u32())
+    for b in b1 { code.push(b) }
+
+    // func 2: grow_write_and_trap
+    let b2: Vec<u8> = [
+        0u8,
+        0x41u8, 1u8, 0x40u8, 0u8, 0x1Au8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
+        0x00u8,
+        0x0Bu8,
+    ]
+    push_uleb(mut code, b2.len().to_u32())
+    for b in b2 { code.push(b) }
+
+    // func 3: cb_then_read
+    let b3: Vec<u8> = [
+        0u8,
+        0x41u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
+        0x10u8, 0u8,
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8,
+        0x3Fu8, 0u8, 0x41u8, 16u8, 0x74u8, 0x72u8,
+        0x0Bu8,
+    ]
+    push_uleb(mut code, b3.len().to_u32())
+    for b in b3 { code.push(b) }
+
+    // func 4: bump_at (1 local i32)
+    let b4: Vec<u8> = [
+        1u8, 1u8, 0x7Fu8,
+        0x20u8, 0u8,
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8,
+        0x41u8, 1u8, 0x6Au8,
+        0x22u8, 1u8,
+        0x36u8, 2u8, 0u8,
+        0x20u8, 1u8,
+        0x0Bu8,
+    ]
+    push_uleb(mut code, b4.len().to_u32())
+    for b in b4 { code.push(b) }
+
+    push_section(mut out, 10u8, code)
+    out
+}
+
+test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and reentrant grow" {
+    let mod_js = bytes_to_js_u8(build_zero_copy_lend_module())
+    let grow_js = bytes_to_js_u8(build_wasm_grow_module())
+    let out = eval_wasm_str(
+        """
+        const mod = new WebAssembly.Module($mod_js);
+        const growMod = new WebAssembly.Module($grow_js);
+
+        // 1. Transfer rejection (W3C [[ArrayBufferDetachKey]]) + trap after write returns buffer intact
+        const mem1 = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const buf1 = mem1.buffer;
+        let transferBlocked = false;
+        try { buf1.transfer(); } catch (e) { transferBlocked = e instanceof TypeError; }
+        const inst1 = new WebAssembly.Instance(mod, { env: { mem: mem1, cb: () => {} } });
+        let trapped1 = false;
+        try { inst1.exports.write_and_trap(16, 12345); } catch (e) { trapped1 = e instanceof WebAssembly.RuntimeError; }
+        const trapWriteOk = trapped1 && mem1.buffer === buf1 && new DataView(buf1).getInt32(16, true) === 12345;
+
+        // 2. Trap after Wasm-side memory.grow still detaches old buffer and surfaces grown bytes
+        let trapped2 = false;
+        try { inst1.exports.grow_write_and_trap(65536, 54321); } catch (e) { trapped2 = e instanceof WebAssembly.RuntimeError; }
+        const trapGrowOk = trapped2 && buf1.byteLength === 0
+            && mem1.buffer.byteLength === 131072
+            && new DataView(mem1.buffer).getInt32(16, true) === 12345
+            && new DataView(mem1.buffer).getInt32(65536, true) === 54321;
+
+        // 3. Host JS callback calling mem.grow(1) mid-Wasm-call
+        const mem2 = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const oldBuf2 = mem2.buffer;
+        let seenInCb = -1;
+        const inst2 = new WebAssembly.Instance(mod, {
+            env: {
+                mem: mem2,
+                cb: () => {
+                    seenInCb = new DataView(mem2.buffer).getInt32(0, true);
+                    mem2.grow(1);
+                    new DataView(mem2.buffer).setInt32(65536, 777, true);
+                }
+            }
+        });
+        const packed2 = inst2.exports.cb_then_read(65536, 111);
+        const hostGrowOk = seenInCb === 111
+            && oldBuf2.byteLength === 0
+            && mem2.buffer.byteLength === 131072
+            && (packed2 >>> 16) === 2
+            && (packed2 & 0xFFFF) === 777;
+
+        // 4. Re-entrant Wasm -> JS -> Wasm where inner Wasm calls memory.grow(1)
+        const mem3 = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+        const oldBuf3 = mem3.buffer;
+        const innerGrowInst = new WebAssembly.Instance(growMod, { env: { mem: mem3 } });
+        let innerPrev = -1;
+        const outerInst = new WebAssembly.Instance(mod, {
+            env: {
+                mem: mem3,
+                cb: () => {
+                    innerPrev = innerGrowInst.exports.grow_and_write(1, 65536, 888);
+                }
+            }
+        });
+        const packed3 = outerInst.exports.cb_then_read(65536, 222);
+        const reentGrowOk = innerPrev === 1
+            && oldBuf3.byteLength === 0
+            && mem3.buffer.byteLength === 131072
+            && new DataView(mem3.buffer).getInt32(0, true) === 222
+            && (packed3 >>> 16) === 2
+            && (packed3 & 0xFFFF) === 888;
+
+        // 5. Failed mem.grow exceeding max preserves buffer identity and contents
+        const bufBeforeFail = mem3.buffer;
+        let failGrowErr = false;
+        try { mem3.grow(5); } catch (e) { failGrowErr = e instanceof RangeError; }
+        const failGrowOk = failGrowErr
+            && mem3.buffer === bufBeforeFail
+            && mem3.buffer.byteLength === 131072
+            && new DataView(mem3.buffer).getInt32(65536, true) === 888;
+
+        transferBlocked + "|" + trapWriteOk + "|" + trapGrowOk + "|" + hostGrowOk + "|" + reentGrowOk + "|" + failGrowOk;
+        """
+    )?
+    assert out == "true|true|true|true|true|true"
+}
+
+test "wasm_js e2e zero-copy large 16 MiB memory repeated calls are O(1)" {
+    let mod_js = bytes_to_js_u8(build_zero_copy_lend_module())
+    let out = eval_wasm_str(
+        """
+        const mod = new WebAssembly.Module($mod_js);
+        // 256 pages = 16 MiB linear memory. With O(N) byte copying, 400 calls would
+        // copy 12.8 GiB across the boundary; with O(1) Vec lending it takes milliseconds.
+        const mem = new WebAssembly.Memory({ initial: 256, maximum: 256 });
+        const buf = mem.buffer;
+        const dv = new DataView(buf);
+        const tailOff = 256 * 65536 - 4;
+        dv.setInt32(tailOff, 100, true);
+        const inst = new WebAssembly.Instance(mod, { env: { mem, cb: () => {} } });
+        let last = 0;
+        for (let i = 0; i < 400; i++) {
+            last = inst.exports.bump_at(tailOff);
+        }
+        (mem.buffer === buf) + "|" + buf.byteLength + "|" + last + "|" + dv.getInt32(tailOff, true);
+        """
+    )?
+    assert out == "true|16777216|500|500"
+}

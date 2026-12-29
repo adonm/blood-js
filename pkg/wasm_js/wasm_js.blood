@@ -266,9 +266,38 @@ priv fn build_stored_module(bytes: [u8], move cm: wasm.CompiledModule) -> Stored
     }
 }
 
+/// Canonical ownership state for each Wasm linear memory's backing `Vec<u8>`.
+///
+/// Invariant:
+/// - While control is in JS (idle or inside a JS host callback), every memory is
+///   either `.Store` (never exposed via `.buffer`; `store.memories[i].data` owns
+///   the `Vec<u8>`) or `.Js(bid, byte_len)` (`vm.heap.array_buffers[bid].bytes`
+///   owns the `Vec<u8>` and `store.memories[i].data` is empty).
+/// - While control is in Wasm (`instantiate` / `call_export`), every JS-owned
+///   memory is moved into `store.memories[i].data` in O(1) via `std.mem.replace`
+///   and marked `.LentToStore(bid, orig_byte_len)`. It is always returned in O(1)
+///   on normal exit, trap/exception, or before invoking any Wasm -> JS callback.
+@derive(Copy, Eq)
+priv enum MemoryOwner {
+    Store
+    Js(web_js.BufferId, u64)
+    LentToStore(web_js.BufferId, u64)
+}
+
+priv enum LendBufferPrep {
+    AlreadyJs(web_js.BufferId, u64)
+    FromStore(Vec<u8>)
+}
+
+priv enum GrowJsOutcome {
+    Grown(u32, Vec<u8>)
+    Failed(Vec<u8>, web_js.WasmBridgeError)
+}
+
 /// Live WebAssembly runtime state owned per JS VM / session.
 pub struct WasmRuntime {
     priv store: PortableStore
+    priv mem_owners: Vec<MemoryOwner>
     priv modules: Vec<StoredModule>
     priv instances: Vec<Option<wasm.Instance>>
     priv instance_recipes: Vec<InstanceRecipe>
@@ -279,6 +308,7 @@ pub struct WasmRuntime {
 pub fn WasmRuntime.new() -> WasmRuntime {
     WasmRuntime {
         store: PortableStore.new(),
+        mem_owners: [],
         modules: [],
         instances: [],
         instance_recipes: [],
@@ -367,32 +397,94 @@ priv fn map_wasm_range_err(err: wasm.Error) -> web_js.WasmBridgeError {
 }
 
 // -------------------------------------------------------------------------
-// Bidirectional Memory Sync Around Host JS Callbacks
+// O(1) Zero-Copy Memory Ownership Lending (std.mem.replace)
 // -------------------------------------------------------------------------
 
-priv fn sync_store_to_js_memories(mut vm: web_js.Vm, store: wasm.Store) {
-    let live = web_js.wasm_list_live_memory_buffers(vm)
-    for pair in live {
-        let (handle, bid) = pair
-        let idx = handle.raw.to_u64()
-        if idx < store.memories.len() {
-            web_js.wasm_apply_memory_snapshot(mut vm, handle, bid, store.memories[idx].data)
+priv fn ensure_mem_owners(mut owners: Vec<MemoryOwner>, mem_count: u64) {
+    if owners.len() < mem_count {
+        owners.reserve(mem_count - owners.len())
+        while owners.len() < mem_count {
+            owners.push(.Store)
         }
     }
 }
 
-priv fn sync_js_to_store_memories(vm: web_js.Vm, mut store: wasm.Store) {
-    let live = web_js.wasm_list_live_memory_buffers(vm)
-    for pair in live {
-        let (handle, bid) = pair
-        let midx = handle.raw.to_u64()
-        let bidx = bid.raw.to_u64()
-        if midx < store.memories.len() && bidx < vm.heap.array_buffers.len() {
-            let src = vm.heap.array_buffers[bidx].bytes
-            if !src.is_empty() && src.len() == store.memories[midx].data.len() {
-                store.memories[midx].data.copy_from_slice(0, src, 0, src.len())
+/// Moves every JS-owned `ArrayBuffer.bytes` `Vec<u8>` into `store.memories[i].data`
+/// in O(1) via `std.mem.replace` before entering Wasm execution.
+priv fn lend_js_memories_to_store(
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) {
+    let owners = runtime.with { mut rt =>
+        ensure_mem_owners(mut rt.mem_owners, store.memories.len())
+        std.mem.replace(mut rt.mem_owners, [])
+    }
+    let n = if owners.len() < store.memories.len() { owners.len() } else { store.memories.len() }
+    for i in 0..n {
+        let owner = owners[i]
+        if owner is .Js(bid, byte_len) {
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len()
+                && vm.heap.array_buffers[bidx].alive
+                && !vm.heap.array_buffers[bidx].detached
+            {
+                let buf = std.mem.replace(mut vm.heap.array_buffers[bidx].bytes, [])
+                let actual_len = buf.len()
+                store.memories[i].data = move buf
+                owners[i] = .LentToStore(bid, actual_len)
+            } else {
+                store.memories[i].data = Vec.zeroed_u8(byte_len)
+                owners[i] = .Store
             }
         }
+    }
+    runtime.with { mut rt =>
+        rt.mem_owners = move owners
+    }
+}
+
+/// Returns every lent `store.memories[i].data` `Vec<u8>` back to its JS `ArrayBuffer`
+/// in O(1) via `std.mem.replace` on Wasm exit, trap/exception, or before invoking a
+/// Wasm -> JS host callback. If Wasm grew a memory (`cur_len != orig_len`), detaches
+/// the old JS `ArrayBuffer` per W3C spec and attaches the grown `Vec<u8>` to a fresh one.
+priv fn return_lent_memories_to_js(
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) {
+    let owners = runtime.with { mut rt =>
+        ensure_mem_owners(mut rt.mem_owners, store.memories.len())
+        std.mem.replace(mut rt.mem_owners, [])
+    }
+    let n = if owners.len() < store.memories.len() { owners.len() } else { store.memories.len() }
+    for i in 0..n {
+        let owner = owners[i]
+        if owner is .LentToStore(bid, orig_len) {
+            let cur_len = store.memories[i].data.len()
+            let bidx = bid.raw.to_u64()
+            if cur_len == orig_len
+                && bidx < vm.heap.array_buffers.len()
+                && vm.heap.array_buffers[bidx].alive
+                && !vm.heap.array_buffers[bidx].detached
+            {
+                let buf = std.mem.replace(mut store.memories[i].data, [])
+                vm.heap.array_buffers[bidx].bytes = move buf
+                owners[i] = .Js(bid, cur_len)
+            } else {
+                if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
+                    vm.heap.array_buffers[bidx].detached = true
+                    vm.heap.array_buffers[bidx].bytes.clear()
+                }
+                let grown = std.mem.replace(mut store.memories[i].data, [])
+                let new_bid = vm.heap.alloc_array_buffer_with(move grown)
+                web_js.wasm_set_memory_buffer(mut vm, web_js.WasmMemoryHandle { raw: i.to_u32() }, new_bid)
+                owners[i] = .Js(new_bid, cur_len)
+            }
+        }
+    }
+    runtime.with { mut rt =>
+        rt.mem_owners = move owners
     }
 }
 
@@ -552,7 +644,7 @@ priv fn dispatch_host_js_callback(
             }
         }
         .Js(js_fn) => {
-            sync_store_to_js_memories(mut vm, store)
+            return_lent_memories_to_js(mut vm, mut store, runtime)
             let js_args: Vec<web_js.Value> = []
             for av in args {
                 js_args.push(web_js.wasm_val_to_js(mut vm, from_wasm_val(av)))
@@ -586,7 +678,7 @@ priv fn dispatch_host_js_callback(
             store = move restored
             store.stack = move saved_stack
             store.vstack = move saved_vstack
-            sync_js_to_store_memories(vm, mut store)
+            lend_js_memories_to_store(mut vm, mut store, runtime)
             ret_res
         }
     }
@@ -789,10 +881,12 @@ priv fn do_instantiate(
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
+    lend_js_memories_to_store(mut vm, mut store, runtime)
     let thrown_js: Option<web_js.Value> = .None
     let inst_res = try wasm.instantiate_with_host(mut store, move cm, move js_imps.entries) { mut s, host_id, h_args =>
         dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
     }
+    return_lent_memories_to_js(mut vm, mut store, runtime)
     match move inst_res {
         .Ok(inst) => {
             let exports = build_export_bindings(inst, store)
@@ -862,10 +956,12 @@ priv fn do_call_export(
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
+    lend_js_memories_to_store(mut vm, mut store, runtime)
     let thrown_js: Option<web_js.Value> = .None
     let call_res = try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, host_id, h_args =>
         dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
     }
+    return_lent_memories_to_js(mut vm, mut store, runtime)
     runtime.with { mut rt =>
         if rt.call_depth > 0u32 {
             rt.call_depth -= 1u32
@@ -982,8 +1078,10 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
                 .Ok(m) => m
                 .Err(e) => return .Err(map_wasm_range_err(e))
             }
+            ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             let addr = rt.store.memories.len().to_u32()
             rt.store.memories.push(move mem)
+            rt.mem_owners.push(.Store)
             .Ok(web_js.WasmMemoryHandle { raw: addr })
         }
         match move res {
@@ -994,11 +1092,20 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
 
     fn wasm_memory_byte_length(handle: web_js.WasmMemoryHandle) -> u64 fails { web_js.WasmBridgeError } {
         let res: Result<u64, web_js.WasmBridgeError> = runtime.with { mut rt =>
+            ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             let idx = handle.raw.to_u64()
             if idx >= rt.store.memories.len() {
                 return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle"))
             }
-            .Ok(rt.store.memories[idx].data.len())
+            let owner = rt.mem_owners[idx]
+            match owner {
+                .Store => .Ok(rt.store.memories[idx].data.len())
+                .Js(_, byte_len) => .Ok(byte_len)
+                .LentToStore(_, orig_len) => {
+                    let cur = rt.store.memories[idx].data.len()
+                    .Ok(if cur > 0 { cur } else { orig_len })
+                }
+            }
         }
         match move res {
             .Ok(v) => v
@@ -1006,63 +1113,128 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
         }
     }
 
-    fn wasm_memory_grow(handle: web_js.WasmMemoryHandle, delta: u32) -> u32 fails { web_js.WasmBridgeError } {
-        let res: Result<u32, web_js.WasmBridgeError> = runtime.with { mut rt =>
-            let idx = handle.raw.to_u64()
+    fn wasm_memory_grow(mut vm: web_js.Vm, handle: web_js.WasmMemoryHandle, delta: u32) -> u32 fails { web_js.WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let owner_res: Result<MemoryOwner, web_js.WasmBridgeError> = runtime.with { mut rt =>
+            ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             if idx >= rt.store.memories.len() {
                 return .Err(.RuntimeError("WebAssembly.Memory.grow: invalid memory handle"))
             }
-            let prev = rt.store.memories[idx].grow(delta)
-            if prev < 0 {
-                return .Err(.RangeError("WebAssembly.Memory.grow: failed to grow memory"))
-            }
-            .Ok(prev.cast_unsigned())
+            .Ok(rt.mem_owners[idx])
         }
-        match move res {
-            .Ok(v) => v
+        let owner = match move owner_res {
+            .Ok(o) => o
             .Err(e) => fail e
+        }
+        match owner {
+            .Store => {
+                let res: Result<u32, web_js.WasmBridgeError> = runtime.with { mut rt =>
+                    let prev = rt.store.memories[idx].grow(delta)
+                    if prev < 0 {
+                        return .Err(.RangeError("WebAssembly.Memory.grow: failed to grow memory"))
+                    }
+                    .Ok(prev.cast_unsigned())
+                }
+                match move res {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
+            .Js(old_bid, old_len) => {
+                let old_bidx = old_bid.raw.to_u64()
+                let js_buf_ok = old_bidx < vm.heap.array_buffers.len()
+                    && vm.heap.array_buffers[old_bidx].alive
+                    && !vm.heap.array_buffers[old_bidx].detached
+                let incoming: Vec<u8> = if js_buf_ok {
+                    std.mem.replace(mut vm.heap.array_buffers[old_bidx].bytes, [])
+                } else {
+                    Vec.zeroed_u8(old_len)
+                }
+                let outcome = runtime.with { mut rt =>
+                    rt.store.memories[idx].data = move incoming
+                    let prev = rt.store.memories[idx].grow(delta)
+                    let vec_back = std.mem.replace(mut rt.store.memories[idx].data, [])
+                    if prev < 0 {
+                        GrowJsOutcome.Failed(move vec_back, .RangeError("WebAssembly.Memory.grow: failed to grow memory"))
+                    } else {
+                        GrowJsOutcome.Grown(prev.cast_unsigned(), move vec_back)
+                    }
+                }
+                match move outcome {
+                    .Failed(unchanged, err) => {
+                        if js_buf_ok {
+                            vm.heap.array_buffers[old_bidx].bytes = move unchanged
+                        } else {
+                            runtime.with { mut rt =>
+                                rt.store.memories[idx].data = move unchanged
+                                rt.mem_owners[idx] = .Store
+                            }
+                        }
+                        fail err
+                    }
+                    .Grown(prev, grown) => {
+                        if old_bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[old_bidx].alive {
+                            vm.heap.array_buffers[old_bidx].detached = true
+                            vm.heap.array_buffers[old_bidx].bytes.clear()
+                        }
+                        let new_len = grown.len()
+                        let new_bid = vm.heap.alloc_array_buffer_with(move grown)
+                        web_js.wasm_set_memory_buffer(mut vm, handle, new_bid)
+                        runtime.with { mut rt =>
+                            rt.mem_owners[idx] = .Js(new_bid, new_len)
+                        }
+                        prev
+                    }
+                }
+            }
+            .LentToStore(_, _) => fail .RuntimeError("WebAssembly.Memory.grow: memory is currently lent to Wasm")
         }
     }
 
-    fn wasm_memory_read(handle: web_js.WasmMemoryHandle, offset: u64, len: u64) -> Vec<u8> fails { web_js.WasmBridgeError } {
-        let res: Result<Vec<u8>, web_js.WasmBridgeError> = runtime.with { mut rt =>
-            let idx = handle.raw.to_u64()
+    fn wasm_memory_lend_buffer(mut vm: web_js.Vm, handle: web_js.WasmMemoryHandle) -> web_js.BufferId fails { web_js.WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let prep_res: Result<LendBufferPrep, web_js.WasmBridgeError> = runtime.with { mut rt =>
+            ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             if idx >= rt.store.memories.len() {
-                return .Err(.RangeError("WebAssembly.Memory.read_bytes: invalid memory handle"))
+                return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle"))
             }
-            let src = rt.store.memories[idx].data
-            if offset > src.len() || len > src.len() - offset {
-                return .Err(.RangeError("WebAssembly.Memory.read_bytes: out of bounds"))
+            let owner = rt.mem_owners[idx]
+            match owner {
+                .Store => {
+                    let bytes = std.mem.replace(mut rt.store.memories[idx].data, [])
+                    .Ok(.FromStore(move bytes))
+                }
+                .Js(bid, byte_len) => .Ok(.AlreadyJs(bid, byte_len))
+                .LentToStore(_, _) => .Err(.RuntimeError("WebAssembly.Memory: buffer is currently lent to Wasm"))
             }
-            let out = Vec.zeroed_u8(len)
-            if len > 0 {
-                out.copy_from_slice(0, src, offset, len)
-            }
-            .Ok(move out)
         }
-        match move res {
-            .Ok(v) => v
+        let prep = match move prep_res {
+            .Ok(p) => p
             .Err(e) => fail e
         }
-    }
-
-    fn wasm_memory_write(handle: web_js.WasmMemoryHandle, offset: u64, bytes: [u8]) fails { web_js.WasmBridgeError } {
-        let res: Result<(), web_js.WasmBridgeError> = runtime.with { mut rt =>
-            let idx = handle.raw.to_u64()
-            if idx >= rt.store.memories.len() {
-                return .Err(.RangeError("WebAssembly.Memory.write_bytes: invalid memory handle"))
+        match move prep {
+            .AlreadyJs(bid, byte_len) => {
+                let bidx = bid.raw.to_u64()
+                if bidx < vm.heap.array_buffers.len()
+                    && vm.heap.array_buffers[bidx].alive
+                    && !vm.heap.array_buffers[bidx].detached
+                {
+                    return bid
+                }
+                let new_bid = vm.heap.alloc_array_buffer_with(Vec.zeroed_u8(byte_len))
+                runtime.with { mut rt =>
+                    rt.mem_owners[idx] = .Js(new_bid, byte_len)
+                }
+                new_bid
             }
-            let mem_len = rt.store.memories[idx].data.len()
-            if offset > mem_len || bytes.len() > mem_len - offset {
-                return .Err(.RangeError("WebAssembly.Memory.write_bytes: out of bounds"))
+            .FromStore(bytes) => {
+                let byte_len = bytes.len()
+                let new_bid = vm.heap.alloc_array_buffer_with(move bytes)
+                runtime.with { mut rt =>
+                    rt.mem_owners[idx] = .Js(new_bid, byte_len)
+                }
+                new_bid
             }
-            if !bytes.is_empty() {
-                rt.store.memories[idx].data.copy_from_slice(offset, bytes, 0, bytes.len())
-            }
-            .Ok(())
-        }
-        if res is .Err(e) {
-            fail e
         }
     }
 

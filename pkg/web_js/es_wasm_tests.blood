@@ -9,6 +9,7 @@ namespace web_js
 priv struct FakeMem {
     pub bytes: Vec<u8>
     pub max_pages: Option<u32>
+    pub js_buf: Option<(BufferId, u64)> = .None
 }
 
 priv struct FakeTable {
@@ -189,49 +190,74 @@ priv layer FakeWasmBridge(state: view std.sync.Mutex<FakeWasmState>): WasmBridge
     }
 
     fn wasm_memory_byte_length(handle: WasmMemoryHandle) -> u64 fails { WasmBridgeError } {
-        state.with { mut st => st.memories[handle.raw.to_u64()].bytes.len() }
-    }
-
-    fn wasm_memory_grow(handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError } {
-        let res: Result<u32, WasmBridgeError> = state.with { mut st =>
-            let idx = handle.raw.to_u64()
-            let cur_pages = (st.memories[idx].bytes.len() / 65536u64).to_u32()
-            let next_pages = cur_pages + delta
-            if st.memories[idx].max_pages is .Some(mx) && next_pages > mx {
-                return .Err(.RangeError("memory grow exceeds maximum"))
-            }
-            let grown = Vec.zeroed_u8(next_pages.to_u64() * 65536u64)
-            let old_len = st.memories[idx].bytes.len()
-            if old_len > 0 {
-                grown.copy_from_slice(0, st.memories[idx].bytes, 0, old_len)
-            }
-            st.memories[idx].bytes = move grown
-            .Ok(cur_pages)
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
-    }
-
-    fn wasm_memory_read(handle: WasmMemoryHandle, offset: u64, len: u64) -> Vec<u8> fails { WasmBridgeError } {
-        state.with { mut st =>
-            let src = st.memories[handle.raw.to_u64()].bytes
-            let out = Vec.zeroed_u8(len)
-            if len > 0 {
-                out.copy_from_slice(0, src, offset, len)
-            }
-            out
-        }
-    }
-
-    fn wasm_memory_write(handle: WasmMemoryHandle, offset: u64, bytes: [u8]) fails { WasmBridgeError } {
         state.with { mut st =>
             let idx = handle.raw.to_u64()
-            if !bytes.is_empty() && offset + bytes.len() <= st.memories[idx].bytes.len() {
-                st.memories[idx].bytes.copy_from_slice(offset, bytes, 0, bytes.len())
+            match st.memories[idx].js_buf {
+                .Some((_, len)) => len
+                .None => st.memories[idx].bytes.len()
             }
         }
+    }
+
+    fn wasm_memory_grow(mut vm: Vm, handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let js_buf = state.with { mut st => st.memories[idx].js_buf }
+        match js_buf {
+            .None => {
+                let res: Result<u32, WasmBridgeError> = state.with { mut st =>
+                    let cur_pages = (st.memories[idx].bytes.len() / 65536u64).to_u32()
+                    let next_pages = cur_pages + delta
+                    if st.memories[idx].max_pages is .Some(mx) && next_pages > mx {
+                        return .Err(.RangeError("memory grow exceeds maximum"))
+                    }
+                    st.memories[idx].bytes.resize_u8(next_pages.to_u64() * 65536u64, 0)
+                    .Ok(cur_pages)
+                }
+                match move res {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
+            .Some((old_bid, old_len)) => {
+                let old_bidx = old_bid.raw.to_u64()
+                let incoming = std.mem.replace(mut vm.heap.array_buffers[old_bidx].bytes, [])
+                let cur_pages = (old_len / 65536u64).to_u32()
+                let next_pages = cur_pages + delta
+                let max_ok = state.with { mut st =>
+                    !(st.memories[idx].max_pages is .Some(mx) && next_pages > mx)
+                }
+                if !max_ok {
+                    vm.heap.array_buffers[old_bidx].bytes = move incoming
+                    fail .RangeError("memory grow exceeds maximum")
+                }
+                let new_len = next_pages.to_u64() * 65536u64
+                incoming.resize_u8(new_len, 0)
+                vm.heap.array_buffers[old_bidx].detached = true
+                let new_bid = vm.heap.alloc_array_buffer_with(move incoming)
+                wasm_set_memory_buffer(mut vm, handle, new_bid)
+                state.with { mut st =>
+                    st.memories[idx].js_buf = .Some((new_bid, new_len))
+                }
+                cur_pages
+            }
+        }
+    }
+
+    fn wasm_memory_lend_buffer(mut vm: Vm, handle: WasmMemoryHandle) -> BufferId fails { WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let existing = state.with { mut st => st.memories[idx].js_buf }
+        if existing is .Some((bid, _)) {
+            return bid
+        }
+        let bytes = state.with { mut st =>
+            std.mem.replace(mut st.memories[idx].bytes, [])
+        }
+        let blen = bytes.len()
+        let bid = vm.heap.alloc_array_buffer_with(move bytes)
+        state.with { mut st =>
+            st.memories[idx].js_buf = .Some((bid, blen))
+        }
+        bid
     }
 
     fn wasm_table_new(element: WasmValType, initial: u32, maximum: Option<u32>) -> WasmTableHandle fails { WasmBridgeError } {
@@ -424,16 +450,27 @@ test "wasm JS API end-to-end with FakeWasmBridge layer" {
             const impInst = new WebAssembly.Instance(impMod, { env: { cb: (a, b) => a * b + 1 } });
             const cbRes = impInst.exports.add(6, 7);
 
-            // Memory + grow + detach
+            // Memory + non-detachable transfer() + grow(0) + grow(1) + failed grow
             const mem = new WebAssembly.Memory({ initial: 1, maximum: 2 });
             const sameBuf = mem.buffer === mem.buffer;
+            let transferErr = false;
+            try { mem.buffer.transfer(); } catch (e) { transferErr = e instanceof TypeError; }
             const u8 = new Uint8Array(mem.buffer);
             u8[0] = 77;
+            const bufBeforeZeroGrow = mem.buffer;
+            const prevZero = mem.grow(0);
+            const zeroGrowOk = prevZero === 1 && bufBeforeZeroGrow.byteLength === 0
+                && mem.buffer !== bufBeforeZeroGrow && mem.buffer.byteLength === 65536
+                && new Uint8Array(mem.buffer)[0] === 77;
             const oldBuf = mem.buffer;
             const prevPages = mem.grow(1);
-            const detachedOk = oldBuf.byteLength === 0 && mem.buffer.byteLength === 131072 && new Uint8Array(mem.buffer)[0] === 77;
+            const detachedOk = transferErr && zeroGrowOk
+                && oldBuf.byteLength === 0 && mem.buffer.byteLength === 131072
+                && new Uint8Array(mem.buffer)[0] === 77;
+            const bufBeforeFail = mem.buffer;
             let growRangeOk = false;
             try { mem.grow(1); } catch (e) { growRangeOk = e instanceof RangeError; }
+            growRangeOk = growRangeOk && mem.buffer === bufBeforeFail && new Uint8Array(mem.buffer)[0] === 77;
 
             // Table (externref + funcref)
             const tbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 3 });
