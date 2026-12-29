@@ -13,62 +13,116 @@ Top-down layer order (enforced by `bandage.toml`; each namespace may use only na
 
 `pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, and `pkg/wasm_js` are `caps: []`, zero `unsafe`, zero `extern`/`ffi`. Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio]`, zero `unsafe`, and zero `ffi` block.
 
-## Tier 0: compiler and register VM (`web_js`)
+## Tier 0: compiler, heap, and register VM (`pkg/web_js`)
 
-`vm.blood` + `bytecode.blood` + `regvm.blood` implement a bytecode compiler and NaN-boxed register VM with explicit call frames, hidden classes/shapes (inline-cache friendly property access), generational/arena-style heap objects (`heap.blood`), ECMAScript builtins/stdlib (`es_builtins.blood`, `es_objects.blood`, `es_stdlib.blood`, `es_promises.blood`), and a regex engine backed by the `.Blood` `regex` package. `nanval.blood` defines IEEE-754 quiet-NaN boxed values: doubles are raw; tagged non-doubles occupy the negative quiet-NaN space (`0xFFF9...` and up), including a dedicated host-value tag window `0xFFF8_0005..0xFFF8_000C` for host kinds `0..7`.
+`pkg/web_js` is decomposed into focused domain modules with zero `unsafe`, zero FFI, and `caps: []`:
 
-The engine is host-agnostic. Core property get/set/delete/has/enum/proto/definition/iteration and call paths route exotic behavior through `HostBridge` (see below). Values crossing the host boundary are `Value.Host(HostKind, HostId)`:
+- **Bytecode compiler (`bc_*.blood`):** `bc_lexer.blood`, `bc_ast.blood`, `bc_parser_expr.blood`, `bc_parser_stmt.blood`, `bc_analysis.blood`, `bc_emit_expr.blood`, and `bc_emit_stmt.blood` compile ES2025 scripts and ES modules (including hashbangs, TLA, import attributes, `using`, and Annex B) into stack bytecode chunks.
+- **Stack VM & runtime (`vm_*.blood`):**
+  - `vm.blood` — `Vm`, `Report`, and public standalone/host script & module entry points.
+  - `vm_init.blood` — VM and isolated realm intrinsic/prototype bootstrap.
+  - `vm_exec.blood` — stack bytecode dispatch loop, exception unwinding, and inline-cache helpers.
+  - `vm_ops.blood` — cold, fallible, structural, `for..in`/`in`/`with`, async-iterator, and dispose (`using`) opcode helpers.
+  - `vm_props.blood` — property, index, and `#private` member access/definition.
+  - `vm_call.blood` — script entry, invocation, construction, `super`, and call-frame environment setup.
+  - `vm_methods.blood` — built-in method dispatch (Array, String, Map/Set, ASCII RegExp) and Unicode case/trim.
+  - `vm_natives.blood` — native built-in dispatcher, leaf callback / Array HOF fast paths, and number parsing.
+  - `vm_guards.blood` — linear RAII restoration guards for mutable VM state and buffer pools.
+- **3-Address Register VM (`regvm_*.blood`):** Complete synchronous ES2025 coverage (Phase 1A+1B: `try`/`catch`/`finally`, `class`/`extends`/`super`/`#private`, spread/rest, `for..of`/`for..in`, sync `using`, Annex B hoisting):
+  - `regvm.blood` — `ensure_reg_chunk`, entry points, and the pure `caps: []` Tier-2 `RegSession` bridge.
+  - `regvm_ir.blood` — explicit-frame 3-address `RegOp` / `RegChunk` IR.
+  - `regvm_compile.blood` — stack-bytecode → 3-address register compiler and peephole/hoist optimizer.
+  - `regvm_leaf.blood` — Tier-0.5 leaf detectors and zero-frame numeric/read-only inline evaluators.
+  - `regvm_lite.blood` — Zipp-style `@overflow(wrap)` hot register loop (`exec_reg_lite`).
+  - `regvm_slow.blood` — slow/fallback paths, stack-trace/unwind/GC helpers, and cold ops.
+- **Heap, shapes & typed `ObjSlot` (`heap_*.blood`):**
+  - `heap.blood` — core `Heap`, typed IDs (`StrId`, `ObjId`, `HostId`, `HostKind`), and `ObjSlot`.
+  - `heap_arenas.blood` — inline-first `Promise` reactions, Map/Set, TypedArray/ArrayBuffer, and Generator arenas.
+  - `heap_gc.blood` — generational nursery + full mark-sweep GC, old→young write barriers, `Heap.set_obj_slot`, and freelist reclamation.
+  - `heap_obj.blood` — object flags, exotic hooks, and typed internal slot accessors.
+  - `heap_shape.blood` — hidden-class `Shape` transitions, inline caches, and dictionary-mode objects.
+  - `heap_str.blood` — interned strings, ropes, and zero-copy slices.
+- **ECMAScript built-ins, Intl, Temporal, RegExp & Error stacks:**
+  - Core built-ins: `es_builtins.blood`, `es_builtins_ext.blood`, `es_objects.blood`, `es_ops.blood`, `es_stdlib.blood`, `es_array_string.blood`, `es_iterators.blood`, `es_promises.blood`, `es_proxy_meta.blood`, `es_buffers.blood`, `es_json.blood`, `es_erm_wave4.blood`, `es_atomics.blood`, `es_shadow_realm.blood`, `es_annex_b.blood`, `es_wasm.blood`.
+  - Lazy error stacks: `es_error_stack.blood` captures JS call frames at construction time, formats `.stack` lazily with `Error.stackTraceLimit`, `Error.captureStackTrace`, `Error.prepareStackTrace`/`CallSite`, and exposes pure non-reentrant `format_error_stack_host`.
+  - TC39 Temporal: `es_temporal.blood`, `es_calendars.blood`, `es_tzdb.blood`.
+  - ECMA-402 Intl (`es_intl*.blood`): `es_intl.blood` (registry, `Locale`, canonicalization), `es_intl_collator_seg.blood` (`Collator`, `Segmenter`), `es_intl_dtf.blood` (`DateTimeFormat` + Temporal integration), `es_intl_fmt.blood` (`ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`), and `es_intl_num_plural.blood` (`NumberFormat`, `PluralRules`).
+  - RegExp (`es_regexp*.blood`): `es_regexp.blood` (compilation, escaping, string iterator helpers), `es_regexp_bt.blood` (pattern translator, backtracker, and `v`-mode Unicode-sets rewriter), and `es_regexp_unicode.blood` (Unicode normalization & canonical decomposition).
 
-- `HostKind { raw: u8 }` — host-assigned kind (`0..7`); core attaches no meaning.
-- `HostId { raw: u32 }` — opaque host handle.
-- Strict equality compares kind and id; GC treats host values as non-traced handles; display is generic (JS-visible strings go through `host_to_string_tag` / host hooks).
-- `vm.host_extra_props` maps `HostKey { kind, id } -> ObjId` for the engine's expando table used by `Object.defineProperty`, own-descriptor, and delete paths. Different host kinds can reuse the same handle.
+### Value representation, typed `ObjSlot`, and two-level `NativeFn`
 
-### HostBridge contract
+- **NaN-boxing (`nanval.blood`):** IEEE-754 doubles are stored raw; tagged non-doubles occupy the negative quiet-NaN space (`0xFFF9...` and up), including a dedicated host-value tag window `0xFFF8_0005..0xFFF8_000C` for host kinds `0..7`.
+- **Typed internal object slots (`ObjSlot` in `heap.blood` / `heap_obj.blood` / `heap_gc.blood`):** `@derive(Copy, Eq) pub enum ObjSlot` (`Plain`, `Date(f64)`, `UrlParams(UrlParamsId)`, `Headers(HeadersId)`, `DataView(DataViewId)`, `AnnexBRegExpState(AnnexBReId)`, `Temporal(TemporalId)`, `Wasm(WasmObjId)`) replaces ad-hoc `Object` fields and `"\0..."` hidden keys. `Heap.set_obj_slot` maintains nursery side-meta flags, old→young write barriers, and deterministic freelist reclamation on GC sweep.
+- **Two-level typed `NativeFn` (`native_ids.blood`):** `@derive(Copy, Eq) pub enum NativeFn` separates migrated compiler-checked domains (`ShadowRealm(ShadowRealmFn)`, `Module(ModuleFn)`, `Atomics(AtomicsFn)`) and host callbacks (`Host(u32)` → `HostBridge.call_host_native`) from unmigrated pure-ES builtins (`Legacy(u32)` strictly `< HOST_NATIVE_BASE = 900`, with reserved disjoint feature ranges for Annex B `95..=129`, WebAssembly `248..=284`, Temporal `286..=299`, and Intl `650..=699`).
 
-`host.blood` exports `service HostBridge default HostBridge.None` with 21 hooks, grouped:
+### Linear RAII guards
+
+Blood `linear struct` tokens must be consumed exactly once along every control-flow path (normal return, early return, `fail` / `?`, or unwind), making state/pool leaks a compile-time error with zero heap allocation:
+
+- **VM state & buffer-pool guards (`pkg/web_js/vm_guards.blood`):** `CallDepthGuard`, `PrivEnvGuard`, `SpreadBufGuard`, `InitStackPoolGuard`, `RunPoolsGuard`, `RegBufLease`, `MicrotaskCheckpointGuard`, `RealmGlobalGuard`, `GcRootScope`, and `TraceFramesGuard`, each paired with `@inline(always)` `defer` leave/restore functions.
+- **Tier-2 RegVM session guard (`pkg/web_js/regvm.blood`):** `pub linear struct RegSession` owns live register/frame pool leases (`cd_guard`, `sb_guard`, `regs`, `frames`) across `Vm.step_reg_session` and Tier-2 OSR/call handoffs, and must be returned via `Vm.finish_reg_session(move sess)`.
+- **Wasm zero-copy lend guards (`pkg/wasm_js/wasm_js.blood`):** `WasmMemLendGuard` proves every JS `ArrayBuffer` lent in O(1) via `std.mem.replace` to `wasm.Store` is returned on every exit path (normal return, Wasm trap, JS throw, or `?` error), while `WasmHostPauseGuard` hands lent memories back to JS and parks `store`/stacks across re-entrant Wasm→JS→Wasm host callbacks.
+
+### HostBridge contract and microtasks
+
+The engine is host-agnostic. Values crossing the host boundary are `Value.Host(HostKind, HostId)` (`HostKind { raw: u8 }` in `0..7`, opaque `HostId { raw: u32 }`). Strict equality compares kind and id; GC treats host values as non-traced handles; `vm.host_extra_props` maps `HostKey { kind, id } -> ObjId` for expando properties.
+
+`pkg/web_js/host.blood` exports `service HostBridge default HostBridge.None` with 21 hooks:
 
 - **Callables / globals:** `call_host_native`, `host_on_missing_global`, `host_lookup_global_fallback`.
-- **Exotic object operations:** `host_get_member` (phase 0 pre, 1 post, 2 proto step, returns `Option<Value>`), `host_set_member` (phases 0/1/2, returns `Option<bool>`), `host_delete_prop`, `host_has_prop` (phases 0/1), `host_enum_keys` (modes 0..4), `host_get_own_prop_desc`, `host_define_prop` (phase 0 can reject a definition before allocation; phase 1 synchronizes a completed definition), `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
-- **Engine events and lifetime:** `host_on_array_mutated` (array-shape/exotic feedback), `host_load_module`, `host_run_microtask(kind, payload)`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
+- **Exotic object operations:** `host_get_member` (phases 0/1/2), `host_set_member` (phases 0/1/2), `host_delete_prop`, `host_has_prop` (phases 0/1), `host_enum_keys` (modes 0..4), `host_get_own_prop_desc`, `host_define_prop` (phases 0/1), `host_get_proto`, `host_set_proto`, `host_to_string_tag`, `host_iter_values`.
+- **Engine events and lifetime:** `host_on_array_mutated`, `host_load_module`, `host_run_microtask(kind, payload)`, `host_post_microtask_checkpoint`, `host_report_uncaught_error`, `host_drain_event_loop`, `host_collect_gc_roots`.
 
-`HostBridge.None` supplies no-op defaults for standalone ES execution. VM flags `has_host`, `has_lazy_globals`, and `has_exotic_arrays` let host adapters enable generic fast-path guards; they do not encode DOM semantics.
+`HostBridge.None` supplies no-op defaults for standalone ES execution. VM flags `has_host`, `has_lazy_globals`, and `has_exotic_arrays` enable generic fast-path guards without encoding DOM semantics. `host_collect_gc_roots` traces host-owned handles and `wasm_js` JS callback/buffer roots across both minor nursery and full GC.
 
-### Microtasks
+The VM owns a FIFO microtask queue (`enqueue_microtask`, promise jobs, `queueMicrotask`). Standalone `eval_standalone`/drain paths use `HostBridge.None`; host-attached execution (`eval_with_host`, `eval_module_with_host`) dispatches host microtasks through `host_run_microtask(vm, kind, payload)`, posts checkpoints via `host_post_microtask_checkpoint`, and drains the host loop via `host_drain_event_loop`.
 
-The VM owns a FIFO microtask queue (`enqueue_microtask`, promise jobs, `queueMicrotask`). Standalone `eval_standalone`/drain paths use `HostBridge.None` and drain ES microtasks directly. Host-attached execution uses `eval_with_host`/`eval_module_with_host`, dispatching host microtasks through `host_run_microtask(vm, kind, payload)`, posting checkpoints via `host_post_microtask_checkpoint`, and draining the host loop via `host_drain_event_loop`. `kind` and `payload` are opaque `u32` values owned by the host layer; core defines no observer kind constants. `host_collect_gc_roots` lets the host contribute its live root values during GC.
+## Tier 0.5 fast paths (`pkg/web_js`)
 
-## Tier 0.5 fast paths (`web_js`)
+`tier05_cbfast.blood`, `tier05_chainic.blood`, `tier05_numloop.blood`, `tier05_recleaf.blood`, and `tier05_strloop.blood` add specialized inline caches and loop/arithmetic fast paths (numeric loops, string loops, call/constructor shortcuts, record-leaf access) on top of Tier 0. They respect host flags (such as `has_exotic_arrays`) so exotic host arrays fall back to generic paths.
 
-`tier05_cbfast.blood`, `tier05_chainic.blood`, `tier05_numloop.blood`, `tier05_recleaf.blood`, and `tier05_strloop.blood` add specialized inline caches and loop/arithmetic fast paths (numeric loops, string loops, call/constructor shortcuts, record-leaf access) on top of Tier 0. They respect host flags (for example `has_exotic_arrays`) so exotic host arrays fall back to generic paths.
-
-## Tier 2: opt-in AOT compiler (`js_aot_core`, `js_aot_dl`, `js_blood_aot`)
+## Tier 2: opt-in AOT compiler (`pkg/js_aot_core`, `pkg/js_aot_dl`, `pkg/js_blood_aot`)
 
 Tier 2 is strictly split into three layered packages so pure/VM/`wasm32` consumers never touch FFI or filesystem/process capabilities:
 
 - **Pure compiler pipeline (`pkg/js_aot_core`, `caps: []`, zero FFI):**
-  1. **Front-end / lowering:** `lower.blood` snapshots chunks and inline caches (including polymorphic shape arms) into `FnSpec`/`ModuleSpec`; `ir.blood` holds NaN-boxing constants and IR types.
+  1. **Front-end / lowering (`lower_*.blood`):** `lower.blood` snapshots chunks and polymorphic inline caches into `FnSpec`/`ModuleSpec`; `lower_live_fn.blood` lowers live JS functions/methods; `lower_loops.blood` handles OSR loop discovery/dispatch and core SSA/register/dense-array loops; `lower_loops_collections.blood` lowers flat open-addressed Map/Set loops; `lower_loops_simd.blood` lowers TypedArray / explicit `std.simd.f64x4` loops; `lower_loops_strings.blood` lowers string loops. `ir.blood` holds NaN-boxing constants and IR types.
   2. **Typed CFG-SSA IR:** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `verify.blood` validates it.
   3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (SIMD loop/SLP vectorization with alias guards and scalar fallback), plus optimization stats in `emit_blood.blood`.
-  4. **Blood emitter:** emits a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
+  4. **Blood emitter (`emit_blood.blood`):** emits a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
 - **Minimal FFI loader (`pkg/js_aot_dl`, `caps: []`, `deps: []`):**
   - `loader.blood` declares the single `extern service Tier2Loader` and typed `LoadedModule`/`CallOutcome`/`LoadError` wrappers over `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`).
 - **Disk cache & live driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process]`, zero FFI):**
   - `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace when available; writes `.so`/`.dylib`/static artifacts.
-  - `engine.blood` implements `Tier2Engine` bridging the live register VM to compiled functions through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
+  - `engine.blood` implements `Tier2Engine` bridging `RegSession` to compiled functions through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
 
-The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process], allow_ffi: true }` (Blood requires `allow_ffi: true` on every `Dep` edge leading to an FFI leaf); pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
+The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process], allow_ffi: true }`; pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
 
-## WebAssembly (`wasm`)
+## WebAssembly (`pkg/wasm` and `pkg/wasm_js`)
 
-`pkg/wasm` is a standalone, dependency-free WebAssembly runtime:
+- **`pkg/wasm`** is a standalone, zero-dependency, `caps: []` WebAssembly runtime:
+  - `decode.blood`, `validate.blood`, and `types.blood` parse and validate Wasm 1.0 plus sign-extension, non-trapping float-to-int, bulk memory, multi-value, reference types (`funcref`/`externref`, `table.*`), SIMD128 (`0xFD`), tail calls (`return_call`, `return_call_indirect`), extended constant expressions, and multi-memory.
+  - `exec.blood` + `exec_ops.blood`: `@overflow(wrap)` flat-bytecode interpreter parameterized over the zero-cost `FuelPolicy` trait (`Unfueled` vs `Fueled` monomorphized via `exec_dispatch<F: FuelPolicy>`), with pure/cold opcode semantic helpers factored into `exec_ops.blood` to keep the hot loop small and deduplicated.
+  - `emit_blood.blood` / `emit_blood_runtime.blood` emit pure Blood modules for ahead-of-time compiled Wasm functions; `js_host.blood` defines the host-facing import/export boundary.
+- **`pkg/wasm_js`** (`wasm_js.blood`) is a pure `caps: []` W3C WebAssembly JS API bridge implementing `web_js.WasmBridge` (`LiveWasmBridge`) over `pkg/web_js` and `pkg/wasm`, with zero-copy `WasmMemLendGuard` / `WasmHostPauseGuard` linear memory lending and GC root tracing.
 
-- `decode.blood` / `validate.blood` / `types.blood` parse and validate modules (WebAssembly 1.0 plus sign-extension, non-trapping float-to-int, bulk memory, multi-value, and SIMD128 `0xFD`).
-- `exec.blood` is the interpreter.
-- `emit_blood.blood` / `emit_blood_runtime.blood` emit pure Blood modules for ahead-of-time compiled Wasm functions.
-- `js_host.blood` documents the host-facing import/export boundary; the package has no dependency on `web_js`.
+## Verification, `pkg/verify` PBT suites & testing lanes
 
-Tests use `test_caps: [.Fs, .Process, .Env, .Stdio]`; the two live emission/build tests are tagged `slow-aot` so the fast lane can skip them.
+### Property-based, model-checking & differential suites (`pkg/verify` / `std.Tape`)
+
+- `pkg/web_js/verify_gc_slots_tests.blood` — exhaustive `verify.spec` + `explore` + `conform` model checking and `verify.breaks` mutation gates over all `ObjSlot` variants, old→young write barriers, inline→overflow→delete property transitions, minor nursery GC, full GC, and freelist reuse.
+- `pkg/web_js/verify_nanval_json_tests.blood` — lossless `NanVal` round-trip invariants (all 256 host kinds, `-0.0` vs `+0.0`, SMI/f64 boundaries, SVZ hash), `es_json` differential/round-trip checks, and `bc_lexer`/`bc_parser_expr` panic-freedom fuzzing.
+- `pkg/web_js/verify_regvm_parity_tests.blood` — differential & `verify.breaks` mutation-gate suite verifying RegVM Phase 1A+1B parity with StackVM across `try`/`catch`/`finally`, `class`/`extends`/`super`/`#private`, spread/rest, `for..of`/`for..in`, sync `using`, and Annex B hoisting.
+- `pkg/wasm/verify_wasm_fuel_tests.blood` — pure `std.Tape` differential & mutation-gate suite verifying `FuelPolicy` monomorphization (`Unfueled` vs `Fueled`), exact step/fuel accounting, and clean out-of-fuel traps across randomized multi-function modules.
+- `pkg/js_aot_core/aot_verify_tests.blood` — `ir`/`ssa`/`verify` invariants, `av` abstract-value/range lattice soundness and widening termination, and `pea`/`vec_plan`/`emit_blood` determinism and purity.
+- Additional property & budget suites: `pkg/web_js/pbt_tests.blood`, `pkg/wasm/pbt_tests.blood`, and `pkg/web_js/budget_tests.blood` (`@tag("budget")` `@budget(max_heap_allocs, max_buffer_copies)` gates).
+
+### 4 Testing lanes
+
+- **Fast/VM lane (`dev test-fast`):** `BLOOD_TEST_VM=1 blood --frozen test --all-reaching --skip-tag slow-aot --skip-tag budget pkg/web_js pkg/wasm pkg/wasm_js pkg/js_aot_core` runs all four pure packages (including `pkg/verify` PBT suites) on Blood's VM lane.
+- **Budget lane (`dev test-budget`):** `blood --frozen test --engine native --all-reaching --tag budget pkg/web_js` runs the `@budget(max_heap_allocs, max_buffer_copies)` hot-path gates natively so `std.rt` enforces both allocation and buffer-copy budgets.
+- **Native/tools lane (`dev test-native`):** `blood --frozen test --all-reaching --skip-tag slow-aot tools` runs `tools/dev`, `tools/js-cli`, `tools/js-bench`, and `tools/test262` (using fake `MemFs`/`Env.Test`/`Clock.Test`/`Stdio.Capture`/Process layers where OS I/O is not required), skipping the `slow-aot` live differential fuzzer.
+- **AOT lane (`dev test-aot`):** `pkg/js_aot_dl` + `pkg/js_blood_aot` + `@tag("slow-aot")` tests in `pkg/wasm` and `tools/js-bench` require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job.
 
 ## Vixen DOM compatibility shim
 
@@ -80,14 +134,6 @@ DOM/CSSOM/browser APIs live in Vixen's `pkg/web_runtime`. The `web_js` cutover h
 
 Keeping the shim in Vixen preserves its purity (`caps: []`) and keeps `web_js` independent of browser APIs. [`pkg/web_js/host_tests.blood`](pkg/web_js/host_tests.blood) shows a minimal mock host layer and exercises the same bridge.
 
-## Testing lanes
-
-- **Fast/VM lane (`dev test-fast`):** `BLOOD_TEST_VM=1 blood --frozen test --all-reaching --skip-tag slow-aot --skip-tag budget pkg/web_js pkg/wasm pkg/wasm_js pkg/js_aot_core` runs all four pure packages on Blood's VM lane.
-- **Budget lane (`dev test-budget`):** `blood --frozen test --engine native --all-reaching --tag budget pkg/web_js` runs the 15 `@budget(max_heap_allocs, max_buffer_copies)` gates natively so `std.rt` enforces both allocation and buffer-copy budgets.
-- **Native/tools lane (`dev test-native`):** `blood --frozen test --all-reaching --skip-tag slow-aot tools` runs `tools/dev`, `tools/js-cli`, `tools/js-bench`, and `tools/test262` (using fake `MemFs`/`Env.Test`/`Clock.Test`/`Stdio.Capture` layers where OS/subprocess I/O is not required), skipping the `slow-aot` live differential fuzzer.
-- **AOT lane (`dev test-aot`):** `pkg/js_aot_dl` (3 loader tests) + `pkg/js_blood_aot` (27 live cdylib/cache/benchmark/parity tests; 26 tagged `slow-aot`) + `@tag("slow-aot")` tests in `pkg/wasm` (2 live emission tests) and `tools/js-bench` (1 live differential fuzzer) require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job.
-- **Bench/fuzz:** `js_bench` covers 12 core JS workloads, 8 real-world workloads, differential fuzzing (Tier-0 vs live Tier-2 vs optional Node), and comparative engine runs without any DOM workloads.
-
 ## Test262
 
-`tools/test262` runs Script scenarios in fresh `web_js.Vm` instances through a Test262-only `HostBridge`. The corpus, manifest format, and commands are documented in [conformance/README.md](conformance/README.md).
+`tools/test262` runs Script and ES Module scenarios in fresh `web_js.Vm` instances through a Test262-only `HostBridge` (including `$262.agent` and `CanBlock`). The corpus, manifest format, and commands are documented in [conformance/README.md](conformance/README.md).

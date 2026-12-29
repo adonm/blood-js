@@ -199,6 +199,136 @@ priv fn skip_char_literal(raw: [u8], quote_pos: u64) -> Option<u64> {
     .None
 }
 
+priv fn is_line_comment_at(raw: [u8], pos: u64) -> bool {
+    pos + 1u64 < raw.len && raw[pos] == '/' && raw[pos + 1u64] == '/'
+}
+
+priv fn is_block_comment_open(raw: [u8], pos: u64) -> bool {
+    pos + 1u64 < raw.len && raw[pos] == '/' && raw[pos + 1u64] == '*'
+}
+
+priv fn is_block_comment_close(raw: [u8], pos: u64) -> bool {
+    pos + 1u64 < raw.len && raw[pos] == '*' && raw[pos + 1u64] == '/'
+}
+
+priv fn is_triple_quote_at(raw: [u8], pos: u64) -> bool {
+    pos + 2u64 < raw.len && raw[pos] == '"' && raw[pos + 1u64] == '"' && raw[pos + 2u64] == '"'
+}
+
+priv fn skip_line_comment(raw: [u8], pos: u64) -> u64 {
+    let i = pos + 2u64
+    while i < raw.len && raw[i] != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn skip_block_comment(raw: [u8], pos: u64, start_line: u64) -> (u64, u64) {
+    let i = pos + 2u64
+    let line = start_line
+    let depth: u64 = 1u64
+    while i < raw.len && depth > 0u64 {
+        if raw[i] == '\n' {
+            line += 1u64
+            i += 1u64
+        } else if is_block_comment_open(raw, i) {
+            depth += 1u64
+            i += 2u64
+        } else if is_block_comment_close(raw, i) {
+            depth -= 1u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    (i, line)
+}
+
+priv fn scan_quoted_string(
+    src: str,
+    raw: [u8],
+    start_pos: u64,
+    start_line: u64,
+    triple: bool,
+    mut unsafe_lines: Vec<u64>,
+    mut extern_lines: Vec<u64>,
+) -> (u64, u64) {
+    let n = raw.len
+    let i = if triple { start_pos + 3u64 } else { start_pos + 1u64 }
+    let line = start_line
+    while i < n {
+        let b = raw[i]
+        if b == '\n' {
+            line += 1u64
+            i += 1u64
+        } else if b == '\\' && i + 1u64 < n {
+            if raw[i + 1u64] == '\n' {
+                line += 1u64
+            }
+            i += 2u64
+        } else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '$' {
+            i += 2u64
+        } else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
+            let next_st = scan_blood_region(src, raw, i + 2u64, line, true, mut unsafe_lines, mut extern_lines)
+            i = next_st.0
+            line = next_st.1
+        } else if triple && is_triple_quote_at(raw, i) {
+            return (i + 3u64, line)
+        } else if !triple && b == '"' {
+            return (i + 1u64, line)
+        } else {
+            i += 1u64
+        }
+    }
+    (i, line)
+}
+
+priv fn try_skip_prefixed_string(raw: [u8], pos: u64, line: u64) -> Option<(u64, u64)> {
+    let b = raw[pos]
+    if b != 'r' && b != 'b' && b != 'c' {
+        return .None
+    }
+    if pos > 0u64 && is_blood_ident_cont(raw[pos - 1u64]) {
+        return .None
+    }
+    if b == 'r' {
+        return skip_raw_string(raw, pos, line)
+    }
+    if pos + 1u64 >= raw.len {
+        return .None
+    }
+    if raw[pos + 1u64] == 'r' {
+        return skip_raw_string(raw, pos + 1u64, line)
+    }
+    if raw[pos + 1u64] == '"' {
+        return .Some((pos + 1u64, line))
+    }
+    .None
+}
+
+priv fn scan_ident_keyword(
+    src: str,
+    raw: [u8],
+    start: u64,
+    line: u64,
+    mut unsafe_lines: Vec<u64>,
+    mut extern_lines: Vec<u64>,
+) -> u64 {
+    let i = start + 1u64
+    while i < raw.len && is_blood_ident_cont(raw[i]) {
+        i += 1u64
+    }
+    if i - start == 6u64 {
+        let tok = str_slice(src, start, i)
+        if tok == "unsafe" {
+            unsafe_lines.push(line)
+        } else if tok == "extern" {
+            extern_lines.push(line)
+        }
+    }
+    i
+}
+
 // Scan Blood code from `pos`, stopping at `n` or (when `stop_at_rbrace` is true)
 // at the matching closing `}` of an interpolation `${ ... }`.
 priv fn scan_blood_region(
@@ -217,185 +347,42 @@ priv fn scan_blood_region(
 
     while i < n {
         let b = raw[i]
-
         if b == '\n' {
             line += 1u64
             i += 1u64
-            continue
-        }
-
-        // Line comment: // ...
-        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
-            i += 2u64
-            while i < n && raw[i] != '\n' {
-                i += 1u64
-            }
-            continue
-        }
-
-        // Block comment: /* ... */ (supports nesting)
-        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
-            let depth: u64 = 1u64
-            i += 2u64
-            while i < n && depth > 0u64 {
-                if raw[i] == '\n' {
-                    line += 1u64
-                    i += 1u64
-                } else if raw[i] == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
-                    depth += 1u64
-                    i += 2u64
-                } else if raw[i] == '*' && i + 1u64 < n && raw[i + 1u64] == '/' {
-                    depth -= 1u64
-                    i += 2u64
-                } else {
-                    i += 1u64
-                }
-            }
-            continue
-        }
-
-        // Track nested braces inside ${...} interpolations
-        if stop_at_rbrace {
-            if b == '{' {
-                brace_depth += 1u64
-                i += 1u64
-                continue
-            }
-            if b == '}' {
-                if brace_depth == 0u64 {
-                    return (i + 1u64, line)
-                }
-                brace_depth -= 1u64
-                i += 1u64
-                continue
-            }
-        }
-
-        // Triple-quoted string: """ ... """
-        if b == '"' && i + 2u64 < n && raw[i + 1u64] == '"' && raw[i + 2u64] == '"' {
-            i += 3u64
-            while i < n {
-                if raw[i] == '\n' {
-                    line += 1u64
-                    i += 1u64
-                } else if raw[i] == '\\' && i + 1u64 < n {
-                    if raw[i + 1u64] == '\n' {
-                        line += 1u64
-                    }
-                    i += 2u64
-                } else if raw[i] == '$' && i + 1u64 < n && raw[i + 1u64] == '$' {
-                    i += 2u64
-                } else if raw[i] == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
-                    let next_state = scan_blood_region(
-                        src,
-                        raw,
-                        i + 2u64,
-                        line,
-                        true,
-                        mut unsafe_lines,
-                        mut extern_lines,
-                    )
-                    i = next_state.0
-                    line = next_state.1
-                } else if raw[i] == '"' && i + 2u64 < n && raw[i + 1u64] == '"' && raw[i + 2u64] == '"' {
-                    i += 3u64
-                    break
-                } else {
-                    i += 1u64
-                }
-            }
-            continue
-        }
-
-        // Normal double-quoted string: "..." (with ${...} interpolation support)
-        if b == '"' {
+        } else if is_line_comment_at(raw, i) {
+            i = skip_line_comment(raw, i)
+        } else if is_block_comment_open(raw, i) {
+            let st = skip_block_comment(raw, i, line)
+            i = st.0
+            line = st.1
+        } else if stop_at_rbrace && b == '{' {
+            brace_depth += 1u64
             i += 1u64
-            while i < n {
-                if raw[i] == '\n' {
-                    line += 1u64
-                    i += 1u64
-                } else if raw[i] == '\\' && i + 1u64 < n {
-                    if raw[i + 1u64] == '\n' {
-                        line += 1u64
-                    }
-                    i += 2u64
-                } else if raw[i] == '$' && i + 1u64 < n && raw[i + 1u64] == '$' {
-                    i += 2u64
-                } else if raw[i] == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
-                    let next_state = scan_blood_region(
-                        src,
-                        raw,
-                        i + 2u64,
-                        line,
-                        true,
-                        mut unsafe_lines,
-                        mut extern_lines,
-                    )
-                    i = next_state.0
-                    line = next_state.1
-                } else if raw[i] == '"' {
-                    i += 1u64
-                    break
-                } else {
-                    i += 1u64
-                }
+        } else if stop_at_rbrace && b == '}' {
+            if brace_depth == 0u64 {
+                return (i + 1u64, line)
             }
-            continue
-        }
-
-        // Char literal: 'a', '\n', '\x7f'
-        if b == '\'' {
-            if skip_char_literal(raw, i) is .Some(next_i) {
-                i = next_i
-                continue
-            }
+            brace_depth -= 1u64
             i += 1u64
-            continue
-        }
-
-        // Raw string literal: r"...", r#"..."#, br#"..."#, c"..."
-        if b == 'r' || b == 'b' || b == 'c' {
-            let prev_is_ident = i > 0u64 && is_blood_ident_cont(raw[i - 1u64])
-            if !prev_is_ident {
-                if b == 'r' {
-                    if skip_raw_string(raw, i, line) is .Some(next_st) {
-                        i = next_st.0
-                        line = next_st.1
-                        continue
-                    }
-                } else if (b == 'b' || b == 'c') && i + 1u64 < n && raw[i + 1u64] == 'r' {
-                    if skip_raw_string(raw, i + 1u64, line) is .Some(next_st) {
-                        i = next_st.0
-                        line = next_st.1
-                        continue
-                    }
-                } else if (b == 'b' || b == 'c') && i + 1u64 < n && raw[i + 1u64] == '"' {
-                    i += 1u64
-                    continue
-                }
-            }
-        }
-
-        // Identifier / keyword token
-        if is_blood_ident_start(b) {
-            let start = i
+        } else if is_triple_quote_at(raw, i) {
+            let st = scan_quoted_string(src, raw, i, line, true, mut unsafe_lines, mut extern_lines)
+            i = st.0
+            line = st.1
+        } else if b == '"' {
+            let st = scan_quoted_string(src, raw, i, line, false, mut unsafe_lines, mut extern_lines)
+            i = st.0
+            line = st.1
+        } else if b == '\'' {
+            i = skip_char_literal(raw, i) ?? (i + 1u64)
+        } else if try_skip_prefixed_string(raw, i, line) is .Some(st) {
+            i = st.0
+            line = st.1
+        } else if is_blood_ident_start(b) {
+            i = scan_ident_keyword(src, raw, i, line, mut unsafe_lines, mut extern_lines)
+        } else {
             i += 1u64
-            while i < n && is_blood_ident_cont(raw[i]) {
-                i += 1u64
-            }
-            let len = i - start
-            if len == 6u64 {
-                let tok = str_slice(src, start, i)
-                if tok == "unsafe" {
-                    unsafe_lines.push(line)
-                } else if tok == "extern" {
-                    extern_lines.push(line)
-                }
-            }
-            continue
         }
-
-        i += 1u64
     }
 
     (i, line)
@@ -417,59 +404,60 @@ pub fn scan_blood_source(src: str) -> SourceScanResult {
     }
 }
 
+priv fn strip_block_comment(raw: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
+    let i = pos + 2u64
+    let depth: u64 = 1u64
+    while i < raw.len && depth > 0u64 {
+        if is_block_comment_open(raw, i) {
+            depth += 1u64
+            i += 2u64
+        } else if is_block_comment_close(raw, i) {
+            depth -= 1u64
+            i += 2u64
+        } else {
+            if raw[i] == '\n' {
+                out.push_byte('\n')
+            }
+            i += 1u64
+        }
+    }
+    i
+}
+
+priv fn copy_quoted_string(raw: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(raw[pos])
+    let i = pos + 1u64
+    while i < raw.len {
+        out.push_byte(raw[i])
+        if raw[i] == '\\' && i + 1u64 < raw.len {
+            i += 1u64
+            out.push_byte(raw[i])
+            i += 1u64
+        } else if raw[i] == '"' {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
 priv fn strip_blood_comments(src: str) -> str {
     let raw: [u8] = src
     let n = raw.len
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let b = raw[i]
-        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
-            i += 2u64
-            while i < n && raw[i] != '\n' {
-                i += 1u64
-            }
-            continue
-        }
-        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
-            let depth: u64 = 1u64
-            i += 2u64
-            while i < n && depth > 0u64 {
-                if raw[i] == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
-                    depth += 1u64
-                    i += 2u64
-                } else if raw[i] == '*' && i + 1u64 < n && raw[i + 1u64] == '/' {
-                    depth -= 1u64
-                    i += 2u64
-                } else {
-                    if raw[i] == '\n' {
-                        out.push_byte('\n')
-                    }
-                    i += 1u64
-                }
-            }
-            continue
-        }
-        if b == '"' {
-            out.push_byte(b)
+        if is_line_comment_at(raw, i) {
+            i = skip_line_comment(raw, i)
+        } else if is_block_comment_open(raw, i) {
+            i = strip_block_comment(raw, i, mut out)
+        } else if raw[i] == '"' {
+            i = copy_quoted_string(raw, i, mut out)
+        } else {
+            out.push_byte(raw[i])
             i += 1u64
-            while i < n {
-                out.push_byte(raw[i])
-                if raw[i] == '\\' && i + 1u64 < n {
-                    i += 1u64
-                    out.push_byte(raw[i])
-                    i += 1u64
-                } else if raw[i] == '"' {
-                    i += 1u64
-                    break
-                } else {
-                    i += 1u64
-                }
-            }
-            continue
         }
-        out.push_byte(b)
-        i += 1u64
     }
     out.into_str_lossy()
 }
@@ -542,135 +530,152 @@ priv fn parse_bracket_list_items(src: str, raw: [u8], pos: u64, quoted: bool) ->
     .Some((items, i))
 }
 
+priv struct ManifestParseState {
+    pub name: str = ""
+    pub has_caps: bool = false
+    pub caps: Vec<str> = []
+    pub test_caps: Vec<str> = []
+    pub has_ffi: bool = false
+    pub ffi_c_sources: Vec<str> = []
+    pub ffi_symbols: Vec<str> = []
+    pub brace_depth: u64 = 0
+    pub bracket_depth: u64 = 0
+    pub in_ffi: bool = false
+    pub ffi_brace_depth: u64 = 0
+}
+
+priv fn apply_manifest_top_field(
+    mut st: ManifestParseState,
+    clean: str,
+    raw: [u8],
+    ident: str,
+    val_pos: u64,
+) -> Option<u64> {
+    if ident == "name" {
+        if parse_quoted_str_at(clean, raw, val_pos) is .Some(pair) {
+            st.name = pair.0
+            return .Some(pair.1)
+        }
+    } else if ident == "caps" {
+        st.has_caps = true
+        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
+            st.caps = pair.0
+            return .Some(pair.1)
+        }
+    } else if ident == "test_caps" {
+        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
+            st.test_caps = pair.0
+            return .Some(pair.1)
+        }
+    } else if ident == "ffi" {
+        st.has_ffi = true
+        st.in_ffi = true
+        st.ffi_brace_depth = st.brace_depth + 1u64
+        return .Some(val_pos)
+    }
+    .None
+}
+
+priv fn apply_manifest_ffi_field(
+    mut st: ManifestParseState,
+    clean: str,
+    raw: [u8],
+    ident: str,
+    val_pos: u64,
+) -> Option<u64> {
+    if ident == "c_sources" {
+        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
+            for s in pair.0 {
+                st.ffi_c_sources.push(s.clone())
+            }
+            return .Some(pair.1)
+        }
+    } else if ident == "symbols" {
+        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
+            for s in pair.0 {
+                st.ffi_symbols.push(s.clone())
+            }
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn parse_manifest_ident(
+    mut st: ManifestParseState,
+    clean: str,
+    raw: [u8],
+    start: u64,
+) -> u64 {
+    let i = start + 1u64
+    while i < raw.len && is_blood_ident_cont(raw[i]) {
+        i += 1u64
+    }
+    let ident = str_slice(clean, start, i)
+    let after_ws = skip_ws_bytes(raw, i)
+    if after_ws >= raw.len || raw[after_ws] != ':' {
+        return i
+    }
+    let val_pos = skip_ws_bytes(raw, after_ws + 1u64)
+    if st.brace_depth == 1u64 && st.bracket_depth == 0u64 {
+        return apply_manifest_top_field(mut st, clean, raw, ident, val_pos) ?? i
+    }
+    if st.in_ffi {
+        return apply_manifest_ffi_field(mut st, clean, raw, ident, val_pos) ?? i
+    }
+    i
+}
+
 /// Parse a `package.blood` manifest to extract package name, top-level runtime `caps`,
 /// `test_caps`, and any `ffi` block (`c_sources` and `symbols`).
 pub fn parse_package_manifest(manifest_text: str) -> ParsedManifest {
     let clean = strip_blood_comments(manifest_text)
     let raw: [u8] = clean
     let n = raw.len
-    let name = ""
-    let has_caps = false
-    let caps: Vec<str> = []
-    let test_caps: Vec<str> = []
-    let has_ffi = false
-    let ffi_c_sources: Vec<str> = []
-    let ffi_symbols: Vec<str> = []
-
-    let brace_depth: u64 = 0
-    let bracket_depth: u64 = 0
-    let in_ffi = false
-    let ffi_brace_depth: u64 = 0
+    let st = ManifestParseState {}
     let i: u64 = 0
 
     while i < n {
         let b = raw[i]
         if b == '"' {
-            if parse_quoted_str_at(clean, raw, i) is .Some(pair) {
-                i = pair.1
-            } else {
-                i += 1u64
+            i = match parse_quoted_str_at(clean, raw, i) {
+                .Some(pair) => pair.1
+                .None => i + 1u64
             }
-            continue
-        }
-        if b == '{' {
-            brace_depth += 1u64
+        } else if b == '{' {
+            st.brace_depth += 1u64
             i += 1u64
-            continue
-        }
-        if b == '}' {
-            if in_ffi && brace_depth == ffi_brace_depth {
-                in_ffi = false
+        } else if b == '}' {
+            if st.in_ffi && st.brace_depth == st.ffi_brace_depth {
+                st.in_ffi = false
             }
-            if brace_depth > 0u64 {
-                brace_depth -= 1u64
+            if st.brace_depth > 0u64 {
+                st.brace_depth -= 1u64
             }
             i += 1u64
-            continue
-        }
-        if b == '[' {
-            bracket_depth += 1u64
+        } else if b == '[' {
+            st.bracket_depth += 1u64
             i += 1u64
-            continue
-        }
-        if b == ']' {
-            if bracket_depth > 0u64 {
-                bracket_depth -= 1u64
+        } else if b == ']' {
+            if st.bracket_depth > 0u64 {
+                st.bracket_depth -= 1u64
             }
             i += 1u64
-            continue
-        }
-
-        if is_blood_ident_start(b) {
-            let start = i
+        } else if is_blood_ident_start(b) {
+            i = parse_manifest_ident(mut st, clean, raw, i)
+        } else {
             i += 1u64
-            while i < n && is_blood_ident_cont(raw[i]) {
-                i += 1u64
-            }
-            let ident = str_slice(clean, start, i)
-            let after_ws = skip_ws_bytes(raw, i)
-            if after_ws < n && raw[after_ws] == ':' {
-                let val_pos = skip_ws_bytes(raw, after_ws + 1u64)
-                if brace_depth == 1u64 && bracket_depth == 0u64 {
-                    if ident == "name" {
-                        if parse_quoted_str_at(clean, raw, val_pos) is .Some(pair) {
-                            name = pair.0
-                            i = pair.1
-                            continue
-                        }
-                    } else if ident == "caps" {
-                        has_caps = true
-                        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
-                            caps = pair.0
-                            i = pair.1
-                            continue
-                        }
-                    } else if ident == "test_caps" {
-                        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
-                            test_caps = pair.0
-                            i = pair.1
-                            continue
-                        }
-                    } else if ident == "ffi" {
-                        has_ffi = true
-                        in_ffi = true
-                        ffi_brace_depth = brace_depth + 1u64
-                        i = val_pos
-                        continue
-                    }
-                } else if in_ffi {
-                    if ident == "c_sources" {
-                        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
-                            for s in pair.0 {
-                                ffi_c_sources.push(s.clone())
-                            }
-                            i = pair.1
-                            continue
-                        }
-                    } else if ident == "symbols" {
-                        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
-                            for s in pair.0 {
-                                ffi_symbols.push(s.clone())
-                            }
-                            i = pair.1
-                            continue
-                        }
-                    }
-                }
-            }
-            continue
         }
-
-        i += 1u64
     }
 
     ParsedManifest {
-        name
-        has_caps
-        caps
-        test_caps
-        has_ffi
-        ffi_c_sources
-        ffi_symbols
+        name: st.name
+        has_caps: st.has_caps
+        caps: st.caps
+        test_caps: st.test_caps
+        has_ffi: st.has_ffi
+        ffi_c_sources: st.ffi_c_sources
+        ffi_symbols: st.ffi_symbols
     }
 }
 
