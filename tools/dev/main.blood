@@ -202,6 +202,14 @@ pub fn resolve_program_in_path(program: str, path_val: str) -> str needs { std.s
     program.clone()
 }
 
+priv fn program_available_in_path(program: str, path_val: str) -> bool needs { std.sys.Fs } {
+    if program.is_empty() { return false }
+    if program.contains("/") {
+        return is_file_or_link_file(program)
+    }
+    resolve_program_in_path(program, path_val) != program
+}
+
 priv fn resolve_program_in_env(program: str, env_list: Vec<str>) -> str needs { std.sys.Fs } {
     if program.is_empty() || program.contains("/") {
         return program.clone()
@@ -296,12 +304,15 @@ Workspace commands:
   quality-baseline       Refresh bandage-baseline.json (bandage --save-baseline bandage-baseline.json)
   test262 --corpus PATH [args...]
                          Run the pinned Test262 Script suite (--smoke for a small subset)
+  worktree <name> [base] Create isolated git worktree under ../.blood-js-wt/<name> with warm Blood DB
+  worktree-clean <name> [--force]
+                         Remove worktree, cloned Blood DB, and branch
   verify                 Full CI gate: version, fetch, check, lint, audit-safety, quality,
                          test-fast, test-native, tool tests (excluding slow-aot), and js_cli smoke
 
 Benchmark commands:
-  bench-build [--dev|--fast|--release]
-                         Build tools/js-bench into .tmp/js-bench-{dev,fast,release} (default: release)
+  bench-build [--dev|--fast|--release|--pgo|--single|--single-pgo] [--lto thin|full|off] [--no-order] [--profdata PATH]
+                         Build tools/js-bench into .tmp/js-bench-<mode> (default: release + ThinLTO)
   bench [build flags] [--bin PATH] [--no-build] [-- args...]
                          Build if stale and run js_bench.main
   bench-all [args...]    Run js_bench core suite and realworld suite sequentially (e.g. --tier2)
@@ -442,49 +453,46 @@ priv fn cmd_quality_baseline(
 // Standalone tool builds
 // ---------------------------------------------------------------------------
 
-pub fn build_flags_for_mode(mode: str) -> Vec<str> {
+priv fn append_lto_flags(mut flags: Vec<str>, has_lld: bool, lto_override: str) {
+    if !lto_override.is_empty() {
+        flags.push("--lto")
+        flags.push(lto_override.clone())
+    } else if has_lld {
+        flags.push("--lto")
+        flags.push("thin")
+    }
+}
+
+pub fn build_flags_for_mode(
+    mode: str,
+    profdata_path: str,
+    has_lld: bool,
+    lto_override: str,
+) -> Vec<str> {
     if mode == "release" {
-        ["--release"]
+        let flags: Vec<str> = ["--release"]
+        append_lto_flags(mut flags, has_lld, lto_override)
+        flags
+    } else if mode == "pgo" {
+        let flags: Vec<str> = ["--release"]
+        append_lto_flags(mut flags, has_lld, lto_override)
+        if !profdata_path.is_empty() {
+            flags.push("--pgo")
+            flags.push("use=$profdata_path")
+        }
+        flags
+    } else if mode == "pgo-generate" {
+        let flags: Vec<str> = ["--release"]
+        append_lto_flags(mut flags, has_lld, lto_override)
+        flags.push("--pgo")
+        flags.push("generate=$profdata_path")
+        flags
     } else if mode == "fast" {
-        ["--opt", "1", "--lto", "off"]
+        let lto_val = if !lto_override.is_empty() { lto_override.clone() } else { "off" }
+        ["--opt", "1", "--lto", lto_val]
     } else {
         ["--dev"]
     }
-}
-
-pub struct BuildModeArgs {
-    pub mode: str
-    pub help: bool
-    pub rest: Vec<str>
-}
-
-pub fn parse_build_mode_args(args: Vec<str>, default_mode: str, label: str) -> Result<BuildModeArgs, str> {
-    let mode = default_mode.clone()
-    let help = false
-    let rest: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "--dev" {
-            mode = "dev"
-            i += 1
-        } else if a == "--fast" {
-            mode = "fast"
-            i += 1
-        } else if a == "--release" {
-            mode = "release"
-            i += 1
-        } else if a == "-h" || a == "--help" {
-            help = true
-            i += 1
-        } else if label == "bench-build" {
-            return .Err("$label: unknown option: $a")
-        } else {
-            rest.push(a.clone())
-            i += 1
-        }
-    }
-    .Ok(BuildModeArgs { mode, help, rest })
 }
 
 priv fn ensure_tmp_dir(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -498,15 +506,49 @@ priv fn ensure_tmp_dir(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     true
 }
 
+priv struct BloodBuildSpec {
+    label: str
+    mode: str
+    entry: str
+    out_bin: str
+}
+
+priv fn run_blood_build(
+    spec: BloodBuildSpec,
+    flags: Vec<str>,
+    root: str,
+    env_list: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let build_args: Vec<str> = ["--frozen", "build"]
+    for fl in flags {
+        build_args.push(fl.clone())
+    }
+    build_args.push(spec.entry.clone())
+    build_args.push("-o")
+    build_args.push(spec.out_bin.clone())
+
+    let t0 = std.sys.Clock.now()
+    let rc = run_inherit("blood", build_args, root, env_list)
+    if rc != 0u8 { return rc }
+    let t1 = std.sys.Clock.now()
+    let flags_str = std.text.join(flags, " ")
+    write_out("[${spec.label}] built (${spec.mode}: $flags_str) -> ${spec.out_bin} in ${format_fixed_2(elapsed_secs(t0, t1))}s\n")
+    0u8
+}
+
 priv struct BuildTarget {
-    pub label: str
-    pub entry: str
-    pub out_prefix: str
-    pub mode: str
+    label: str
+    entry: str
+    out_prefix: str
+    mode: str
+    lto_override: str = ""
+    profdata_override: str = ""
+    pgo_generate_dir: str = ""
 }
 
 priv fn build_target_binary(
     root: str,
+    env_map: Map<str, str>,
     env_list: Vec<str>,
     spec: BuildTarget,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -515,28 +557,75 @@ priv fn build_target_binary(
     let out_prefix = spec.out_prefix
     let mode = spec.mode
     if !ensure_tmp_dir(root) { return 1u8 }
-    let out_bin = std.path.join(root, ".tmp/${out_prefix}-${mode}")
-    let flags = build_flags_for_mode(mode)
-    let build_args: Vec<str> = ["--frozen", "build"]
-    for fl in flags {
-        build_args.push(fl.clone())
-    }
-    build_args.push(entry.clone())
-    build_args.push("-o")
-    build_args.push(out_bin.clone())
+    let tmp_dir = std.path.join(root, ".tmp")
+    let has_lld = program_available_in_path("ld.lld", env_map.lookup("PATH") ?? "")
 
-    let t0 = std.sys.Clock.now()
-    let rc = run_inherit("blood", build_args, root, env_list)
-    if rc != 0u8 { return rc }
-    let t1 = std.sys.Clock.now()
-    let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
-    let flags_str = std.text.join(flags, " ")
-    write_out("[$label] built ($mode: $flags_str) -> $out_bin in ${format_fixed_2(elapsed_s)}s\n")
-    0u8
+    if mode == "pgo-generate" {
+        let raw_dir = if !spec.pgo_generate_dir.is_empty() {
+            spec.pgo_generate_dir.clone()
+        } else {
+            std.path.join(tmp_dir, "pgo-$out_prefix")
+        }
+        if !reset_clean_dir(label, raw_dir) { return 1u8 }
+        let out_bin = std.path.join(tmp_dir, "$out_prefix-pgo-gen")
+        let flags = build_flags_for_mode("pgo-generate", raw_dir, has_lld, spec.lto_override)
+        return run_blood_build(
+            BloodBuildSpec { label: label.clone(), mode: "pgo-generate", entry: entry.clone(), out_bin },
+            flags,
+            root,
+            env_list,
+        )
+    }
+
+    let profdata = if !spec.profdata_override.is_empty() {
+        spec.profdata_override.clone()
+    } else {
+        std.path.join(tmp_dir, "$out_prefix.profdata")
+    }
+
+    if mode == "pgo" && !is_file(profdata) {
+        let pgo_raw_dir = std.path.join(tmp_dir, "pgo-$out_prefix")
+        if !reset_clean_dir(label, pgo_raw_dir) { return 1u8 }
+        let gen_bin = std.path.join(tmp_dir, "$out_prefix-pgo-gen")
+        write_out("[$label] PGO stage 1: building instrumented binary -> $gen_bin\n")
+        let gen_flags = build_flags_for_mode("pgo-generate", pgo_raw_dir, has_lld, spec.lto_override)
+        let rc_gen = run_blood_build(
+            BloodBuildSpec { label: label.clone(), mode: "pgo-generate", entry: entry.clone(), out_bin: gen_bin.clone() },
+            gen_flags,
+            root,
+            env_list,
+        )
+        if rc_gen != 0u8 { return rc_gen }
+
+        write_out("[$label] PGO stage 2: collecting training profile...\n")
+        let rc_train = run_pgo_training_and_merge(
+            root,
+            env_map,
+            env_list,
+            PgoTrainSpec {
+                label: label.clone()
+                out_prefix: out_prefix.clone()
+                gen_bin
+                pgo_raw_dir
+                profdata: profdata.clone()
+            },
+        )
+        if rc_train != 0u8 { return rc_train }
+    }
+
+    let out_bin = std.path.join(tmp_dir, "${out_prefix}-${mode}")
+    let flags = build_flags_for_mode(mode, profdata, has_lld, spec.lto_override)
+    run_blood_build(
+        BloodBuildSpec { label: label.clone(), mode: mode.clone(), entry: entry.clone(), out_bin },
+        flags,
+        root,
+        env_list,
+    )
 }
 
 priv fn cmd_test262(
     root: str,
+    env_map: Map<str, str>,
     env_list: Vec<str>,
     args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -545,6 +634,7 @@ priv fn cmd_test262(
     if binary_is_stale_for_dirs(root, binary, sources) {
         let rc = build_target_binary(
             root,
+            env_map,
             env_list,
             BuildTarget {
                 label: "test262"
@@ -560,10 +650,12 @@ priv fn cmd_test262(
 
 priv fn cmd_bench_build(
     root: str,
+    env_map: Map<str, str>,
     env_list: Vec<str>,
     args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let parsed = match parse_build_mode_args(args, "release", "bench-build") {
+    let default_prof = env_map.lookup("BENCH_PGO_PROFILE") ?? ""
+    let parsed = match parse_build_cmd_args(args, "release", default_prof, "bench-build") {
         .Ok(p) => p
         .Err(e) => {
             write_err(e)
@@ -571,21 +663,40 @@ priv fn cmd_bench_build(
         }
     }
     if parsed.help {
-        write_out("Usage: dev bench-build [--dev|--fast|--release]\n")
+        write_out("Usage: dev bench-build [--dev|--fast|--release|--pgo|--pgo=generate[=DIR]|--pgo=use=PATH|--single|--single-pgo] [--lto thin|full|off] [--no-order] [--profdata <path>]\n")
         return 0u8
     }
     if !is_file(std.path.join(root, "tools/js-bench/package.blood")) {
         write_err("bench-build: tools/js-bench/package.blood not found in workspace")
         return 1u8
     }
+    if parsed.mode == "single" || parsed.mode == "single-pgo" {
+        return build_single_module_binary(
+            root,
+            env_map,
+            env_list,
+            SingleModuleSpec {
+                label: "bench-build"
+                entry: "js_bench.main"
+                out_prefix: "js-bench"
+                use_pgo: parsed.mode == "single-pgo"
+                use_order: !parsed.no_order
+                profdata_override: parsed.profdata
+            },
+        )
+    }
     build_target_binary(
         root,
+        env_map,
         env_list,
         BuildTarget {
             label: "bench-build"
             entry: "js_bench.main"
             out_prefix: "js-bench"
             mode: parsed.mode
+            lto_override: parsed.lto
+            profdata_override: parsed.profdata
+            pgo_generate_dir: parsed.pgo_generate_dir
         },
     )
 }
@@ -640,15 +751,18 @@ pub fn binary_is_stale_for_dirs(
     false
 }
 
-priv fn cmd_bench(
-    root: str,
-    env_list: Vec<str>,
-    args: Vec<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let mode = "release"
+priv struct BenchRunSplit {
+    build_args: Vec<str>
+    pass_args: Vec<str>
+    no_build: bool
+    bin_override: str
+}
+
+priv fn split_bench_cli_args(args: Vec<str>) -> Result<BenchRunSplit, str> {
+    let build_args: Vec<str> = []
+    let pass_args: Vec<str> = []
     let no_build = false
     let bin_override = ""
-    let pass_args: Vec<str> = []
     let after_dd = false
     let i: u64 = 0
     while i < args.len() {
@@ -661,22 +775,31 @@ priv fn cmd_bench(
         if a == "--" {
             after_dd = true
             i += 1
-        } else if a == "--dev" {
-            mode = "dev"
+        } else if a == "--dev" || a == "--fast" || a == "--release" || a == "--single" || a == "--single-pgo" || a == "--no-order" || a.starts_with("--lto=") || a.starts_with("--pgo=") || a.starts_with("--profdata=") {
+            build_args.push(a.clone())
             i += 1
-        } else if a == "--fast" {
-            mode = "fast"
-            i += 1
-        } else if a == "--release" {
-            mode = "release"
-            i += 1
+        } else if (a == "--lto" || a == "--profdata") && i + 1u64 < args.len() {
+            build_args.push(a.clone())
+            build_args.push(args[i + 1u64].clone())
+            i += 2
+        } else if a == "--pgo" {
+            build_args.push(a.clone())
+            if i + 1u64 < args.len()
+                && (args[i + 1u64] == "generate"
+                    || args[i + 1u64].starts_with("generate=")
+                    || args[i + 1u64].starts_with("use="))
+            {
+                build_args.push(args[i + 1u64].clone())
+                i += 2
+            } else {
+                i += 1
+            }
         } else if a == "--no-build" {
             no_build = true
             i += 1
         } else if a == "--bin" {
             if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
-                write_err("bench: --bin requires a path")
-                return 2u8
+                return .Err("bench: --bin requires a path")
             }
             bin_override = args[i + 1u64].clone()
             i += 2
@@ -688,30 +811,42 @@ priv fn cmd_bench(
             i += 1
         }
     }
+    .Ok(BenchRunSplit { build_args, pass_args, no_build, bin_override })
+}
 
-    let bin_path = if !bin_override.is_empty() {
-        (try std.sys.Fs.resolve(bin_override)).ok() ?? bin_override.clone()
-    } else {
-        std.path.join(root, ".tmp/js-bench-$mode")
+priv fn cmd_bench(
+    root: str,
+    env_map: Map<str, str>,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let split = match split_bench_cli_args(args) {
+        .Ok(s) => s
+        .Err(e) => {
+            write_err(e)
+            return 2u8
+        }
+    }
+    let default_prof = env_map.lookup("BENCH_PGO_PROFILE") ?? ""
+    let bargs = match parse_build_cmd_args(split.build_args, "release", default_prof, "bench") {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(e)
+            return 2u8
+        }
     }
 
-    if bin_override.is_empty() && !no_build {
+    let bin_suffix = if bargs.mode == "pgo-generate" { "pgo-gen" } else { bargs.mode.clone() }
+    let bin_path = if !split.bin_override.is_empty() {
+        (try std.sys.Fs.resolve(split.bin_override)).ok() ?? split.bin_override.clone()
+    } else {
+        std.path.join(root, ".tmp/js-bench-$bin_suffix")
+    }
+
+    if split.bin_override.is_empty() && !split.no_build {
         let watch_dirs: Vec<str> = [std.path.join(root, "pkg"), std.path.join(root, "tools/js-bench")]
         if binary_is_stale_for_dirs(root, bin_path, watch_dirs) {
-            if !is_file(std.path.join(root, "tools/js-bench/package.blood")) {
-                write_err("bench: tools/js-bench/package.blood not found in workspace")
-                return 1u8
-            }
-            let rc = build_target_binary(
-                root,
-                env_list,
-                BuildTarget {
-                    label: "bench-build"
-                    entry: "js_bench.main"
-                    out_prefix: "js-bench"
-                    mode: mode
-                },
-            )
+            let rc = cmd_bench_build(root, env_map, env_list, split.build_args)
             if rc != 0u8 { return rc }
         }
     }
@@ -720,11 +855,12 @@ priv fn cmd_bench(
         write_err("bench: binary not found: $bin_path")
         return 1u8
     }
-    run_inherit(bin_path, pass_args, root, env_list)
+    run_inherit(bin_path, split.pass_args, root, env_list)
 }
 
 priv fn cmd_bench_all(
     root: str,
+    env_map: Map<str, str>,
     env_list: Vec<str>,
     args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -734,7 +870,7 @@ priv fn cmd_bench_all(
                 r#"Usage: dev bench-all [build flags] [-- args...]
 
 Runs js_bench --suite and js_bench --realworld sequentially.
-Build flags: --dev | --fast | --release | --no-build | --bin PATH
+Build flags: --dev | --fast | --release | --pgo | --single | --single-pgo | --lto thin|full|off | --no-order | --profdata PATH | --no-build | --bin PATH
 "#,
             )
             return 0u8
@@ -742,11 +878,11 @@ Build flags: --dev | --fast | --release | --no-build | --bin PATH
     }
     let suite_args: Vec<str> = ["--suite"]
     for a in args { suite_args.push(a.clone()) }
-    let rc = cmd_bench(root, env_list, suite_args)
+    let rc = cmd_bench(root, env_map, env_list, suite_args)
     if rc != 0u8 { return rc }
     let rw_args: Vec<str> = ["--realworld"]
     for a in args { rw_args.push(a.clone()) }
-    cmd_bench(root, env_list, rw_args)
+    cmd_bench(root, env_map, env_list, rw_args)
 }
 
 // ---------------------------------------------------------------------------
@@ -867,7 +1003,8 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
 } {
     let root = resolve_workspace_root()
-    let env_list = env_map_to_list(build_workspace_env(root))
+    let env_map = build_workspace_env(root)
+    let env_list = env_map_to_list(env_map)
 
     let cmd = if args.len() > 0u64 { args[0].clone() } else { "verify" }
     let rest: Vec<str> = []
@@ -921,16 +1058,22 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         return cmd_quality_baseline(root, env_list)
     }
     if cmd == "test262" {
-        return cmd_test262(root, env_list, rest)
+        return cmd_test262(root, env_map, env_list, rest)
+    }
+    if cmd == "worktree" {
+        return cmd_worktree(root, env_map, env_list, rest)
+    }
+    if cmd == "worktree-clean" {
+        return cmd_worktree_clean(root, env_list, rest)
     }
     if cmd == "bench-build" {
-        return cmd_bench_build(root, env_list, rest)
+        return cmd_bench_build(root, env_map, env_list, rest)
     }
     if cmd == "bench" {
-        return cmd_bench(root, env_list, rest)
+        return cmd_bench(root, env_map, env_list, rest)
     }
     if cmd == "bench-all" {
-        return cmd_bench_all(root, env_list, rest)
+        return cmd_bench_all(root, env_map, env_list, rest)
     }
     if cmd == "verify" {
         return cmd_verify(root, env_list)
