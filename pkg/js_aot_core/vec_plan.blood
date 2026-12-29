@@ -311,14 +311,29 @@ priv fn ensure_vec_node(
     .Some(idx)
 }
 
-priv fn try_build_vec_plan_for_loop(
-    f: T2Fn,
-    av: AvResult,
-    hdr_id: u32,
-    next_plan_id: u32,
-) -> Option<VecPlan> {
+@derive(Copy, Eq, Show)
+priv struct CountedLoopHeader {
+    body_id: u32
+    exit_id: u32
+    iv_id: u32
+    iv_next_id: u32
+    bound_id: u32
+}
+
+priv struct VecDagBuilder {
+    nodes: Vec<VecExprNode>
+    val_to_node: Map<u32, u32>
+    stores: Vec<VecStore>
+    reductions: Vec<VecReduce>
+    read_bases: Vec<u32>
+    write_bases: Vec<u32>
+    lane_kind_opt: Option<VecLaneKind>
+    deopt_pc: u32
+    elem_load_base: Map<u32, u32>
+}
+
+priv fn match_counted_loop_header(f: T2Fn, hdr_id: u32) -> Option<CountedLoopHeader> {
     let hb = f.blocks[hdr_id.to_u64()]
-    // Header must branch on `LtI32(iv, bound)` -> `(body_id, exit_id)`.
     let .Branch { cond, then_bb: body_id, else_bb: exit_id } = hb.term else {
         return .None
     }
@@ -331,7 +346,6 @@ priv fn try_build_vec_plan_for_loop(
     }
     let iv_id = t2_resolve_copy(f, iv_raw)
     let bound_id = t2_resolve_copy(f, bound_raw)
-
     let bb = f.blocks[body_id.to_u64()]
     if bb.term != (.Jump { target: hdr_id }) || !bb.phis.is_empty() {
         return .None
@@ -339,30 +353,36 @@ priv fn try_build_vec_plan_for_loop(
     if is_defined_in_block(bb, bound_id) || is_defined_in_block(hb, bound_id) {
         return .None
     }
-
-    // Verify `iv_id` is a phi in `hb` starting at `0i32` and incremented by `1i32` in `bb`.
+    let .Phi { inputs } = f.values[iv_id.to_u64()].op else {
+        return .None
+    }
+    if inputs.len() != 2u64 {
+        return .None
+    }
     let iv_next_opt: Option<u32> = .None
     let iv_init_zero = false
-    if f.values[iv_id.to_u64()].op is .Phi { inputs } {
-        if inputs.len() != 2u64 {
-            return .None
-        }
-        for (pb, inv) in inputs {
-            if pb == body_id {
-                if is_unit_increment(f, inv, iv_id) {
-                    iv_next_opt = .Some(t2_resolve_copy(f, inv))
-                }
-            } else if is_const_i32_val(f, inv, 0i32) {
-                iv_init_zero = true
+    for (pb, inv) in inputs {
+        if pb == body_id {
+            if is_unit_increment(f, inv, iv_id) {
+                iv_next_opt = .Some(t2_resolve_copy(f, inv))
             }
+        } else if is_const_i32_val(f, inv, 0i32) {
+            iv_init_zero = true
         }
     }
     let .Some(iv_next_id) = iv_next_opt else { return .None }
     if !iv_init_zero {
         return .None
     }
+    .Some(CountedLoopHeader { body_id, exit_id, iv_id, iv_next_id, bound_id })
+}
 
-    // Identify any reduction phis in `hb` (all other phis must be reductions).
+priv fn collect_reduction_phis(
+    f: T2Fn,
+    hb: T2Block,
+    iv_id: u32,
+    body_id: u32,
+) -> Option<(Map<u32, u32>, Map<u32, u32>)> {
     let red_phi_to_next: Map<u32, u32> = Map.new()
     let red_next_to_phi: Map<u32, u32> = Map.new()
     for pid in hb.phis {
@@ -379,254 +399,283 @@ priv fn try_build_vec_plan_for_loop(
                 next_v = .Some(t2_resolve_copy(f, inv))
             }
         }
-        if next_v is .Some(nv) {
-            red_phi_to_next.insert(pid, nv)
-            red_next_to_phi.insert(nv, pid)
-        } else {
-            return .None
+        let .Some(nv) = next_v else { return .None }
+        red_phi_to_next.insert(pid, nv)
+        red_next_to_phi.insert(nv, pid)
+    }
+    .Some((red_phi_to_next, red_next_to_phi))
+}
+
+priv fn vec_dag_require_lane(mut b: VecDagBuilder, want: VecLaneKind) -> bool {
+    if b.lane_kind_opt is .Some(lk) && lk != want {
+        return false
+    }
+    b.lane_kind_opt = .Some(want)
+    true
+}
+
+priv fn vec_dag_push_node(mut b: VecDagBuilder, oid: u32, node: VecExprNode) {
+    let ni = b.nodes.len().to_u32()
+    b.nodes.push(node)
+    b.val_to_node.insert(oid, ni)
+}
+
+priv fn vec_dag_push_binop(
+    f: T2Fn,
+    hb: T2Block,
+    bb: T2Block,
+    mut b: VecDagBuilder,
+    oid: u32,
+    lhs: u32,
+    rhs: u32,
+    lane: VecLaneKind,
+    kind_tag: u8,
+) -> bool {
+    if !vec_dag_require_lane(mut b, lane) {
+        return false
+    }
+    let .Some(ln) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, lhs, lane) else { return false }
+    let .Some(rn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, rhs, lane) else { return false }
+    let node = match kind_tag {
+        0u8 => VecExprNode.AddF64 { lhs: ln, rhs: rn }
+        1u8 => VecExprNode.SubF64 { lhs: ln, rhs: rn }
+        2u8 => VecExprNode.MulF64 { lhs: ln, rhs: rn }
+        3u8 => VecExprNode.DivF64 { lhs: ln, rhs: rn }
+        4u8 => VecExprNode.WrapAddI32 { lhs: ln, rhs: rn }
+        _ => VecExprNode.WrapSubI32 { lhs: ln, rhs: rn }
+    }
+    vec_dag_push_node(mut b, oid, node)
+    true
+}
+
+priv fn vec_dag_handle_add_f64(
+    f: T2Fn,
+    av: AvResult,
+    hb: T2Block,
+    bb: T2Block,
+    red_next_to_phi: Map<u32, u32>,
+    mut b: VecDagBuilder,
+    oid: u32,
+    lhs: u32,
+    rhs: u32,
+) -> bool {
+    if !vec_dag_require_lane(mut b, .F64) {
+        return false
+    }
+    let rl = t2_resolve_copy(f, lhs)
+    let rr = t2_resolve_copy(f, rhs)
+    let .Some(acc_phi) = red_next_to_phi.get_cloned(oid) else {
+        return vec_dag_push_binop(f, hb, bb, mut b, oid, rl, rr, .F64, 0u8)
+    }
+    let term_id = if rl == acc_phi { rr } else if rr == acc_phi { rl } else { return false }
+    let term_av = if term_id.to_u64() < av.val_av.len() { av.val_av[term_id.to_u64()] } else { av_top() }
+    let acc_av = if oid.to_u64() < av.val_av.len() { av.val_av[oid.to_u64()] } else { av_top() }
+    if !av_fits_safe_int53(term_av) || !av_fits_safe_int53(acc_av) {
+        return false
+    }
+    let .Some(tn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, term_id, .F64) else { return false }
+    b.reductions.push(VecReduce { acc_reg: acc_phi, kind: .SumF64, val_node: tn, exact_int_proved: true })
+    true
+}
+
+priv fn vec_dag_handle_add_i32(
+    f: T2Fn,
+    hb: T2Block,
+    bb: T2Block,
+    red_next_to_phi: Map<u32, u32>,
+    mut b: VecDagBuilder,
+    oid: u32,
+    lhs: u32,
+    rhs: u32,
+) -> bool {
+    if !vec_dag_require_lane(mut b, .I32) {
+        return false
+    }
+    let rl = t2_resolve_copy(f, lhs)
+    let rr = t2_resolve_copy(f, rhs)
+    let .Some(acc_phi) = red_next_to_phi.get_cloned(oid) else {
+        return vec_dag_push_binop(f, hb, bb, mut b, oid, rl, rr, .I32, 4u8)
+    }
+    let term_id = if rl == acc_phi { rr } else if rr == acc_phi { rl } else { return false }
+    let .Some(tn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, term_id, .I32) else { return false }
+    b.reductions.push(VecReduce { acc_reg: acc_phi, kind: .WrapSumI32, val_node: tn, exact_int_proved: true })
+    true
+}
+
+priv fn vec_dag_handle_store(
+    f: T2Fn,
+    hb: T2Block,
+    bb: T2Block,
+    iv_id: u32,
+    mut b: VecDagBuilder,
+    v: T2Value,
+    base_offset: u32,
+    idx: u32,
+    val: u32,
+    lane: VecLaneKind,
+) -> bool {
+    if t2_resolve_copy(f, idx) != iv_id || !vec_dag_require_lane(mut b, lane) {
+        return false
+    }
+    if b.deopt_pc == 0u32 {
+        b.deopt_pc = deopt_pc_for_val(f, v)
+    }
+    let .Some(vn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, val, lane) else { return false }
+    b.stores.push(VecStore { dst_base: base_offset, val_node: vn })
+    b.write_bases.push(base_offset)
+    true
+}
+
+priv fn vec_dag_lower_op(
+    f: T2Fn,
+    av: AvResult,
+    hb: T2Block,
+    bb: T2Block,
+    iv_id: u32,
+    red_next_to_phi: Map<u32, u32>,
+    mut b: VecDagBuilder,
+    oid: u32,
+) -> bool {
+    let v = f.values[oid.to_u64()]
+    match v.op {
+        .ConstI32 { val } => {
+            if val != 1i32 {
+                vec_dag_push_node(mut b, oid, .SplatI32Const { val })
+            }
+            true
         }
-    }
-
-    // Build the vector expression DAG over all body ops.
-    let nodes: Vec<VecExprNode> = []
-    let val_to_node: Map<u32, u32> = Map.new()
-    let stores: Vec<VecStore> = []
-    let reductions: Vec<VecReduce> = []
-    let read_bases: Vec<u32> = []
-    let write_bases: Vec<u32> = []
-    let lane_kind_opt: Option<VecLaneKind> = .None
-    let deopt_pc = 0u32
-
-    // Helper: track boxed-elem -> unbox i32 pairs for `LoadI32Boxed`.
-    let elem_load_base: Map<u32, u32> = Map.new()
-
-    for oid in bb.ops {
-        let v = f.values[oid.to_u64()]
-        if v.dead || oid == iv_next_id {
-            continue
+        .ConstF64 { bits } => {
+            vec_dag_push_node(mut b, oid, .SplatF64Const { bits })
+            true
         }
-        match v.op {
-            .ConstI32 { val } => {
-                // Skip pure `ConstI32(1)` used only by IV increment.
-                if val == 1i32 {
-                    continue
-                }
-                let idx = nodes.len().to_u32()
-                nodes.push(.SplatI32Const { val })
-                val_to_node.insert(oid, idx)
+        .LoadTyped { base_offset, idx, kind, .. } => {
+            if kind != .F64 || t2_resolve_copy(f, idx) != iv_id || !vec_dag_require_lane(mut b, .F64) {
+                return false
             }
-            .ConstF64 { bits } => {
-                let idx = nodes.len().to_u32()
-                nodes.push(.SplatF64Const { bits })
-                val_to_node.insert(oid, idx)
-            }
-            .LoadTyped { base_offset, idx, kind, .. } => {
-                if kind != .F64 || t2_resolve_copy(f, idx) != iv_id {
-                    return .None
-                }
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                if deopt_pc == 0u32 { deopt_pc = deopt_pc_for_val(f, v) }
-                let ni = nodes.len().to_u32()
-                nodes.push(.LoadF64 { base_offset })
-                val_to_node.insert(oid, ni)
-                read_bases.push(base_offset)
-            }
-            .LoadElem { idx, base_offset, .. } => {
-                if t2_resolve_copy(f, idx) != iv_id {
-                    return .None
-                }
-                if deopt_pc == 0u32 { deopt_pc = deopt_pc_for_val(f, v) }
-                elem_load_base.insert(oid, base_offset)
-            }
-            .Unbox { src, to, .. } => {
-                let rsrc = t2_resolve_copy(f, src)
-                if to == .I32 && elem_load_base.get_cloned(rsrc) is .Some(bo) {
-                    if lane_kind_opt is .Some(lk) && lk != .I32 { return .None }
-                    lane_kind_opt = .Some(.I32)
-                    let ni = nodes.len().to_u32()
-                    nodes.push(.LoadI32Boxed { base_offset: bo })
-                    val_to_node.insert(oid, ni)
-                    read_bases.push(bo)
-                } else {
-                    return .None
-                }
-            }
-            .AddF64 { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                let rl = t2_resolve_copy(f, lhs)
-                let rr = t2_resolve_copy(f, rhs)
-                // Check if this is a reduction `acc = acc + term`.
-                if red_next_to_phi.get_cloned(oid) is .Some(acc_phi) {
-                    let term_id = if rl == acc_phi { rr } else if rr == acc_phi { rl } else { return .None }
-                    // P04 §2.4 exact IEEE-754 rule: f64 reduction vectorization requires AV exact-int53 proof!
-                    let term_av = if term_id.to_u64() < av.val_av.len() { av.val_av[term_id.to_u64()] } else { av_top() }
-                    let acc_av = if oid.to_u64() < av.val_av.len() { av.val_av[oid.to_u64()] } else { av_top() }
-                    let exact_ok = av_fits_safe_int53(term_av) && av_fits_safe_int53(acc_av)
-                    if !exact_ok {
-                        return .None
-                    }
-                    let .Some(tn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, term_id, .F64) else { return .None }
-                    reductions.push(VecReduce {
-                        acc_reg: acc_phi
-                        kind: .SumF64
-                        val_node: tn
-                        exact_int_proved: true
-                    })
-                } else {
-                    let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rl, .F64) else { return .None }
-                    let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rr, .F64) else { return .None }
-                    let ni = nodes.len().to_u32()
-                    nodes.push(.AddF64 { lhs: ln, rhs: rn })
-                    val_to_node.insert(oid, ni)
-                }
-            }
-            .SubF64 { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, lhs, .F64) else { return .None }
-                let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rhs, .F64) else { return .None }
-                let ni = nodes.len().to_u32()
-                nodes.push(.SubF64 { lhs: ln, rhs: rn })
-                val_to_node.insert(oid, ni)
-            }
-            .MulF64 { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, lhs, .F64) else { return .None }
-                let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rhs, .F64) else { return .None }
-                let ni = nodes.len().to_u32()
-                nodes.push(.MulF64 { lhs: ln, rhs: rn })
-                val_to_node.insert(oid, ni)
-            }
-            .DivF64 { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, lhs, .F64) else { return .None }
-                let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rhs, .F64) else { return .None }
-                let ni = nodes.len().to_u32()
-                nodes.push(.DivF64 { lhs: ln, rhs: rn })
-                val_to_node.insert(oid, ni)
-            }
-            .AddI32Wrap { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .I32 { return .None }
-                lane_kind_opt = .Some(.I32)
-                let rl = t2_resolve_copy(f, lhs)
-                let rr = t2_resolve_copy(f, rhs)
-                if red_next_to_phi.get_cloned(oid) is .Some(acc_phi) {
-                    let term_id = if rl == acc_phi { rr } else if rr == acc_phi { rl } else { return .None }
-                    let .Some(tn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, term_id, .I32) else { return .None }
-                    reductions.push(VecReduce {
-                        acc_reg: acc_phi
-                        kind: .WrapSumI32
-                        val_node: tn
-                        exact_int_proved: true
-                    })
-                } else {
-                    let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rl, .I32) else { return .None }
-                    let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rr, .I32) else { return .None }
-                    let ni = nodes.len().to_u32()
-                    nodes.push(.WrapAddI32 { lhs: ln, rhs: rn })
-                    val_to_node.insert(oid, ni)
-                }
-            }
-            .SubI32Wrap { lhs, rhs } => {
-                if lane_kind_opt is .Some(lk) && lk != .I32 { return .None }
-                lane_kind_opt = .Some(.I32)
-                let .Some(ln) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, lhs, .I32) else { return .None }
-                let .Some(rn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, rhs, .I32) else { return .None }
-                let ni = nodes.len().to_u32()
-                nodes.push(.WrapSubI32 { lhs: ln, rhs: rn })
-                val_to_node.insert(oid, ni)
-            }
-            .StoreTyped { base_offset, idx, val, kind, .. } => {
-                if kind != .F64 || t2_resolve_copy(f, idx) != iv_id {
-                    return .None
-                }
-                if lane_kind_opt is .Some(lk) && lk != .F64 { return .None }
-                lane_kind_opt = .Some(.F64)
-                if deopt_pc == 0u32 { deopt_pc = deopt_pc_for_val(f, v) }
-                let .Some(vn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, val, .F64) else { return .None }
-                stores.push(VecStore { dst_base: base_offset, val_node: vn })
-                write_bases.push(base_offset)
-            }
-            .Box { src } => {
-                // Allow boxing an i32 vector node right before StoreElem.
-                let rsrc = t2_resolve_copy(f, src)
-                if val_to_node.get_cloned(rsrc) is .Some(ni) {
-                    val_to_node.insert(oid, ni)
-                } else {
-                    return .None
-                }
-            }
-            .StoreElem { idx, val, base_offset, .. } => {
-                if t2_resolve_copy(f, idx) != iv_id {
-                    return .None
-                }
-                if lane_kind_opt is .Some(lk) && lk != .I32 { return .None }
-                lane_kind_opt = .Some(.I32)
-                if deopt_pc == 0u32 { deopt_pc = deopt_pc_for_val(f, v) }
-                let .Some(vn) = ensure_vec_node(f, hb, bb, mut nodes, mut val_to_node, val, .I32) else { return .None }
-                stores.push(VecStore { dst_base: base_offset, val_node: vn })
-                write_bases.push(base_offset)
-            }
-            _ => {
-                return .None
-            }
+            if b.deopt_pc == 0u32 { b.deopt_pc = deopt_pc_for_val(f, v) }
+            vec_dag_push_node(mut b, oid, .LoadF64 { base_offset })
+            b.read_bases.push(base_offset)
+            true
         }
+        .LoadElem { idx, base_offset, .. } => {
+            if t2_resolve_copy(f, idx) != iv_id {
+                return false
+            }
+            if b.deopt_pc == 0u32 { b.deopt_pc = deopt_pc_for_val(f, v) }
+            b.elem_load_base.insert(oid, base_offset)
+            true
+        }
+        .Unbox { src, to, .. } => {
+            let rsrc = t2_resolve_copy(f, src)
+            let .Some(bo) = b.elem_load_base.get_cloned(rsrc) else { return false }
+            if to != .I32 || !vec_dag_require_lane(mut b, .I32) {
+                return false
+            }
+            vec_dag_push_node(mut b, oid, .LoadI32Boxed { base_offset: bo })
+            b.read_bases.push(bo)
+            true
+        }
+        .AddF64 { lhs, rhs } => vec_dag_handle_add_f64(f, av, hb, bb, red_next_to_phi, mut b, oid, lhs, rhs)
+        .SubF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 1u8)
+        .MulF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 2u8)
+        .DivF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 3u8)
+        .AddI32Wrap { lhs, rhs } => vec_dag_handle_add_i32(f, hb, bb, red_next_to_phi, mut b, oid, lhs, rhs)
+        .SubI32Wrap { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .I32, 5u8)
+        .StoreTyped { base_offset, idx, val, kind, .. } => {
+            kind == .F64 && vec_dag_handle_store(f, hb, bb, iv_id, mut b, v, base_offset, idx, val, .F64)
+        }
+        .Box { src } => {
+            let .Some(ni) = b.val_to_node.get_cloned(t2_resolve_copy(f, src)) else { return false }
+            b.val_to_node.insert(oid, ni)
+            true
+        }
+        .StoreElem { idx, val, base_offset, .. } => {
+            vec_dag_handle_store(f, hb, bb, iv_id, mut b, v, base_offset, idx, val, .I32)
+        }
+        _ => false
     }
+}
 
-    let .Some(lane_kind) = lane_kind_opt else { return .None }
-    if stores.is_empty() && reductions.is_empty() {
-        return .None
+priv fn push_alias_pair(a: u32, b: u32, mut seen: Set<u64>, mut out: Vec<VecAliasPair>) {
+    if a == b {
+        return
     }
-    if red_phi_to_next.len() != reductions.len() {
-        return .None
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    if !seen.contains(key) {
+        seen.insert(key)
+        out.push(VecAliasPair { base_a: lo, base_b: hi })
     }
+}
 
-    // Build runtime alias-disjointness check pairs for every distinct (write_base, read/write_base).
+priv fn build_vec_alias_checks(write_bases: [u32], read_bases: [u32]) -> Vec<VecAliasPair> {
     let alias_checks: Vec<VecAliasPair> = []
     let seen_pairs: Set<u64> = Set.new()
     for wb in write_bases {
         for rb in read_bases {
-            if wb != rb {
-                let lo = if wb < rb { wb } else { rb }
-                let hi = if wb < rb { rb } else { wb }
-                let key = (lo.to_u64() << 32u64) | hi.to_u64()
-                if !seen_pairs.contains(key) {
-                    seen_pairs.insert(key)
-                    alias_checks.push(VecAliasPair { base_a: lo, base_b: hi })
-                }
-            }
+            push_alias_pair(wb, rb, mut seen_pairs, mut alias_checks)
         }
         for wb2 in write_bases {
-            if wb != wb2 {
-                let lo = if wb < wb2 { wb } else { wb2 }
-                let hi = if wb < wb2 { wb2 } else { wb }
-                let key = (lo.to_u64() << 32u64) | hi.to_u64()
-                if !seen_pairs.contains(key) {
-                    seen_pairs.insert(key)
-                    alias_checks.push(VecAliasPair { base_a: lo, base_b: hi })
-                }
-            }
+            push_alias_pair(wb, wb2, mut seen_pairs, mut alias_checks)
         }
     }
+    alias_checks
+}
+
+priv fn try_build_vec_plan_for_loop(
+    f: T2Fn,
+    av: AvResult,
+    hdr_id: u32,
+    next_plan_id: u32,
+) -> Option<VecPlan> {
+    let .Some(hdr) = match_counted_loop_header(f, hdr_id) else { return .None }
+    let hb = f.blocks[hdr_id.to_u64()]
+    let bb = f.blocks[hdr.body_id.to_u64()]
+    let .Some((red_phi_to_next, red_next_to_phi)) = collect_reduction_phis(f, hb, hdr.iv_id, hdr.body_id) else {
+        return .None
+    }
+
+    let dag = VecDagBuilder {
+        nodes: []
+        val_to_node: Map.new()
+        stores: []
+        reductions: []
+        read_bases: []
+        write_bases: []
+        lane_kind_opt: .None
+        deopt_pc: 0u32
+        elem_load_base: Map.new()
+    }
+    for oid in bb.ops {
+        if f.values[oid.to_u64()].dead || oid == hdr.iv_next_id {
+            continue
+        }
+        if !vec_dag_lower_op(f, av, hb, bb, hdr.iv_id, red_next_to_phi, mut dag, oid) {
+            return .None
+        }
+    }
+
+    let .Some(lane_kind) = dag.lane_kind_opt else { return .None }
+    if (dag.stores.is_empty() && dag.reductions.is_empty()) || red_phi_to_next.len() != dag.reductions.len() {
+        return .None
+    }
+    let alias_checks = build_vec_alias_checks(dag.write_bases, dag.read_bases)
 
     .Some(VecPlan {
         id: next_plan_id
         loop_header: hdr_id
-        body_block: body_id
-        exit_block: exit_id
-        iv_reg: iv_id
-        bound_reg: bound_id
+        body_block: hdr.body_id
+        exit_block: hdr.exit_id
+        iv_reg: hdr.iv_id
+        bound_reg: hdr.bound_id
         vf: 4u8
         lane_kind
-        nodes
-        stores
-        reductions
+        nodes: dag.nodes
+        stores: dag.stores
+        reductions: dag.reductions
         alias_checks
-        deopt_pc
+        deopt_pc: dag.deopt_pc
         allow_fma: false
     })
 }
@@ -661,17 +710,116 @@ priv fn slp_base_and_offset(f: T2Fn, base_offset: u32, idx_val: u32) -> Option<(
     }
 }
 
+@derive(Copy, Eq, Show)
+priv struct SlpLaneInfo {
+    dst_base: u32
+    lhs_base: u32
+    rhs_base: u32
+    op_kind: u8
+    offset: i32
+    dyn_idx: Option<u32>
+    deopt_id: u32
+    sid: u32
+    rsval: u32
+    rl: u32
+    rr: u32
+}
+
+priv fn extract_slp_lane(f: T2Fn, sid: u32) -> Option<SlpLaneInfo> {
+    let .StoreTyped { base_offset: sb, idx: sidx, val: sval, deopt_id, .. } = f.values[sid.to_u64()].op else {
+        return .None
+    }
+    let .Some((dst_base, offset, dyn_idx)) = slp_base_and_offset(f, sb, sidx) else { return .None }
+    let rsval = t2_resolve_copy(f, sval)
+    let .Some((op_kind, l_id, r_id)) = f64_binop_kind(f.values[rsval.to_u64()].op) else { return .None }
+    let rl = t2_resolve_copy(f, l_id)
+    let rr = t2_resolve_copy(f, r_id)
+    let .LoadTyped { base_offset: lb, idx: lidx, kind: .F64, .. } = f.values[rl.to_u64()].op else { return .None }
+    let .LoadTyped { base_offset: rb, idx: ridx, kind: .F64, .. } = f.values[rr.to_u64()].op else { return .None }
+    let .Some((lhs_base, loff, ldyn)) = slp_base_and_offset(f, lb, lidx) else { return .None }
+    let .Some((rhs_base, roff, rdyn)) = slp_base_and_offset(f, rb, ridx) else { return .None }
+    if ldyn != dyn_idx || rdyn != dyn_idx || loff != offset || roff != offset {
+        return .None
+    }
+    .Some(SlpLaneInfo { dst_base, lhs_base, rhs_base, op_kind, offset, dyn_idx, deopt_id, sid, rsval, rl, rr })
+}
+
+priv fn slp_lane_matches(lane0: SlpLaneInfo, cur: SlpLaneInfo, lane: u64) -> bool {
+    cur.dst_base == lane0.dst_base
+        && cur.lhs_base == lane0.lhs_base
+        && cur.rhs_base == lane0.rhs_base
+        && cur.op_kind == lane0.op_kind
+        && cur.dyn_idx == lane0.dyn_idx
+        && cur.offset == lane0.offset + lane.to_i32()
+}
+
+priv fn match_slp_group(f: T2Fn, store_ids: [u32], si: u64) -> Option<(SlpLaneInfo, Vec<u32>)> {
+    let .Some(lane0) = extract_slp_lane(f, store_ids[si]) else { return .None }
+    if lane0.offset < 0i32 {
+        return .None
+    }
+    let kill_vals: Vec<u32> = [lane0.sid, lane0.rsval, lane0.rl, lane0.rr]
+    for lane in 1u64..4u64 {
+        let .Some(cur) = extract_slp_lane(f, store_ids[si + lane]) else { return .None }
+        if !slp_lane_matches(lane0, cur, lane) {
+            return .None
+        }
+        kill_vals.push(cur.sid)
+        kill_vals.push(cur.rsval)
+        kill_vals.push(cur.rl)
+        kill_vals.push(cur.rr)
+    }
+    .Some((lane0, kill_vals))
+}
+
+priv fn emit_slp_group(mut f: T2Fn, bi: u64, lane0: SlpLaneInfo, kill_vals: [u32]) {
+    let idx_v = match lane0.dyn_idx {
+        .Some(iv) => {
+            if lane0.offset == 0i32 {
+                iv
+            } else {
+                let c = t2_add_val(mut f, .I32, .ConstI32 { val: lane0.offset }, 0u32, .None)
+                let a = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: iv, rhs: c }, 0u32, .None)
+                f.blocks[bi].ops.push(c)
+                f.blocks[bi].ops.push(a)
+                a
+            }
+        }
+        .None => {
+            let c = t2_add_val(mut f, .I32, .ConstI32 { val: lane0.offset }, 0u32, .None)
+            f.blocks[bi].ops.push(c)
+            c
+        }
+    }
+    for kv in kill_vals {
+        f.values[kv.to_u64()].dead = true
+    }
+    let slp_id = t2_add_val(
+        mut f,
+        .Undef,
+        .SlpF64x4 {
+            op_kind: lane0.op_kind
+            dst_base: lane0.dst_base
+            lhs_base: lane0.lhs_base
+            rhs_base: lane0.rhs_base
+            idx: idx_v
+            deopt_id: lane0.deopt_id
+        },
+        0u32,
+        .None,
+    )
+    f.blocks[bi].ops.push(slp_id)
+}
+
 /// Detect 4-wide isomorphic straight-line `Float64Array` SLP groups (`dst[i+k] = a[i+k] op b[i+k]`
 /// for `k = 0..4`) and pack them into `T2Op.SlpF64x4`.
 priv fn detect_slp_f64x4(mut f: T2Fn) -> u32 {
     let packed = 0u32
     for bi in 0u64..f.blocks.len() {
         let ops = f.blocks[bi].ops
-        let n = ops.len()
-        if n < 4u64 {
+        if ops.len() < 4u64 {
             continue
         }
-        // Collect consecutive StoreTyped(.F64) runs of length >= 4 in this block.
         let store_ids: Vec<u32> = []
         for oid in ops {
             let v = f.values[oid.to_u64()]
@@ -681,106 +829,8 @@ priv fn detect_slp_f64x4(mut f: T2Fn) -> u32 {
         }
         let si = 0u64
         while si + 4u64 <= store_ids.len() {
-            let ok = true
-            let dst_base = 0u32
-            let lhs_base = 0u32
-            let rhs_base = 0u32
-            let op_kind = 0u8
-            let start_off = 0i32
-            let base_idx_opt: Option<u32> = .None
-            let deopt_id = 0u32
-            let kill_vals: Vec<u32> = []
-
-            for lane in 0u64..4u64 {
-                let sid = store_ids[si + lane]
-                let .StoreTyped { base_offset: sb, idx: sidx, val: sval, deopt_id: sdid, .. } = f.values[sid.to_u64()].op else {
-                    ok = false
-                    break
-                }
-                let .Some((sbase, soff, sdyn)) = slp_base_and_offset(f, sb, sidx) else {
-                    ok = false
-                    break
-                }
-                let rsval = t2_resolve_copy(f, sval)
-                let .Some((k, l_id, r_id)) = f64_binop_kind(f.values[rsval.to_u64()].op) else {
-                    ok = false
-                    break
-                }
-                let rl = t2_resolve_copy(f, l_id)
-                let rr = t2_resolve_copy(f, r_id)
-                let .LoadTyped { base_offset: lb, idx: lidx, kind: .F64, .. } = f.values[rl.to_u64()].op else {
-                    ok = false
-                    break
-                }
-                let .LoadTyped { base_offset: rb, idx: ridx, kind: .F64, .. } = f.values[rr.to_u64()].op else {
-                    ok = false
-                    break
-                }
-                let .Some((lbase, loff, ldyn)) = slp_base_and_offset(f, lb, lidx) else {
-                    ok = false
-                    break
-                }
-                let .Some((rbase, roff, rdyn)) = slp_base_and_offset(f, rb, ridx) else {
-                    ok = false
-                    break
-                }
-                if ldyn != sdyn || rdyn != sdyn || loff != soff || roff != soff {
-                    ok = false
-                    break
-                }
-                if lane == 0u64 {
-                    dst_base = sbase
-                    lhs_base = lbase
-                    rhs_base = rbase
-                    op_kind = k
-                    start_off = soff
-                    base_idx_opt = sdyn
-                    deopt_id = sdid
-                } else {
-                    if sbase != dst_base || lbase != lhs_base || rbase != rhs_base
-                        || k != op_kind || sdyn != base_idx_opt
-                        || soff != start_off + lane.to_i32()
-                    {
-                        ok = false
-                        break
-                    }
-                }
-                kill_vals.push(sid)
-                kill_vals.push(rsval)
-                kill_vals.push(rl)
-                kill_vals.push(rr)
-            }
-
-            if ok && start_off >= 0i32 {
-                let idx_v = match base_idx_opt {
-                    .Some(iv) => {
-                        if start_off == 0i32 {
-                            iv
-                        } else {
-                            let c = t2_add_val(mut f, .I32, .ConstI32 { val: start_off }, 0u32, .None)
-                            let a = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: iv, rhs: c }, 0u32, .None)
-                            f.blocks[bi].ops.push(c)
-                            f.blocks[bi].ops.push(a)
-                            a
-                        }
-                    }
-                    .None => {
-                        let c = t2_add_val(mut f, .I32, .ConstI32 { val: start_off }, 0u32, .None)
-                        f.blocks[bi].ops.push(c)
-                        c
-                    }
-                }
-                for kv in kill_vals {
-                    f.values[kv.to_u64()].dead = true
-                }
-                let slp_id = t2_add_val(
-                    mut f,
-                    .Undef,
-                    .SlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx: idx_v, deopt_id },
-                    0u32,
-                    .None,
-                )
-                f.blocks[bi].ops.push(slp_id)
+            if match_slp_group(f, store_ids, si) is .Some((lane0, kill_vals)) {
+                emit_slp_group(mut f, bi, lane0, kill_vals)
                 packed += 1u32
                 si += 4u64
             } else {
@@ -790,7 +840,6 @@ priv fn detect_slp_f64x4(mut f: T2Fn) -> u32 {
     }
     packed
 }
-
 /// Run general `std.simd.{f64x4, i32x4}` loop vectorization + 4-wide SLP packing on `f`.
 pub fn plan_vectorize_t2fn(mut f: T2Fn, av: AvResult) -> VecOptStats {
     let cfg = compute_t2_graph(f.blocks, f.entry)

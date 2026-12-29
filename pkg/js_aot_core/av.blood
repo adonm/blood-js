@@ -1025,6 +1025,67 @@ priv fn refine_eq_i32(
     }
 }
 
+priv fn av_tighten_hi(mut env: Map<u32, AV>, val_id: u32, cur: AV, cap: Bound) {
+    let new_hi = bound_min(cur.hi, cap)
+    if bound_le(cur.lo, new_hi) {
+        env.insert(val_id, AV { lo: cur.lo, hi: new_hi, int: cur.int, nan: cur.nan, nz: cur.nz, und: cur.und, t: cur.t, f: cur.f })
+    }
+}
+
+priv fn av_tighten_lo(mut env: Map<u32, AV>, val_id: u32, cur: AV, flr: Bound) {
+    let new_lo = bound_max(cur.lo, flr)
+    if bound_le(new_lo, cur.hi) {
+        env.insert(val_id, AV { lo: new_lo, hi: cur.hi, int: cur.int, nan: cur.nan, nz: cur.nz, und: cur.und, t: cur.t, f: cur.f })
+    }
+}
+
+priv fn refine_lt_i32(
+    f: T2Fn,
+    lhs: u32,
+    rhs: u32,
+    is_then: bool,
+    mut env: Map<u32, AV>,
+    mut sym_lt: Map<u32, Set<u32>>,
+    val_av: [AV],
+) {
+    let l = t2_resolve_copy(f, lhs)
+    let r = t2_resolve_copy(f, rhs)
+    let lav = av_lookup_env(env, val_av, l)
+    let rav = av_lookup_env(env, val_av, r)
+    if !is_then {
+        av_tighten_lo(mut env, l, lav, rav.lo)
+        return
+    }
+    if bound_as_f64(rav.hi) is .Some(rh) {
+        av_tighten_hi(mut env, l, lav, bound_finite(rh - 1.0))
+    }
+    if bound_as_f64(lav.lo) is .Some(ll) {
+        av_tighten_lo(mut env, r, rav, bound_finite(ll + 1.0))
+    }
+    let s = sym_lt.get_cloned(l) ?? Set.new()
+    s.insert(r)
+    sym_lt.insert(l, s)
+}
+
+priv fn refine_le_i32(
+    f: T2Fn,
+    lhs: u32,
+    rhs: u32,
+    is_then: bool,
+    mut env: Map<u32, AV>,
+    val_av: [AV],
+) {
+    let l = t2_resolve_copy(f, lhs)
+    let r = t2_resolve_copy(f, rhs)
+    let lav = av_lookup_env(env, val_av, l)
+    let rav = av_lookup_env(env, val_av, r)
+    if is_then {
+        av_tighten_hi(mut env, l, lav, rav.hi)
+    } else if bound_as_f64(rav.lo) is .Some(rl) {
+        av_tighten_lo(mut env, l, lav, bound_finite(rl + 1.0))
+    }
+}
+
 priv fn apply_branch_refinement(
     f: T2Fn,
     cond_id: u32,
@@ -1038,57 +1099,8 @@ priv fn apply_branch_refinement(
         return
     }
     match f.values[cid.to_u64()].op {
-        .LtI32 { lhs, rhs } => {
-            let l = t2_resolve_copy(f, lhs)
-            let r = t2_resolve_copy(f, rhs)
-            let lav = av_lookup_env(env, val_av, l)
-            let rav = av_lookup_env(env, val_av, r)
-            if is_then {
-                // l < r => l.hi <= r.hi - 1, r.lo >= l.lo + 1, and symbolic l < r
-                if bound_as_f64(rav.hi) is .Some(rh) {
-                    let cap = bound_finite(rh - 1.0)
-                    let new_hi = bound_min(lav.hi, cap)
-                    if bound_le(lav.lo, new_hi) {
-                        env.insert(l, AV { lo: lav.lo, hi: new_hi, int: lav.int, nan: lav.nan, nz: lav.nz, und: lav.und, t: lav.t, f: lav.f })
-                    }
-                }
-                if bound_as_f64(lav.lo) is .Some(ll) {
-                    let flr = bound_finite(ll + 1.0)
-                    let new_lo = bound_max(rav.lo, flr)
-                    if bound_le(new_lo, rav.hi) {
-                        env.insert(r, AV { lo: new_lo, hi: rav.hi, int: rav.int, nan: rav.nan, nz: rav.nz, und: rav.und, t: rav.t, f: rav.f })
-                    }
-                }
-                let s = sym_lt.get_cloned(l) ?? Set.new()
-                s.insert(r)
-                sym_lt.insert(l, s)
-            } else {
-                // !(l < r) => l >= r => l.lo >= r.lo
-                let new_lo = bound_max(lav.lo, rav.lo)
-                if bound_le(new_lo, lav.hi) {
-                    env.insert(l, AV { lo: new_lo, hi: lav.hi, int: lav.int, nan: lav.nan, nz: lav.nz, und: lav.und, t: lav.t, f: lav.f })
-                }
-            }
-        }
-        .LeI32 { lhs, rhs } => {
-            let l = t2_resolve_copy(f, lhs)
-            let r = t2_resolve_copy(f, rhs)
-            let lav = av_lookup_env(env, val_av, l)
-            let rav = av_lookup_env(env, val_av, r)
-            if is_then {
-                let new_hi = bound_min(lav.hi, rav.hi)
-                if bound_le(lav.lo, new_hi) {
-                    env.insert(l, AV { lo: lav.lo, hi: new_hi, int: lav.int, nan: lav.nan, nz: lav.nz, und: lav.und, t: lav.t, f: lav.f })
-                }
-            } else {
-                if bound_as_f64(rav.lo) is .Some(rl) {
-                    let new_lo = bound_max(lav.lo, bound_finite(rl + 1.0))
-                    if bound_le(new_lo, lav.hi) {
-                        env.insert(l, AV { lo: new_lo, hi: lav.hi, int: lav.int, nan: lav.nan, nz: lav.nz, und: lav.und, t: lav.t, f: lav.f })
-                    }
-                }
-            }
-        }
+        .LtI32 { lhs, rhs } => refine_lt_i32(f, lhs, rhs, is_then, mut env, mut sym_lt, val_av)
+        .LeI32 { lhs, rhs } => refine_le_i32(f, lhs, rhs, is_then, mut env, val_av)
         .EqI32 { lhs, rhs } => {
             if is_then { refine_eq_i32(f, lhs, rhs, mut env, val_av) }
         }
@@ -1105,6 +1117,26 @@ priv fn apply_branch_refinement(
 // ============================================================================
 // Fixed-Point Solver (Ascending + Widening at Loop Headers + 2 Narrowing Rounds)
 // ============================================================================
+
+priv fn clone_av_map(m: Map<u32, AV>) -> Map<u32, AV> {
+    let out: Map<u32, AV> = Map.new()
+    for k in m.keys_view() {
+        if m.get_cloned(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn clone_sym_map(m: Map<u32, Set<u32>>) -> Map<u32, Set<u32>> {
+    let out: Map<u32, Set<u32>> = Map.new()
+    for k in m.keys_view() {
+        if m.get_cloned(k) is .Some(s) {
+            out.insert(k, s)
+        }
+    }
+    out
+}
 
 priv fn intersect_sym_lt(a: Map<u32, Set<u32>>, b: Map<u32, Set<u32>>) -> Map<u32, Set<u32>> {
     let out: Map<u32, Set<u32>> = Map.new()
@@ -1137,6 +1169,156 @@ priv fn join_av_maps(a: Map<u32, AV>, b: Map<u32, AV>) -> Map<u32, AV> {
     out
 }
 
+priv fn av_apply_entry_guards(f: T2Fn, b: T2Block, mut cur_env: Map<u32, AV>) {
+    for g in f.entry_guards {
+        let gav = match g.kind {
+            .Int32 => av_i32_full()
+            .Float64 => av_f64_full()
+            _ => av_top()
+        }
+        if gav == av_top() {
+            continue
+        }
+        for oid in b.ops {
+            if f.values[oid.to_u64()].op is .Param { idx, .. } && idx == g.reg {
+                cur_env.insert(oid, gav)
+            }
+        }
+    }
+}
+
+priv fn av_refine_pred_edge(
+    f: T2Fn,
+    pu: u64,
+    bid: u32,
+    val_av: [AV],
+    mut edge_env: Map<u32, AV>,
+    mut edge_sym: Map<u32, Set<u32>>,
+) {
+    let .Branch { cond, then_bb, else_bb } = f.blocks[pu].term else { return }
+    if then_bb == else_bb {
+        return
+    }
+    if bid == then_bb {
+        apply_branch_refinement(f, cond, true, mut edge_env, mut edge_sym, val_av)
+    } else if bid == else_bb {
+        apply_branch_refinement(f, cond, false, mut edge_env, mut edge_sym, val_av)
+    }
+}
+
+priv fn av_compute_block_entry(
+    f: T2Fn,
+    cfg: T2Graph,
+    bid: u32,
+    b: T2Block,
+    val_av: [AV],
+    out_av: [Map<u32, AV>],
+    out_sym: [Map<u32, Set<u32>>],
+    visited_block: [bool],
+) -> (Map<u32, AV>, Map<u32, Set<u32>>) {
+    let cur_env: Map<u32, AV> = Map.new()
+    let cur_sym: Map<u32, Set<u32>> = Map.new()
+    let first_pred = true
+    for p in cfg.preds[bid.to_u64()] {
+        let pu = p.to_u64()
+        if !cfg.reachable[pu] || !visited_block[pu] {
+            continue
+        }
+        let edge_env = clone_av_map(out_av[pu])
+        let edge_sym = clone_sym_map(out_sym[pu])
+        av_refine_pred_edge(f, pu, bid, val_av, mut edge_env, mut edge_sym)
+        if first_pred {
+            cur_env = edge_env
+            cur_sym = edge_sym
+            first_pred = false
+        } else {
+            cur_env = join_av_maps(cur_env, edge_env)
+            cur_sym = intersect_sym_lt(cur_sym, edge_sym)
+        }
+    }
+    if bid == f.entry {
+        av_apply_entry_guards(f, b, mut cur_env)
+    }
+    (cur_env, cur_sym)
+}
+
+priv fn av_eval_block_phis(
+    f: T2Fn,
+    cfg: T2Graph,
+    b: T2Block,
+    is_hdr: bool,
+    mode: u8,
+    thresholds: [f64],
+    out_av: [Map<u32, AV>],
+    mut val_av: Vec<AV>,
+    mut work_env: Map<u32, AV>,
+) -> bool {
+    let changed = false
+    for pid in b.phis {
+        let pv = f.values[pid.to_u64()]
+        if pv.dead {
+            continue
+        }
+        let .Phi { inputs } = pv.op else { continue }
+        let joined = av_bottom()
+        for (pb, iv) in inputs {
+            let pu = pb.to_u64()
+            if pu >= f.blocks.len() || !cfg.reachable[pu] {
+                continue
+            }
+            let res_iv = t2_resolve_copy(f, iv)
+            let inc_av = out_av[pu].get_cloned(res_iv) ?? val_av[res_iv.to_u64()]
+            joined = av_join(joined, inc_av)
+        }
+        let prev = val_av[pid.to_u64()]
+        let next_v = if mode != 0u8 {
+            av_narrow(prev, joined)
+        } else if is_hdr {
+            av_widen(prev, joined, thresholds)
+        } else {
+            av_join(prev, joined)
+        }
+        if next_v != prev {
+            val_av[pid.to_u64()] = next_v
+            changed = true
+        }
+        work_env.insert(pid, next_v)
+    }
+    changed
+}
+
+priv fn av_eval_block_ops(
+    f: T2Fn,
+    b: T2Block,
+    mode: u8,
+    mut val_av: Vec<AV>,
+    mut work_env: Map<u32, AV>,
+) -> bool {
+    let changed = false
+    for oid in b.ops {
+        let v = f.values[oid.to_u64()]
+        if v.dead {
+            continue
+        }
+        let computed = if v.op is .Param { .. } {
+            work_env.get_cloned(oid) ?? av_top()
+        } else {
+            eval_t2_op_av(v.op, work_env, val_av)
+        }
+        let prev = val_av[oid.to_u64()]
+        let next_v = if mode == 0u8 { av_join(prev, computed) } else { av_narrow(prev, computed) }
+        if next_v != prev {
+            val_av[oid.to_u64()] = next_v
+            changed = true
+        }
+        work_env.insert(oid, next_v)
+        if v.op is .Guard { src, .. } {
+            work_env.insert(t2_resolve_copy(f, src), next_v)
+        }
+    }
+    changed
+}
+
 priv fn run_av_pass(
     f: T2Fn,
     cfg: T2Graph,
@@ -1153,140 +1335,18 @@ priv fn run_av_pass(
     for bid in cfg.rpo {
         let bu = bid.to_u64()
         let b = f.blocks[bu]
-
-        // 1. Compute block entry env by joining visited reachable predecessors (with branch refinements on edges).
-        let cur_env: Map<u32, AV> = Map.new()
-        let cur_sym: Map<u32, Set<u32>> = Map.new()
-        let first_pred = true
-        for p in cfg.preds[bu] {
-            let pu = p.to_u64()
-            if !cfg.reachable[pu] || !visited_block[pu] {
-                continue
-            }
-            let edge_env: Map<u32, AV> = Map.new()
-            for k in out_av[pu].keys_view() {
-                if out_av[pu].get_cloned(k) is .Some(v) {
-                    edge_env.insert(k, v)
-                }
-            }
-            let edge_sym: Map<u32, Set<u32>> = Map.new()
-            for k in out_sym[pu].keys_view() {
-                if out_sym[pu].get_cloned(k) is .Some(s) {
-                    edge_sym.insert(k, s)
-                }
-            }
-            if f.blocks[pu].term is .Branch { cond, then_bb, else_bb } {
-                if then_bb != else_bb {
-                    if bid == then_bb {
-                        apply_branch_refinement(f, cond, true, mut edge_env, mut edge_sym, val_av)
-                    } else if bid == else_bb {
-                        apply_branch_refinement(f, cond, false, mut edge_env, mut edge_sym, val_av)
-                    }
-                }
-            }
-            if first_pred {
-                cur_env = edge_env
-                cur_sym = edge_sym
-                first_pred = false
-            } else {
-                cur_env = join_av_maps(cur_env, edge_env)
-                cur_sym = intersect_sym_lt(cur_sym, edge_sym)
-            }
-        }
-        if bid == f.entry {
-            for g in f.entry_guards {
-                let gav = match g.kind {
-                    .Int32 => av_i32_full()
-                    .Float64 => av_f64_full()
-                    _ => av_top()
-                }
-                if gav != av_top() {
-                    for oid in b.ops {
-                        if f.values[oid.to_u64()].op is .Param { idx, .. } && idx == g.reg {
-                            cur_env.insert(oid, gav)
-                        }
-                    }
-                }
-            }
-        }
+        let (cur_env, cur_sym) = av_compute_block_entry(f, cfg, bid, b, val_av, out_av, out_sym, visited_block)
         in_av[bu] = cur_env
         in_sym[bu] = cur_sym
 
-        // Copy entry env into working env for block body.
-        let work_env: Map<u32, AV> = Map.new()
-        for k in in_av[bu].keys_view() {
-            if in_av[bu].get_cloned(k) is .Some(v) {
-                work_env.insert(k, v)
-            }
-        }
-
-        // 2. Evaluate Phis (widen at loop headers during ascending phase, narrow during narrowing).
+        let work_env = clone_av_map(in_av[bu])
         let is_hdr = cfg.loop_headers.contains(bid)
-        for pid in b.phis {
-            let pv = f.values[pid.to_u64()]
-            if pv.dead {
-                continue
-            }
-            if pv.op is .Phi { inputs } {
-                let joined = av_bottom()
-                for (pb, iv) in inputs {
-                    let pu = pb.to_u64()
-                    if pu >= f.blocks.len() || !cfg.reachable[pu] {
-                        continue
-                    }
-                    let res_iv = t2_resolve_copy(f, iv)
-                    let inc_av = out_av[pu].get_cloned(res_iv) ?? val_av[res_iv.to_u64()]
-                    joined = av_join(joined, inc_av)
-                }
-                let prev = val_av[pid.to_u64()]
-                let next_v = if mode == 0u8 {
-                    if is_hdr { av_widen(prev, joined, thresholds) } else { av_join(prev, joined) }
-                } else {
-                    av_narrow(prev, joined)
-                }
-                if next_v != prev {
-                    val_av[pid.to_u64()] = next_v
-                    changed = true
-                }
-                work_env.insert(pid, next_v)
-            }
+        if av_eval_block_phis(f, cfg, b, is_hdr, mode, thresholds, out_av, mut val_av, mut work_env) {
+            changed = true
         }
-
-        // Record post-phi, pre-op abstract environment for `apply_av_rewrites`.
-        let post_phi_env: Map<u32, AV> = Map.new()
-        for k in work_env.keys_view() {
-            if work_env.get_cloned(k) is .Some(v) {
-                post_phi_env.insert(k, v)
-            }
-        }
-        in_av[bu] = post_phi_env
-
-        // 3. Evaluate block ops.
-        for oid in b.ops {
-            let v = f.values[oid.to_u64()]
-            if v.dead {
-                continue
-            }
-            let computed = if v.op is .Param { .. } {
-                work_env.get_cloned(oid) ?? av_top()
-            } else {
-                eval_t2_op_av(v.op, work_env, val_av)
-            }
-            let prev = val_av[oid.to_u64()]
-            let next_v = if mode == 0u8 {
-                av_join(prev, computed)
-            } else {
-                av_narrow(prev, computed)
-            }
-            if next_v != prev {
-                val_av[oid.to_u64()] = next_v
-                changed = true
-            }
-            work_env.insert(oid, next_v)
-            // Guard ops also refine their source value inside this block.
-            if v.op is .Guard { src, .. } {
-                work_env.insert(t2_resolve_copy(f, src), next_v)
-            }
+        in_av[bu] = clone_av_map(work_env)
+        if av_eval_block_ops(f, b, mode, mut val_av, mut work_env) {
+            changed = true
         }
 
         out_av[bu] = work_env
@@ -1295,7 +1355,6 @@ priv fn run_av_pass(
     }
     changed
 }
-
 /// Run fixed-point `AV` abstract interpretation over `f`:
 /// - Ascending worklist with threshold widening at loop headers (budget 32 rounds)
 /// - Exactly 2 descending narrowing rounds (`P04 §2.2`) to recover tight branch bounds.
@@ -1378,19 +1437,14 @@ priv fn value_def_block(f: T2Fn, vid: u32) -> Option<u32> {
     .None
 }
 
-/// Apply all sound `AV`-proved rewrites to `f` (`P04 §2.2`), recording `ProofTag`s.
-pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
-    let cfg = compute_t2_graph(f.blocks, f.entry)
-    let stats = AvOptStats {
-        eliminated_ovf_checks: 0u32
-        eliminated_bounds_checks: 0u32
-        eliminated_av_guards: 0u32
-        folded_branches: 0u32
-        proved_safe_int53: 0u32
-        fixpoint_iterations: av.iterations
-    }
+priv struct AvRewriteCtx {
+    block_to_hdr: Map<u32, u32>
+    hoisted_ranges: Set<u64>
+    pending_guards: Vec<(u32, u32, u32, u32)>
+    stats: AvOptStats
+}
 
-    // Map every block inside a natural loop to its enclosing loop header.
+priv fn av_build_block_to_hdr(cfg: T2Graph) -> Map<u32, u32> {
     let block_to_hdr: Map<u32, u32> = Map.new()
     for hdr in cfg.loop_bodies.keys_view() {
         if cfg.loop_bodies.get_cloned(hdr) is .Some(body) {
@@ -1401,171 +1455,165 @@ pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
             }
         }
     }
+    block_to_hdr
+}
 
-    // Track hoisted preheader TypedF64Range guards: `(preheader_bb, base_offset, bound_val)`.
-    let hoisted_ranges: Set<u64> = Set.new()
-    let pending_preheader_guards: Vec<(u32, u32, u32, u32)> = [] // (preheader_bb, base_offset, len_val, deopt_id)
-
-    for bi in 0u64..f.blocks.len() {
-        if !cfg.reachable[bi] {
-            continue
-        }
-        let bid = f.blocks[bi].id
-        let b_env: Map<u32, AV> = Map.new()
-        for k in av.block_av[bi].keys_view() {
-            if av.block_av[bi].get_cloned(k) is .Some(kv) {
-                b_env.insert(k, kv)
-            }
-        }
-        let b_sym = av.block_sym_lt[bi]
-
-        // Annotate exact safe-int53 values (`±2^53-1`) for downstream SIMD reduction legality.
-        let b_ops = f.blocks[bi].ops.clone()
-        for oid in b_ops {
-            let v = f.values[oid.to_u64()].clone()
-            if v.dead {
-                continue
-            }
-            let vav = av_lookup_block(f, b_env, av.val_av, oid)
-            if v.repr == .F64 && av_fits_safe_int53(vav) && v.proof == .Unproved {
-                f.values[oid.to_u64()].proof = .AvSafeInt53
-                stats.proved_safe_int53 += 1u32
-            }
-
-            match v.op {
-                // 1. Checked i32 overflow elimination when exact interval fits in signed i32!
-                .AddI32Ovf { lhs, rhs, .. } => {
-                    let exact = av_add_exact(av_lookup_block(f, b_env, av.val_av, lhs), av_lookup_block(f, b_env, av.val_av, rhs))
-                    if av_fits_i32(exact) {
-                        f.values[oid.to_u64()].op = .AddI32Wrap { lhs, rhs }
-                        f.values[oid.to_u64()].proof = .AvI32Range
-                        stats.eliminated_ovf_checks += 1u32
-                    }
-                }
-                .SubI32Ovf { lhs, rhs, .. } => {
-                    let exact = av_sub_exact(av_lookup_block(f, b_env, av.val_av, lhs), av_lookup_block(f, b_env, av.val_av, rhs))
-                    if av_fits_i32(exact) {
-                        f.values[oid.to_u64()].op = .SubI32Wrap { lhs, rhs }
-                        f.values[oid.to_u64()].proof = .AvI32Range
-                        stats.eliminated_ovf_checks += 1u32
-                    }
-                }
-                .MulI32Ovf { lhs, rhs, .. } => {
-                    let exact = av_mul_exact(av_lookup_block(f, b_env, av.val_av, lhs), av_lookup_block(f, b_env, av.val_av, rhs))
-                    if av_fits_i32(exact) {
-                        f.values[oid.to_u64()].op = .MulI32Wrap { lhs, rhs }
-                        f.values[oid.to_u64()].proof = .AvI32Range
-                        stats.eliminated_ovf_checks += 1u32
-                    }
-                }
-                .RemI32Ovf { lhs, rhs, .. } => {
-                    let lav = av_lookup_block(f, b_env, av.val_av, lhs)
-                    let rav = av_lookup_block(f, b_env, av.val_av, rhs)
-                    if av_is_non_neg_int(lav) && av_fits_i32(rav) && bound_le(bound_from_i64(1i64), rav.lo) {
-                        f.values[oid.to_u64()].op = .RemI32Unchecked { lhs, rhs }
-                        f.values[oid.to_u64()].proof = .AvI32Range
-                        stats.eliminated_ovf_checks += 1u32
-                    }
-                }
-                // 2. Redundant AV guard elimination (checked against pre-op `b_env` so a guard never eliminates itself!).
-                .Guard { kind, src, .. } => {
-                    let sav = av_lookup_block(f, b_env, av.val_av, src)
-                    let proved = match kind {
-                        .IsInt32 => av_fits_i32(sav)
-                        .NonNaN => !sav.nan
-                        .NonNegZero => !sav.nz
-                        _ => false
-                    }
-                    if proved {
-                        f.values[oid.to_u64()].dead = true
-                        f.values[oid.to_u64()].proof = match kind {
-                            .NonNaN => ProofTag.AvNonNaN
-                            .NonNegZero => ProofTag.AvNonNegZero
-                            _ => ProofTag.AvI32Range
-                        }
-                        stats.eliminated_av_guards += 1u32
-                    }
-                }
-                // 3. Safe loop-invariant TypedArray bounds-check elimination (hoist range guard to preheader).
-                .LoadTyped { base_offset, idx, kind, len_val, deopt_id, bounds_checked } => {
-                    if bounds_checked && kind == .F64 {
-                        let ridx = t2_resolve_copy(f, idx)
-                        if av_is_non_neg_int(av_lookup_block(f, b_env, av.val_av, ridx)) {
-                            if try_prove_loop_bound(f, cfg, bid, ridx, len_val, b_sym, block_to_hdr) is .Some((ph, bound_v)) {
-                                f.values[oid.to_u64()].op = .LoadTyped {
-                                    base_offset
-                                    idx
-                                    kind
-                                    len_val: .Some(bound_v)
-                                    deopt_id
-                                    bounds_checked: false
-                                }
-                                f.values[oid.to_u64()].proof = .AvBoundsProved
-                                stats.eliminated_bounds_checks += 1u32
-                                let hkey = (ph.to_u64() << 40u64) | (base_offset.to_u64() << 16u64) | bound_v.to_u64()
-                                if !hoisted_ranges.contains(hkey) {
-                                    hoisted_ranges.insert(hkey)
-                                    pending_preheader_guards.push((ph, base_offset, bound_v, deopt_id))
-                                }
-                            }
-                        }
-                    }
-                }
-                .StoreTyped { base_offset, idx, val, kind, len_val, deopt_id, bounds_checked } => {
-                    if bounds_checked && kind == .F64 {
-                        let ridx = t2_resolve_copy(f, idx)
-                        if av_is_non_neg_int(av_lookup_block(f, b_env, av.val_av, ridx)) {
-                            if try_prove_loop_bound(f, cfg, bid, ridx, len_val, b_sym, block_to_hdr) is .Some((ph, bound_v)) {
-                                f.values[oid.to_u64()].op = .StoreTyped {
-                                    base_offset
-                                    idx
-                                    val
-                                    kind
-                                    len_val: .Some(bound_v)
-                                    deopt_id
-                                    bounds_checked: false
-                                }
-                                f.values[oid.to_u64()].proof = .AvBoundsProved
-                                stats.eliminated_bounds_checks += 1u32
-                                let hkey = (ph.to_u64() << 40u64) | (base_offset.to_u64() << 16u64) | bound_v.to_u64()
-                                if !hoisted_ranges.contains(hkey) {
-                                    hoisted_ranges.insert(hkey)
-                                    pending_preheader_guards.push((ph, base_offset, bound_v, deopt_id))
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            // Advance flowing block AV state after evaluating `oid`.
-            if !f.values[oid.to_u64()].dead {
-                let post_op = f.values[oid.to_u64()].op.clone()
-                let step_av = if post_op is .Param { .. } {
-                    b_env.get_cloned(oid) ?? av_top()
-                } else {
-                    eval_t2_op_av(post_op, b_env, av.val_av)
-                }
-                b_env.insert(oid, step_av)
-                if post_op is .Guard { src, .. } {
-                    b_env.insert(t2_resolve_copy(f, src), step_av)
-                }
-            }
-        }
-
-        // 4. Constant-truthiness branch folding.
-        if f.blocks[bi].term is .Branch { cond, then_bb, else_bb } {
-            let cav = av_lookup_block(f, b_env, av.val_av, cond)
-            if av_fixed_truthy(cav) is .Some(always_true) {
-                f.blocks[bi].term = .Jump { target: if always_true { then_bb } else { else_bb } }
-                stats.folded_branches += 1u32
-            }
-        }
+priv fn av_record_hoisted_range(
+    mut ctx: AvRewriteCtx,
+    ph: u32,
+    base_offset: u32,
+    bound_v: u32,
+    deopt_id: u32,
+) {
+    let hkey = (ph.to_u64() << 40u64) | (base_offset.to_u64() << 16u64) | bound_v.to_u64()
+    if !ctx.hoisted_ranges.contains(hkey) {
+        ctx.hoisted_ranges.insert(hkey)
+        ctx.pending_guards.push((ph, base_offset, bound_v, deopt_id))
     }
+}
 
-    // Materialize hoisted TypedF64Range guards in their respective loop preheaders.
-    for (ph, base_offset, bound_v, deopt_id) in pending_preheader_guards {
+priv fn av_try_prove_typed_f64_bounds(
+    f: T2Fn,
+    cfg: T2Graph,
+    bid: u32,
+    b_env: Map<u32, AV>,
+    b_sym: Map<u32, Set<u32>>,
+    val_av: [AV],
+    block_to_hdr: Map<u32, u32>,
+    idx: u32,
+    kind: TypedKind,
+    len_val: Option<u32>,
+    bounds_checked: bool,
+) -> Option<(u32, u32)> {
+    if !bounds_checked || kind != .F64 {
+        return .None
+    }
+    let ridx = t2_resolve_copy(f, idx)
+    if !av_is_non_neg_int(av_lookup_block(f, b_env, val_av, ridx)) {
+        return .None
+    }
+    try_prove_loop_bound(f, cfg, bid, ridx, len_val, b_sym, block_to_hdr)
+}
+
+priv fn av_rewrite_guard(
+    mut f: T2Fn,
+    mut ctx: AvRewriteCtx,
+    oid: u32,
+    kind: GuardKind,
+    src: u32,
+    b_env: Map<u32, AV>,
+    val_av: [AV],
+) {
+    let sav = av_lookup_block(f, b_env, val_av, src)
+    let proved = match kind {
+        .IsInt32 => av_fits_i32(sav)
+        .NonNaN => !sav.nan
+        .NonNegZero => !sav.nz
+        _ => false
+    }
+    if proved {
+        f.values[oid.to_u64()].dead = true
+        f.values[oid.to_u64()].proof = match kind {
+            .NonNaN => ProofTag.AvNonNaN
+            .NonNegZero => ProofTag.AvNonNegZero
+            _ => ProofTag.AvI32Range
+        }
+        ctx.stats.eliminated_av_guards += 1u32
+    }
+}
+
+priv fn av_rewrite_single_op(
+    mut f: T2Fn,
+    cfg: T2Graph,
+    bid: u32,
+    oid: u32,
+    b_env: Map<u32, AV>,
+    b_sym: Map<u32, Set<u32>>,
+    val_av: [AV],
+    mut ctx: AvRewriteCtx,
+) {
+    let v = f.values[oid.to_u64()].clone()
+    if v.dead {
+        return
+    }
+    let vav = av_lookup_block(f, b_env, val_av, oid)
+    if v.repr == .F64 && av_fits_safe_int53(vav) && v.proof == .Unproved {
+        f.values[oid.to_u64()].proof = .AvSafeInt53
+        ctx.stats.proved_safe_int53 += 1u32
+    }
+    match v.op {
+        .AddI32Ovf { lhs, rhs, .. } => {
+            let exact = av_add_exact(av_lookup_block(f, b_env, val_av, lhs), av_lookup_block(f, b_env, val_av, rhs))
+            if av_fits_i32(exact) {
+                f.values[oid.to_u64()].op = .AddI32Wrap { lhs, rhs }
+                f.values[oid.to_u64()].proof = .AvI32Range
+                ctx.stats.eliminated_ovf_checks += 1u32
+            }
+        }
+        .SubI32Ovf { lhs, rhs, .. } => {
+            let exact = av_sub_exact(av_lookup_block(f, b_env, val_av, lhs), av_lookup_block(f, b_env, val_av, rhs))
+            if av_fits_i32(exact) {
+                f.values[oid.to_u64()].op = .SubI32Wrap { lhs, rhs }
+                f.values[oid.to_u64()].proof = .AvI32Range
+                ctx.stats.eliminated_ovf_checks += 1u32
+            }
+        }
+        .MulI32Ovf { lhs, rhs, .. } => {
+            let exact = av_mul_exact(av_lookup_block(f, b_env, val_av, lhs), av_lookup_block(f, b_env, val_av, rhs))
+            if av_fits_i32(exact) {
+                f.values[oid.to_u64()].op = .MulI32Wrap { lhs, rhs }
+                f.values[oid.to_u64()].proof = .AvI32Range
+                ctx.stats.eliminated_ovf_checks += 1u32
+            }
+        }
+        .RemI32Ovf { lhs, rhs, .. } => {
+            let lav = av_lookup_block(f, b_env, val_av, lhs)
+            let rav = av_lookup_block(f, b_env, val_av, rhs)
+            if av_is_non_neg_int(lav) && av_fits_i32(rav) && bound_le(bound_from_i64(1i64), rav.lo) {
+                f.values[oid.to_u64()].op = .RemI32Unchecked { lhs, rhs }
+                f.values[oid.to_u64()].proof = .AvI32Range
+                ctx.stats.eliminated_ovf_checks += 1u32
+            }
+        }
+        .Guard { kind, src, .. } => av_rewrite_guard(mut f, mut ctx, oid, kind, src, b_env, val_av)
+        .LoadTyped { base_offset, idx, kind, len_val, deopt_id, bounds_checked } => {
+            if av_try_prove_typed_f64_bounds(f, cfg, bid, b_env, b_sym, val_av, ctx.block_to_hdr, idx, kind, len_val, bounds_checked) is .Some((ph, bound_v)) {
+                f.values[oid.to_u64()].op = .LoadTyped { base_offset, idx, kind, len_val: .Some(bound_v), deopt_id, bounds_checked: false }
+                f.values[oid.to_u64()].proof = .AvBoundsProved
+                ctx.stats.eliminated_bounds_checks += 1u32
+                av_record_hoisted_range(mut ctx, ph, base_offset, bound_v, deopt_id)
+            }
+        }
+        .StoreTyped { base_offset, idx, val, kind, len_val, deopt_id, bounds_checked } => {
+            if av_try_prove_typed_f64_bounds(f, cfg, bid, b_env, b_sym, val_av, ctx.block_to_hdr, idx, kind, len_val, bounds_checked) is .Some((ph, bound_v)) {
+                f.values[oid.to_u64()].op = .StoreTyped { base_offset, idx, val, kind, len_val: .Some(bound_v), deopt_id, bounds_checked: false }
+                f.values[oid.to_u64()].proof = .AvBoundsProved
+                ctx.stats.eliminated_bounds_checks += 1u32
+                av_record_hoisted_range(mut ctx, ph, base_offset, bound_v, deopt_id)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn av_advance_op_env(f: T2Fn, oid: u32, val_av: [AV], mut b_env: Map<u32, AV>) {
+    if f.values[oid.to_u64()].dead {
+        return
+    }
+    let post_op = f.values[oid.to_u64()].op.clone()
+    let step_av = if post_op is .Param { .. } {
+        b_env.get_cloned(oid) ?? av_top()
+    } else {
+        eval_t2_op_av(post_op, b_env, val_av)
+    }
+    b_env.insert(oid, step_av)
+    if post_op is .Guard { src, .. } {
+        b_env.insert(t2_resolve_copy(f, src), step_av)
+    }
+}
+
+priv fn av_materialize_preheader_guards(mut f: T2Fn, pending_guards: [(u32, u32, u32, u32)]) {
+    for (ph, base_offset, bound_v, deopt_id) in pending_guards {
         let gv = t2_add_val(
             mut f,
             .Undef,
@@ -1580,11 +1628,50 @@ pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
         )
         f.blocks[ph.to_u64()].ops.push(gv)
     }
-
-    stats.hoisted_invariants = hoist_loop_invariants(mut f, cfg)
-    stats
 }
 
+/// Apply all sound `AV`-proved rewrites to `f` (`P04 §2.2`), recording `ProofTag`s.
+pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
+    let cfg = compute_t2_graph(f.blocks, f.entry)
+    let ctx = AvRewriteCtx {
+        block_to_hdr: av_build_block_to_hdr(cfg)
+        hoisted_ranges: Set.new()
+        pending_guards: []
+        stats: AvOptStats {
+            eliminated_ovf_checks: 0u32
+            eliminated_bounds_checks: 0u32
+            eliminated_av_guards: 0u32
+            folded_branches: 0u32
+            proved_safe_int53: 0u32
+            fixpoint_iterations: av.iterations
+        }
+    }
+
+    for bi in 0u64..f.blocks.len() {
+        if !cfg.reachable[bi] {
+            continue
+        }
+        let bid = f.blocks[bi].id
+        let b_env = clone_av_map(av.block_av[bi])
+        let b_sym = av.block_sym_lt[bi]
+        let b_ops = f.blocks[bi].ops.clone()
+        for oid in b_ops {
+            av_rewrite_single_op(mut f, cfg, bid, oid, b_env, b_sym, av.val_av, mut ctx)
+            av_advance_op_env(f, oid, av.val_av, mut b_env)
+        }
+        if f.blocks[bi].term is .Branch { cond, then_bb, else_bb } {
+            let cav = av_lookup_block(f, b_env, av.val_av, cond)
+            if av_fixed_truthy(cav) is .Some(always_true) {
+                f.blocks[bi].term = .Jump { target: if always_true { then_bb } else { else_bb } }
+                ctx.stats.folded_branches += 1u32
+            }
+        }
+    }
+
+    av_materialize_preheader_guards(mut f, ctx.pending_guards)
+    ctx.stats.hoisted_invariants = hoist_loop_invariants(mut f, cfg)
+    ctx.stats
+}
 priv fn is_pure_hoistable_t2op(op: T2Op) -> bool {
     match op {
         .ConstI32 { .. }
