@@ -776,6 +776,94 @@ priv fn fuse_compiled_code(
     (out, br_tables)
 }
 
+priv fn collect_declared_funcs(m: Module, total_funcs: u32) -> Vec<bool> {
+    let declared = Vec.filled(total_funcs.to_u64(), false)
+    for g in m.globals {
+        if g.init is .RefFunc(fidx) {
+            declared[fidx.to_u64()] = true
+        }
+    }
+    for exp in m.exports {
+        if exp.kind is .Func {
+            declared[exp.idx.to_u64()] = true
+        }
+    }
+    for seg in m.elems {
+        for item in seg.items {
+            if item is .RefFunc(fidx) {
+                declared[fidx.to_u64()] = true
+            }
+        }
+    }
+    declared
+}
+
+priv fn collect_elem_types(elems: [ElemSegment]) -> Vec<ValType> {
+    let out: Vec<ValType> = Vec.with_capacity(elems.len())
+    for seg in elems {
+        out.push(seg.elem_type)
+    }
+    out
+}
+
+priv fn build_extra_scalar_defaults(body_locals: [(u32, ValType)], extra_scalar_locals: u32) -> Vec<u64> {
+    let has_ref = false
+    for decl in body_locals {
+        if decl.0 > 0 && decl.1.is_ref() {
+            has_ref = true
+        }
+    }
+    if !has_ref {
+        return []
+    }
+    let defaults: Vec<u64> = Vec.with_capacity(extra_scalar_locals.to_u64())
+    for decl in body_locals {
+        let lt = decl.1
+        if !lt.is_v128() {
+            let init_val = if lt.is_ref() { REF_NULL } else { 0u64 }
+            for _ in 0..decl.0.to_u64() {
+                defaults.push(init_val)
+            }
+        }
+    }
+    defaults
+}
+
+priv fn validate_ref_func(
+    mut ctx: ValCtx,
+    fidx: u32,
+    func_count: u64,
+    declared_funcs: [bool],
+) fails { Error } {
+    if fidx.to_u64() >= func_count {
+        fail .Validate("ref.func index out of bounds: $fidx")
+    }
+    if !declared_funcs[fidx.to_u64()] {
+        fail .Validate("undeclared function reference: $fidx")
+    }
+    ctx.push_val(.Known(.FuncRef))
+    ctx.emit(Instr.with_imm(OP_CONST_S, fidx.to_u64()))
+}
+
+priv fn validate_table_init(
+    mut ctx: ValCtx,
+    table_idx: u32,
+    elem_idx: u32,
+    all_tables: [TableType],
+    elem_types: [ValType],
+) fails { Error } {
+    if table_idx.to_u64() >= all_tables.len() || elem_idx.to_u64() >= elem_types.len() {
+        fail .Validate("table.init index out of bounds")
+    }
+    if all_tables[table_idx.to_u64()].elem_type != elem_types[elem_idx.to_u64()] {
+        fail .Validate("table.init element type mismatch")
+    }
+    ctx.pop_val(.I32)?
+    ctx.pop_val(.I32)?
+    ctx.pop_val(.I32)?
+    ctx.emit(Instr.with_ab(OP_TABLE_INIT, table_idx.to_u16(), elem_idx))
+}
+
 priv fn validate_and_compile_func(
     type_idx: u32,
     body: RawFuncBody,
@@ -784,7 +872,8 @@ priv fn validate_and_compile_func(
     all_tables: [TableType],
     all_mems: [MemType],
     all_globals: [GlobalType],
-    elem_count: u32,
+    elem_types: [ValType],
+    declared_funcs: [bool],
     data_count: Option<u32>,
 ) -> CompiledFunc fails { Error } {
     let ft = types[type_idx.to_u64()]
@@ -1192,11 +1281,7 @@ priv fn validate_and_compile_func(
                 ctx.emit(Instr.op_only(OP_REF_IS_NULL))
             },
             .RefFunc(fidx) => {
-                if fidx.to_u64() >= all_func_types.len() {
-                    fail .Validate("ref.func index out of bounds: $fidx")
-                }
-                ctx.push_val(.Known(.FuncRef))
-                ctx.emit(Instr.with_imm(OP_CONST_S, fidx.to_u64()))
+                validate_ref_func(mut ctx, fidx, all_func_types.len(), declared_funcs)?
             },
             .Drop => {
                 let top = ctx.pop_any()?
@@ -1312,16 +1397,10 @@ priv fn validate_and_compile_func(
                 ctx.emit(Instr.with_b(OP_TABLE_SET, tidx))
             },
             .TableInit { elem_idx, table_idx } => {
-                if table_idx.to_u64() >= all_tables.len() || elem_idx >= elem_count {
-                    fail .Validate("table.init index out of bounds")
-                }
-                ctx.pop_val(.I32)?
-                ctx.pop_val(.I32)?
-                ctx.pop_val(.I32)?
-                ctx.emit(Instr.with_ab(OP_TABLE_INIT, table_idx.to_u16(), elem_idx))
+                validate_table_init(mut ctx, table_idx, elem_idx, all_tables, elem_types)?
             },
             .ElemDrop(elem_idx) => {
-                if elem_idx >= elem_count {
+                if elem_idx.to_u64() >= elem_types.len() {
                     fail .Validate("elem.drop index out of bounds")
                 }
                 ctx.emit(Instr.with_b(OP_ELEM_DROP, elem_idx))
@@ -1579,6 +1658,7 @@ priv fn validate_and_compile_func(
         fail .Validate("unclosed block at end of function")
     }
 
+    let extra_scalar_defaults = build_extra_scalar_defaults(body.locals, extra_scalar_locals)
     let (res_s, res_v) = count_valtypes(ft.results)
     let (fused_code, fused_br_tables) = fuse_compiled_code(move ctx.code, move ctx.br_tables)
     CompiledFunc {
@@ -1587,6 +1667,7 @@ priv fn validate_and_compile_func(
         param_v128_count,
         extra_scalar_locals,
         extra_v128_locals,
+        extra_scalar_defaults: move extra_scalar_defaults,
         result_scalar_count: res_s,
         result_v128_count: res_v,
         max_scalar_stack: ctx.max_scalar_stack + 4,
@@ -1729,8 +1810,9 @@ pub fn validate(move m: Module) -> CompiledModule fails { Error } {
         }
     }
 
+    let declared_funcs = collect_declared_funcs(m, total_funcs)
+    let elem_types = collect_elem_types(m.elems)
     let compiled_funcs: Vec<CompiledFunc> = Vec.with_capacity(m.codes.len())
-    let elem_count = m.elems.len().to_u32()
     for i in 0..m.codes.len() {
         let cf = validate_and_compile_func(
             m.funcs[i],
@@ -1740,7 +1822,8 @@ pub fn validate(move m: Module) -> CompiledModule fails { Error } {
             all_tables,
             all_mems,
             all_globals,
-            elem_count,
+            elem_types,
+            declared_funcs,
             m.data_count,
         )?
         compiled_funcs.push(move cf)
