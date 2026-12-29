@@ -585,3 +585,236 @@ test "wasm_js e2e globals tables call_indirect and async compile instantiate" {
     let r2 = eval_with_wasm(mut vm, rt, "asyncLog + '|' + badRej")?
     assert r2.to_display(vm.heap) == "mod:5,bytes:30|true"
 }
+
+/// Re-entrant module:
+/// - imports: `env.step(i32) -> i32` (func 0)
+/// - exports: `fact_via_js(n: i32) -> i32` (func 1):
+///   if n <= 1 return 1, else return n * env.step(n - 1).
+priv fn build_reentrant_fact_module() -> Vec<u8> {
+    let out = wasm_header()
+    // Type 0: (i32) -> (i32)
+    push_section(mut out, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+    // Import: env.step (func 0, type 0)
+    let imps: Vec<u8> = [1u8]
+    push_name(mut imps, "env")
+    push_name(mut imps, "step")
+    imps.push(0x00u8)
+    imps.push(0u8)
+    push_section(mut out, 2u8, imps)
+    // Func 1: type 0
+    push_section(mut out, 3u8, [1u8, 0u8])
+    // Export: fact_via_js -> func 1
+    let exps: Vec<u8> = [1u8]
+    push_name(mut exps, "fact_via_js")
+    exps.push(0x00u8)
+    exps.push(1u8)
+    push_section(mut out, 7u8, exps)
+    // Code: local.get 0, i32.const 1, i32.le_s, if (i32) i32.const 1 else local.get 0, local.get 0, i32.const 1, i32.sub, call 0, i32.mul end, end
+    let body: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8,
+        0x41u8, 1u8,
+        0x4Cu8,
+        0x04u8, 0x7Fu8,
+        0x41u8, 1u8,
+        0x05u8,
+        0x20u8, 0u8,
+        0x20u8, 0u8,
+        0x41u8, 1u8,
+        0x6Bu8,
+        0x10u8, 0u8,
+        0x6Cu8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+    let code: Vec<u8> = [1u8]
+    push_uleb(mut code, body.len().to_u32())
+    for b in body { code.push(b) }
+    push_section(mut out, 10u8, code)
+    out
+}
+
+/// Multi-value host import + multiple custom sections module:
+/// - imports: `env.pair(i32) -> (i32, i32)` (func 0)
+/// - exports: `sum_pair(x: i32) -> i32` (func 1): calls `env.pair(x)` and adds both results
+/// - custom sections: `"tag"` = `[1, 2]`, `"other"` = `[9]`, `"tag"` = `[3, 4, 5]`
+priv fn build_multivalue_custom_module() -> Vec<u8> {
+    let out = wasm_header()
+    // Types: 0=(i32)->(i32,i32), 1=(i32)->(i32)
+    push_section(mut out, 1u8, [
+        2u8,
+        0x60u8, 1u8, 0x7Fu8, 2u8, 0x7Fu8, 0x7Fu8,
+        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // Import: env.pair (func 0, type 0)
+    let imps: Vec<u8> = [1u8]
+    push_name(mut imps, "env")
+    push_name(mut imps, "pair")
+    imps.push(0x00u8)
+    imps.push(0u8)
+    push_section(mut out, 2u8, imps)
+    // Func 1: type 1
+    push_section(mut out, 3u8, [1u8, 1u8])
+    // Export: sum_pair -> func 1
+    let exps: Vec<u8> = [1u8]
+    push_name(mut exps, "sum_pair")
+    exps.push(0x00u8)
+    exps.push(1u8)
+    push_section(mut out, 7u8, exps)
+    // Code: local.get 0, call 0, i32.add, end
+    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x10u8, 0u8, 0x6Au8, 0x0Bu8]
+    let code: Vec<u8> = [1u8]
+    push_uleb(mut code, body.len().to_u32())
+    for b in body { code.push(b) }
+    push_section(mut out, 10u8, code)
+    push_custom_section(mut out, "tag", [1u8, 2u8])
+    push_custom_section(mut out, "other", [9u8])
+    push_custom_section(mut out, "tag", [3u8, 4u8, 5u8])
+    out
+}
+
+/// Wasm-side memory.grow + store module:
+/// - imports: `env.mem` (memory min 1, max 3)
+/// - exports: `grow_and_write(delta: i32, off: i32, val: i32) -> i32`:
+///   grows memory by `delta`, stores `val` at `off`, returns previous page count.
+priv fn build_wasm_grow_module() -> Vec<u8> {
+    let out = wasm_header()
+    // Type 0: (i32, i32, i32) -> (i32)
+    push_section(mut out, 1u8, [1u8, 0x60u8, 3u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    // Import: env.mem (memory min 1, max 3)
+    let imps: Vec<u8> = [1u8]
+    push_name(mut imps, "env")
+    push_name(mut imps, "mem")
+    imps.push(0x02u8)
+    imps.push(0x01u8)
+    imps.push(1u8)
+    imps.push(3u8)
+    push_section(mut out, 2u8, imps)
+    // Func 0: type 0
+    push_section(mut out, 3u8, [1u8, 0u8])
+    // Export: grow_and_write -> func 0
+    let exps: Vec<u8> = [1u8]
+    push_name(mut exps, "grow_and_write")
+    exps.push(0x00u8)
+    exps.push(0u8)
+    push_section(mut out, 7u8, exps)
+    // Code: local.get 0, memory.grow 0 (0x40 0x00), local.get 1, local.get 2, i32.store align=2 offset=0 (0x36 0x02 0x00), end
+    let body: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8,
+        0x40u8, 0u8,
+        0x20u8, 1u8,
+        0x20u8, 2u8,
+        0x36u8, 0x02u8, 0u8,
+        0x0Bu8,
+    ]
+    let code: Vec<u8> = [1u8]
+    push_uleb(mut code, body.len().to_u32())
+    for b in body { code.push(b) }
+    push_section(mut out, 10u8, code)
+    out
+}
+
+test "wasm_js e2e re-entrant same-instance and cross-instance calls with depth guard" {
+    let reent_js = bytes_to_js_u8(build_reentrant_fact_module())
+    let call_js = bytes_to_js_u8(build_caller_module())
+    let out = eval_wasm_str(
+        """
+        const reentMod = new WebAssembly.Module($reent_js);
+        const callMod = new WebAssembly.Module($call_js);
+
+        // Same-instance re-entrancy: Wasm -> JS -> same Wasm instance
+        let selfInst;
+        selfInst = new WebAssembly.Instance(reentMod, {
+            env: { step: (k) => selfInst.exports.fact_via_js(k) }
+        });
+        const fact5 = selfInst.exports.fact_via_js(5);
+
+        // Cross-instance ping-pong: instA -> instB (direct Wasm import) -> JS -> instA
+        let instA;
+        const instB = new WebAssembly.Instance(callMod, {
+            env: { f: (x) => instA.exports.fact_via_js(x) }
+        });
+        instA = new WebAssembly.Instance(reentMod, {
+            env: { step: instB.exports.apply }
+        });
+        const crossVal = instA.exports.fact_via_js(3);
+
+        // Infinite re-entrancy hits recursion depth guard and traps cleanly
+        let infInst;
+        infInst = new WebAssembly.Instance(reentMod, {
+            env: { step: (k) => infInst.exports.fact_via_js(k + 2) }
+        });
+        let depthTrapped = false;
+        try {
+            infInst.exports.fact_via_js(2);
+        } catch (e) {
+            depthTrapped = e instanceof WebAssembly.RuntimeError;
+        }
+        // Depth counter recovered after trap
+        const afterTrap = selfInst.exports.fact_via_js(4);
+
+        fact5 + "|" + crossVal + "|" + depthTrapped + "|" + afterTrap;
+        """
+    )?
+    assert out == "120|51|true|24"
+}
+
+test "wasm_js e2e multi-value host callback validation custom sections and wasm-side memory grow" {
+    let mv_js = bytes_to_js_u8(build_multivalue_custom_module())
+    let grow_js = bytes_to_js_u8(build_wasm_grow_module())
+    let out = eval_wasm_str(
+        """
+        const mvMod = new WebAssembly.Module($mv_js);
+        const tagSecs = WebAssembly.Module.customSections(mvMod, "tag");
+        const otherSecs = WebAssembly.Module.customSections(mvMod, "other");
+        const noneSecs = WebAssembly.Module.customSections(mvMod, "nope");
+        const csOk = tagSecs.length === 2
+            && Array.from(new Uint8Array(tagSecs[0])).join(",") === "1,2"
+            && Array.from(new Uint8Array(tagSecs[1])).join(",") === "3,4,5"
+            && otherSecs.length === 1
+            && new Uint8Array(otherSecs[0])[0] === 9
+            && noneSecs.length === 0;
+
+        // Valid multi-value JS host callback
+        const okInst = new WebAssembly.Instance(mvMod, {
+            env: { pair: (x) => [x + 1, x * 2] }
+        });
+        const mvSum = okInst.exports.sum_pair(10);
+
+        // Non-array return throws TypeError
+        const nonArrInst = new WebAssembly.Instance(mvMod, {
+            env: { pair: () => 42 }
+        });
+        let nonArrErr = false;
+        try { nonArrInst.exports.sum_pair(1); } catch (e) { nonArrErr = e instanceof TypeError; }
+
+        // Wrong-length array returns throw TypeError
+        const shortInst = new WebAssembly.Instance(mvMod, {
+            env: { pair: (x) => [x] }
+        });
+        let shortErr = false;
+        try { shortInst.exports.sum_pair(1); } catch (e) { shortErr = e instanceof TypeError; }
+
+        const longInst = new WebAssembly.Instance(mvMod, {
+            env: { pair: (x) => [x, x, x] }
+        });
+        let longErr = false;
+        try { longInst.exports.sum_pair(1); } catch (e) { longErr = e instanceof TypeError; }
+
+        // Wasm-side memory.grow detaches old buffer and syncs newly grown page to JS
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+        const oldBuf = mem.buffer;
+        const growInst = new WebAssembly.Instance(new WebAssembly.Module($grow_js), {
+            env: { mem }
+        });
+        const prevPages = growInst.exports.grow_and_write(1, 65536, 7777);
+        const oldDetached = oldBuf.byteLength === 0;
+        const newLen = mem.buffer.byteLength;
+        const written = new DataView(mem.buffer).getInt32(65536, true);
+
+        csOk + "|" + mvSum + "|" + nonArrErr + "|" + shortErr + "|" + longErr + "|" + prevPages + "|" + oldDetached + "|" + newLen + "|" + written;
+        """
+    )?
+    assert out == "true|31|true|true|true|1|true|131072|7777"
+}
