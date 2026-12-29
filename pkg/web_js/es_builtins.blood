@@ -4609,6 +4609,7 @@ pub fn js_eval_in_env(
         let rid = compile_js_regexp_full(mut vm, pat, flg)?
         return .RegExp(rid)
     }
+    let realm = realm_global_of_env(vm, cur_env)
     let allow_sp = vm.heap.env_get(cur_env, "\0home_obj").is_some() || vm.heap.env_get(cur_env, "\0super").is_some()
     let allow_sc = vm.heap.env_get(cur_env, "\0super").is_some()
     let allow_nt = vm.heap.env_get(cur_env, "\0new_target").is_some()
@@ -4616,7 +4617,7 @@ pub fn js_eval_in_env(
     let compiled = try compile_source_with_eval_ctx(src, outer_strict, allow_sp, allow_sc, allow_nt, in_field_init, priv_scopes, mut vm.ast, mut vm.chunks, mut vm.heap)
     let chunk_id = match move compiled {
         .Ok(cid) => cid
-        .Err(.Syntax(msg)) => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg))
+        .Err(.Syntax(msg)) => fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", msg))
         .Err(e) => fail ExecError.VmError(e)
     }
     vm.chunks[chunk_id.to_u64()].is_eval = true
@@ -4646,7 +4647,7 @@ pub fn js_eval_in_env(
                         if (is_param && vm.heap.envs[widx].bindings.contains(vname))
                             || vm.heap.envs[widx].lexical_bindings.contains(vname)
                         {
-                            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Identifier '$vname' has already been declared"))
+                            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$vname' has already been declared"))
                         }
                     }
                 }
@@ -4655,28 +4656,30 @@ pub fn js_eval_in_env(
             walk = vm.heap.envs[widx].parent
         }
     }
-    if eval_fn_env == vm.global_env {
+    let (_, global_env) = script_envs(vm, realm)
+    if eval_fn_env == global_env {
         // Pre-validate CanDeclareGlobalFunction / CanDeclareGlobalVar before creating any binding
-        let g_extensible = vm.heap.objects[vm.global_obj.raw.to_u64()].extensible
+        let global = realm ?? vm.global_obj
+        let g_extensible = vm.heap.objects[global.raw.to_u64()].extensible
         for oi in 0..vm.chunks[cidx].ops.len() {
             match vm.chunks[cidx].ops[oi] {
                 .DefineVar(ni) => {
                     let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
                     let is_fn_hoist = oi > 0 && vm.chunks[cidx].ops[oi - 1] is .MakeClosure(_)
                     if is_fn_hoist {
-                        if vm.heap.get_prop_meta(vm.global_obj, vname) is .Some(gm) {
+                        if vm.heap.get_prop_meta(global, vname) is .Some(gm) {
                             if !gm.configurable && (!gm.writable || !gm.enumerable || gm.is_accessor) {
-                                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$vname'"))
+                                fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname'"))
                             }
-                        } else if !g_extensible && !vm.heap.has_prop(vm.global_obj, vname) && vm.heap.env_get(vm.global_env, vname).is_none() {
-                            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$vname' on non-extensible global"))
+                        } else if !g_extensible && !script_global_has_own(vm, global, vname) {
+                            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$vname' on non-extensible global"))
                         }
                     }
                 }
                 .DefineVarIfAbsent(ni) => {
                     let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                    if !g_extensible && !vm.heap.has_prop(vm.global_obj, vname) && vm.heap.env_get(vm.global_env, vname).is_none() {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot declare global var '$vname' on non-extensible global"))
+                    if !g_extensible && !script_global_has_own(vm, global, vname) {
+                        fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$vname' on non-extensible global"))
                     }
                 }
                 _ => {}
@@ -4751,11 +4754,7 @@ priv fn construct_function_from_strings_in_realm(
     is_generator: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let r_global = fn_realm_global(vm, ctor_fid)
-    let r_env = if r_global is .Some(goid) {
-        vm.realm_envs.lookup(goid.raw) ?? vm.global_lex_env
-    } else {
-        vm.global_lex_env
-    }
+    let (r_env, _) = script_envs(vm, r_global)
     construct_function_from_strings_env(mut vm, r_env, r_global, args, is_async, is_generator)?
 }
 
@@ -4791,7 +4790,7 @@ priv fn construct_function_from_strings_env(
     let compiled = try compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)
     let chunk_id = match move compiled {
         .Ok(cid) => cid
-        .Err(.Syntax(msg)) => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg))
+        .Err(.Syntax(msg)) => fail ExecError.JsThrow(new_realm_js_error(mut vm, realm_global, "SyntaxError", msg))
         .Err(e) => fail ExecError.VmError(e)
     }
     let res = run_chunk(mut vm, chunk_id, target_env, target_env)?
@@ -4831,21 +4830,6 @@ pub fn call_es_native(
     receiver: Value,
     args: Vec<Value>,
 ) -> Option<Value> needs { HostBridge } fails { ExecError } {
-    if native_id == NAT_REALM_EVAL {
-        let fidx = fid.raw.to_u64()
-        let renv = if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].bound_data is .Some(.Object(goid)) {
-            vm.realm_envs.lookup(goid.raw) ?? vm.global_env
-        } else {
-            vm.global_env
-        }
-        if args.is_empty() { return .Some(.Undefined) }
-        let .Str(sid) = args[0] else { return .Some(args[0]) }
-        let src = vm.heap.get_str(sid)
-        let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
-            e => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", e.message()))
-        }
-        return .Some(run_chunk(mut vm, cid, renv, renv)?)
-    }
     if native_id == NAT_REALM_OBJECT_CTOR {
         let proto = realm_ctor_proto(vm, fid) ?? vm.object_proto
         if args.is_empty() || args[0] is .Undefined || args[0] is .Null {
@@ -4879,12 +4863,8 @@ pub fn call_es_native(
         return .Some(.Array(aid))
     }
     if native_id == NAT_REALM_FUNCTION_CTOR {
-        let fidx = fid.raw.to_u64()
-        let renv = if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].bound_data is .Some(.Object(goid)) {
-            vm.realm_envs.lookup(goid.raw) ?? vm.global_env
-        } else {
-            vm.global_env
-        }
+        let realm = fn_realm_global(vm, fid)
+        let (lexical, _) = script_envs(vm, realm)
         let body_s = if args.is_empty() { "" } else { to_string_vm(mut vm, args[args.len() - 1])? }
         let params_s = ""
         if args.len() > 1 {
@@ -4895,9 +4875,9 @@ pub fn call_es_native(
         }
         let src = "(function anonymous($params_s) {\n$body_s\n})"
         let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
-            e => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", e.message()))
+            e => fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", e.message()))
         }
-        return .Some(run_chunk(mut vm, cid, renv, renv)?)
+        return .Some(run_chunk(mut vm, cid, lexical, lexical)?)
     }
     if native_id == NAT_REALM_ERROR_CTOR {
         let proto = realm_ctor_proto(vm, fid) ?? vm.error_proto
@@ -4967,26 +4947,17 @@ pub fn call_es_native(
     if native_id == NAT_EVAL_SCRIPT {
         if args.is_empty() { return .Some(.Undefined) }
         let src = if args[0] is .Str(sid0) { vm.heap.get_str(sid0) } else { to_string_vm(mut vm, args[0])? }
+        let realm = fn_realm_global(vm, fid)
         let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
-            e => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", e.message()))
+            e => fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", e.message()))
         }
-        vm.chunks[cid.to_u64()].is_eval = false
-        let gle = vm.global_lex_env
-        let ge = vm.global_env
-        return .Some(run_chunk(mut vm, cid, gle, ge)?)
+        let (lexical, vars) = script_envs(vm, realm)
+        return .Some(run_chunk(mut vm, cid, lexical, vars)?)
     }
-    if native_id == NAT_EVAL {
+    if native_id == NAT_EVAL || native_id == NAT_REALM_EVAL {
         if args.is_empty() { return .Some(.Undefined) }
-        let r_global = fn_realm_global(vm, fid)
-        let eval_cur_env = match r_global {
-            .Some(goid) => vm.realm_envs.lookup(goid.raw) ?? vm.global_env
-            .None => vm.global_lex_env
-        }
-        let eval_fn_env = match r_global {
-            .Some(goid) => vm.realm_envs.lookup(goid.raw) ?? vm.global_env
-            .None => vm.global_env
-        }
-        return .Some(js_eval_in_env(mut vm, args[0], eval_cur_env, eval_fn_env, false, [])?)
+        let (lexical, vars) = script_envs(vm, fn_realm_global(vm, fid))
+        return .Some(js_eval_in_env(mut vm, args[0], lexical, vars, false, [])?)
     }
     if native_id == NAT_FUNCTION_CTOR {
         return .Some(construct_function_from_strings(mut vm, args, false, false)?)
@@ -9419,12 +9390,8 @@ priv fn call_es_native_ext(
     }
     if native_id == NAT_ERROR_STACK_SET {
         let r_global = fn_realm_global(vm, fid)
-        let home_err_proto: ObjId = if r_global is .Some(rg) {
-            if vm.heap.get_own_prop(rg, "Error") is .Some(.Function(efid)) {
-                realm_ctor_proto(vm, efid) ?? vm.error_proto
-            } else {
-                vm.error_proto
-            }
+        let home_err_proto = if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(proto)) {
+            proto
         } else {
             vm.error_proto
         }
@@ -9442,23 +9409,8 @@ priv fn call_es_native_ext(
         let existing = object_get_own_prop_descriptor(mut vm, receiver, key_v)?
         if existing is .Undefined {
             create_data_property_or_throw(mut vm, receiver, key_v, val)?
-        } else {
-            if receiver is .Object(oid) {
-                let matched_realm: Option<ObjId> = .None
-                vm.realm_globals.for_each { _, rg =>
-                    if vm.heap.get_own_prop(rg, "Error") is .Some(.Function(efid)) {
-                        if realm_ctor_proto(vm, efid) == .Some(oid) {
-                            matched_realm = .Some(rg)
-                        }
-                    }
-                }
-                if matched_realm is .Some(mrg) {
-                    fail ExecError.JsThrow(new_realm_js_error(mut vm, .Some(mrg), "TypeError", "Cannot assign to Error.prototype.stack"))
-                }
-            }
-            if !set_member(mut vm, receiver, "stack", val)? {
-                fail ExecError.JsThrow(new_realm_js_error(mut vm, r_global, "TypeError", "Cannot assign to read-only property 'stack'"))
-            }
+        } else if !set_member(mut vm, receiver, "stack", val)? {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, r_global, "TypeError", "Cannot assign to read-only property 'stack'"))
         }
         return .Some(.Undefined)
     }

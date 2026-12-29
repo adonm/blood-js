@@ -13,7 +13,7 @@ blood --frozen build --dev dev.main -o .tmp/blood-js-dev
 ```
 
 The full command disables OS core dumps for worker crashes; the runner still reports their exit signals.
-The smoke includes Script global declarations via `$262.evalScript`, realm creation,
+The smoke includes Script global declarations via `$262.evalScript`, created-realm Script evaluation,
 ArrayBuffer detachment, Promise completion, strict-only and sloppy-only tests, raw
 source, a CRLF file, and a typed runtime negative whose source contains a literal CR. Use `--filter`
 to diagnose a test by substring and `--jobs`, `--timeout`, and `--max-instructions`
@@ -27,9 +27,9 @@ as separate Scripts, and requires `$DONE` completion for async tests. A parse
 negative must fail compilation; a runtime negative must throw an object with the
 expected error constructor. `raw` runs once without harness includes. The Script
 runner reports unsupported modules, harness errors, and resource limits as blocked.
-Explicit GC during a Script and `$262.evalScript` from an isolated realm also
-report a host limitation. The runner exits `1` for failed or blocked
-paths and `2` for an invalid invocation, corpus, manifest, or report write.
+Explicit GC during a Script also reports a host limitation. The runner exits
+`1` for failed or blocked paths and `2` for an invalid invocation, corpus,
+manifest, or report write.
 
 ## Core selection
 
@@ -51,11 +51,14 @@ otherwise. The 40,839 paths are a historical selection; the standalone runner
 reports its own results in both required modes. The historical unfiltered Vixen
 baseline (43,445 passes of 53,234 executed) is informational.
 
-## Standalone baseline
+## Standalone ES2025-core baseline
 
-On Linux with Blood 0.0.25, the native runner attempted all 40,839 core paths:
-40,835 passed, 2 failed, and 2 were blocked. The full run exited `1`. The
-standalone core gate is not enabled in CI.
+On Linux with Blood 0.0.25, the standalone dual-mode (`sloppy` + `strict`)
+runner passes all **40,839 / 40,839** pinned core paths (`0` failed, `0`
+blocked, exit `0`).
+
+The four gaps from the initial standalone bring-up (`40,835 / 40,839`) were
+closed in this branch:
 
 | Path under `test/` | Result |
 | --- | --- |

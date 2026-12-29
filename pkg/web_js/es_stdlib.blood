@@ -1158,7 +1158,6 @@ pub fn realm_ctor_proto(vm: Vm, fid: FnId) -> Option<ObjId> {
 priv fn bind_realm_error_ctor(
     mut vm: Vm,
     goid: ObjId,
-    renv: EnvId,
     kind: str,
     base_proto: ObjId,
 ) -> ObjId {
@@ -1173,7 +1172,7 @@ priv fn bind_realm_error_ctor(
     vm.heap.set_prop(eproto, "name", .Str(ksid))
     vm.heap.set_prop(eproto, "message", .Str(esid))
     vm.heap.set_prop(goid, kind, .Function(ctor))
-    vm.heap.env_define(renv, kind, .Function(ctor))
+    vm.heap.set_prop(goid, "\0${kind}Proto", .Object(eproto))
     eproto
 }
 
@@ -1198,10 +1197,16 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     }
     let goid = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     vm.heap.objects[goid.raw.to_u64()].is_exotic = true
+    vm.heap.set_prop(goid, "\0ObjectProto", .Object(r_obj_proto))
+    vm.heap.set_prop(goid, "\0FunctionProto", .Object(r_fn_proto))
+    vm.heap.set_prop(goid, "\0ArrayProto", .Object(r_arr_proto))
     vm.heap.set_prop(r_obj_proto, "\0realm_global", .Object(goid))
     vm.heap.set_prop_meta(r_obj_proto, "\0realm_global", PropMeta { writable: false, enumerable: false, configurable: false })
+    // Isolated global names resolve through the object; Script lexicals live in a separate environment.
     let renv = vm.heap.alloc_env(.None)
+    let lexical = vm.heap.alloc_env(.Some(renv))
     vm.realm_envs.insert(goid.raw, renv)
+    vm.realm_lex_envs.insert(goid.raw, lexical)
     vm.realm_by_env.insert(renv.raw, goid)
 
     let obj_ctor = vm.heap.alloc_native_fn_meta(NAT_REALM_OBJECT_CTOR, "Object", 1, true)
@@ -1230,7 +1235,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     bind_builtin_method(mut vm.heap, r_obj_proto, "valueOf", NAT_OBJECT_PROTO_VALUE_OF, 0)
     bind_builtin_method(mut vm.heap, r_obj_proto, "hasOwnProperty", NAT_OBJECT_PROTO_HAS_OWN, 1)
     vm.heap.set_prop(goid, "Object", .Function(obj_ctor))
-    vm.heap.env_define(renv, "Object", .Function(obj_ctor))
 
     let arr_ctor = vm.heap.alloc_native_fn_meta(NAT_REALM_ARRAY_CTOR, "Array", 1, true)
     let arr_cprops = vm.heap.ensure_fn_props(arr_ctor)
@@ -1240,7 +1244,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     bind_builtin_method(mut vm.heap, arr_cprops, "from", NAT_ARRAY_FROM, 1)
     bind_builtin_method(mut vm.heap, arr_cprops, "of", NAT_ARRAY_OF, 0)
     vm.heap.set_prop(goid, "Array", .Function(arr_ctor))
-    vm.heap.env_define(renv, "Array", .Function(arr_ctor))
 
     let fn_ctor = vm.heap.alloc_bound_native_fn(NAT_REALM_FUNCTION_CTOR, "Function", .Some(.Object(goid)))
     vm.heap.functions[fn_ctor.raw.to_u64()].is_constructor = true
@@ -1249,7 +1252,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop(fn_cprops, "prototype", .Object(r_fn_proto))
     vm.heap.set_prop(r_fn_proto, "constructor", .Function(fn_ctor))
     vm.heap.set_prop(goid, "Function", .Function(fn_ctor))
-    vm.heap.env_define(renv, "Function", .Function(fn_ctor))
     let r_throw_te_fn = make_throw_type_error_fn(mut vm.heap, r_fn_proto, .Some(goid))
     vm.heap.functions[r_throw_te_fn.raw.to_u64()].fn_proto_override = .Some(.Object(r_fn_proto))
     vm.heap.set_prop(goid, "\0ThrowTypeError", .Function(r_throw_te_fn))
@@ -1267,7 +1269,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop(r_iter_cprops, "prototype", .Object(r_iter_proto))
     vm.heap.set_prop_meta(r_iter_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.set_prop(goid, "Iterator", .Function(r_iter_ctor))
-    vm.heap.env_define(renv, "Iterator", .Function(r_iter_ctor))
     let r_async_iter_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_async_iter_self = vm.heap.alloc_native_fn_meta(NAT_ITER_SELF, "[Symbol.asyncIterator]", 0, false)
     vm.heap.set_prop(r_async_iter_proto, "\0sym:${vm.sym_async_iterator.raw}", .Function(r_async_iter_self))
@@ -1331,20 +1332,22 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop(goid, "\0AsyncGeneratorFunctionProto", .Object(r_agen_fn_proto))
     vm.heap.set_prop(goid, "\0AsyncGeneratorProto", .Object(r_agen_proto))
 
-    let r_err_proto = bind_realm_error_ctor(mut vm, goid, renv, "Error", r_obj_proto)
+    let r_err_proto = bind_realm_error_ctor(mut vm, goid, "Error", r_obj_proto)
     bind_builtin_method(mut vm.heap, r_err_proto, "toString", NAT_ERROR_TO_STRING, 0)
     let r_stack_get = vm.heap.alloc_native_fn_meta(NAT_ERROR_STACK_GET, "get stack", 0, false)
     let r_stack_set = vm.heap.alloc_native_fn_meta(NAT_ERROR_STACK_SET, "set stack", 1, false)
+    vm.heap.functions[r_stack_set.raw.to_u64()].env = .Some(renv)
+    vm.heap.functions[r_stack_set.raw.to_u64()].bound_data = .Some(.Object(r_err_proto))
     heap_define_accessor(mut vm.heap, r_err_proto, "stack", .Getter, .Function(r_stack_get), false)
     heap_define_accessor(mut vm.heap, r_err_proto, "stack", .Setter, .Function(r_stack_set), false)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "TypeError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "SyntaxError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "RangeError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "ReferenceError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "URIError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "EvalError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "AggregateError", r_err_proto)
-    let _ = bind_realm_error_ctor(mut vm, goid, renv, "SuppressedError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "TypeError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "SyntaxError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "RangeError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "ReferenceError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "URIError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "EvalError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "AggregateError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, "SuppressedError", r_err_proto)
 
     let r_ds_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_ds_ctor = vm.heap.alloc_native_fn_meta(NAT_DISP_STACK_CTOR, "DisposableStack", 0, true)
@@ -1353,7 +1356,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop_meta(r_ds_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.set_prop(r_ds_proto, "constructor", .Function(r_ds_ctor))
     vm.heap.set_prop(goid, "DisposableStack", .Function(r_ds_ctor))
-    vm.heap.env_define(renv, "DisposableStack", .Function(r_ds_ctor))
 
     let r_ads_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_ads_ctor = vm.heap.alloc_native_fn_meta(NAT_ADISP_STACK_CTOR, "AsyncDisposableStack", 0, true)
@@ -1362,7 +1364,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop_meta(r_ads_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.set_prop(r_ads_proto, "constructor", .Function(r_ads_ctor))
     vm.heap.set_prop(goid, "AsyncDisposableStack", .Function(r_ads_ctor))
-    vm.heap.env_define(renv, "AsyncDisposableStack", .Function(r_ads_ctor))
 
     let r_wr_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_wr_ctor = vm.heap.alloc_native_fn_meta(NAT_WEAK_REF_CTOR, "WeakRef", 1, true)
@@ -1371,7 +1372,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop_meta(r_wr_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.set_prop(r_wr_proto, "constructor", .Function(r_wr_ctor))
     vm.heap.set_prop(goid, "WeakRef", .Function(r_wr_ctor))
-    vm.heap.env_define(renv, "WeakRef", .Function(r_wr_ctor))
 
     let r_fr_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_fr_ctor = vm.heap.alloc_native_fn_meta(NAT_FIN_REG_CTOR, "FinalizationRegistry", 1, true)
@@ -1380,7 +1380,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop_meta(r_fr_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.set_prop(r_fr_proto, "constructor", .Function(r_fr_ctor))
     vm.heap.set_prop(goid, "FinalizationRegistry", .Function(r_fr_ctor))
-    vm.heap.env_define(renv, "FinalizationRegistry", .Function(r_fr_ctor))
 
     let r_re_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     vm.heap.set_prop(r_re_proto, "\0realm_global", .Object(goid))
@@ -1412,20 +1411,16 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
         heap_define_accessor(mut vm.heap, r_re_proto, gname, .Getter, .Function(gfid), false)
     }
     vm.heap.set_prop(goid, "RegExp", .Function(r_re_ctor))
-    vm.heap.env_define(renv, "RegExp", .Function(r_re_ctor))
 
     let r_bi = vm.heap.alloc_native_fn_meta(NAT_REALM_BIGINT_CTOR, "BigInt", 1, false)
     vm.heap.set_prop(goid, "BigInt", .Function(r_bi))
-    vm.heap.env_define(renv, "BigInt", .Function(r_bi))
 
     let r_pi = vm.heap.alloc_native_fn_meta(NAT_REALM_PARSE_INT, "parseInt", 2, false)
     vm.heap.set_prop(goid, "parseInt", .Function(r_pi))
-    vm.heap.env_define(renv, "parseInt", .Function(r_pi))
 
     let r_eval = vm.heap.alloc_bound_native_fn(NAT_REALM_EVAL, "eval", .Some(.Object(goid)))
     vm.heap.functions[r_eval.raw.to_u64()].arity = .Some(1)
     vm.heap.set_prop(goid, "eval", .Function(r_eval))
-    vm.heap.env_define(renv, "eval", .Function(r_eval))
 
     // Per-realm Proxy with realm-tagging Proxy.revocable so cross-realm revoked proxies carry their realm.
     let r_proxy_ctor = vm.heap.alloc_native_fn_meta(NAT_PROXY_CTOR, "Proxy", 2, true)
@@ -1436,7 +1431,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     let r_proxy_rev = vm.heap.alloc_bound_native_fn(NAT_REALM_PROXY_REVOCABLE, "revocable", .Some(.Object(r_proxy_rev_b)))
     vm.heap.set_prop(r_proxy_props, "revocable", .Function(r_proxy_rev))
     vm.heap.set_prop(goid, "Proxy", .Function(r_proxy_ctor))
-    vm.heap.env_define(renv, "Proxy", .Function(r_proxy_ctor))
 
     // Per-realm ArrayBuffer & Uint8Array so cross-realm Response.arrayBuffer()/bytes() preserve realm identity
     let r_ab_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
@@ -1456,7 +1450,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     bind_builtin_getter(mut vm.heap, r_ab_proto, "resizable", NAT_AB_RESIZABLE_GET)
     bind_builtin_getter(mut vm.heap, r_ab_proto, "detached", NAT_AB_DETACHED_GET)
     vm.heap.set_prop(goid, "ArrayBuffer", .Function(r_ab_ctor))
-    vm.heap.env_define(renv, "ArrayBuffer", .Function(r_ab_ctor))
 
     let r_u8_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     let r_u8_ctor = vm.heap.alloc_native_fn_meta(NAT_TA_CTOR_UINT8, "Uint8Array", 3, true)
@@ -1476,7 +1469,6 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
         }
     }
     vm.heap.set_prop(goid, "Uint8Array", .Function(r_u8_ctor))
-    vm.heap.env_define(renv, "Uint8Array", .Function(r_u8_ctor))
 
     // Mirror shared stateless intrinsics & constants into the isolated realm.
     let shared_names: Vec<str> = [
@@ -1489,11 +1481,12 @@ pub fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     for nm in shared_names {
         if vm.heap.env_get(vm.global_env, nm) is .Some(v) {
             vm.heap.set_prop(goid, nm, v)
-            vm.heap.env_define(renv, nm, v)
+            if vm.heap.get_prop_meta(vm.global_obj, nm) is .Some(meta) {
+                vm.heap.set_prop_meta(goid, nm, meta)
+            }
         }
     }
     vm.heap.set_prop(goid, "globalThis", .Object(goid))
-    vm.heap.env_define(renv, "globalThis", .Object(goid))
     (goid, renv)
 }
 
