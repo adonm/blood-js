@@ -131,34 +131,13 @@ pub fn shared_lib_ext() -> str {
     "so"
 }
 
-priv fn exit_code_of(status: std.sys.Exit) -> u8 {
-    match status {
-        .Code { code } => code
-        .Signal { number } => 128u8 + (if number > 127u8 { 127u8 } else { number })
-        .Unknown => 1u8
-    }
+priv fn exit_succeeded(status: std.sys.Exit) -> bool {
+    status is .Code { code: 0u8 }
 }
 
-priv fn path_has_dir(path_val: str, dir: str) -> bool {
-    if path_val.is_empty() || dir.is_empty() {
-        return false
-    }
-    for part in path_val.split(":") {
-        if part == dir {
-            return true
-        }
-    }
-    false
-}
-
-priv fn is_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+priv fn path_has_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
     let st = (try std.sys.Fs.stat(path)).ok() ?? return false
-    st.kind == .Dir
-}
-
-priv fn is_file_safe(path: str) -> bool needs { std.sys.Fs } {
-    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
-    st.kind == .File
+    st.kind == kind
 }
 
 priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs } {
@@ -170,7 +149,7 @@ priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs
             continue
         }
         let cand = std.path.join(dir, program)
-        if is_file_safe(cand) {
+        if path_has_kind(cand, .File) {
             return cand
         }
     }
@@ -203,14 +182,21 @@ priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, 
     extra_dirs.push("/usr/bin")
     extra_dirs.push("/bin")
 
-    for d in extra_dirs {
-        if !d.is_empty() && is_dir_safe(d) && !path_has_dir(path_val, d) {
-            if path_val.is_empty() {
-                path_val = d.clone()
-            } else {
-                path_val.push(":")
-                path_val.push(d)
+    let path_seen: Map<str, bool> = Map.new()
+    if !path_val.is_empty() {
+        for part in path_val.split(":") {
+            if !part.is_empty() {
+                path_seen.insert(part.clone(), true)
             }
+        }
+    }
+    for d in extra_dirs {
+        if !d.is_empty() && path_has_kind(d, .Dir) && !path_seen.contains(d) {
+            if !path_val.is_empty() {
+                path_val.push(":")
+            }
+            path_val.push(d)
+            path_seen.insert(d.clone(), true)
         }
     }
     env_map.insert("PATH", path_val.clone())
@@ -265,7 +251,8 @@ priv fn slice_prefix(s: str, max_len: u64) -> str {
     v.to_owned()
 }
 
-priv fn cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
+/// Remove a directory tree best-effort, returning `true` if removed cleanly.
+pub fn cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove_tree(path)?
         true
@@ -284,7 +271,7 @@ priv fn cleanup_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn write_text_if_changed(path: str, text: str) needs { std.sys.Fs } fails { CompileError } {
-    if is_file_safe(path) {
+    if path_has_kind(path, .File) {
         if (try std.sys.Fs.read_text(path)).ok() is .Some(existing) {
             if existing == text {
                 return
@@ -420,7 +407,7 @@ pub fn js_entry_bytes(
     args.push("-o")
     args.push(tmp_so.clone())
     let bld = run_blood(config.blood_bin, args, ws_dir, db_dir)?
-    if exit_code_of(bld.status) != 0u8 {
+    if !exit_succeeded(bld.status) {
         fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
     }
     let t1 = std.perf.now_ns()
@@ -486,13 +473,13 @@ priv fn compile_emitted_cdylib(
 
     if config.verify_check_and_lint {
         let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir)?
-        if exit_code_of(chk.status) != 0u8 {
+        if !exit_succeeded(chk.status) {
             fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
         }
         check_passed = true
 
         let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir)?
-        if exit_code_of(lnt.status) != 0u8 {
+        if !exit_succeeded(lnt.status) {
             fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
         }
         lint_passed = true
@@ -528,7 +515,7 @@ priv fn compile_emitted_cdylib(
     build_args.push(tmp_so.clone())
 
     let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir)?
-    if exit_code_of(bld.status) != 0u8 {
+    if !exit_succeeded(bld.status) {
         let _ = cleanup_file(tmp_so)
         fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
     }
@@ -686,11 +673,11 @@ Package {
     write_text_file(std.path.join(dir, "mod.blood"), aot.blood_source)?
 
     let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir)?
-    if exit_code_of(chk.status) != 0u8 {
+    if !exit_succeeded(chk.status) {
         fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
     }
     let lnt = run_blood(blood_bin, ["lint"], dir, store_dir)?
-    if exit_code_of(lnt.status) != 0u8 {
+    if !exit_succeeded(lnt.status) {
         fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
     }
 }

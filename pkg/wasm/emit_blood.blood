@@ -271,6 +271,28 @@ priv fn FuncLowerCtx.alloc_slot(mut ctx: FuncLowerCtx, depth: u64, ty: ValType, 
     name
 }
 
+priv fn FuncLowerCtx.alloc_block_slots(mut ctx: FuncLowerCtx, base_h: u64, types: [ValType]) -> Vec<str> {
+    let slots: Vec<str> = []
+    for k in 0..types.len() {
+        let f = if types[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+        slots.push(ctx.alloc_slot(base_h + k, types[k], f))
+    }
+    slots
+}
+
+priv fn FuncLowerCtx.push_slot_vals(mut ctx: FuncLowerCtx, slots: [str], types: [ValType]) {
+    for k in 0..types.len() {
+        let f = if types[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+        ctx.push_val(AotVal {
+            expr: slots[k].clone(),
+            ty: types[k],
+            flavor: f,
+            mut_local: .None,
+            mut_slot: .Some(slots[k].clone()),
+        })
+    }
+}
+
 priv fn FuncLowerCtx.spill_local_refs(mut ctx: FuncLowerCtx, local_idx: u32) {
     for i in 0..ctx.stack.len() {
         if ctx.stack[i].mut_local == .Some(local_idx) {
@@ -1874,11 +1896,7 @@ priv fn lower_func_body(
                 } else {
                     ctx.stack.len() - st.len()
                 }
-                let exit_slots: Vec<str> = []
-                for k in 0..et.len() {
-                    let f = if et[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                    exit_slots.push(ctx.alloc_slot(base_h + k, et[k], f))
-                }
+                let exit_slots = ctx.alloc_block_slots(base_h, et)
                 let was_unreach = ctx.is_unreachable()
                 ctx.ctrls.push(AotCtrlFrame {
                     kind: .Block,
@@ -1900,32 +1918,15 @@ priv fn lower_func_body(
                 let l_exit = ctx.new_block()
                 let was_unreach = ctx.is_unreachable()
                 let base_h = if was_unreach { ctx.stack.len() } else { ctx.stack.len() - st.len() }
-                let entry_slots: Vec<str> = []
-                for k in 0..st.len() {
-                    let f = if st[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                    entry_slots.push(ctx.alloc_slot(base_h + k, st[k], f))
-                }
-                let exit_slots: Vec<str> = []
-                for k in 0..et.len() {
-                    let f = if et[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                    exit_slots.push(ctx.alloc_slot(base_h + k, et[k], f))
-                }
+                let entry_slots = ctx.alloc_block_slots(base_h, st)
+                let exit_slots = ctx.alloc_block_slots(base_h, et)
                 if !was_unreach {
                     ctx.spill_all_muts()
                     let args = ctx.pop_n(st.len())?
                     ctx.copy_vals_to_slots(args, entry_slots, st)
                     ctx.set_term(.Jump(loop_bb))
                     ctx.cur_bb = loop_bb
-                    for k in 0..st.len() {
-                        let f = if st[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                        ctx.push_val(AotVal {
-                            expr: entry_slots[k].clone(),
-                            ty: st[k],
-                            flavor: f,
-                            mut_local: .None,
-                            mut_slot: .Some(entry_slots[k].clone()),
-                        })
-                    }
+                    ctx.push_slot_vals(entry_slots, st)
                 }
                 ctx.ctrls.push(AotCtrlFrame {
                     kind: .Loop,
@@ -1954,32 +1955,15 @@ priv fn lower_func_body(
                     c.expr
                 }
                 let base_h = if was_unreach { ctx.stack.len() } else { ctx.stack.len() - st.len() }
-                let entry_slots: Vec<str> = []
-                for k in 0..st.len() {
-                    let f = if st[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                    entry_slots.push(ctx.alloc_slot(base_h + k, st[k], f))
-                }
-                let exit_slots: Vec<str> = []
-                for k in 0..et.len() {
-                    let f = if et[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                    exit_slots.push(ctx.alloc_slot(base_h + k, et[k], f))
-                }
+                let entry_slots = ctx.alloc_block_slots(base_h, st)
+                let exit_slots = ctx.alloc_block_slots(base_h, et)
                 if !was_unreach {
                     ctx.spill_all_muts()
                     let args = ctx.pop_n(st.len())?
                     ctx.copy_vals_to_slots(args, entry_slots, st)
                     ctx.set_term(.CondJump { cond: "$cond_expr != 0i32", then_bb, else_bb })
                     ctx.cur_bb = then_bb
-                    for k in 0..st.len() {
-                        let f = if st[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
-                        ctx.push_val(AotVal {
-                            expr: entry_slots[k].clone(),
-                            ty: st[k],
-                            flavor: f,
-                            mut_local: .None,
-                            mut_slot: .Some(entry_slots[k].clone()),
-                        })
-                    }
+                    ctx.push_slot_vals(entry_slots, st)
                 }
                 ctx.ctrls.push(AotCtrlFrame {
                     kind: .If,
@@ -3263,6 +3247,50 @@ priv fn eval_init_expr_to_v128(expr: InitExpr, g_v128s: [V128]) -> V128 {
 // Public AOT Emitter Entry Points
 // ---------------------------------------------------------------------------
 
+priv fn resolve_export_func(
+    m: Module,
+    imported_funcs: u32,
+    imported_types: [u32],
+    metas: [FuncMeta],
+    fidx: u64,
+) -> (u64, FuncMeta, str) {
+    let imp_n = imported_funcs.to_u64()
+    if fidx < imp_n {
+        let tidx = imported_types[fidx].to_u64()
+        let meta = FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
+        (tidx, meta, "wasm_import_$fidx")
+    } else {
+        let lidx = fidx - imp_n
+        let tidx = m.funcs[lidx].to_u64()
+        (tidx, metas[lidx], "wasm_fn_$lidx")
+    }
+}
+
+priv fn format_export_call_args(meta: FuncMeta, param_count: u64, prefix: str) -> str {
+    let cargs = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    if meta.uses_inst {
+        cargs.push_str("mut inst")
+        first = false
+    }
+    if meta.uses_depth {
+        if !first { cargs.push_str(", ") }
+        cargs.push_str("0u32")
+        first = false
+    }
+    if meta.uses_host {
+        if !first { cargs.push_str(", ") }
+        cargs.push_str("host")
+        first = false
+    }
+    for pi in 0..param_count {
+        if !first { cargs.push_str(", ") }
+        cargs.push_str("$prefix$pi")
+        first = false
+    }
+    cargs.into_str_lossy()
+}
+
 /// Translates a decoded WebAssembly `Module` into a standalone 100% pure safe
 /// Blood (`caps: []`, zero `unsafe`, 0 lint findings) AOT module.
 pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails { Error } {
@@ -3725,18 +3753,8 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             let mname = sanitize_export_method_name(exp.name, used_method_names)
             used_method_names.insert(mname.clone(), true)
             func_exports.push((exp.name.clone(), mname.clone(), exp.idx))
-            let fidx = exp.idx.to_u64()
-            let is_imp = fidx < imported_funcs.to_u64()
-            let ft = if is_imp {
-                m.types[imported_types[fidx].to_u64()]
-            } else {
-                m.types[m.funcs[(fidx - imported_funcs.to_u64())].to_u64()]
-            }
-            let meta = if is_imp {
-                FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
-            } else {
-                metas[(fidx - imported_funcs.to_u64())]
-            }
+            let (tidx, meta, target) = resolve_export_func(m, imported_funcs, imported_types, metas, exp.idx.to_u64())
+            let ft = m.types[tidx]
             let self_param = if meta.uses_inst { "mut inst: $inst_name" } else { "_inst: $inst_name" }
             let exp_fails = if meta.can_trap { " fails { WasmTrap }" } else { "" }
             inst_buf.push_str("pub fn $inst_name.$mname($self_param")
@@ -3747,30 +3765,9 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                 inst_buf.push_str(", host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
             }
             inst_buf.push_str(")${format_ret_type(ft.results)}$exp_fails {\n")
-            let cargs = std.bytes.Bytes.with_capacity(64)
-            let first = true
-            if meta.uses_inst {
-                cargs.push_str("mut inst")
-                first = false
-            }
-            if meta.uses_depth {
-                if !first { cargs.push_str(", ") }
-                cargs.push_str("0u32")
-                first = false
-            }
-            if meta.uses_host {
-                if !first { cargs.push_str(", ") }
-                cargs.push_str("host")
-                first = false
-            }
-            for pi in 0..ft.params.len() {
-                if !first { cargs.push_str(", ") }
-                cargs.push_str("p$pi")
-                first = false
-            }
-            let target = if is_imp { "wasm_import_$fidx" } else { "wasm_fn_${(fidx - imported_funcs.to_u64())}" }
+            let cargs = format_export_call_args(meta, ft.params.len(), "p")
             let eq = if meta.can_trap { "?" } else { "" }
-            inst_buf.push_str("    $target(${cargs.into_str_lossy()})$eq\n")
+            inst_buf.push_str("    $target($cargs)$eq\n")
             inst_buf.push_str("}\n\n")
         }
     }
@@ -3797,19 +3794,8 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     inst_buf.push_str("    match name {\n")
     for fe in func_exports {
         let raw_name = escape_blood_str(fe.0)
-        let fidx = fe.2.to_u64()
-        let is_imp = fidx < imported_funcs.to_u64()
-        let ft = if is_imp {
-            m.types[imported_types[fidx].to_u64()]
-        } else {
-            m.types[m.funcs[(fidx - imported_funcs.to_u64())].to_u64()]
-        }
-        let meta = if is_imp {
-            FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
-        } else {
-            metas[(fidx - imported_funcs.to_u64())]
-        }
-        let target = if is_imp { "wasm_import_$fidx" } else { "wasm_fn_${(fidx - imported_funcs.to_u64())}" }
+        let (tidx, meta, target) = resolve_export_func(m, imported_funcs, imported_types, metas, fe.2.to_u64())
+        let ft = m.types[tidx]
         inst_buf.push_str("        \"$raw_name\" => {\n")
         inst_buf.push_str("            if args.len() != ${ft.params.len()}u64 { return .Err(.InvalidArgCount) }\n")
         for pi in 0..ft.params.len() {
@@ -3827,29 +3813,9 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                 inst_buf.push_str("            let a$pi: u64 = match a${pi}_opt { .Some(v) => v.to_u64(), .None => 0xFFFF_FFFF_FFFF_FFFFu64 }\n")
             }
         }
-        let cargs = std.bytes.Bytes.with_capacity(64)
-        let first = true
-        if meta.uses_inst {
-            cargs.push_str("mut inst")
-            first = false
-        }
-        if meta.uses_depth {
-            if !first { cargs.push_str(", ") }
-            cargs.push_str("0u32")
-            first = false
-        }
-        if meta.uses_host {
-            if !first { cargs.push_str(", ") }
-            cargs.push_str("host")
-            first = false
-        }
-        for pi in 0..ft.params.len() {
-            if !first { cargs.push_str(", ") }
-            cargs.push_str("a$pi")
-            first = false
-        }
+        let cargs = format_export_call_args(meta, ft.params.len(), "a")
         if meta.can_trap {
-            inst_buf.push_str("            match try $target(${cargs.into_str_lossy()}) {\n")
+            inst_buf.push_str("            match try $target($cargs) {\n")
             inst_buf.push_str("                .Err(e) => .Err(e),\n")
             if ft.results.is_empty() {
                 inst_buf.push_str("                .Ok(_) => .Ok([]),\n")
@@ -3884,10 +3850,10 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             inst_buf.push_str("            }\n")
         } else {
             if ft.results.is_empty() {
-                inst_buf.push_str("            $target(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            $target($cargs)\n")
                 inst_buf.push_str("            .Ok([])\n")
             } else if ft.results.len() == 1 {
-                inst_buf.push_str("            let r = $target(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            let r = $target($cargs)\n")
                 let wrap = match ft.results[0] {
                     .I32 => ".I32(r)",
                     .I64 => ".I64(r)",
@@ -3899,7 +3865,7 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                 }
                 inst_buf.push_str("            .Ok([$wrap])\n")
             } else {
-                inst_buf.push_str("            let r = $target(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            let r = $target($cargs)\n")
                 let items = std.bytes.Bytes.with_capacity(64)
                 for ri in 0..ft.results.len() {
                     if ri > 0 { items.push_str(", ") }
