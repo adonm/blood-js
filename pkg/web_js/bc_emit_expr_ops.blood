@@ -1,0 +1,1011 @@
+namespace web_js
+
+// --- Expression Bytecode Emission Helpers ---
+
+priv fn emit_call_args(
+    mut comp: Compiler,
+    args: Vec<CallArg>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> Option<u32> fails { Error } {
+    if has_spread_arg(args) {
+        compile_spread_args(mut comp, args, ast, mut chunks, mut heap)?
+        return .None
+    }
+    for a in args {
+        compile_expr(mut comp, a.expr, ast, mut chunks, mut heap)?
+    }
+    .Some(args.len().to_u32())
+}
+
+priv fn emit_logical_assign_skip(mut comp: Compiler, op: AssignOp) -> u32 {
+    if op == .Nullish {
+        comp.chunk.emit(.JumpIfNotNullishKeep(0))
+    } else if op == .And {
+        comp.chunk.emit(.JumpIfFalseKeep(0))
+    } else {
+        comp.chunk.emit(.JumpIfTrueKeep(0))
+    }
+}
+
+priv fn emit_load_local_opt(mut comp: Compiler, name: str, local_opt: Option<(u32, bool, bool)>) {
+    if local_opt is .Some((slot, _, is_init)) {
+        if is_init {
+            let _ = comp.chunk.emit(.LoadLocalFast(slot))
+        } else {
+            let _ = comp.chunk.emit(.LoadLocal(slot))
+        }
+    } else {
+        let ni = comp.chunk.add_name(name)
+        let _ = comp.chunk.emit(.LoadVar(ni))
+    }
+}
+
+priv fn compile_named_rhs_expr(
+    mut comp: Compiler,
+    val: ExprId,
+    assign_name: str,
+    allow_name: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if allow_name && ast.exprs[val.raw.to_u64()] is .FnExpr {
+        name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text,
+    } && fn_nm.is_empty() {
+        compile_fn_closure(mut comp, assign_name, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
+        return
+    }
+    if allow_name && ast.exprs[val.raw.to_u64()] is .ClassExpr {
+        name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields,
+        static_blocks, static_block_orders, decorators, source_text,
+    } && cls_nm.is_empty() {
+        compile_class_common(
+            mut comp, assign_name, false, class_id, super_expr, ctor_params, ctor_body,
+            methods, fields, static_blocks, static_block_orders, decorators, source_text,
+            ast, mut chunks, mut heap,
+        )?
+        return
+    }
+    compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+}
+
+priv fn compile_array_lit_expr(
+    mut comp: Compiler,
+    items: Vec<ArrayItem>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let any_spread = for it in items {
+        if it.is_spread { break true }
+    } else {
+        false
+    }
+    if !any_spread {
+        let count = items.len().to_u32()
+        for item in items {
+            match item.expr {
+                .Some(ie) => compile_expr(mut comp, ie, ast, mut chunks, mut heap)?
+                .None => { let _ = comp.chunk.emit(.Hole) }
+            }
+        }
+        let _ = comp.chunk.emit(.NewArray(count))
+        return
+    }
+    let _ = comp.chunk.emit(.NewArray(0))
+    for item in items {
+        match item.expr {
+            .Some(ie) => {
+                compile_expr(mut comp, ie, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(if item.is_spread { .ArraySpread } else { .ArrayPush })
+            }
+            .None => {
+                let _ = comp.chunk.emit(.Hole)
+                let _ = comp.chunk.emit(.ArrayPush)
+            }
+        }
+    }
+}
+
+priv fn compile_object_lit_expr(
+    mut comp: Compiler,
+    entries: Vec<ObjEntry>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let seen_proto_colon = false
+    for e in entries {
+        if e is .Prop { key, val } && key == "__proto__"
+            && !(ast.exprs[val.raw.to_u64()] is .FnExpr { is_method: true, .. })
+        {
+            if seen_proto_colon {
+                fail Error.Syntax("Duplicate __proto__ fields are not allowed in object literals")
+            }
+            seen_proto_colon = true
+        }
+    }
+    let _ = comp.chunk.emit(.NewObject)
+    for e in entries {
+        match e {
+            .Prop { key, val } => {
+                compile_named_rhs_expr(mut comp, val, key, key != "__proto__", ast, mut chunks, mut heap)?
+                let ni = comp.chunk.add_name(key)
+                let _ = comp.chunk.emit(.SetPropInit(ni))
+            }
+            .Getter { key, val } => {
+                compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+                let ni = comp.chunk.add_name(key)
+                let _ = comp.chunk.emit(.DefineGetterInit(ni))
+            }
+            .Setter { key, val } => {
+                compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+                let ni = comp.chunk.add_name(key)
+                let _ = comp.chunk.emit(.DefineSetterInit(ni))
+            }
+            .GetterComputed { key_expr, val } => {
+                compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.ToPropKey)
+                compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.DefineGetterComputed)
+            }
+            .SetterComputed { key_expr, val } => {
+                compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.ToPropKey)
+                compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.DefineSetterComputed)
+            }
+            .Computed { key_expr, val } => {
+                compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.ToPropKey)
+                compile_expr(mut comp, val, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.SetIndexInit)
+            }
+            .ShorthandInit { .. } => fail Error.Syntax("Invalid shorthand property initializer")
+            .Spread(se) | .SpreadTrailing(se) => {
+                compile_expr(mut comp, se, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.ObjectSpread)
+            }
+        }
+    }
+}
+
+priv fn compile_yield_star_expr(
+    mut comp: Compiler,
+    value: Option<ExprId>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    match value {
+        .Some(yeid) => compile_expr(mut comp, yeid, ast, mut chunks, mut heap)?
+        .None => { let _ = comp.chunk.emit(.Undefined) }
+    }
+    let is_async_g = comp.chunk.is_async
+    let _ = comp.chunk.emit(if is_async_g { .GetAsyncIterator } else { .GetIterator })
+    let _ = comp.chunk.emit(.PushEnv)
+    comp.env_depth += 1
+    let seq = comp.temp_seq
+    comp.temp_seq += 1
+    let it_ni = comp.chunk.add_name("\0yd_it_$seq")
+    let _ = comp.chunk.emit(.DefineLet(it_ni))
+    let _ = comp.chunk.emit(.Undefined)
+    let loop_next_pc = comp.chunk.ops.len().to_u32()
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let _ = comp.chunk.emit(.YieldStarNextPrep)
+    if is_async_g { let _ = comp.chunk.emit(.Await) }
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let next_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+
+    let yield_step_pc = comp.chunk.ops.len().to_u32()
+    let try_yield = comp.chunk.emit(.PushFinally(0))
+    let _ = comp.chunk.emit(.Yield)
+    let _ = comp.chunk.emit(.PopTry)
+    let _ = comp.chunk.emit(.Jump(loop_next_pc))
+
+    let on_abrupt_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(try_yield, on_abrupt_pc)
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let on_ret_jump = comp.chunk.emit(.YieldStarCheckAbrupt(0))
+
+    // Throw path: stack has [thrown_val, w]
+    let no_throw_jump = comp.chunk.emit(.YieldStarThrowPrep(0))
+    if is_async_g { let _ = comp.chunk.emit(.Await) }
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let throw_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+    let _ = comp.chunk.emit(.Jump(yield_step_pc))
+
+    let no_throw_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(no_throw_jump, no_throw_pc)
+    if is_async_g {
+        let skip_cl = comp.chunk.emit(.AsyncIterClosePrep(0))
+        let _ = comp.chunk.emit(.Await)
+        let _ = comp.chunk.emit(.AsyncIterCloseCheck)
+        let after_cl = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_cl, after_cl)
+    } else {
+        let _ = comp.chunk.emit(.IterClose)
+    }
+    let _ = comp.chunk.emit(.ThrowNoThrowMethod)
+
+    // Return path: stack has [ret_val, w]
+    let on_ret_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(on_ret_jump, on_ret_pc)
+    let no_ret_jump = comp.chunk.emit(.YieldStarReturnPrep(0))
+    if is_async_g { let _ = comp.chunk.emit(.Await) }
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let ret_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+    let _ = comp.chunk.emit(.Jump(yield_step_pc))
+
+    let ret_done_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(ret_done_jump, ret_done_pc)
+    let done_true_jump = comp.chunk.emit(.Jump(0))
+    let no_ret_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(no_ret_jump, no_ret_pc)
+    if is_async_g { let _ = comp.chunk.emit(.Await) }
+    let finish_ret_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(done_true_jump, finish_ret_pc)
+    let _ = comp.chunk.emit(.PopEnv)
+    let _ = comp.chunk.emit(.MakeGenReturnSentinel)
+    let _ = comp.chunk.emit(.Throw)
+
+    let done_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(next_done_jump, done_pc)
+    comp.chunk.patch_jump(throw_done_jump, done_pc)
+    let _ = comp.chunk.emit(.PopEnv)
+    comp.env_depth -= 1
+}
+
+priv fn compile_yield_expr(
+    mut comp: Compiler,
+    value: Option<ExprId>,
+    delegate: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if delegate {
+        compile_yield_star_expr(mut comp, value, ast, mut chunks, mut heap)?
+        return
+    }
+    match value {
+        .Some(yeid) => compile_expr(mut comp, yeid, ast, mut chunks, mut heap)?
+        .None => { let _ = comp.chunk.emit(.Undefined) }
+    }
+    if comp.chunk.is_async && comp.chunk.is_generator {
+        let _ = comp.chunk.emit(.Await)
+    }
+    let _ = comp.chunk.emit(.Yield)
+}
+
+priv fn compile_delete_expr(
+    mut comp: Compiler,
+    rhs: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let target_expr = ast.exprs[rhs.raw.to_u64()].clone()
+    match target_expr {
+        .Member { object, property } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let resolved = resolve_prop_name(comp.priv_scopes, property)?
+            let ni = comp.chunk.add_name(resolved)
+            let _ = comp.chunk.emit(.DeleteProp(ni))
+        }
+        .Index { object, index } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.DeleteIndex)
+        }
+        .Ident(name) if name != "this" => {
+            let ni = comp.chunk.add_name(name)
+            let _ = comp.chunk.emit(.DeleteVar(ni))
+        }
+        .SuperMember(_) | .SuperIndex(_) => { let _ = comp.chunk.emit(.DeleteSuper) }
+        _ => {
+            compile_expr(mut comp, rhs, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Pop)
+            let _ = comp.chunk.emit(.True)
+        }
+    }
+}
+
+priv fn compile_unary_expr(
+    mut comp: Compiler,
+    op: UnaryOp,
+    rhs: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if op == .TypeOf && ast.exprs[rhs.raw.to_u64()] is .Ident(name) {
+        if resolve_local(comp, name) is .Some((slot, _, is_init)) {
+            let _ = comp.chunk.emit(if is_init { .LoadLocalFast(slot) } else { .LoadLocal(slot) })
+            let _ = comp.chunk.emit(.TypeOf)
+        } else {
+            let ni = comp.chunk.add_name(name)
+            let _ = comp.chunk.emit(.TypeOfVar(ni))
+        }
+        return
+    }
+    if op == .Delete {
+        compile_delete_expr(mut comp, rhs, ast, mut chunks, mut heap)?
+        return
+    }
+    compile_expr(mut comp, rhs, ast, mut chunks, mut heap)?
+    match op {
+        .Neg => { let _ = comp.chunk.emit(.Neg) }
+        .Pos => { let _ = comp.chunk.emit(.Pos) }
+        .Not => { let _ = comp.chunk.emit(.Not) }
+        .BitNot => { let _ = comp.chunk.emit(.BitNot) }
+        .Void => { let _ = comp.chunk.emit(.Void) }
+        .TypeOf => { let _ = comp.chunk.emit(.TypeOf) }
+        .Await => { let _ = comp.chunk.emit(.Await) }
+        .Delete => {}
+    }
+}
+
+priv fn compile_update_ident(mut comp: Compiler, name: str, op: UpdateOp, prefix: bool) {
+    let step_op: Op = if op == .Inc { .Inc } else { .Dec }
+    if resolve_local(comp, name) is .Some((slot, is_const, _)) {
+        if !is_const {
+            let _ = comp.chunk.emit(.UpdateLocal(slot, op == .Inc, prefix))
+        } else {
+            let _ = comp.chunk.emit(.LoadLocal(slot))
+            let _ = comp.chunk.emit(.ToNumeric)
+            let _ = comp.chunk.emit(step_op)
+            let _ = comp.chunk.emit(.StoreLocal(slot, true))
+        }
+        return
+    }
+    let ni = comp.chunk.add_name(name)
+    if comp.with_depth > 0 || comp.chunk.is_strict {
+        let _ = comp.chunk.emit(.ResolveWithRef(ni))
+        let _ = comp.chunk.emit(.GetWithRef(ni))
+        let _ = comp.chunk.emit(.ToNumeric)
+        if prefix {
+            let _ = comp.chunk.emit(step_op)
+            let _ = comp.chunk.emit(.PutWithRef(ni))
+        } else {
+            let _ = comp.chunk.emit(.PostUpdateWithRef(ni, op == .Inc))
+        }
+    } else {
+        let _ = comp.chunk.emit(.UpdateVar(ni, op == .Inc, prefix))
+    }
+}
+
+priv fn emit_super_post_update(mut comp: Compiler, get_op: Op, set_op: Op, step_op: Op, dup2: bool) {
+    let _ = comp.chunk.emit(.PushEnv)
+    comp.env_depth += 1
+    let old_ni = comp.chunk.add_name("\0su_old")
+    if dup2 { let _ = comp.chunk.emit(.Dup2) }
+    let _ = comp.chunk.emit(get_op)
+    let _ = comp.chunk.emit(.ToNumeric)
+    let _ = comp.chunk.emit(.Dup)
+    let _ = comp.chunk.emit(.DefineLet(old_ni))
+    let _ = comp.chunk.emit(step_op)
+    let _ = comp.chunk.emit(set_op)
+    let _ = comp.chunk.emit(.Pop)
+    let _ = comp.chunk.emit(.LoadVar(old_ni))
+    let _ = comp.chunk.emit(.PopEnv)
+    comp.env_depth -= 1
+}
+
+priv fn compile_update_expr(
+    mut comp: Compiler,
+    op: UpdateOp,
+    prefix: bool,
+    target: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let target_expr = ast.exprs[target.raw.to_u64()].clone()
+    let step_op: Op = if op == .Inc { .Inc } else { .Dec }
+    match target_expr {
+        .Ident(name) => compile_update_ident(mut comp, name, op, prefix)
+        .Member { object, property } => {
+            let resolved = resolve_prop_name(comp.priv_scopes, property)?
+            let ni = comp.chunk.add_name(resolved)
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            if prefix {
+                let _ = comp.chunk.emit(.Dup)
+                let _ = comp.chunk.emit(.GetProp(ni))
+                let _ = comp.chunk.emit(.ToNumeric)
+                let _ = comp.chunk.emit(step_op)
+                let _ = comp.chunk.emit(.SetProp(ni))
+            } else {
+                let _ = comp.chunk.emit(if op == .Inc { .PostIncProp(ni) } else { .PostDecProp(ni) })
+            }
+        }
+        .Index { object, index } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.CheckIndexBase)
+            let _ = comp.chunk.emit(.ToPropKey)
+            if prefix {
+                let _ = comp.chunk.emit(.Dup2)
+                let _ = comp.chunk.emit(.GetIndex)
+                let _ = comp.chunk.emit(.ToNumeric)
+                let _ = comp.chunk.emit(step_op)
+                let _ = comp.chunk.emit(.SetIndex)
+            } else {
+                let _ = comp.chunk.emit(if op == .Inc { .PostIncIndex } else { .PostDecIndex })
+            }
+        }
+        .SuperMember(property) => {
+            let ni = comp.chunk.add_name(property)
+            let _ = comp.chunk.emit(.SuperCheckThis)
+            if prefix {
+                let _ = comp.chunk.emit(.SuperGetProp(ni))
+                let _ = comp.chunk.emit(.ToNumeric)
+                let _ = comp.chunk.emit(step_op)
+                let _ = comp.chunk.emit(.SuperSetProp(ni))
+            } else {
+                emit_super_post_update(mut comp, .SuperGetProp(ni), .SuperSetProp(ni), step_op, false)
+            }
+        }
+        .SuperIndex(index) => {
+            let _ = comp.chunk.emit(.SuperGetBase)
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.ToPropKey)
+            if prefix {
+                let _ = comp.chunk.emit(.Dup2)
+                let _ = comp.chunk.emit(.SuperGetIndexWithBase)
+                let _ = comp.chunk.emit(.ToNumeric)
+                let _ = comp.chunk.emit(step_op)
+                let _ = comp.chunk.emit(.SuperSetIndexWithBase)
+            } else {
+                emit_super_post_update(mut comp, .SuperGetIndexWithBase, .SuperSetIndexWithBase, step_op, true)
+            }
+        }
+        .Call { .. } => {
+            compile_expr(mut comp, target, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Pop)
+            let _ = comp.chunk.emit(.ThrowInvalidLhs)
+        }
+        _ => fail Error.Syntax("invalid update target")
+    }
+}
+
+priv fn try_emit_binary_num_const(mut comp: Compiler, op: BinaryOp, lhs_is_ident: bool, rn: f64) -> bool {
+    let n = comp.chunk.ops.len()
+    match op {
+        .Add => {
+            let ci = comp.chunk.add_const(.Number(rn))
+            if lhs_is_ident && n >= 1 && comp.chunk.ops[n - 1] is .LoadLocalFast(slot) {
+                comp.chunk.ops[n - 1] = .LocalAddConst(slot, ci)
+            } else {
+                let _ = comp.chunk.emit(.AddConst(ci))
+            }
+            true
+        }
+        .Sub => {
+            let ci = comp.chunk.add_const(.Number(rn))
+            if lhs_is_ident && n >= 1 && comp.chunk.ops[n - 1] is .LoadLocalFast(slot) {
+                comp.chunk.ops[n - 1] = .LocalSubConst(slot, ci)
+            } else {
+                let _ = comp.chunk.emit(.SubConst(ci))
+            }
+            true
+        }
+        .Mul => {
+            let ci = comp.chunk.add_const(.Number(rn))
+            if lhs_is_ident && n >= 1 && comp.chunk.ops[n - 1] is .LoadLocalFast(slot) {
+                comp.chunk.ops[n - 1] = .LocalMulConst(slot, ci)
+            } else {
+                let _ = comp.chunk.emit(.MulConst(ci))
+            }
+            true
+        }
+        .BitAnd => {
+            let ci = comp.chunk.add_const(.Number(rn))
+            let _ = comp.chunk.emit(.BitAndConst(ci))
+            true
+        }
+        .Lt => {
+            let ci = comp.chunk.add_const(.Number(rn))
+            let _ = comp.chunk.emit(.LtConst(ci))
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn compile_binary_expr(
+    mut comp: Compiler,
+    op: BinaryOp,
+    lhs: ExprId,
+    rhs: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if op == .And || op == .Or || op == .Nullish {
+        compile_expr(mut comp, lhs, ast, mut chunks, mut heap)?
+        let jp = if op == .And { comp.chunk.emit(.JumpIfFalseKeep(0)) }
+            else if op == .Or { comp.chunk.emit(.JumpIfTrueKeep(0)) }
+            else { comp.chunk.emit(.JumpIfNotNullishKeep(0)) }
+        compile_expr(mut comp, rhs, ast, mut chunks, mut heap)?
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(jp, end_pc)
+        return
+    }
+    compile_expr(mut comp, lhs, ast, mut chunks, mut heap)?
+    let lhs_is_ident = ast.exprs[lhs.raw.to_u64()] is .Ident(_)
+    if ast.exprs[rhs.raw.to_u64()] is .Number(rn) && try_emit_binary_num_const(mut comp, op, lhs_is_ident, rn) {
+        return
+    }
+    compile_expr(mut comp, rhs, ast, mut chunks, mut heap)?
+    if op == .Add {
+        let n = comp.chunk.ops.len()
+        if lhs_is_ident && ast.exprs[rhs.raw.to_u64()] is .Ident(_) && n >= 2
+            && comp.chunk.ops[n - 2] is .LoadLocalFast(a) && comp.chunk.ops[n - 1] is .LoadLocalFast(b)
+        {
+            comp.chunk.pop_op()
+            comp.chunk.ops[n - 2] = .LocalAddLocal(a, b)
+            return
+        }
+        if ast.exprs[rhs.raw.to_u64()] is .Member { .. } && n >= 1 && comp.chunk.ops[n - 1] is .VarGetProp(vni, pni) {
+            comp.chunk.ops[n - 1] = .VarGetPropAdd(vni, pni)
+            return
+        }
+    }
+    let bin_op: Op = match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div => .Div
+        .Rem => .Rem
+        .Pow => .Pow
+        .BitAnd => .BitAnd
+        .BitOr => .BitOr
+        .BitXor => .BitXor
+        .Shl => .Shl
+        .Shr => .Shr
+        .Ushr => .Ushr
+        .Eq => .Eq
+        .Ne => .Ne
+        .StrictEq => .StrictEq
+        .StrictNe => .StrictNe
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .InstanceOf => .InstanceOf
+        .In => .In
+        .And | .Or | .Nullish => .Add
+    }
+    let _ = comp.chunk.emit(bin_op)
+}
+
+priv fn compile_assign_ident(
+    mut comp: Compiler,
+    name: str,
+    op: AssignOp,
+    value: ExprId,
+    paren_lhs: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let local_opt = resolve_local(comp, name)
+    if op == .Nullish || op == .And || op == .Or {
+        emit_load_local_opt(mut comp, name, local_opt)
+        let skip = emit_logical_assign_skip(mut comp, op)
+        compile_named_rhs_expr(mut comp, value, name, !paren_lhs, ast, mut chunks, mut heap)?
+        if local_opt is .Some((slot, is_const, _)) {
+            let _ = comp.chunk.emit(.StoreLocal(slot, is_const))
+        } else {
+            let ni = comp.chunk.add_name(name)
+            let _ = comp.chunk.emit(.StoreVar(ni))
+        }
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip, end_pc)
+        return
+    }
+    if op == .Set {
+        let use_ref = local_opt.is_none() && (comp.with_depth > 0 || comp.chunk.is_strict || expr_contains_eval(ast, value))
+        if use_ref {
+            let ni = comp.chunk.add_name(name)
+            let _ = comp.chunk.emit(.ResolveWithRef(ni))
+        }
+        compile_named_rhs_expr(mut comp, value, name, !paren_lhs, ast, mut chunks, mut heap)?
+        if local_opt is .Some((slot, is_const, _)) {
+            let _ = comp.chunk.emit(.StoreLocal(slot, is_const))
+        } else {
+            let ni = comp.chunk.add_name(name)
+            let _ = comp.chunk.emit(if use_ref { .PutWithRef(ni) } else { .StoreVar(ni) })
+        }
+        return
+    }
+    if local_opt is .Some((slot, is_const, is_init)) {
+        let _ = comp.chunk.emit(if is_init { .LoadLocalFast(slot) } else { .LoadLocal(slot) })
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+        let _ = comp.chunk.emit(.StoreLocal(slot, is_const))
+    } else if comp.with_depth > 0 || comp.chunk.is_strict || expr_contains_eval(ast, value) {
+        let ni = comp.chunk.add_name(name)
+        let _ = comp.chunk.emit(.ResolveWithRef(ni))
+        let _ = comp.chunk.emit(.GetWithRef(ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+        let _ = comp.chunk.emit(.PutWithRef(ni))
+    } else {
+        let ni = comp.chunk.add_name(name)
+        let _ = comp.chunk.emit(.LoadVar(ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+        let _ = comp.chunk.emit(.StoreVar(ni))
+    }
+}
+
+priv fn compile_assign_member(
+    mut comp: Compiler,
+    object: ExprId,
+    property: str,
+    op: AssignOp,
+    value: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let resolved = resolve_prop_name(comp.priv_scopes, property)?
+    let ni = comp.chunk.add_name(resolved)
+    if op == .Nullish || op == .And || op == .Or {
+        let _ = comp.chunk.emit(.PushEnv)
+        comp.env_depth += 1
+        let obj_ni = comp.chunk.add_name("\0la_o")
+        compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.DefineLet(obj_ni))
+        let _ = comp.chunk.emit(.LoadVar(obj_ni))
+        let _ = comp.chunk.emit(.GetProp(ni))
+        let skip = emit_logical_assign_skip(mut comp, op)
+        let _ = comp.chunk.emit(.LoadVar(obj_ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SetProp(ni))
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip, end_pc)
+        let _ = comp.chunk.emit(.PopEnv)
+        comp.env_depth -= 1
+        return
+    }
+    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+    if op == .Set {
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+    } else {
+        let _ = comp.chunk.emit(.Dup)
+        let _ = comp.chunk.emit(.GetProp(ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+    }
+    let _ = comp.chunk.emit(.SetProp(ni))
+}
+
+priv fn compile_assign_index(
+    mut comp: Compiler,
+    object: ExprId,
+    index: ExprId,
+    op: AssignOp,
+    value: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if op == .Nullish || op == .And || op == .Or {
+        let _ = comp.chunk.emit(.PushEnv)
+        comp.env_depth += 1
+        let obj_ni = comp.chunk.add_name("\0la_o")
+        let idx_ni = comp.chunk.add_name("\0la_k")
+        compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.CheckIndexBase)
+        let _ = comp.chunk.emit(.ToPropKey)
+        let _ = comp.chunk.emit(.DefineLet(idx_ni))
+        let _ = comp.chunk.emit(.DefineLet(obj_ni))
+        let _ = comp.chunk.emit(.LoadVar(obj_ni))
+        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+        let _ = comp.chunk.emit(.GetIndex)
+        let skip = emit_logical_assign_skip(mut comp, op)
+        let _ = comp.chunk.emit(.LoadVar(obj_ni))
+        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SetIndex)
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip, end_pc)
+        let _ = comp.chunk.emit(.PopEnv)
+        comp.env_depth -= 1
+        return
+    }
+    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+    if op == .Set {
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+    } else {
+        let _ = comp.chunk.emit(.CheckIndexBase)
+        let _ = comp.chunk.emit(.ToPropKey)
+        let _ = comp.chunk.emit(.Dup2)
+        let _ = comp.chunk.emit(.GetIndex)
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+    }
+    let _ = comp.chunk.emit(.SetIndex)
+}
+
+priv fn compile_assign_super_member(
+    mut comp: Compiler,
+    property: str,
+    op: AssignOp,
+    value: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let ni = comp.chunk.add_name(property)
+    let _ = comp.chunk.emit(.SuperCheckThis)
+    if op == .And || op == .Or || op == .Nullish {
+        let _ = comp.chunk.emit(.SuperGetProp(ni))
+        let skip = emit_logical_assign_skip(mut comp, op)
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SuperSetProp(ni))
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip, end_pc)
+    } else if op == .Set {
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SuperSetProp(ni))
+    } else {
+        let _ = comp.chunk.emit(.SuperGetProp(ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+        let _ = comp.chunk.emit(.SuperSetProp(ni))
+    }
+}
+
+priv fn compile_assign_super_index(
+    mut comp: Compiler,
+    index: ExprId,
+    op: AssignOp,
+    value: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let _ = comp.chunk.emit(.SuperCheckThis)
+    if op == .And || op == .Or || op == .Nullish {
+        let seq = comp.temp_seq
+        comp.temp_seq += 1
+        let _ = comp.chunk.emit(.PushEnv)
+        comp.env_depth += 1
+        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.ToPropKey)
+        let idx_ni = comp.chunk.add_name("\0si_$seq")
+        let _ = comp.chunk.emit(.DefineLet(idx_ni))
+        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+        let _ = comp.chunk.emit(.SuperGetIndex)
+        let skip = emit_logical_assign_skip(mut comp, op)
+        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SuperSetIndex)
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip, end_pc)
+        let _ = comp.chunk.emit(.PopEnv)
+        comp.env_depth -= 1
+    } else if op == .Set {
+        let _ = comp.chunk.emit(.SuperGetBase)
+        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.SuperSetIndexWithBase)
+    } else {
+        let _ = comp.chunk.emit(.SuperGetBase)
+        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.ToPropKey)
+        let _ = comp.chunk.emit(.Dup2)
+        let _ = comp.chunk.emit(.SuperGetIndexWithBase)
+        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+        emit_assign_arith(mut comp, op)
+        let _ = comp.chunk.emit(.SuperSetIndexWithBase)
+    }
+}
+
+priv fn compile_assign_expr(
+    mut comp: Compiler,
+    op: AssignOp,
+    target: ExprId,
+    value: ExprId,
+    paren_lhs: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let target_expr = ast.exprs[target.raw.to_u64()].clone()
+    match target_expr {
+        .Ident(name) => compile_assign_ident(mut comp, name, op, value, paren_lhs, ast, mut chunks, mut heap)?
+        .Member { object, property } => compile_assign_member(mut comp, object, property, op, value, ast, mut chunks, mut heap)?
+        .Index { object, index } => compile_assign_index(mut comp, object, index, op, value, ast, mut chunks, mut heap)?
+        .SuperMember(property) => compile_assign_super_member(mut comp, property, op, value, ast, mut chunks, mut heap)?
+        .SuperIndex(index) => compile_assign_super_index(mut comp, index, op, value, ast, mut chunks, mut heap)?
+        .Call { .. } => {
+            compile_expr(mut comp, target, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Pop)
+            let _ = comp.chunk.emit(.ThrowInvalidLhs)
+        }
+        _ => fail Error.Syntax("invalid assignment target")
+    }
+}
+
+priv fn compile_member_expr(
+    mut comp: Compiler,
+    object: ExprId,
+    property: str,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+    let resolved = resolve_prop_name(comp.priv_scopes, property)?
+    let ni = comp.chunk.add_name(resolved)
+    let n = comp.chunk.ops.len()
+    if ast.exprs[object.raw.to_u64()] is .Ident(_) && n >= 1 {
+        if comp.chunk.ops[n - 1] is .LoadLocalFast(slot) {
+            comp.chunk.ops[n - 1] = .LocalGetProp(slot, ni)
+            return
+        }
+        if comp.chunk.ops[n - 1] is .LoadVar(vni) {
+            comp.chunk.ops[n - 1] = .VarGetProp(vni, ni)
+            return
+        }
+    }
+    let _ = comp.chunk.emit(.GetProp(ni))
+}
+
+priv fn call_args_all_simple(ast: AstArena, args: Vec<CallArg>) -> bool {
+    if has_spread_arg(args) { return false }
+    for a in args {
+        match ast.exprs[a.expr.raw.to_u64()] {
+            .Number(_) | .BigInt(_) | .Str(_) | .Bool(_) | .Null | .Undefined
+            | .Ident(_) | .FnExpr { .. } | .RegExp { .. } => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn compile_call_expr(
+    mut comp: Compiler,
+    callee: ExprId,
+    args: Vec<CallArg>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let callee_expr = ast.exprs[callee.raw.to_u64()].clone()
+    match callee_expr {
+        .Member { object, property } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let resolved = resolve_prop_name(comp.priv_scopes, property)?
+            let ni = comp.chunk.add_name(resolved)
+            if call_args_all_simple(ast, args) {
+                for a in args { compile_expr(mut comp, a.expr, ast, mut chunks, mut heap)? }
+                let _ = comp.chunk.emit(.CallMethod(ni, args.len().to_u32()))
+            } else {
+                let _ = comp.chunk.emit(.Dup)
+                let _ = comp.chunk.emit(.GetProp(ni))
+                match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                    .Some(argc) => { let _ = comp.chunk.emit(.CallBound(argc)) }
+                    .None => { let _ = comp.chunk.emit(.CallBoundSpread) }
+                }
+            }
+        }
+        .Index { object, index } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Dup)
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.GetIndex)
+            match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                .Some(argc) => { let _ = comp.chunk.emit(.CallBound(argc)) }
+                .None => { let _ = comp.chunk.emit(.CallBoundSpread) }
+            }
+        }
+        .SuperMember(property) => {
+            let ni = comp.chunk.add_name(property)
+            match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                .Some(argc) => { let _ = comp.chunk.emit(.SuperCallMethod(ni, argc)) }
+                .None => { let _ = comp.chunk.emit(.SuperCallMethodSpread(ni)) }
+            }
+        }
+        .SuperIndex(idx_e) => {
+            let this_ni = comp.chunk.add_name("this")
+            let _ = comp.chunk.emit(.LoadVar(this_ni))
+            let _ = comp.chunk.emit(.SuperCheckThis)
+            compile_expr(mut comp, idx_e, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.SuperGetIndex)
+            match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                .Some(argc) => { let _ = comp.chunk.emit(.CallBound(argc)) }
+                .None => { let _ = comp.chunk.emit(.CallBoundSpread) }
+            }
+        }
+        .Ident(nm) if nm == "eval" => {
+            compile_expr(mut comp, callee, ast, mut chunks, mut heap)?
+            match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                .Some(argc) => { let _ = comp.chunk.emit(.DirectEval(argc)) }
+                .None => { let _ = comp.chunk.emit(.DirectEvalSpread) }
+            }
+        }
+        .Ident(nm) if comp.with_depth > 0 => {
+            let ni = comp.chunk.add_name(nm)
+            let _ = comp.chunk.emit(.LoadCallIdent(ni))
+            match emit_call_args(mut comp, args, ast, mut chunks, mut heap)? {
+                .Some(argc) => { let _ = comp.chunk.emit(.CallBound(argc)) }
+                .None => { let _ = comp.chunk.emit(.CallBoundSpread) }
+            }
+        }
+        _ => {
+            compile_expr(mut comp, callee, ast, mut chunks, mut heap)?
+            let .Some(argc) = emit_call_args(mut comp, args, ast, mut chunks, mut heap)? else {
+                let _ = comp.chunk.emit(.CallSpread)
+                return
+            }
+            let n = comp.chunk.ops.len()
+            if argc == 1 && ast.exprs[callee.raw.to_u64()] is .Ident(_)
+                && ast.exprs[args[0].expr.raw.to_u64()] is .Binary { op: .Sub, .. }
+                && n >= 2 && comp.chunk.ops[n - 2] is .LoadVar(vni) && comp.chunk.ops[n - 1] is .LocalSubConst(slot, ci)
+            {
+                comp.chunk.pop_op()
+                comp.chunk.ops[n - 2] = .CallVar1LocalSubConst(vni, slot, ci)
+            } else {
+                let _ = comp.chunk.emit(.Call(argc))
+            }
+        }
+    }
+}
+
+priv fn compile_tagged_template_expr(
+    mut comp: Compiler,
+    tag: ExprId,
+    cooked: [str],
+    raw: [str],
+    exprs: Vec<ExprId>,
+    is_tail: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let tpl_aid = alloc_tagged_template_object(mut heap, cooked, raw)
+    let tpl_ci = comp.chunk.add_const(.Array(tpl_aid))
+    let total_argc = (1 + exprs.len()).to_u32()
+    let tag_expr = ast.exprs[tag.raw.to_u64()].clone()
+    match tag_expr {
+        .Member { object, property } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let resolved = resolve_prop_name(comp.priv_scopes, property)?
+            let ni = comp.chunk.add_name(resolved)
+            let _ = comp.chunk.emit(.Const(tpl_ci))
+            for ex in exprs { compile_expr(mut comp, ex, ast, mut chunks, mut heap)? }
+            let _ = comp.chunk.emit(if is_tail { .TailCallMethod(ni, total_argc) } else { .CallMethod(ni, total_argc) })
+        }
+        .Index { object, index } => {
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Dup)
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.GetIndex)
+            let _ = comp.chunk.emit(.Const(tpl_ci))
+            for ex in exprs { compile_expr(mut comp, ex, ast, mut chunks, mut heap)? }
+            let _ = comp.chunk.emit(if is_tail { .TailCallBound(total_argc) } else { .CallBound(total_argc) })
+        }
+        .SuperMember(property) if !is_tail => {
+            let ni = comp.chunk.add_name(property)
+            let _ = comp.chunk.emit(.Const(tpl_ci))
+            for ex in exprs { compile_expr(mut comp, ex, ast, mut chunks, mut heap)? }
+            let _ = comp.chunk.emit(.SuperCallMethod(ni, total_argc))
+        }
+        _ => {
+            compile_expr(mut comp, tag, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.Const(tpl_ci))
+            for ex in exprs { compile_expr(mut comp, ex, ast, mut chunks, mut heap)? }
+            let _ = comp.chunk.emit(if is_tail { .TailCall(total_argc) } else { .Call(total_argc) })
+        }
+    }
+}
