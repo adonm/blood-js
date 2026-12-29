@@ -164,42 +164,53 @@ priv fn col_preprocess_str(s: str, cfg: ColConfig) -> str {
     out
 }
 
+priv fn col_de_search_umlaut_cmp(a_str: str, cfg: ColConfig, b_str: str) -> i32 {
+    if cfg.usage != "search" || !cfg.locale.starts_with("de") { return 0 }
+    let a_nfd = col_preprocess_str(a_str, cfg)
+    let b_nfd = col_preprocess_str(b_str, cfg)
+    if a_nfd == b_nfd && a_str != b_str {
+        if a_str.contains("\u{00C4}") || a_str.contains("\u{00E4}") { return 1 }
+        if b_str.contains("\u{00C4}") || b_str.contains("\u{00E4}") { return -1 }
+    }
+    0
+}
+
+priv fn col_compare_accents(a: Vec<ColCharKey>, b: Vec<ColCharKey>, min_len: u64) -> i32 {
+    for i in 0..min_len {
+        if a[i].accent < b[i].accent { return -1 }
+        if a[i].accent > b[i].accent { return 1 }
+    }
+    0
+}
+
+priv fn col_compare_case(a: Vec<ColCharKey>, b: Vec<ColCharKey>, min_len: u64, upper_first: bool) -> i32 {
+    for i in 0..min_len {
+        if a[i].is_upper != b[i].is_upper {
+            let a_wins = if upper_first { a[i].is_upper } else { !a[i].is_upper }
+            return if a_wins { -1 } else { 1 }
+        }
+    }
+    0
+}
+
 priv fn col_compare_strings_ex(
     a_str: str,
     b_str: str,
     cfg: ColConfig,
 ) -> i32 {
-    if cfg.usage == "search" && cfg.locale.starts_with("de") {
-        let a_nfd = col_preprocess_str(a_str, cfg)
-        let b_nfd = col_preprocess_str(b_str, cfg)
-        if a_nfd == b_nfd && a_str != b_str {
-            if a_str.contains("\u{00C4}") || a_str.contains("\u{00E4}") { return 1 }
-            if b_str.contains("\u{00C4}") || b_str.contains("\u{00E4}") { return -1 }
-        }
-    }
+    let de = col_de_search_umlaut_cmp(a_str, cfg, b_str)
+    if de != 0 { return de }
     let a = col_decode_keys(col_preprocess_str(a_str, cfg), cfg.ignore_punct)
     let b = col_decode_keys(col_preprocess_str(b_str, cfg), cfg.ignore_punct)
     let p = col_compare_primary(a, b, cfg.numeric)
     if p != 0 { return p }
-    let check_accent = cfg.sensitivity == "accent" || cfg.sensitivity == "variant"
-    let check_case = cfg.sensitivity == "case" || cfg.sensitivity == "variant"
     let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    if check_accent {
-        for i in 0..min_len {
-            if a[i].accent < b[i].accent { return -1 }
-            if a[i].accent > b[i].accent { return 1 }
-        }
+    if cfg.sensitivity == "accent" || cfg.sensitivity == "variant" {
+        let acc = col_compare_accents(a, b, min_len)
+        if acc != 0 { return acc }
     }
-    if check_case {
-        let upper_first = cfg.case_first == "upper"
-        for i in 0..min_len {
-            if a[i].is_upper != b[i].is_upper {
-                if upper_first {
-                    return if a[i].is_upper { -1 } else { 1 }
-                }
-                return if a[i].is_upper { 1 } else { -1 }
-            }
-        }
+    if cfg.sensitivity == "case" || cfg.sensitivity == "variant" {
+        return col_compare_case(a, b, min_len, cfg.case_first == "upper")
     }
     0
 }
@@ -218,6 +229,54 @@ priv fn col_supported_collations_for_lang(lang: str) -> Vec<str> {
     ["ducet", "eor", "emoji"]
 }
 
+priv fn col_read_opt_collation(mut vm: Vm, opts: Option<Value>) -> Option<str> needs { HostBridge } fails { ExecError } {
+    let .Some(o) = opts else { return .None }
+    let cv = get_member(mut vm, o, "collation")?
+    if cv is .Undefined { return .None }
+    let cs = to_string_vm(mut vm, cv)?
+    let clow = intl_to_ascii_lower(cs)
+    if !bcp47_is_valid_u_type(clow) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid collation: $cs"))
+    }
+    .Some(clow)
+}
+
+priv fn col_read_opt_bool(mut vm: Vm, opts: Option<Value>, key: str) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    let .Some(o) = opts else { return .None }
+    let v = get_member(mut vm, o, key)?
+    if v is .Undefined { return .None }
+    .Some(v.is_truthy(vm.heap))
+}
+
+priv fn col_resolve_case_first(parsed: ParsedBcp47, opt_kf: Option<str>, mut loc_exts: Vec<str>) -> str {
+    let u_kf = bcp47_get_u_keyword(parsed, "kf")
+    if opt_kf is .Some(k) {
+        if u_kf is .Some(uk) && uk == k { loc_exts.push("kf-$uk") }
+        return k.clone()
+    }
+    if u_kf is .Some(uk) && (uk == "upper" || uk == "lower" || uk == "false") {
+        loc_exts.push("kf-$uk")
+        return uk.clone()
+    }
+    "false"
+}
+
+priv fn col_resolve_numeric(parsed: ParsedBcp47, opt_num: Option<bool>, mut loc_exts: Vec<str>) -> bool {
+    let u_kn = bcp47_get_u_keyword(parsed, "kn")
+    if opt_num is .Some(b) {
+        if u_kn is .Some(uk) && (uk != "false") == b {
+            loc_exts.push(if b { "kn" } else { "kn-false" })
+        }
+        return b
+    }
+    if u_kn is .Some(uk) && (uk.is_empty() || uk == "true" || uk == "false") {
+        let b = uk != "false"
+        loc_exts.push(if b { "kn" } else { "kn-false" })
+        return b
+    }
+    false
+}
+
 priv fn construct_intl_collator(
     mut vm: Vm,
     args: Vec<Value>,
@@ -231,39 +290,11 @@ priv fn construct_intl_collator(
     let usage = intl_get_enum_opt(mut vm, opts, "usage", ["sort", "search"], "sort")?
     intl_validate_locale_matcher(mut vm, opts)?
     let supported_cols = col_supported_collations_for_lang(parsed.language)
-    let opt_co: Option<str> = match opts {
-        .Some(o) => {
-            let cv = get_member(mut vm, o, "collation")?
-            if cv is .Undefined {
-                .None
-            } else {
-                let cs = to_string_vm(mut vm, cv)?
-                let clow = intl_to_ascii_lower(cs)
-                if !bcp47_is_valid_u_type(clow) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid collation: $cs"))
-                }
-                .Some(clow)
-            }
-        }
-        .None => .None
-    }
-    let opt_num: Option<bool> = match opts {
-        .Some(o) => {
-            let v = get_member(mut vm, o, "numeric")?
-            if v is .Undefined { .None } else { .Some(v.is_truthy(vm.heap)) }
-        }
-        .None => .None
-    }
+    let opt_co = col_read_opt_collation(mut vm, opts)?
+    let opt_num = col_read_opt_bool(mut vm, opts, "numeric")?
     let opt_kf = intl_get_opt_enum(mut vm, opts, "caseFirst", ["upper", "lower", "false"])?
     let sensitivity = intl_get_enum_opt(mut vm, opts, "sensitivity", ["base", "accent", "case", "variant"], "variant")?
-    let def_ign = parsed.language == "th"
-    let ignore_punct = match opts {
-        .Some(o) => {
-            let v = get_member(mut vm, o, "ignorePunctuation")?
-            if v is .Undefined { def_ign } else { v.is_truthy(vm.heap) }
-        }
-        .None => def_ign
-    }
+    let ignore_punct = col_read_opt_bool(mut vm, opts, "ignorePunctuation")? ?? (parsed.language == "th")
 
     let loc_exts: Vec<str> = []
     let collation = "default"
@@ -274,44 +305,8 @@ priv fn construct_intl_collator(
         collation = rco
         if !rco_ext.is_empty() { loc_exts.push(rco_ext) }
     }
-    let u_kf = bcp47_get_u_keyword(parsed, "kf")
-    let case_first = match opt_kf {
-        .Some(k) => {
-            if u_kf is .Some(uk) && uk == k {
-                loc_exts.push("kf-$uk")
-            }
-            k.clone()
-        }
-        .None => {
-            if u_kf is .Some(uk) && (uk == "upper" || uk == "lower" || uk == "false") {
-                loc_exts.push("kf-$uk")
-                uk.clone()
-            } else {
-                "false"
-            }
-        }
-    }
-    let u_kn = bcp47_get_u_keyword(parsed, "kn")
-    let numeric = match opt_num {
-        .Some(b) => {
-            if u_kn is .Some(uk) {
-                let uk_b = uk != "false"
-                if uk_b == b {
-                    if b { loc_exts.push("kn") } else { loc_exts.push("kn-false") }
-                }
-            }
-            b
-        }
-        .None => {
-            if u_kn is .Some(uk) && (uk.is_empty() || uk == "true" || uk == "false") {
-                let b = uk != "false"
-                if b { loc_exts.push("kn") } else { loc_exts.push("kn-false") }
-                b
-            } else {
-                false
-            }
-        }
-    }
+    let case_first = col_resolve_case_first(parsed, opt_kf, mut loc_exts)
+    let numeric = col_resolve_numeric(parsed, opt_num, mut loc_exts)
     let resolved_locale = if loc_exts.is_empty() {
         base_locale
     } else {
@@ -805,6 +800,106 @@ priv fn intl_is_soft_dotted(cp: u32) -> bool {
         || cp == 0x1D692 || cp == 0x1D693
 }
 
+priv fn intl_resolve_case_lang(req: Vec<str>) -> str {
+    for tag in req {
+        if parse_bcp47_opt(tag) is .Some(p) {
+            if p.language == "tr" || p.language == "az" || p.language == "lt" || p.language == "el" {
+                return p.language
+            }
+        }
+    }
+    "en"
+}
+
+priv fn intl_decode_codepoints(s: str) -> Vec<u32> {
+    let cps: Vec<u32> = []
+    let pos: u64 = 0
+    while pos < s.len() && s.is_char_boundary(pos) {
+        let d = std.text.decode_char(s, pos)
+        let cp_u32: u32 = d.c
+        cps.push(cp_u32)
+        pos += d.len
+    }
+    cps
+}
+
+priv fn intl_tr_find_before_dot(cps: Vec<u32>, idx: u64) -> Option<u64> {
+    let j = idx + 1
+    while j < cps.len() {
+        let c2 = cps[j]
+        if c2 == 0x0307 { return .Some(j) }
+        let ccc = intl_combining_class_simple(c2)
+        if ccc == 0u8 || ccc == 230u8 { return .None }
+        j += 1
+    }
+    .None
+}
+
+priv fn intl_lt_has_more_above(cps: Vec<u32>, idx: u64) -> bool {
+    let j = idx + 1
+    while j < cps.len() {
+        let ccc = intl_combining_class_simple(cps[j])
+        if ccc == 230u8 { return true }
+        if ccc == 0u8 { return false }
+        j += 1
+    }
+    false
+}
+
+priv fn intl_lt_after_soft_dotted(cps: Vec<u32>, idx: u64) -> bool {
+    let j = idx
+    while j > 0 {
+        j -= 1
+        let prev_cp = cps[j]
+        if intl_is_soft_dotted(prev_cp) { return true }
+        let ccc = intl_combining_class_simple(prev_cp)
+        if ccc == 0u8 || ccc == 230u8 { return false }
+    }
+    false
+}
+
+priv fn intl_locale_lower_tr(cps: Vec<u32>, i: u64, mut out: str, mut skip_dot_at: Vec<u64>) -> bool {
+    let cp = cps[i]
+    if cp == 0x0130 {
+        out.push("i")
+        return true
+    }
+    if cp != 0x0049 { return false }
+    if intl_tr_find_before_dot(cps, i) is .Some(dot_idx) {
+        out.push("i")
+        skip_dot_at.push(dot_idx)
+        return true
+    }
+    out.push("\u{0131}")
+    true
+}
+
+priv fn intl_locale_lower_lt(cps: Vec<u32>, i: u64, mut out: str) -> bool {
+    let cp = cps[i]
+    if cp == 0x00CC { out.push("i\u{0307}\u{0300}"); return true }
+    if cp == 0x00CD { out.push("i\u{0307}\u{0301}"); return true }
+    if cp == 0x0128 { out.push("i\u{0307}\u{0303}"); return true }
+    if (cp == 0x0049 || cp == 0x004A || cp == 0x012E) && intl_lt_has_more_above(cps, i) {
+        if cp == 0x0049 { out.push("i\u{0307}") }
+        else if cp == 0x004A { out.push("j\u{0307}") }
+        else { out.push("\u{012F}\u{0307}") }
+        return true
+    }
+    false
+}
+
+priv fn intl_locale_upper_cp(lang: str, cps: Vec<u32>, i: u64, mut out: str) {
+    let cp = cps[i]
+    if (lang == "tr" || lang == "az") && cp == 0x0069 {
+        out.push("\u{0130}")
+        return
+    }
+    if lang == "lt" && cp == 0x0307 && intl_lt_after_soft_dotted(cps, i) {
+        return
+    }
+    out.push(js_to_upper_str(intl_cp_to_str(cp)))
+}
+
 priv fn intl_str_to_locale_case(
     mut vm: Vm,
     receiver: Value,
@@ -815,110 +910,27 @@ priv fn intl_str_to_locale_case(
     let s = to_string_vm(mut vm, receiver)?
     let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
     let req = intl_canonicalize_locale_list(mut vm, locales_arg)?
-    let lang = "en"
-    for tag in req {
-        if parse_bcp47_opt(tag) is .Some(p) {
-            if p.language == "tr" || p.language == "az" || p.language == "lt" || p.language == "el" {
-                lang = p.language
-                break
-            }
-        }
-    }
+    let lang = intl_resolve_case_lang(req)
     if lang != "tr" && lang != "az" && lang != "lt" {
         let res = if to_upper { js_to_upper_str(s) } else { js_to_lower_str(s) }
         return .Str(vm.heap.alloc_str(res))
     }
-    // Decode code points for context-sensitive Turkish/Azeri/Lithuanian casing
-    let cps: Vec<u32> = []
-    let pos: u64 = 0
-    while pos < s.len() && s.is_char_boundary(pos) {
-        let d = std.text.decode_char(s, pos)
-        let cp_u32: u32 = d.c
-        cps.push(cp_u32)
-        pos += d.len
-    }
+    let cps = intl_decode_codepoints(s)
     let out = ""
     let skip_dot_at: Vec<u64> = []
-    let n = cps.len()
-    for i in 0..n {
+    for i in 0..cps.len() {
         if skip_dot_at.contains(i) { continue }
-        let cp = cps[i]
-        if !to_upper {
-            if lang == "tr" || lang == "az" {
-                if cp == 0x0130 {
-                    out.push("i")
-                    continue
-                }
-                if cp == 0x0049 {
-                    // Check Before_Dot: followed by optional non-(0|230) combining chars then U+0307
-                    let found_dot = false
-                    let dot_idx: u64 = 0
-                    let j = i + 1
-                    while j < n {
-                        let c2 = cps[j]
-                        if c2 == 0x0307 {
-                            found_dot = true
-                            dot_idx = j
-                            break
-                        }
-                        let ccc = intl_combining_class_simple(c2)
-                        if ccc == 0u8 || ccc == 230u8 { break }
-                        j += 1
-                    }
-                    if found_dot {
-                        out.push("i")
-                        skip_dot_at.push(dot_idx)
-                        continue
-                    }
-                    out.push("\u{0131}")
-                    continue
-                }
-            } else if lang == "lt" {
-                if cp == 0x00CC { out.push("i\u{0307}\u{0300}"); continue }
-                if cp == 0x00CD { out.push("i\u{0307}\u{0301}"); continue }
-                if cp == 0x0128 { out.push("i\u{0307}\u{0303}"); continue }
-                if cp == 0x0049 || cp == 0x004A || cp == 0x012E {
-                    // More_Above: followed by optional non-(0|230) chars then a ccc=230 char
-                    let more_above = false
-                    let j = i + 1
-                    while j < n {
-                        let ccc = intl_combining_class_simple(cps[j])
-                        if ccc == 230u8 { more_above = true; break }
-                        if ccc == 0u8 { break }
-                        j += 1
-                    }
-                    if more_above {
-                        if cp == 0x0049 { out.push("i\u{0307}") }
-                        else if cp == 0x004A { out.push("j\u{0307}") }
-                        else { out.push("\u{012F}\u{0307}") }
-                        continue
-                    }
-                }
-            }
-            let ch_s = intl_cp_to_str(cp)
-            out.push(js_to_lower_str(ch_s))
+        if to_upper {
+            intl_locale_upper_cp(lang, cps, i, mut out)
+            continue
+        }
+        let handled = if lang == "lt" {
+            intl_locale_lower_lt(cps, i, mut out)
         } else {
-            if (lang == "tr" || lang == "az") && cp == 0x0069 {
-                out.push("\u{0130}")
-                continue
-            }
-            if lang == "lt" && cp == 0x0307 {
-                // After_Soft_Dotted: preceded by Soft_Dotted with optional non-(0|230) between
-                let after_sd = false
-                if i > 0 {
-                    let j = i
-                    while j > 0 {
-                        j -= 1
-                        let prev_cp = cps[j]
-                        if intl_is_soft_dotted(prev_cp) { after_sd = true; break }
-                        let ccc = intl_combining_class_simple(prev_cp)
-                        if ccc == 0u8 || ccc == 230u8 { break }
-                    }
-                }
-                if after_sd { continue }
-            }
-            let ch_s = intl_cp_to_str(cp)
-            out.push(js_to_upper_str(ch_s))
+            intl_locale_lower_tr(cps, i, mut out, mut skip_dot_at)
+        }
+        if !handled {
+            out.push(js_to_lower_str(intl_cp_to_str(cps[i])))
         }
     }
     .Str(vm.heap.alloc_str(out))
