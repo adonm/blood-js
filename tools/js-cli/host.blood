@@ -1,0 +1,249 @@
+namespace js_cli
+
+priv struct ModuleHostState {
+    pub search_dirs: Vec<str> = []
+    pub canonical_to_spec: Map<str, str> = Map.new()
+}
+
+priv fn canonical_or_normalized(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(path)).ok() ?? std.path.normalize(path)
+}
+
+priv fn parent_dir(path: str) -> str {
+    let p = (try std.path.parent(path)).ok() ?? "."
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn push_search_dir(mut state: ModuleHostState, dir: str) {
+    if dir.is_empty() { return }
+    let n = state.search_dirs.len()
+    if n > 0u64 && state.search_dirs[n - 1u64] == dir {
+        return
+    }
+    let kept: Vec<str> = Vec.with_capacity(n + 1u64)
+    for d in state.search_dirs {
+        if d != dir {
+            kept.push(d.clone())
+        }
+    }
+    kept.push(dir.clone())
+    state.search_dirs = kept
+}
+
+priv fn try_file_with_ext(cand: str) -> Option<str> needs { std.sys.Fs } {
+    if is_file(cand) {
+        return .Some(cand.clone())
+    }
+    if !cand.ends_with(".mjs") && !cand.ends_with(".js") {
+        let mjs = "${cand}.mjs"
+        if is_file(mjs) {
+            return .Some(mjs)
+        }
+        let js = "${cand}.js"
+        if is_file(js) {
+            return .Some(js)
+        }
+    }
+    .None
+}
+
+priv fn resolve_module_specifier(specifier: str, search_dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let raw = if specifier.starts_with("file://") {
+        str_slice(specifier, 7u64, specifier.len())
+    } else {
+        specifier.clone()
+    }
+    if raw.is_empty() {
+        return .None
+    }
+    if std.path.is_abs(raw) {
+        return try_file_with_ext(std.path.normalize(raw))
+    }
+    let idx = search_dirs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let cand = std.path.normalize(std.path.join(search_dirs[idx], raw))
+        if try_file_with_ext(cand) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn escape_js_string(s: str) -> str {
+    let r = std.text.replace(s, "\\", "\\\\")
+    let r2 = std.text.replace(r, "\"", "\\\"")
+    let r3 = std.text.replace(r2, "\n", "\\n")
+    std.text.replace(r3, "\r", "\\r")
+}
+
+priv fn format_module_namespace(vm: web_js.Vm, ns_oid: web_js.ObjId) -> str {
+    let keys = vm.heap.object_keys(ns_oid)
+    if keys.is_empty() {
+        return "[Module {}]"
+    }
+    keys.sort()
+    let parts: Vec<str> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let v = vm.heap.get_own_prop(ns_oid, k) ?? .Undefined
+        parts.push("$k: ${vm.display(v)}")
+    }
+    "[Module { ${std.text.join(parts, ", ")} }]"
+}
+
+priv layer CliHostLayer(state: view std.sync.Mutex<ModuleHostState>): web_js.HostBridge needs { std.sys.Fs } {
+    fn call_host_native(
+        mut _vm: web_js.Vm,
+        _fid: web_js.FnId,
+        native_id: u32,
+        _receiver: web_js.Value,
+        _args: Vec<web_js.Value>,
+        _is_construct: bool,
+        _new_target: web_js.Value,
+    ) -> web_js.Value fails { web_js.ExecError } {
+        fail web_js.ExecError.VmError(web_js.Error.Runtime("unknown js_cli host native $native_id"))
+    }
+
+    // bandage-ignore-next-line code-duplication -- HostBridge layer must implement every no-op hook independently
+    fn host_get_member(
+        mut _vm: web_js.Vm,
+        _obj: web_js.Value,
+        _receiver: web_js.Value,
+        _prop: str,
+        _phase: u8,
+    ) -> Option<web_js.Value> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_set_member(
+        mut _vm: web_js.Vm,
+        _obj: web_js.Value,
+        _receiver: web_js.Value,
+        _prop: str,
+        _val: web_js.Value,
+        _phase: u8,
+    ) -> Option<bool> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_delete_prop(mut _vm: web_js.Vm, _obj: web_js.Value, _key: str) -> Option<bool> fails { web_js.ExecError } {
+        .None
+    }
+
+    fn host_has_prop(mut _vm: web_js.Vm, _target: web_js.Value, _lhs: web_js.Value, _key: str, _phase: u8) -> Option<bool> {
+        .None
+    }
+
+    fn host_enum_keys(mut _vm: web_js.Vm, _target: web_js.Value, _extra_key: str, _mode: u8) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_get_own_prop_desc(mut _vm: web_js.Vm, _oid: web_js.ObjId, _key: str) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_define_prop(mut _vm: web_js.Vm, _target: web_js.Value, _key: str, _desc_val: web_js.Value, _phase: u8) -> () fails { web_js.ExecError } {
+    }
+
+    fn host_get_proto(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_set_proto(mut _vm: web_js.Vm, _val: web_js.Value, _proto_arg: web_js.Value) -> bool {
+        false
+    }
+
+    fn host_to_string_tag(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<str> {
+        .None
+    }
+
+    fn host_iter_values(mut _vm: web_js.Vm, _val: web_js.Value) -> Option<Vec<web_js.Value>> {
+        .None
+    }
+
+    fn host_on_missing_global(mut _vm: web_js.Vm, _name: str) {
+    }
+
+    fn host_lookup_global_fallback(mut _vm: web_js.Vm, _name: str) -> Option<web_js.Value> {
+        .None
+    }
+
+    fn host_on_array_mutated(mut _vm: web_js.Vm, _aid: web_js.ArrId) {
+    }
+
+    fn host_load_module(mut vm: web_js.Vm, specifier: str) -> Option<str> {
+        let dirs = state.with { st => st.search_dirs.clone() }
+        let found = resolve_module_specifier(specifier, dirs) ?? return .None
+        let canon = canonical_or_normalized(found)
+        let prior_spec: Option<str> = state.with { st =>
+            match st.canonical_to_spec.lookup(canon) {
+                .Some(prev) => Option.Some(prev.clone())
+                .None => Option.None
+            }
+        }
+        if prior_spec is .Some(prev) {
+            if vm.modules.lookup(prev) is .Some(existing_oid) {
+                let esc = escape_js_string(prev)
+                let shim = if vm.heap.get_own_prop(existing_oid, "default").is_some() {
+                    "export * from \"$esc\";\nexport { default } from \"$esc\";\n"
+                } else {
+                    "export * from \"$esc\";\n"
+                }
+                return .Some(shim)
+            }
+        }
+        let body = (try std.sys.Fs.read_text(canon)).ok() ?? return .None
+        let dir = parent_dir(canon)
+        state.with { mut st =>
+            push_search_dir(mut st, dir)
+            st.canonical_to_spec.insert(canon.clone(), specifier.clone())
+        }
+        .Some(body)
+    }
+
+    fn host_run_microtask(mut _vm: web_js.Vm, _kind: u32, _payload: u32) -> () fails { web_js.Error } {
+    }
+
+    fn host_post_microtask_checkpoint(mut _vm: web_js.Vm) {
+    }
+
+    fn host_report_uncaught_error(mut _vm: web_js.Vm, _target: web_js.ObjId, _thrown: web_js.Value) {
+    }
+
+    fn host_drain_event_loop(mut vm: web_js.Vm) -> () fails { web_js.Error } {
+        vm.drain_microtasks_es()?
+    }
+
+    fn host_collect_gc_roots(_vm: web_js.Vm, mut _roots: Vec<web_js.Value>) {
+    }
+}
+
+priv fn eval_module_entry(
+    mut vm: web_js.Vm,
+    host_state: view std.sync.Mutex<ModuleHostState>,
+    specifier: str,
+    source: str,
+    base_dir: str,
+) -> Result<web_js.ObjId, web_js.Error> needs { std.sys.Fs } {
+    let existing_spec: Option<str> = host_state.with { st =>
+        match st.canonical_to_spec.lookup(specifier) {
+            .Some(prev) => Option.Some(prev.clone())
+            .None => Option.None
+        }
+    }
+    if existing_spec is .Some(prev) {
+        if vm.modules.lookup(prev) is .Some(oid) {
+            return .Ok(oid)
+        }
+    }
+    host_state.with { mut st =>
+        push_search_dir(mut st, base_dir)
+        if !specifier.starts_with("<") && !specifier.is_empty() {
+            st.canonical_to_spec.insert(specifier.clone(), specifier.clone())
+        }
+    }
+    vm.register_module(specifier, source)
+    provide { CliHostLayer(host_state) } {
+        try vm.eval_module_with_host(specifier)
+    }
+}
