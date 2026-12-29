@@ -304,166 +304,180 @@ priv fn compile_source_full(
     cid
 }
 
+priv fn push_tla_obj_entries(entries: Vec<ObjEntry>, mut work: Vec<ExprId>) {
+    for en in entries {
+        match en {
+            .Prop { val, .. } => work.push(val)
+            .ShorthandInit { default_val, .. } => work.push(default_val)
+            .Computed { key_expr, val } => { work.push(key_expr); work.push(val) }
+            .GetterComputed { key_expr, .. } | .SetterComputed { key_expr, .. } => work.push(key_expr)
+            .Spread(e) | .SpreadTrailing(e) => work.push(e)
+            .Getter { .. } | .Setter { .. } => {}
+        }
+    }
+}
+
+priv fn push_expr_tla_children(ast: AstArena, eid: ExprId, mut work: Vec<ExprId>) {
+    match ast.exprs[eid.raw.to_u64()] {
+        .Unary { rhs, .. } | .Update { target: rhs, .. } | .ToString(rhs)
+        | .Member { object: rhs, .. } | .OptMember { object: rhs, .. }
+        | .SuperIndex(rhs) | .PrivateIn { rhs, .. } => work.push(rhs)
+        .Binary { lhs, rhs, .. } | .Assign { target: lhs, value: rhs, .. }
+        | .Index { object: lhs, index: rhs } | .OptIndex { object: lhs, index: rhs } => {
+            work.push(lhs)
+            work.push(rhs)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            work.push(cond)
+            work.push(then_expr)
+            work.push(else_expr)
+        }
+        .DestructAssign { pat, value } => {
+            push_pat_exprs(ast, pat, mut work)
+            work.push(value)
+        }
+        .Call { callee, args } | .OptCall { callee, args } | .New { callee, args } => {
+            work.push(callee)
+            for a in args { work.push(a.expr) }
+        }
+        .SuperCall(args) => for a in args { work.push(a.expr) }
+        .TaggedTemplate { tag, exprs, .. } => {
+            work.push(tag)
+            for e in exprs { work.push(e) }
+        }
+        .Seq(es) => for e in es { work.push(e) }
+        .ArrayLit(items) => {
+            for it in items { if it.expr is .Some(e) { work.push(e) } }
+        }
+        .ObjectLit(entries) => push_tla_obj_entries(entries, mut work)
+        .ClassExpr { super_expr, methods, fields, decorators, .. } => {
+            if super_expr is .Some(se) { work.push(se) }
+            for d in decorators { work.push(d) }
+            for m in methods { if m.computed_key is .Some(ke) { work.push(ke) } }
+            for f in fields { if f.computed_key is .Some(ke) { work.push(ke) } }
+        }
+        .DynamicImport { specifier, options, .. } => {
+            work.push(specifier)
+            if options is .Some(o) { work.push(o) }
+        }
+        .Yield { value, .. } => if value is .Some(v) { work.push(v) }
+        .FnExpr { .. } | .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
+        | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget
+        | .ImportMeta | .SuperMember(_) => {}
+    }
+}
+
 priv fn expr_has_top_level_await(ast: AstArena, root: ExprId) -> bool {
     let work: Vec<ExprId> = [root]
     while work.try_pop() is .Some(eid) {
-        match ast.exprs[eid.raw.to_u64()] {
-            .Unary { op: .Await, .. } => return true
-            .Unary { rhs, .. } | .Update { target: rhs, .. } | .ToString(rhs)
-            | .Member { object: rhs, .. } | .OptMember { object: rhs, .. }
-            | .SuperIndex(rhs) => work.push(rhs)
-            .Binary { lhs, rhs, .. } | .Assign { target: lhs, value: rhs, .. }
-            | .Index { object: lhs, index: rhs } | .OptIndex { object: lhs, index: rhs } => {
-                work.push(lhs)
-                work.push(rhs)
-            }
-            .Ternary { cond, then_expr, else_expr } => {
-                work.push(cond)
-                work.push(then_expr)
-                work.push(else_expr)
-            }
-            .DestructAssign { pat, value } => {
-                push_pat_exprs(ast, pat, mut work)
-                work.push(value)
-            }
-            .Call { callee, args } | .OptCall { callee, args } | .New { callee, args } => {
-                work.push(callee)
-                for a in args { work.push(a.expr) }
-            }
-            .SuperCall(args) => for a in args { work.push(a.expr) }
-            .TaggedTemplate { tag, exprs, .. } => {
-                work.push(tag)
-                for e in exprs { work.push(e) }
-            }
-            .Seq(es) => for e in es { work.push(e) }
-            .ArrayLit(items) => {
-                for it in items { if it.expr is .Some(e) { work.push(e) } }
-            }
-            .ObjectLit(entries) => {
-                for en in entries {
-                    match en {
-                        .Prop { val, .. } => work.push(val)
-                        .ShorthandInit { default_val, .. } => work.push(default_val)
-                        .Computed { key_expr, val } => { work.push(key_expr); work.push(val) }
-                        .GetterComputed { key_expr, .. } | .SetterComputed { key_expr, .. } => work.push(key_expr)
-                        .Spread(e) | .SpreadTrailing(e) => work.push(e)
-                        .Getter { .. } | .Setter { .. } => {}
-                    }
-                }
-            }
-            .ClassExpr { super_expr, methods, fields, decorators, .. } => {
-                if super_expr is .Some(se) { work.push(se) }
-                for d in decorators { work.push(d) }
-                for m in methods { if m.computed_key is .Some(ke) { work.push(ke) } }
-                for f in fields { if f.computed_key is .Some(ke) { work.push(ke) } }
-            }
-            .DynamicImport { specifier, options, .. } => {
-                work.push(specifier)
-                if options is .Some(o) { work.push(o) }
-            }
-            .PrivateIn { rhs, .. } => work.push(rhs)
-            .Yield { value, .. } => if value is .Some(v) { work.push(v) }
-            .FnExpr { .. } | .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-            | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget
-            | .ImportMeta | .SuperMember(_) => {}
+        if ast.exprs[eid.raw.to_u64()] is .Unary { op: .Await, .. } {
+            return true
         }
+        push_expr_tla_children(ast, eid, mut work)
+    }
+    false
+}
+
+priv fn push_for_target_exprs(ast: AstArena, target: ForOfTarget, mut work_exprs: Vec<ExprId>) {
+    match target {
+        .Decl { pat, .. } | .AssignPat(pat) => push_pat_exprs(ast, pat, mut work_exprs)
+        .Assign(e) => work_exprs.push(e)
+    }
+}
+
+priv fn push_class_head_exprs(
+    super_expr: Option<ExprId>,
+    decorators: Vec<ExprId>,
+    methods: Vec<ClassMethod>,
+    fields: Vec<ClassField>,
+    mut work_exprs: Vec<ExprId>,
+) {
+    if super_expr is .Some(se) { work_exprs.push(se) }
+    for d in decorators { work_exprs.push(d) }
+    for m in methods { if m.computed_key is .Some(ke) { work_exprs.push(ke) } }
+    for f in fields { if f.computed_key is .Some(ke) { work_exprs.push(ke) } }
+}
+
+priv fn push_compound_stmt_children(
+    ast: AstArena,
+    sid: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
+) {
+    match ast.stmts[sid.raw.to_u64()] {
+        .Switch { disc, cases } => {
+            work_exprs.push(disc)
+            for c in cases {
+                if c.match_expr is .Some(te) { work_exprs.push(te) }
+                for s in c.stmts { work_stmts.push(s) }
+            }
+        }
+        .Try { try_body, catch_param, catch_body, finally_body } => {
+            for s in try_body { work_stmts.push(s) }
+            if catch_param is .Some(cp) { push_pat_exprs(ast, cp, mut work_exprs) }
+            if catch_body is .Some(cb) { for s in cb { work_stmts.push(s) } }
+            if finally_body is .Some(fb) { for s in fb { work_stmts.push(s) } }
+        }
+        _ => push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
+    }
+}
+
+priv fn step_stmt_tla(
+    ast: AstArena,
+    sid: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
+) -> bool {
+    match ast.stmts[sid.raw.to_u64()] {
+        .ForOf { target, iterable, body, is_await } => {
+            if is_await { return true }
+            work_exprs.push(iterable)
+            push_for_target_exprs(ast, target, mut work_exprs)
+            work_stmts.push(body)
+        }
+        .VarDecl { kind, decls } => {
+            if kind == .AwaitUsing { return true }
+            for d in decls {
+                push_pat_exprs(ast, d.pat, mut work_exprs)
+                if d.init is .Some(ie) { work_exprs.push(ie) }
+            }
+        }
+        .ExportDecl { stmt, .. } => work_stmts.push(stmt)
+        .ExportDefault { expr, stmt, .. } => {
+            if expr is .Some(e) { work_exprs.push(e) }
+            if stmt is .Some(s) { work_stmts.push(s) }
+        }
+        .ClassDecl { super_expr, methods, fields, decorators, .. } => {
+            push_class_head_exprs(super_expr, decorators, methods, fields, mut work_exprs)
+        }
+        .With { object, body } => { work_exprs.push(object); work_stmts.push(body) }
+        .ForIn { target, init, object, body } => {
+            if init is .Some(ie) { work_exprs.push(ie) }
+            work_exprs.push(object)
+            push_for_target_exprs(ast, target, mut work_exprs)
+            work_stmts.push(body)
+        }
+        .Switch { .. } | .Try { .. } | .Return(_) | .Throw(_) | .Expr(_)
+        | .Labeled { .. } | .Block(_) | .If { .. } | .While { .. }
+        | .DoWhile { .. } | .For { .. } => {
+            push_compound_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
+        }
+        .FnDecl { .. } | .Empty | .Break(_) | .Continue(_)
+        | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
     }
     false
 }
 
 priv fn stmt_has_top_level_await(ast: AstArena, roots: Vec<StmtId>) -> bool {
-    let work: Vec<StmtId> = []
-    for s in roots { work.push(s) }
-    while work.try_pop() is .Some(sid) {
-        match ast.stmts[sid.raw.to_u64()] {
-            .ForOf { target, iterable, body, is_await } => {
-                if is_await { return true }
-                if expr_has_top_level_await(ast, iterable) { return true }
-                match target {
-                    .Decl { pat, .. } | .AssignPat(pat) => {
-                        let pe: Vec<ExprId> = []
-                        push_pat_exprs(ast, pat, mut pe)
-                        for e in pe { if expr_has_top_level_await(ast, e) { return true } }
-                    }
-                    .Assign(e) => if expr_has_top_level_await(ast, e) { return true }
-                }
-                work.push(body)
-            }
-            .VarDecl { kind, decls } => {
-                if kind == .AwaitUsing { return true }
-                for d in decls {
-                    let pe: Vec<ExprId> = []
-                    push_pat_exprs(ast, d.pat, mut pe)
-                    for e in pe { if expr_has_top_level_await(ast, e) { return true } }
-                    if d.init is .Some(ie) && expr_has_top_level_await(ast, ie) { return true }
-                }
-            }
-            .ExportDecl { stmt, .. } => work.push(stmt)
-            .ExportDefault { expr, stmt, .. } => {
-                if expr is .Some(e) && expr_has_top_level_await(ast, e) { return true }
-                if stmt is .Some(s) { work.push(s) }
-            }
-            .ClassDecl { super_expr, methods, fields, decorators, .. } => {
-                if super_expr is .Some(se) && expr_has_top_level_await(ast, se) { return true }
-                for d in decorators { if expr_has_top_level_await(ast, d) { return true } }
-                for m in methods { if m.computed_key is .Some(ke) && expr_has_top_level_await(ast, ke) { return true } }
-                for f in fields { if f.computed_key is .Some(ke) && expr_has_top_level_await(ast, ke) { return true } }
-            }
-            .Expr(e) | .Throw(e) => if expr_has_top_level_await(ast, e) { return true }
-            .Return(opt_e) => if opt_e is .Some(e) && expr_has_top_level_await(ast, e) { return true }
-            .With { object, body } => {
-                if expr_has_top_level_await(ast, object) { return true }
-                work.push(body)
-            }
-            .Labeled { body, .. } => work.push(body)
-            .Block(ss) => for s in ss { work.push(s) }
-            .If { cond, then_branch, else_branch } => {
-                if expr_has_top_level_await(ast, cond) { return true }
-                work.push(then_branch)
-                if else_branch is .Some(eb) { work.push(eb) }
-            }
-            .Switch { disc, cases } => {
-                if expr_has_top_level_await(ast, disc) { return true }
-                for c in cases {
-                    if c.match_expr is .Some(te) && expr_has_top_level_await(ast, te) { return true }
-                    for s in c.stmts { work.push(s) }
-                }
-            }
-            .While { cond, body } | .DoWhile { body, cond } => {
-                if expr_has_top_level_await(ast, cond) { return true }
-                work.push(body)
-            }
-            .For { init, cond, update, body } => {
-                if init is .Some(s) { work.push(s) }
-                if cond is .Some(e) && expr_has_top_level_await(ast, e) { return true }
-                if update is .Some(e) && expr_has_top_level_await(ast, e) { return true }
-                work.push(body)
-            }
-            .ForIn { target, init, object, body } => {
-                if init is .Some(ie) && expr_has_top_level_await(ast, ie) { return true }
-                if expr_has_top_level_await(ast, object) { return true }
-                match target {
-                    .Decl { pat, .. } | .AssignPat(pat) => {
-                        let pe: Vec<ExprId> = []
-                        push_pat_exprs(ast, pat, mut pe)
-                        for e in pe { if expr_has_top_level_await(ast, e) { return true } }
-                    }
-                    .Assign(e) => if expr_has_top_level_await(ast, e) { return true }
-                }
-                work.push(body)
-            }
-            .Try { try_body, catch_param, catch_body, finally_body } => {
-                for s in try_body { work.push(s) }
-                if catch_param is .Some(cp) {
-                    let pe: Vec<ExprId> = []
-                    push_pat_exprs(ast, cp, mut pe)
-                    for e in pe { if expr_has_top_level_await(ast, e) { return true } }
-                }
-                if catch_body is .Some(cb) { for s in cb { work.push(s) } }
-                if finally_body is .Some(fb) { for s in fb { work.push(s) } }
-            }
-            .FnDecl { .. } | .Empty | .Break(_) | .Continue(_)
-            | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
+    let work_stmts: Vec<StmtId> = roots.clone()
+    let work_exprs: Vec<ExprId> = []
+    while !work_stmts.is_empty() || !work_exprs.is_empty() {
+        if work_stmts.try_pop() is .Some(sid) {
+            if step_stmt_tla(ast, sid, mut work_stmts, mut work_exprs) { return true }
+            continue
+        }
+        if work_exprs.try_pop() is .Some(eid) {
+            if expr_has_top_level_await(ast, eid) { return true }
         }
     }
     false
@@ -481,6 +495,78 @@ priv fn add_module_exported_name(mut exported_set: Vec<str>, name: str) -> () fa
         fail Error.Syntax("Duplicate export of '$name'")
     }
     exported_set.push(name.clone())
+}
+
+priv fn collect_module_export_named(
+    ast: AstArena,
+    sid: StmtId,
+    mut exported_set: Vec<str>,
+    mut local_export_checks: Vec<str>,
+    mut meta: ModuleMeta,
+) -> () fails { Error } {
+    let .ExportNamed { specs, from_specifier, attr_type } = ast.stmts[sid.raw.to_u64()] else { return }
+    if from_specifier is .Some(fspec) {
+        meta.requested.push(ModuleImportReq {
+            specifier: fspec.clone()
+            is_defer: false
+            is_source: false
+            attr_type: attr_type.clone()
+        })
+        for sp in specs {
+            add_module_exported_name(mut exported_set, sp.exported)?
+            meta.indirect_exports.push(ModuleIndirectExport {
+                specifier: fspec.clone()
+                import_name: sp.local.clone()
+                exported: sp.exported.clone()
+                attr_type: attr_type.clone()
+            })
+        }
+    } else {
+        for sp in specs {
+            add_module_exported_name(mut exported_set, sp.exported)?
+            local_export_checks.push(sp.local.clone())
+            meta.local_exports.push(ModuleLocalExport {
+                exported: sp.exported.clone()
+                local: sp.local.clone()
+            })
+        }
+    }
+}
+
+priv fn collect_module_export_default(
+    ast: AstArena,
+    sid: StmtId,
+    mut lex_set: Vec<str>,
+    mut exported_set: Vec<str>,
+    mut meta: ModuleMeta,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let .ExportDefault { stmt: inner_opt, local_name, is_anon_fn, is_anon_class, .. } = ast.stmts[sid.raw.to_u64()] else { return }
+    add_module_exported_name(mut exported_set, "default")?
+    let eff_local = if local_name.is_empty() { "\0default" } else { local_name.clone() }
+    meta.local_exports.push(ModuleLocalExport { exported: "default", local: eff_local.clone() })
+    let .Some(inner_sid) = inner_opt else {
+        meta.lex_names.push(eff_local)
+        return
+    }
+    match ast.stmts[inner_sid.raw.to_u64()] {
+        .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
+            if !is_anon_fn { add_module_lex_decl(mut lex_set, name)? }
+            let js_name = if is_anon_fn { "default" } else { name.clone() }
+            let fcid = compile_stmts_to_chunk(
+                js_name.clone(), "", false, is_async, is_generator, true || is_strict,
+                params, body, false, [], ast, mut chunks, mut heap,
+            )?
+            chunks[fcid.to_u64()].source_text = source_text.clone()
+            meta.hoist_fns.push(ModuleHoistFn { local_name: eff_local, js_name: move js_name, chunk_id: fcid })
+        }
+        .ClassDecl { name, .. } => {
+            if !is_anon_class { add_module_lex_decl(mut lex_set, name)? }
+            meta.lex_names.push(eff_local)
+        }
+        _ => {}
+    }
 }
 
 priv fn collect_module_meta(
@@ -534,95 +620,20 @@ priv fn collect_module_meta(
                     meta.star_exports.push((specifier.clone(), attr_type.clone()))
                 }
             }
-            .ExportNamed { specs, from_specifier, attr_type } => {
-                if from_specifier is .Some(fspec) {
-                    meta.requested.push(ModuleImportReq {
-                        specifier: fspec.clone()
-                        is_defer: false
-                        is_source: false
-                        attr_type: attr_type.clone()
-                    })
-                    for sp in specs {
-                        add_module_exported_name(mut exported_set, sp.exported)?
-                        meta.indirect_exports.push(ModuleIndirectExport {
-                            specifier: fspec.clone()
-                            import_name: sp.local.clone()
-                            exported: sp.exported.clone()
-                            attr_type: attr_type.clone()
-                        })
-                    }
-                } else {
-                    for sp in specs {
-                        add_module_exported_name(mut exported_set, sp.exported)?
-                        local_export_checks.push(sp.local.clone())
-                        meta.local_exports.push(ModuleLocalExport {
-                            exported: sp.exported.clone()
-                            local: sp.local.clone()
-                        })
-                    }
-                }
+            .ExportNamed { .. } => {
+                collect_module_export_named(ast, sid, mut exported_set, mut local_export_checks, mut meta)?
             }
             .ExportDecl { stmt: inner_sid, names } => {
                 for nm in names {
                     add_module_exported_name(mut exported_set, nm)?
-                    meta.local_exports.push(ModuleLocalExport {
-                        exported: nm.clone()
-                        local: nm.clone()
-                    })
+                    meta.local_exports.push(ModuleLocalExport { exported: nm.clone(), local: nm.clone() })
                 }
                 collect_module_decl_stmt(ast, inner_sid, mut lex_set, mut var_set, mut meta, mut chunks, mut heap)?
             }
-            .ExportDefault { stmt: inner_opt, local_name, is_anon_fn, is_anon_class, .. } => {
-                add_module_exported_name(mut exported_set, "default")?
-                let eff_local = if local_name.is_empty() { "\0default" } else { local_name.clone() }
-                meta.local_exports.push(ModuleLocalExport {
-                    exported: "default"
-                    local: eff_local.clone()
-                })
-                if inner_opt is .Some(inner_sid) {
-                    match ast.stmts[inner_sid.raw.to_u64()] {
-                        .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
-                            if !is_anon_fn {
-                                add_module_lex_decl(mut lex_set, name)?
-                            }
-                            let js_name = if is_anon_fn { "default" } else { name.clone() }
-                            let fcid = compile_stmts_to_chunk(
-                                js_name.clone(),
-                                "",
-                                false,
-                                is_async,
-                                is_generator,
-                                true || is_strict,
-                                params,
-                                body,
-                                false,
-                                [],
-                                ast,
-                                mut chunks,
-                                mut heap,
-                            )?
-                            chunks[fcid.to_u64()].source_text = source_text.clone()
-                            meta.hoist_fns.push(ModuleHoistFn {
-                                local_name: eff_local.clone()
-                                js_name: move js_name
-                                chunk_id: fcid
-                            })
-                        }
-                        .ClassDecl { name, .. } => {
-                            if !is_anon_class {
-                                add_module_lex_decl(mut lex_set, name)?
-                            }
-                            meta.lex_names.push(eff_local.clone())
-                        }
-                        _ => {}
-                    }
-                } else {
-                    meta.lex_names.push(eff_local)
-                }
+            .ExportDefault { .. } => {
+                collect_module_export_default(ast, sid, mut lex_set, mut exported_set, mut meta, mut chunks, mut heap)?
             }
-            _ => {
-                collect_module_decl_stmt(ast, sid, mut lex_set, mut var_set, mut meta, mut chunks, mut heap)?
-            }
+            _ => collect_module_decl_stmt(ast, sid, mut lex_set, mut var_set, mut meta, mut chunks, mut heap)?
         }
     }
 
@@ -753,6 +764,52 @@ pub fn compile_module_source(
     (id, meta)
 }
 
+priv fn compile_module_export_default(
+    mut comp: Compiler,
+    sid: StmtId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let .ExportDefault { expr, stmt: inner_opt, local_name, is_anon_class, .. } = ast.stmts[sid.raw.to_u64()] else { return }
+    if inner_opt is .Some(inner_sid) {
+        if ast.stmts[inner_sid.raw.to_u64()] is .ClassDecl {
+            name, class_id, super_expr, ctor_params, ctor_body, methods, fields,
+            static_blocks, static_block_orders, decorators, source_text,
+        } {
+            let cls_js_name = if is_anon_class { "default" } else { name }
+            let bind_nm = if is_anon_class { "\0default" } else { local_name }
+            compile_class_common(
+                mut comp, cls_js_name, !is_anon_class, class_id, super_expr, ctor_params, ctor_body,
+                methods, fields, static_blocks, static_block_orders, decorators, source_text,
+                ast, mut chunks, mut heap,
+            )?
+            let ni = comp.chunk.add_name(bind_nm)
+            let _ = comp.chunk.emit(.DefineLet(ni))
+        }
+        return
+    }
+    let .Some(eid) = expr else { return }
+    if ast.exprs[eid.raw.to_u64()] is .FnExpr {
+        name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text,
+    } && name.is_empty() {
+        compile_fn_closure(mut comp, "default", "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
+    } else if ast.exprs[eid.raw.to_u64()] is .ClassExpr {
+        name, class_id, super_expr, ctor_params, ctor_body, methods, fields,
+        static_blocks, static_block_orders, decorators, source_text,
+    } && name.is_empty() {
+        compile_class_common(
+            mut comp, "default", false, class_id, super_expr, ctor_params, ctor_body,
+            methods, fields, static_blocks, static_block_orders, decorators, source_text,
+            ast, mut chunks, mut heap,
+        )?
+    } else {
+        compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
+    }
+    let dni = comp.chunk.add_name("\0default")
+    let _ = comp.chunk.emit(.DefineLet(dni))
+}
+
 priv fn compile_module_body(
     mut comp: Compiler,
     stmts: Vec<StmtId>,
@@ -782,68 +839,11 @@ priv fn compile_module_body(
         match ast.stmts[sid.raw.to_u64()] {
             .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } | .FnDecl { .. } => continue
             .ExportDecl { stmt: inner_sid, .. } => {
-                if ast.stmts[inner_sid.raw.to_u64()] is .FnDecl { .. } { continue }
-                compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?
-            }
-            .ExportDefault { expr, stmt: inner_opt, local_name, is_anon_class, .. } => {
-                if inner_opt is .Some(inner_sid) {
-                    match ast.stmts[inner_sid.raw.to_u64()] {
-                        .FnDecl { .. } => continue
-                        .ClassDecl { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } => {
-                            let cls_js_name = if is_anon_class { "default" } else { name }
-                            let bind_nm = if is_anon_class { "\0default" } else { local_name }
-                            compile_class_common(
-                                mut comp,
-                                cls_js_name,
-                                !is_anon_class,
-                                class_id,
-                                super_expr,
-                                ctor_params,
-                                ctor_body,
-                                methods,
-                                fields,
-                                static_blocks,
-                                static_block_orders,
-                                decorators,
-                                source_text,
-                                ast,
-                                mut chunks,
-                                mut heap,
-                            )?
-                            let ni = comp.chunk.add_name(bind_nm)
-                            let _ = comp.chunk.emit(.DefineLet(ni))
-                        }
-                        _ => {}
-                    }
-                } else if expr is .Some(eid) {
-                    if ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && name.is_empty() {
-                        compile_fn_closure(mut comp, "default", "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
-                    } else if ast.exprs[eid.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
-                        compile_class_common(
-                            mut comp,
-                            "default",
-                            false,
-                            class_id,
-                            super_expr,
-                            ctor_params,
-                            ctor_body,
-                            methods,
-                            fields,
-                            static_blocks,
-                            static_block_orders,
-                            decorators,
-                            source_text,
-                            ast,
-                            mut chunks,
-                            mut heap,
-                        )?
-                    } else {
-                        compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
-                    }
-                    let dni = comp.chunk.add_name("\0default")
-                    let _ = comp.chunk.emit(.DefineLet(dni))
+                if !(ast.stmts[inner_sid.raw.to_u64()] is .FnDecl { .. }) {
+                    compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?
                 }
             }
+            .ExportDefault { .. } => compile_module_export_default(mut comp, sid, ast, mut chunks, mut heap)?
             _ => compile_stmt(mut comp, sid, ast, mut chunks, mut heap)?
         }
     }
@@ -992,6 +992,297 @@ priv fn emit_apply_default(
     }
 }
 
+priv fn compile_pattern_target(
+    mut comp: Compiler,
+    teid: ExprId,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let te = ast.exprs[teid.raw.to_u64()].clone()
+    match te {
+        .Member { object, property } => {
+            let seq = comp.temp_seq
+            comp.temp_seq += 1
+            let vni = comp.chunk.add_name("\0tv_$seq")
+            let _ = comp.chunk.emit(.DefineLet(vni))
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.LoadVar(vni))
+            let resolved = resolve_prop_name(comp.priv_scopes, property)?
+            let pni = comp.chunk.add_name(resolved)
+            let _ = comp.chunk.emit(.SetProp(pni))
+            let _ = comp.chunk.emit(.Pop)
+        }
+        .Index { object, index } => {
+            let seq = comp.temp_seq
+            comp.temp_seq += 1
+            let vni = comp.chunk.add_name("\0tv_$seq")
+            let _ = comp.chunk.emit(.DefineLet(vni))
+            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.LoadVar(vni))
+            let _ = comp.chunk.emit(.SetIndex)
+            let _ = comp.chunk.emit(.Pop)
+        }
+        .SuperMember(property) => {
+            let pni = comp.chunk.add_name(property)
+            let _ = comp.chunk.emit(.SuperSetProp(pni))
+            let _ = comp.chunk.emit(.Pop)
+        }
+        .SuperIndex(index) => {
+            let seq = comp.temp_seq
+            comp.temp_seq += 1
+            let vni = comp.chunk.add_name("\0tv_$seq")
+            let _ = comp.chunk.emit(.DefineLet(vni))
+            let _ = comp.chunk.emit(.SuperCheckThis)
+            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.LoadVar(vni))
+            let _ = comp.chunk.emit(.SuperSetIndex)
+            let _ = comp.chunk.emit(.Pop)
+        }
+        _ => fail Error.Syntax("invalid assignment target")
+    }
+}
+
+priv fn compile_iter_target_bind(
+    mut comp: Compiler,
+    it_ni: u32,
+    is_rest: bool,
+    sub_pat: PatId,
+    default_val: Option<ExprId>,
+    mode: BindMode,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let sp = ast.pats[sub_pat.raw.to_u64()].clone()
+    let step_op: Op = if is_rest { .IterRest } else { .IterStep }
+    if sp is .Target(teid) {
+        let te = ast.exprs[teid.raw.to_u64()].clone()
+        match te {
+            .Member { object, property } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let _ = comp.chunk.emit(step_op)
+                if !is_rest { emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)? }
+                let resolved = resolve_prop_name(comp.priv_scopes, property)?
+                let pni = comp.chunk.add_name(resolved)
+                let _ = comp.chunk.emit(.SetProp(pni))
+                let _ = comp.chunk.emit(.Pop)
+            }
+            .Index { object, index } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let _ = comp.chunk.emit(step_op)
+                if !is_rest { emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)? }
+                let _ = comp.chunk.emit(.SetIndex)
+                let _ = comp.chunk.emit(.Pop)
+            }
+            _ => fail Error.Syntax("invalid assignment target")
+        }
+        return
+    }
+    if !is_rest && comp.with_depth > 0 && (mode == .Var || mode == .Assign) && sp is .Ident(bname) {
+        let bni = comp.chunk.add_name(bname)
+        let _ = comp.chunk.emit(.ResolveWithRef(bni))
+        let _ = comp.chunk.emit(.LoadVar(it_ni))
+        let _ = comp.chunk.emit(step_op)
+        emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.PutWithRef(bni))
+        let _ = comp.chunk.emit(.Pop)
+        return
+    }
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let _ = comp.chunk.emit(step_op)
+    if !is_rest { emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)? }
+    compile_pattern_bind(mut comp, sub_pat, mode, ast, mut chunks, mut heap)?
+}
+
+priv fn compile_array_pat_bind(
+    mut comp: Compiler,
+    items: Vec<ArrPatEntry>,
+    rest: Option<PatId>,
+    mode: BindMode,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let seq = comp.temp_seq
+    comp.temp_seq += 1
+    let _ = comp.chunk.emit(.GetIterator)
+    let it_ni = comp.chunk.add_name("\0it_$seq")
+    let _ = comp.chunk.emit(.DefineLet(it_ni))
+    let err_try = comp.chunk.emit(.PushFinally(0))
+    comp.try_depth += 1
+
+    for i in 0..items.len() {
+        match items[i].pat {
+            .None => {
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let _ = comp.chunk.emit(.IterStep)
+                let _ = comp.chunk.emit(.Pop)
+            }
+            .Some(sub_pat) => {
+                compile_iter_target_bind(mut comp, it_ni, false, sub_pat, items[i].default_val, mode, ast, mut chunks, mut heap)?
+            }
+        }
+    }
+    if rest is .Some(rest_pat) {
+        compile_iter_target_bind(mut comp, it_ni, true, rest_pat, .None, mode, ast, mut chunks, mut heap)?
+    }
+
+    let _ = comp.chunk.emit(.PopTry)
+    comp.try_depth -= 1
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let _ = comp.chunk.emit(.IterClose)
+    let done_jump = comp.chunk.emit(.Jump(0))
+
+    let catch_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(err_try, catch_pc)
+    let _ = comp.chunk.emit(.LoadVar(it_ni))
+    let _ = comp.chunk.emit(.IterCloseOnThrow)
+    let _ = comp.chunk.emit(.Throw)
+
+    let after_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(done_jump, after_pc)
+}
+
+priv fn emit_obj_pat_fetch(mut comp: Compiler, obj_ni: u32, key_ni: Option<u32>, prop_ni: u32) {
+    let _ = comp.chunk.emit(.LoadVar(obj_ni))
+    if key_ni is .Some(kni) {
+        let _ = comp.chunk.emit(.LoadVar(kni))
+        let _ = comp.chunk.emit(.GetIndex)
+    } else {
+        let _ = comp.chunk.emit(.GetProp(prop_ni))
+    }
+}
+
+priv fn compile_obj_pat_entry_bind(
+    mut comp: Compiler,
+    obj_ni: u32,
+    key_ni: Option<u32>,
+    prop_ni: u32,
+    sub_pat: PatId,
+    default_val: Option<ExprId>,
+    mode: BindMode,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let sp = ast.pats[sub_pat.raw.to_u64()].clone()
+    if sp is .Target(teid) {
+        let te = ast.exprs[teid.raw.to_u64()].clone()
+        match te {
+            .Member { object, property } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                emit_obj_pat_fetch(mut comp, obj_ni, key_ni, prop_ni)
+                emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)?
+                let resolved = resolve_prop_name(comp.priv_scopes, property)?
+                let pni = comp.chunk.add_name(resolved)
+                let _ = comp.chunk.emit(.SetProp(pni))
+                let _ = comp.chunk.emit(.Pop)
+            }
+            .Index { object, index } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                emit_obj_pat_fetch(mut comp, obj_ni, key_ni, prop_ni)
+                emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.SetIndex)
+                let _ = comp.chunk.emit(.Pop)
+            }
+            _ => fail Error.Syntax("invalid assignment target")
+        }
+        return
+    }
+    if comp.with_depth > 0 && (mode == .Var || mode == .Assign) && sp is .Ident(bname) {
+        let bni = comp.chunk.add_name(bname)
+        let _ = comp.chunk.emit(.ResolveWithRef(bni))
+        emit_obj_pat_fetch(mut comp, obj_ni, key_ni, prop_ni)
+        emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.PutWithRef(bni))
+        let _ = comp.chunk.emit(.Pop)
+        return
+    }
+    emit_obj_pat_fetch(mut comp, obj_ni, key_ni, prop_ni)
+    emit_apply_default(mut comp, default_val, sub_pat, ast, mut chunks, mut heap)?
+    compile_pattern_bind(mut comp, sub_pat, mode, ast, mut chunks, mut heap)?
+}
+
+priv fn compile_obj_pat_rest_bind(
+    mut comp: Compiler,
+    obj_ni: u32,
+    excl_key_nis: [(Option<u32>, str)],
+    entry_count: u32,
+    rest_pat: PatId,
+    mode: BindMode,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let rp = ast.pats[rest_pat.raw.to_u64()].clone()
+    if rp is .Target(teid) {
+        let te = ast.exprs[teid.raw.to_u64()].clone()
+        match te {
+            .Member { object, property } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis, entry_count)
+                let resolved = resolve_prop_name(comp.priv_scopes, property)?
+                let pni = comp.chunk.add_name(resolved)
+                let _ = comp.chunk.emit(.SetProp(pni))
+                let _ = comp.chunk.emit(.Pop)
+            }
+            .Index { object, index } => {
+                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis, entry_count)
+                let _ = comp.chunk.emit(.SetIndex)
+                let _ = comp.chunk.emit(.Pop)
+            }
+            _ => fail Error.Syntax("invalid assignment target")
+        }
+        return
+    }
+    emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis, entry_count)
+    compile_pattern_bind(mut comp, rest_pat, mode, ast, mut chunks, mut heap)?
+}
+
+priv fn compile_object_pat_bind(
+    mut comp: Compiler,
+    entries: Vec<ObjPatEntry>,
+    rest: Option<PatId>,
+    mode: BindMode,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let seq = comp.temp_seq
+    comp.temp_seq += 1
+    let _ = comp.chunk.emit(.RequireObj)
+    let obj_ni = comp.chunk.add_name("\0ob_$seq")
+    let _ = comp.chunk.emit(.DefineLet(obj_ni))
+    let excl_key_nis: Vec<(Option<u32>, str)> = []
+
+    for ei in 0..entries.len() {
+        let e = entries[ei].clone()
+        if e.computed_key is .Some(ke) {
+            compile_expr(mut comp, ke, ast, mut chunks, mut heap)?
+            let _ = comp.chunk.emit(.ToPropKey)
+            let kni = comp.chunk.add_name("\0ek_${seq}_$ei")
+            let _ = comp.chunk.emit(.DefineLet(kni))
+            excl_key_nis.push((.Some(kni), ""))
+            compile_obj_pat_entry_bind(mut comp, obj_ni, .Some(kni), 0u32, e.pat, e.default_val, mode, ast, mut chunks, mut heap)?
+        } else {
+            excl_key_nis.push((.None, e.key.clone()))
+            let prop_ni = comp.chunk.add_name(e.key)
+            compile_obj_pat_entry_bind(mut comp, obj_ni, .None, prop_ni, e.pat, e.default_val, mode, ast, mut chunks, mut heap)?
+        }
+    }
+    if rest is .Some(rest_pat) {
+        compile_obj_pat_rest_bind(mut comp, obj_ni, excl_key_nis.view_of(), entries.len().to_u32(), rest_pat, mode, ast, mut chunks, mut heap)?
+    }
+}
+
 priv fn compile_pattern_bind(
     mut comp: Compiler,
     pat: PatId,
@@ -1002,289 +1293,10 @@ priv fn compile_pattern_bind(
 ) -> () fails { Error } {
     let p = ast.pats[pat.raw.to_u64()].clone()
     match p {
-        .Ident(name) => {
-            emit_bind_name(mut comp, name, mode)
-        }
-        .Target(teid) => {
-            let te = ast.exprs[teid.raw.to_u64()].clone()
-            match te {
-                .Member { object, property } => {
-                    let seq = comp.temp_seq
-                    comp.temp_seq += 1
-                    let vni = comp.chunk.add_name("\0tv_$seq")
-                    let _ = comp.chunk.emit(.DefineLet(vni))
-                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                    let _ = comp.chunk.emit(.LoadVar(vni))
-                    let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                    let pni = comp.chunk.add_name(resolved)
-                    let _ = comp.chunk.emit(.SetProp(pni))
-                    let _ = comp.chunk.emit(.Pop)
-                }
-                .Index { object, index } => {
-                    let seq = comp.temp_seq
-                    comp.temp_seq += 1
-                    let vni = comp.chunk.add_name("\0tv_$seq")
-                    let _ = comp.chunk.emit(.DefineLet(vni))
-                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                    let _ = comp.chunk.emit(.LoadVar(vni))
-                    let _ = comp.chunk.emit(.SetIndex)
-                    let _ = comp.chunk.emit(.Pop)
-                }
-                .SuperMember(property) => {
-                    let pni = comp.chunk.add_name(property)
-                    let _ = comp.chunk.emit(.SuperSetProp(pni))
-                    let _ = comp.chunk.emit(.Pop)
-                }
-                .SuperIndex(index) => {
-                    let seq = comp.temp_seq
-                    comp.temp_seq += 1
-                    let vni = comp.chunk.add_name("\0tv_$seq")
-                    let _ = comp.chunk.emit(.DefineLet(vni))
-                    let _ = comp.chunk.emit(.SuperCheckThis)
-                    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                    let _ = comp.chunk.emit(.LoadVar(vni))
-                    let _ = comp.chunk.emit(.SuperSetIndex)
-                    let _ = comp.chunk.emit(.Pop)
-                }
-                _ => fail Error.Syntax("invalid assignment target")
-            }
-        }
-        .Array { items, rest } => {
-            let seq = comp.temp_seq
-            comp.temp_seq += 1
-            let _ = comp.chunk.emit(.GetIterator)
-            let it_ni = comp.chunk.add_name("\0it_$seq")
-            let _ = comp.chunk.emit(.DefineLet(it_ni))
-            let err_try = comp.chunk.emit(.PushFinally(0))
-            comp.try_depth += 1
-
-            for i in 0..items.len() {
-                match items[i].pat {
-                    .None => {
-                        let _ = comp.chunk.emit(.LoadVar(it_ni))
-                        let _ = comp.chunk.emit(.IterStep)
-                        let _ = comp.chunk.emit(.Pop)
-                    }
-                    .Some(sub_pat) => {
-                        let sp = ast.pats[sub_pat.raw.to_u64()].clone()
-                        if sp is .Target(teid) {
-                            let te = ast.exprs[teid.raw.to_u64()].clone()
-                            match te {
-                                .Member { object, property } => {
-                                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                    let _ = comp.chunk.emit(.LoadVar(it_ni))
-                                    let _ = comp.chunk.emit(.IterStep)
-                                    emit_apply_default(mut comp, items[i].default_val, sub_pat, ast, mut chunks, mut heap)?
-                                    let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                                    let pni = comp.chunk.add_name(resolved)
-                                    let _ = comp.chunk.emit(.SetProp(pni))
-                                    let _ = comp.chunk.emit(.Pop)
-                                }
-                                .Index { object, index } => {
-                                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                                    let _ = comp.chunk.emit(.LoadVar(it_ni))
-                                    let _ = comp.chunk.emit(.IterStep)
-                                    emit_apply_default(mut comp, items[i].default_val, sub_pat, ast, mut chunks, mut heap)?
-                                    let _ = comp.chunk.emit(.SetIndex)
-                                    let _ = comp.chunk.emit(.Pop)
-                                }
-                                _ => fail Error.Syntax("invalid assignment target")
-                            }
-                        } else if comp.with_depth > 0 && (mode == .Var || mode == .Assign) && sp is .Ident(bname) {
-                            let bni = comp.chunk.add_name(bname)
-                            let _ = comp.chunk.emit(.ResolveWithRef(bni))
-                            let _ = comp.chunk.emit(.LoadVar(it_ni))
-                            let _ = comp.chunk.emit(.IterStep)
-                            emit_apply_default(mut comp, items[i].default_val, sub_pat, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.PutWithRef(bni))
-                            let _ = comp.chunk.emit(.Pop)
-                        } else {
-                            let _ = comp.chunk.emit(.LoadVar(it_ni))
-                            let _ = comp.chunk.emit(.IterStep)
-                            emit_apply_default(mut comp, items[i].default_val, sub_pat, ast, mut chunks, mut heap)?
-                            compile_pattern_bind(mut comp, sub_pat, mode, ast, mut chunks, mut heap)?
-                        }
-                    }
-                }
-            }
-            if rest is .Some(rest_pat) {
-                let rp = ast.pats[rest_pat.raw.to_u64()].clone()
-                if rp is .Target(teid) {
-                    let te = ast.exprs[teid.raw.to_u64()].clone()
-                    match te {
-                        .Member { object, property } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(it_ni))
-                            let _ = comp.chunk.emit(.IterRest)
-                            let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                            let pni = comp.chunk.add_name(resolved)
-                            let _ = comp.chunk.emit(.SetProp(pni))
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        .Index { object, index } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(it_ni))
-                            let _ = comp.chunk.emit(.IterRest)
-                            let _ = comp.chunk.emit(.SetIndex)
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        _ => fail Error.Syntax("invalid assignment target")
-                    }
-                } else {
-                    let _ = comp.chunk.emit(.LoadVar(it_ni))
-                    let _ = comp.chunk.emit(.IterRest)
-                    compile_pattern_bind(mut comp, rest_pat, mode, ast, mut chunks, mut heap)?
-                }
-            }
-
-            let _ = comp.chunk.emit(.PopTry)
-            comp.try_depth -= 1
-            let _ = comp.chunk.emit(.LoadVar(it_ni))
-            let _ = comp.chunk.emit(.IterClose)
-            let done_jump = comp.chunk.emit(.Jump(0))
-
-            let catch_pc = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(err_try, catch_pc)
-            let _ = comp.chunk.emit(.LoadVar(it_ni))
-            let _ = comp.chunk.emit(.IterCloseOnThrow)
-            let _ = comp.chunk.emit(.Throw)
-
-            let after_pc = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(done_jump, after_pc)
-        }
-        .Object { entries, rest } => {
-            let seq = comp.temp_seq
-            comp.temp_seq += 1
-            let _ = comp.chunk.emit(.RequireObj)
-            let obj_ni = comp.chunk.add_name("\0ob_$seq")
-            let _ = comp.chunk.emit(.DefineLet(obj_ni))
-            let excl_key_nis: Vec<(Option<u32>, str)> = []
-
-            for ei in 0..entries.len() {
-                let e = entries[ei].clone()
-                let sp = ast.pats[e.pat.raw.to_u64()].clone()
-                if e.computed_key is .Some(ke) {
-                    compile_expr(mut comp, ke, ast, mut chunks, mut heap)?
-                    let _ = comp.chunk.emit(.ToPropKey)
-                    let kni = comp.chunk.add_name("\0ek_${seq}_$ei")
-                    let _ = comp.chunk.emit(.DefineLet(kni))
-                    excl_key_nis.push((.Some(kni), ""))
-                    if sp is .Target(teid) {
-                        let te = ast.exprs[teid.raw.to_u64()].clone()
-                        match te {
-                            .Member { object, property } => {
-                                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                                let _ = comp.chunk.emit(.LoadVar(kni))
-                                let _ = comp.chunk.emit(.GetIndex)
-                                emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                                let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                                let pni = comp.chunk.add_name(resolved)
-                                let _ = comp.chunk.emit(.SetProp(pni))
-                                let _ = comp.chunk.emit(.Pop)
-                            }
-                            .Index { object, index } => {
-                                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                                let _ = comp.chunk.emit(.LoadVar(kni))
-                                let _ = comp.chunk.emit(.GetIndex)
-                                emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.SetIndex)
-                                let _ = comp.chunk.emit(.Pop)
-                            }
-                            _ => fail Error.Syntax("invalid assignment target")
-                        }
-                    } else if comp.with_depth > 0 && (mode == .Var || mode == .Assign) && sp is .Ident(bname) {
-                        let bni = comp.chunk.add_name(bname)
-                        let _ = comp.chunk.emit(.ResolveWithRef(bni))
-                        let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                        let _ = comp.chunk.emit(.LoadVar(kni))
-                        let _ = comp.chunk.emit(.GetIndex)
-                        emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                        let _ = comp.chunk.emit(.PutWithRef(bni))
-                        let _ = comp.chunk.emit(.Pop)
-                    } else {
-                        let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                        let _ = comp.chunk.emit(.LoadVar(kni))
-                        let _ = comp.chunk.emit(.GetIndex)
-                        emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                        compile_pattern_bind(mut comp, e.pat, mode, ast, mut chunks, mut heap)?
-                    }
-                } else {
-                    excl_key_nis.push((.None, e.key.clone()))
-                    let prop_ni = comp.chunk.add_name(e.key)
-                    if sp is .Target(teid) {
-                        let te = ast.exprs[teid.raw.to_u64()].clone()
-                        match te {
-                            .Member { object, property } => {
-                                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                                let _ = comp.chunk.emit(.GetProp(prop_ni))
-                                emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                                let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                                let pni = comp.chunk.add_name(resolved)
-                                let _ = comp.chunk.emit(.SetProp(pni))
-                                let _ = comp.chunk.emit(.Pop)
-                            }
-                            .Index { object, index } => {
-                                compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                                compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                                let _ = comp.chunk.emit(.GetProp(prop_ni))
-                                emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                                let _ = comp.chunk.emit(.SetIndex)
-                                let _ = comp.chunk.emit(.Pop)
-                            }
-                            _ => fail Error.Syntax("invalid assignment target")
-                        }
-                    } else if comp.with_depth > 0 && (mode == .Var || mode == .Assign) && sp is .Ident(bname) {
-                        let bni = comp.chunk.add_name(bname)
-                        let _ = comp.chunk.emit(.ResolveWithRef(bni))
-                        let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                        let _ = comp.chunk.emit(.GetProp(prop_ni))
-                        emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                        let _ = comp.chunk.emit(.PutWithRef(bni))
-                        let _ = comp.chunk.emit(.Pop)
-                    } else {
-                        let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                        let _ = comp.chunk.emit(.GetProp(prop_ni))
-                        emit_apply_default(mut comp, e.default_val, e.pat, ast, mut chunks, mut heap)?
-                        compile_pattern_bind(mut comp, e.pat, mode, ast, mut chunks, mut heap)?
-                    }
-                }
-            }
-            if rest is .Some(rest_pat) {
-                let rp = ast.pats[rest_pat.raw.to_u64()].clone()
-                if rp is .Target(teid) {
-                    let te = ast.exprs[teid.raw.to_u64()].clone()
-                    match te {
-                        .Member { object, property } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
-                            let resolved = resolve_prop_name(comp.priv_scopes, property)?
-                            let pni = comp.chunk.add_name(resolved)
-                            let _ = comp.chunk.emit(.SetProp(pni))
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        .Index { object, index } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                            emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
-                            let _ = comp.chunk.emit(.SetIndex)
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        _ => fail Error.Syntax("invalid assignment target")
-                    }
-                } else {
-                    emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
-                    compile_pattern_bind(mut comp, rest_pat, mode, ast, mut chunks, mut heap)?
-                }
-            }
-        }
+        .Ident(name) => emit_bind_name(mut comp, name, mode)
+        .Target(teid) => compile_pattern_target(mut comp, teid, ast, mut chunks, mut heap)?
+        .Array { items, rest } => compile_array_pat_bind(mut comp, items, rest, mode, ast, mut chunks, mut heap)?
+        .Object { entries, rest } => compile_object_pat_bind(mut comp, entries, rest, mode, ast, mut chunks, mut heap)?
     }
 }
 
@@ -1335,6 +1347,90 @@ priv fn push_pat_exprs(ast: AstArena, pid: PatId, mut exprs: Vec<ExprId>) {
     }
 }
 
+priv fn step_for_let_stmt(
+    ast: AstArena,
+    sid: StmtId,
+    mut stmts: Vec<StmtId>,
+    mut exprs: Vec<ExprId>,
+) -> bool {
+    match ast.stmts[sid.raw.to_u64()] {
+        .FnDecl { .. } | .ClassDecl { .. } | .With { .. } => return true
+        .Empty | .Break(_) | .Continue(_) | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
+        .ExportDecl { stmt, .. } => stmts.push(stmt)
+        .ExportDefault { expr, stmt, .. } => {
+            if expr is .Some(e) { exprs.push(e) }
+            if stmt is .Some(s) { stmts.push(s) }
+        }
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                push_pat_exprs(ast, d.pat, mut exprs)
+                if d.init is .Some(ie) { exprs.push(ie) }
+            }
+        }
+        .Switch { disc, cases } => {
+            exprs.push(disc)
+            for c in cases {
+                if c.match_expr is .Some(me) { exprs.push(me) }
+                for s in c.stmts { stmts.push(s) }
+            }
+        }
+        .ForOf { target, iterable, body: fb, .. } => {
+            push_for_target_exprs(ast, target, mut exprs)
+            exprs.push(iterable)
+            stmts.push(fb)
+        }
+        .ForIn { target, init: finit, object, body: fb } => {
+            if finit is .Some(ie) { exprs.push(ie) }
+            push_for_target_exprs(ast, target, mut exprs)
+            exprs.push(object)
+            stmts.push(fb)
+        }
+        .Try { try_body, catch_param, catch_body, finally_body } => {
+            for s in try_body { stmts.push(s) }
+            if catch_param is .Some(cp) { push_pat_exprs(ast, cp, mut exprs) }
+            if catch_body is .Some(cb) { for s in cb { stmts.push(s) } }
+            if finally_body is .Some(fb) { for s in fb { stmts.push(s) } }
+        }
+        .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
+        | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
+            push_common_stmt_children(ast, sid, mut stmts, mut exprs)
+        }
+    }
+    false
+}
+
+priv fn step_for_let_expr(ast: AstArena, eid: ExprId, mut exprs: Vec<ExprId>) -> bool {
+    match ast.exprs[eid.raw.to_u64()] {
+        .FnExpr { .. } | .ClassExpr { .. } => return true
+        .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
+        | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget | .ImportMeta | .SuperMember(_) => {}
+        .DynamicImport { specifier, options, .. } => {
+            exprs.push(specifier)
+            if options is .Some(o) { exprs.push(o) }
+        }
+        .Yield { value, .. } => if value is .Some(e) { exprs.push(e) }
+        .Unary { rhs, .. } => exprs.push(rhs)
+        .Update { target, .. } => exprs.push(target)
+        .Assign { target, value, .. } => { exprs.push(target); exprs.push(value) }
+        .DestructAssign { pat, value } => { push_pat_exprs(ast, pat, mut exprs); exprs.push(value) }
+        .Call { callee, .. } | .OptCall { callee, .. } => {
+            if ast.exprs[callee.raw.to_u64()] is .Ident(nm) && nm == "eval" { return true }
+            push_common_expr_children(ast, eid, mut exprs)
+        }
+        .SuperCall(args) => for a in args { exprs.push(a.expr) }
+        .TaggedTemplate { tag, exprs: tes, .. } => {
+            exprs.push(tag)
+            for e in tes { exprs.push(e) }
+        }
+        .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
+        | .Binary { .. } | .Ternary { .. } | .Member { .. } | .OptMember { .. }
+        | .Index { .. } | .OptIndex { .. } | .New { .. } | .ToString(_) | .SuperIndex(_) => {
+            push_common_expr_children(ast, eid, mut exprs)
+        }
+    }
+    false
+}
+
 priv fn for_let_needs_per_iter_env(
     ast: AstArena,
     init: Option<StmtId>,
@@ -1347,147 +1443,13 @@ priv fn for_let_needs_per_iter_env(
     let exprs: Vec<ExprId> = []
     if cond is .Some(ce) { exprs.push(ce) }
     if update is .Some(ue) { exprs.push(ue) }
-
     while !stmts.is_empty() || !exprs.is_empty() {
         if stmts.try_pop() is .Some(sid) {
-            match ast.stmts[sid.raw.to_u64()] {
-                .FnDecl { .. } | .ClassDecl { .. } | .With { .. } => return true
-                .Empty | .Break(_) | .Continue(_) | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
-                .ExportDecl { stmt, .. } => stmts.push(stmt)
-                .ExportDefault { expr, stmt, .. } => {
-                    if expr is .Some(e) { exprs.push(e) }
-                    if stmt is .Some(s) { stmts.push(s) }
-                }
-                .VarDecl { decls, .. } => {
-                    for d in decls {
-                        push_pat_exprs(ast, d.pat, mut exprs)
-                        if d.init is .Some(ie) { exprs.push(ie) }
-                    }
-                }
-                .Return(opt_e) => if opt_e is .Some(e) { exprs.push(e) }
-                .Throw(e) | .Expr(e) => exprs.push(e)
-                .Labeled { body: b, .. } => stmts.push(b)
-                .Block(ss) => for s in ss { stmts.push(s) }
-                .If { cond: c, then_branch, else_branch } => {
-                    exprs.push(c)
-                    stmts.push(then_branch)
-                    if else_branch is .Some(eb) { stmts.push(eb) }
-                }
-                .Switch { disc, cases } => {
-                    exprs.push(disc)
-                    for c in cases {
-                        if c.match_expr is .Some(me) { exprs.push(me) }
-                        for s in c.stmts { stmts.push(s) }
-                    }
-                }
-                .While { cond: c, body: b } | .DoWhile { body: b, cond: c } => {
-                    exprs.push(c)
-                    stmts.push(b)
-                }
-                .For { init: fi, cond: fc, update: fu, body: fb } => {
-                    if fi is .Some(s) { stmts.push(s) }
-                    if fc is .Some(e) { exprs.push(e) }
-                    if fu is .Some(e) { exprs.push(e) }
-                    stmts.push(fb)
-                }
-                .ForOf { target, iterable, body: fb, .. } => {
-                    match target {
-                        .Decl { pat, .. } | .AssignPat(pat) => push_pat_exprs(ast, pat, mut exprs)
-                        .Assign(e) => exprs.push(e)
-                    }
-                    exprs.push(iterable)
-                    stmts.push(fb)
-                }
-                .ForIn { target, init: finit, object, body: fb } => {
-                    if finit is .Some(ie) { exprs.push(ie) }
-                    match target {
-                        .Decl { pat, .. } | .AssignPat(pat) => push_pat_exprs(ast, pat, mut exprs)
-                        .Assign(e) => exprs.push(e)
-                    }
-                    exprs.push(object)
-                    stmts.push(fb)
-                }
-                .Try { try_body, catch_param, catch_body, finally_body } => {
-                    for s in try_body { stmts.push(s) }
-                    if catch_param is .Some(cp) { push_pat_exprs(ast, cp, mut exprs) }
-                    if catch_body is .Some(cb) { for s in cb { stmts.push(s) } }
-                    if finally_body is .Some(fb) { for s in fb { stmts.push(s) } }
-                }
-            }
+            if step_for_let_stmt(ast, sid, mut stmts, mut exprs) { return true }
             continue
         }
         if exprs.try_pop() is .Some(eid) {
-            match ast.exprs[eid.raw.to_u64()] {
-                .FnExpr { .. } | .ClassExpr { .. } => return true
-                .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-                | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget | .ImportMeta => {}
-                .DynamicImport { specifier, options, .. } => {
-                    exprs.push(specifier)
-                    if options is .Some(o) { exprs.push(o) }
-                }
-                .ArrayLit(items) => {
-                    for it in items {
-                        if it.expr is .Some(e) { exprs.push(e) }
-                    }
-                }
-                .ObjectLit(entries) => {
-                    for en in entries {
-                        match en {
-                            .Prop { val, .. } | .Getter { val, .. } | .Setter { val, .. } => exprs.push(val)
-                            .GetterComputed { key_expr, val } | .SetterComputed { key_expr, val } | .Computed { key_expr, val } => {
-                                exprs.push(key_expr)
-                                exprs.push(val)
-                            }
-                            .ShorthandInit { default_val, .. } => exprs.push(default_val)
-                            .Spread(e) | .SpreadTrailing(e) => exprs.push(e)
-                        }
-                    }
-                }
-                .Seq(es) => for e in es { exprs.push(e) }
-                .Yield { value, .. } => if value is .Some(e) { exprs.push(e) }
-                .PrivateIn { rhs, .. } | .Unary { rhs, .. } => exprs.push(rhs)
-                .Update { target, .. } => exprs.push(target)
-                .Binary { lhs, rhs, .. } => {
-                    exprs.push(lhs)
-                    exprs.push(rhs)
-                }
-                .Ternary { cond: c, then_expr, else_expr } => {
-                    exprs.push(c)
-                    exprs.push(then_expr)
-                    exprs.push(else_expr)
-                }
-                .Assign { target, value, .. } => {
-                    exprs.push(target)
-                    exprs.push(value)
-                }
-                .DestructAssign { pat, value } => {
-                    push_pat_exprs(ast, pat, mut exprs)
-                    exprs.push(value)
-                }
-                .Member { object, .. } | .OptMember { object, .. } => exprs.push(object)
-                .Index { object, index } | .OptIndex { object, index } => {
-                    exprs.push(object)
-                    exprs.push(index)
-                }
-                .Call { callee, args } | .OptCall { callee, args } => {
-                    if ast.exprs[callee.raw.to_u64()] is .Ident(nm) && nm == "eval" {
-                        return true
-                    }
-                    exprs.push(callee)
-                    for a in args { exprs.push(a.expr) }
-                }
-                .New { callee, args } => {
-                    exprs.push(callee)
-                    for a in args { exprs.push(a.expr) }
-                }
-                .SuperCall(args) => for a in args { exprs.push(a.expr) }
-                .TaggedTemplate { tag, exprs: tes, .. } => {
-                    exprs.push(tag)
-                    for e in tes { exprs.push(e) }
-                }
-                .ToString(e) | .SuperIndex(e) => exprs.push(e)
-                .SuperMember(_) => {}
-            }
+            if step_for_let_expr(ast, eid, mut exprs) { return true }
         }
     }
     false
@@ -1570,15 +1532,12 @@ priv fn collect_script_decl_names(
     }
 }
 
-priv fn collect_annex_b_in_block(
+priv fn collect_block_lex_and_plain_fns(
     ast: AstArena,
     stmts: Vec<StmtId>,
-    blocked: Vec<str>,
-    mut eligible_sids: Vec<u32>,
-    mut hoist_names: Vec<str>,
+    mut non_fn_lex: Vec<str>,
+    mut plain_fn_names: Vec<str>,
 ) {
-    let non_fn_lex: Vec<str> = []
-    let plain_fn_names: Vec<str> = []
     for sid in stmts {
         match ast.stmts[sid.raw.to_u64()] {
             .VarDecl { kind, decls } => {
@@ -1591,33 +1550,42 @@ priv fn collect_annex_b_in_block(
             }
             .FnDecl { name, is_async, is_generator, .. } => {
                 if !name.is_empty() {
-                    if is_async || is_generator {
-                        non_fn_lex.push(name.clone())
-                    } else {
-                        plain_fn_names.push(name.clone())
-                    }
+                    if is_async || is_generator { non_fn_lex.push(name.clone()) }
+                    else { plain_fn_names.push(name.clone()) }
                 }
             }
             _ => {}
         }
     }
+}
+
+priv fn extend_unique_names(mut dst: Vec<str>, src: Vec<str>) {
+    for nm in src {
+        if !dst.contains(nm) { dst.push(nm.clone()) }
+    }
+}
+
+priv fn collect_annex_b_in_block(
+    ast: AstArena,
+    stmts: Vec<StmtId>,
+    blocked: Vec<str>,
+    mut eligible_sids: Vec<u32>,
+    mut hoist_names: Vec<str>,
+) {
+    let non_fn_lex: Vec<str> = []
+    let plain_fn_names: Vec<str> = []
+    collect_block_lex_and_plain_fns(ast, stmts, mut non_fn_lex, mut plain_fn_names)
     for sid in stmts {
         if ast.stmts[sid.raw.to_u64()] is .FnDecl { name, is_async: false, is_generator: false, .. } {
             if !name.is_empty() && !blocked.contains(name) && !non_fn_lex.contains(name) {
                 eligible_sids.push(sid.raw)
-                if !hoist_names.contains(name) {
-                    hoist_names.push(name.clone())
-                }
+                if !hoist_names.contains(name) { hoist_names.push(name.clone()) }
             }
         }
     }
     let child_blocked = blocked.clone()
-    for nm in non_fn_lex {
-        if !child_blocked.contains(nm) { child_blocked.push(nm.clone()) }
-    }
-    for nm in plain_fn_names {
-        if !child_blocked.contains(nm) { child_blocked.push(nm.clone()) }
-    }
+    extend_unique_names(mut child_blocked, non_fn_lex)
+    extend_unique_names(mut child_blocked, plain_fn_names)
     for sid in stmts {
         if !(ast.stmts[sid.raw.to_u64()] is .FnDecl { .. }) {
             collect_annex_b_in_stmt(ast, sid, child_blocked, mut eligible_sids, mut hoist_names)
@@ -1723,6 +1691,46 @@ priv fn validate_no_dup_names(names: Vec<str>) -> () fails { Error } {
     }
 }
 
+priv fn push_checked_scope_lex(
+    mut lex_names: Vec<str>,
+    plain_fn_names: Vec<str>,
+    extra_lex: Vec<str>,
+    name: str,
+) -> () fails { Error } {
+    if lex_names.contains(name) || plain_fn_names.contains(name) || extra_lex.contains(name) {
+        fail Error.Syntax("Identifier '$name' has already been declared")
+    }
+    lex_names.push(name.clone())
+}
+
+priv fn validate_scope_fn_decl(
+    name: str,
+    is_async: bool,
+    is_generator: bool,
+    is_strict: bool,
+    is_top_or_fn: bool,
+    extra_lex: Vec<str>,
+    mut lex_names: Vec<str>,
+    mut plain_fn_names: Vec<str>,
+    mut var_names: Vec<str>,
+) -> () fails { Error } {
+    if is_top_or_fn {
+        var_names.push(name.clone())
+        return
+    }
+    if lex_names.contains(name) || extra_lex.contains(name) {
+        fail Error.Syntax("Identifier '$name' has already been declared")
+    }
+    if is_async || is_generator || is_strict {
+        if plain_fn_names.contains(name) {
+            fail Error.Syntax("Identifier '$name' has already been declared")
+        }
+        lex_names.push(name.clone())
+    } else {
+        plain_fn_names.push(name.clone())
+    }
+}
+
 priv fn validate_scope_decls(
     ast: AstArena,
     stmts: Vec<StmtId>,
@@ -1741,47 +1749,19 @@ priv fn validate_scope_decls(
                 if is_lex_var_kind(kind) {
                     let bnames: Vec<str> = []
                     for d in decls { collect_pat_names(ast, d.pat, mut bnames) }
-                    for nm in bnames {
-                        if lex_names.contains(nm) || plain_fn_names.contains(nm) || extra_lex.contains(nm) {
-                            fail Error.Syntax("Identifier '$nm' has already been declared")
-                        }
-                        lex_names.push(nm.clone())
-                    }
+                    for nm in bnames { push_checked_scope_lex(mut lex_names, plain_fn_names, extra_lex, nm)? }
                 }
             }
-            .ClassDecl { name, .. } => {
-                if lex_names.contains(name) || plain_fn_names.contains(name) || extra_lex.contains(name) {
-                    fail Error.Syntax("Identifier '$name' has already been declared")
-                }
-                lex_names.push(name.clone())
-            }
+            .ClassDecl { name, .. } => push_checked_scope_lex(mut lex_names, plain_fn_names, extra_lex, name)?
             .FnDecl { name, is_async, is_generator, .. } => {
-                if is_top_or_fn {
-                    var_names.push(name.clone())
-                } else {
-                    let is_plain = !is_async && !is_generator
-                    if lex_names.contains(name) || extra_lex.contains(name) {
-                        fail Error.Syntax("Identifier '$name' has already been declared")
-                    }
-                    if !is_plain || is_strict {
-                        if plain_fn_names.contains(name) {
-                            fail Error.Syntax("Identifier '$name' has already been declared")
-                        }
-                        lex_names.push(name.clone())
-                    } else {
-                        plain_fn_names.push(name.clone())
-                    }
-                }
+                validate_scope_fn_decl(name, is_async, is_generator, is_strict, is_top_or_fn, extra_lex, mut lex_names, mut plain_fn_names, mut var_names)?
             }
             _ => {}
         }
         collect_var_decls_stmt(ast, sid, mut var_names)
     }
     for vn in var_names {
-        if lex_names.contains(vn) || plain_fn_names.contains(vn) {
-            fail Error.Syntax("Identifier '$vn' has already been declared")
-        }
-        if extra_forbids_var && extra_lex.contains(vn) {
+        if lex_names.contains(vn) || plain_fn_names.contains(vn) || (extra_forbids_var && extra_lex.contains(vn)) {
             fail Error.Syntax("Identifier '$vn' has already been declared")
         }
     }
@@ -1863,101 +1843,176 @@ priv fn push_common_expr_children(ast: AstArena, eid: ExprId, mut work_exprs: Ve
     }
 }
 
+priv fn is_reserved_flat_name(nm: str) -> bool {
+    nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0")
+}
+
+priv fn fast_frame_params_ok(param_names: Vec<str>) -> bool {
+    for i in 0..param_names.len() {
+        let pn = param_names[i]
+        if is_reserved_flat_name(pn) { return false }
+        let j = i + 1
+        while j < param_names.len() {
+            if param_names[j] == pn { return false }
+            j += 1
+        }
+    }
+    true
+}
+
+priv fn fast_frame_step_stmt(
+    ast: AstArena,
+    sid: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
+) -> bool {
+    match ast.stmts[sid.raw.to_u64()] {
+        .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
+        | .Try { .. } | .Switch { .. } | .ForIn { .. } | .ForOf { .. }
+        | .ImportDecl { .. } | .ExportDecl { .. } | .ExportDefault { .. }
+        | .ExportNamed { .. } | .ExportAll { .. } => return false
+        .Empty | .Break(_) | .Continue(_) => {}
+        .VarDecl { kind, decls } => {
+            if kind == .Using || kind == .AwaitUsing { return false }
+            for d in decls {
+                let .Ident(nm) = ast.pats[d.pat.raw.to_u64()] else { return false }
+                if is_reserved_flat_name(nm) { return false }
+                if d.init is .Some(ie) { work_exprs.push(ie) }
+            }
+        }
+        .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
+        | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
+            push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
+        }
+    }
+    true
+}
+
+priv fn fast_frame_step_expr(
+    ast: AstArena,
+    eid: ExprId,
+    is_arrow: bool,
+    mut uses_this: bool,
+    mut work_exprs: Vec<ExprId>,
+) -> bool {
+    match ast.exprs[eid.raw.to_u64()] {
+        .FnExpr { .. } | .ClassExpr { .. } | .DestructAssign { .. }
+        | .SuperCall(_) | .SuperMember(_) | .SuperIndex(_) | .NewTarget | .ImportMeta | .DynamicImport { .. }
+        | .Yield { .. } | .OptMember { .. } | .OptIndex { .. } | .OptCall { .. }
+        | .TaggedTemplate { .. } => return false
+        .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
+        | .Bool(_) | .Null | .Undefined => {}
+        .Ident(nm) => {
+            if nm == "eval" || nm == "arguments" { return false }
+            if !is_arrow && nm == "this" { uses_this = true }
+        }
+        .Unary { op, rhs } => {
+            if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) { return false }
+            work_exprs.push(rhs)
+        }
+        .Update { target, .. } => {
+            if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" { return false }
+            work_exprs.push(target)
+        }
+        .Assign { op, target, value, .. } => {
+            if (op == .And || op == .Or || op == .Nullish) && !(ast.exprs[target.raw.to_u64()] is .Ident(_)) {
+                return false
+            }
+            if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" { return false }
+            work_exprs.push(target)
+            work_exprs.push(value)
+        }
+        .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
+        | .Binary { .. } | .Ternary { .. } | .Member { .. } | .Index { .. }
+        | .Call { .. } | .New { .. } | .ToString(_) => {
+            push_common_expr_children(ast, eid, mut work_exprs)
+        }
+    }
+    true
+}
+
 priv fn fast_frame_mode(
     ast: AstArena,
     stmts: Vec<StmtId>,
     is_arrow: bool,
     param_names: Vec<str>,
 ) -> Option<bool> {
-    for i in 0..param_names.len() {
-        let pn = param_names[i]
-        if pn == "eval" || pn == "arguments" || pn == "this" || pn.starts_with("\0") {
-            return .None
-        }
-        let j = i + 1
-        while j < param_names.len() {
-            if param_names[j] == pn { return .None }
-            j += 1
-        }
-    }
+    if !fast_frame_params_ok(param_names) { return .None }
     let uses_this = false
     let work_stmts: Vec<StmtId> = stmts.clone()
     let work_exprs: Vec<ExprId> = []
     while !work_stmts.is_empty() || !work_exprs.is_empty() {
         if work_stmts.try_pop() is .Some(sid) {
-            match ast.stmts[sid.raw.to_u64()] {
-                .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
-                | .Try { .. } | .Switch { .. } | .ForIn { .. } | .ForOf { .. }
-                | .ImportDecl { .. } | .ExportDecl { .. } | .ExportDefault { .. }
-                | .ExportNamed { .. } | .ExportAll { .. } => return .None
-                .Empty | .Break(_) | .Continue(_) => {}
-                .VarDecl { kind, decls } => {
-                    if kind == .Using || kind == .AwaitUsing { return .None }
-                    for d in decls {
-                        if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
-                            if nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0") {
-                                return .None
-                            }
-                        } else {
-                            return .None
-                        }
-                        if d.init is .Some(ie) { work_exprs.push(ie) }
-                    }
-                }
-                .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
-                | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
-                    push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
-                }
-            }
+            if !fast_frame_step_stmt(ast, sid, mut work_stmts, mut work_exprs) { return .None }
             continue
         }
         if work_exprs.try_pop() is .Some(eid) {
-            match ast.exprs[eid.raw.to_u64()] {
-                .FnExpr { .. } | .ClassExpr { .. } | .DestructAssign { .. }
-                | .SuperCall(_) | .SuperMember(_) | .SuperIndex(_) | .NewTarget | .ImportMeta | .DynamicImport { .. }
-                | .Yield { .. } | .OptMember { .. } | .OptIndex { .. } | .OptCall { .. }
-                | .TaggedTemplate { .. } => return .None
-                .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-                | .Bool(_) | .Null | .Undefined => {}
-                .Ident(nm) => {
-                    if nm == "eval" || nm == "arguments" {
-                        return .None
-                    }
-                    if !is_arrow && nm == "this" {
-                        uses_this = true
-                    }
-                }
-                .Unary { op, rhs } => {
-                    if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) {
-                        return .None
-                    }
-                    work_exprs.push(rhs)
-                }
-                .Update { target, .. } => {
-                    if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" {
-                        return .None
-                    }
-                    work_exprs.push(target)
-                }
-                .Assign { op, target, value, .. } => {
-                    if (op == .And || op == .Or || op == .Nullish) && !(ast.exprs[target.raw.to_u64()] is .Ident(_)) {
-                        return .None
-                    }
-                    if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" {
-                        return .None
-                    }
-                    work_exprs.push(target)
-                    work_exprs.push(value)
-                }
-                .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
-                | .Binary { .. } | .Ternary { .. } | .Member { .. } | .Index { .. }
-                | .Call { .. } | .New { .. } | .ToString(_) => {
-                    push_common_expr_children(ast, eid, mut work_exprs)
-                }
-            }
+            if !fast_frame_step_expr(ast, eid, is_arrow, mut uses_this, mut work_exprs) { return .None }
         }
     }
     .Some(uses_this)
+}
+
+priv fn flat_locals_step_stmt(
+    ast: AstArena,
+    sid: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
+) -> bool {
+    match ast.stmts[sid.raw.to_u64()] {
+        .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
+        | .Try { .. } | .Switch { .. } | .ForIn { .. } | .ForOf { .. } => return false
+        .Empty | .Break(_) | .Continue(_) | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
+        .ExportDecl { stmt, .. } => work_stmts.push(stmt)
+        .ExportDefault { expr, stmt, .. } => {
+            if expr is .Some(e) { work_exprs.push(e) }
+            if stmt is .Some(s) { work_stmts.push(s) }
+        }
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                push_pat_exprs(ast, d.pat, mut work_exprs)
+                if d.init is .Some(ie) { work_exprs.push(ie) }
+            }
+        }
+        .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
+        | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
+            push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
+        }
+    }
+    true
+}
+
+priv fn flat_locals_step_expr(ast: AstArena, eid: ExprId, mut work_exprs: Vec<ExprId>) -> bool {
+    match ast.exprs[eid.raw.to_u64()] {
+        .FnExpr { .. } | .ClassExpr { .. } => return false
+        .Ident(nm) => if nm == "eval" { return false }
+        .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
+        | .Bool(_) | .Null | .Undefined | .NewTarget | .ImportMeta | .SuperMember(_) => {}
+        .DynamicImport { specifier, options, .. } => {
+            work_exprs.push(specifier)
+            if options is .Some(o) { work_exprs.push(o) }
+        }
+        .Yield { value, .. } => if value is .Some(e) { work_exprs.push(e) }
+        .Unary { op, rhs } => {
+            if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) { return false }
+            work_exprs.push(rhs)
+        }
+        .Update { target, .. } => work_exprs.push(target)
+        .Assign { target, value, .. } => { work_exprs.push(target); work_exprs.push(value) }
+        .DestructAssign { pat, value } => { push_pat_exprs(ast, pat, mut work_exprs); work_exprs.push(value) }
+        .SuperCall(args) => for a in args { work_exprs.push(a.expr) }
+        .TaggedTemplate { tag, exprs: tes, .. } => {
+            work_exprs.push(tag)
+            for e in tes { work_exprs.push(e) }
+        }
+        .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
+        | .Binary { .. } | .Ternary { .. } | .Member { .. } | .OptMember { .. }
+        | .Index { .. } | .OptIndex { .. } | .Call { .. } | .OptCall { .. }
+        | .New { .. } | .ToString(_) | .SuperIndex(_) => {
+            push_common_expr_children(ast, eid, mut work_exprs)
+        }
+    }
+    true
 }
 
 priv fn stmts_and_exprs_allow_flat_locals(
@@ -1967,66 +2022,11 @@ priv fn stmts_and_exprs_allow_flat_locals(
 ) -> bool {
     while !work_stmts.is_empty() || !work_exprs.is_empty() {
         if work_stmts.try_pop() is .Some(sid) {
-            match ast.stmts[sid.raw.to_u64()] {
-                .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
-                | .Try { .. } | .Switch { .. } | .ForIn { .. } | .ForOf { .. } => return false
-                .Empty | .Break(_) | .Continue(_) | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
-                .ExportDecl { stmt, .. } => work_stmts.push(stmt)
-                .ExportDefault { expr, stmt, .. } => {
-                    if expr is .Some(e) { work_exprs.push(e) }
-                    if stmt is .Some(s) { work_stmts.push(s) }
-                }
-                .VarDecl { decls, .. } => {
-                    for d in decls {
-                        push_pat_exprs(ast, d.pat, mut work_exprs)
-                        if d.init is .Some(ie) { work_exprs.push(ie) }
-                    }
-                }
-                .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
-                | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
-                    push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
-                }
-            }
+            if !flat_locals_step_stmt(ast, sid, mut work_stmts, mut work_exprs) { return false }
             continue
         }
         if work_exprs.try_pop() is .Some(eid) {
-            match ast.exprs[eid.raw.to_u64()] {
-                .FnExpr { .. } | .ClassExpr { .. } => return false
-                .Ident(nm) => if nm == "eval" { return false }
-                .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-                | .Bool(_) | .Null | .Undefined | .NewTarget | .ImportMeta | .SuperMember(_) => {}
-                .DynamicImport { specifier, options, .. } => {
-                    work_exprs.push(specifier)
-                    if options is .Some(o) { work_exprs.push(o) }
-                }
-                .Yield { value, .. } => if value is .Some(e) { work_exprs.push(e) }
-                .Unary { op, rhs } => {
-                    if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) {
-                        return false
-                    }
-                    work_exprs.push(rhs)
-                }
-                .Update { target, .. } => work_exprs.push(target)
-                .Assign { target, value, .. } => {
-                    work_exprs.push(target)
-                    work_exprs.push(value)
-                }
-                .DestructAssign { pat, value } => {
-                    push_pat_exprs(ast, pat, mut work_exprs)
-                    work_exprs.push(value)
-                }
-                .SuperCall(args) => for a in args { work_exprs.push(a.expr) }
-                .TaggedTemplate { tag, exprs: tes, .. } => {
-                    work_exprs.push(tag)
-                    for e in tes { work_exprs.push(e) }
-                }
-                .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
-                | .Binary { .. } | .Ternary { .. } | .Member { .. } | .OptMember { .. }
-                | .Index { .. } | .OptIndex { .. } | .Call { .. } | .OptCall { .. }
-                | .New { .. } | .ToString(_) | .SuperIndex(_) => {
-                    push_common_expr_children(ast, eid, mut work_exprs)
-                }
-            }
+            if !flat_locals_step_expr(ast, eid, mut work_exprs) { return false }
         }
     }
     true

@@ -77,101 +77,83 @@ priv fn detect_arrow(p: Parser) -> Option<ArrowLookahead> {
     .None
 }
 
+priv fn expr_to_pat_with_default(mut ast: AstArena, val_id: ExprId) -> Option<(PatId, Option<ExprId>)> {
+    let val = ast.exprs[val_id.raw.to_u64()].clone()
+    match val {
+        .Assign { op, target, value, .. } if op == .Set => {
+            let .Some(sp) = expr_to_assign_pattern(mut ast, target) else { return .None }
+            .Some((sp, .Some(value)))
+        }
+        .DestructAssign { pat, value } => .Some((pat, .Some(value)))
+        _ => {
+            let .Some(sp) = expr_to_assign_pattern(mut ast, val_id) else { return .None }
+            .Some((sp, .None))
+        }
+    }
+}
+
+priv fn array_lit_to_assign_pattern(mut ast: AstArena, items: Vec<ArrayItem>) -> Option<PatId> {
+    let out_items: Vec<ArrPatEntry> = []
+    let rest: Option<PatId> = .None
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.is_spread {
+            if i + 1 != items.len() || it.trailing_comma { return .None }
+            let .Some(se) = it.expr else { return .None }
+            if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
+            let .Some(rpat) = expr_to_assign_pattern(mut ast, se) else { return .None }
+            rest = .Some(rpat)
+            break
+        }
+        let .Some(ie) = it.expr else {
+            out_items.push(ArrPatEntry {})
+            continue
+        }
+        let .Some((sp, def_v)) = expr_to_pat_with_default(mut ast, ie) else { return .None }
+        out_items.push(ArrPatEntry { pat: .Some(sp), default_val: def_v })
+    }
+    .Some(ast_add_pat(mut ast, .Array { items: move out_items, rest }))
+}
+
+priv fn obj_lit_to_assign_pattern(mut ast: AstArena, entries: Vec<ObjEntry>) -> Option<PatId> {
+    let out_entries: Vec<ObjPatEntry> = []
+    let rest: Option<PatId> = .None
+    for i in 0..entries.len() {
+        let ent = entries[i].clone()
+        match ent {
+            .SpreadTrailing(_) => return .None
+            .Spread(se) => {
+                if i + 1 != entries.len() { return .None }
+                if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
+                let .Some(rpat) = expr_to_assign_pattern(mut ast, se) else { return .None }
+                rest = .Some(rpat)
+                break
+            }
+            .ShorthandInit { key, default_val } => {
+                let ip = ast_add_pat(mut ast, .Ident(key.clone()))
+                out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat: ip, default_val: .Some(default_val) })
+            }
+            .Prop { key, val } => {
+                let .Some((sp, def_v)) = expr_to_pat_with_default(mut ast, val) else { return .None }
+                out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat: sp, default_val: def_v })
+            }
+            .Computed { key_expr, val } => {
+                let .Some((sp, def_v)) = expr_to_pat_with_default(mut ast, val) else { return .None }
+                out_entries.push(ObjPatEntry { key: "", computed_key: .Some(key_expr), pat: sp, default_val: def_v })
+            }
+            _ => return .None
+        }
+    }
+    .Some(ast_add_pat(mut ast, .Object { entries: move out_entries, rest }))
+}
+
 priv fn expr_to_assign_pattern(mut ast: AstArena, eid: ExprId) -> Option<PatId> {
     let expr = ast.exprs[eid.raw.to_u64()].clone()
     match expr {
         .Ident(nm) => .Some(ast_add_pat(mut ast, .Ident(move nm)))
         .Member { .. } | .Index { .. } | .SuperMember(_) | .SuperIndex(_) => .Some(ast_add_pat(mut ast, .Target(eid)))
-        .ArrayLit(items) => {
-            let out_items: Vec<ArrPatEntry> = []
-            let rest: Option<PatId> = .None
-            for i in 0..items.len() {
-                let it = items[i]
-                if it.is_spread {
-                    if i + 1 != items.len() || it.trailing_comma { return .None }
-                    let .Some(se) = it.expr else { return .None }
-                    if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
-                    let .Some(rpat) = expr_to_assign_pattern(mut ast, se) else { return .None }
-                    rest = .Some(rpat)
-                    break
-                }
-                match it.expr {
-                    .None => out_items.push(ArrPatEntry {})
-                    .Some(ie) => {
-                        let ie_val = ast.exprs[ie.raw.to_u64()].clone()
-                        match ie_val {
-                            .Assign { op, target, value, .. } if op == .Set => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, target) else { return .None }
-                                out_items.push(ArrPatEntry { pat: .Some(sp), default_val: .Some(value) })
-                            }
-                            .DestructAssign { pat, value } => {
-                                out_items.push(ArrPatEntry { pat: .Some(pat), default_val: .Some(value) })
-                            }
-                            _ => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, ie) else { return .None }
-                                out_items.push(ArrPatEntry { pat: .Some(sp), default_val: .None })
-                            }
-                        }
-                    }
-                }
-            }
-            .Some(ast_add_pat(mut ast, .Array { items: move out_items, rest }))
-        }
-        .ObjectLit(entries) => {
-            let out_entries: Vec<ObjPatEntry> = []
-            let rest: Option<PatId> = .None
-            for i in 0..entries.len() {
-                let ent = entries[i].clone()
-                match ent {
-                    .SpreadTrailing(_) => return .None
-                    .Spread(se) => {
-                        if i + 1 != entries.len() { return .None }
-                        if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
-                        let .Some(rpat) = expr_to_assign_pattern(mut ast, se) else { return .None }
-                        rest = .Some(rpat)
-                        break
-                    }
-                    .ShorthandInit { key, default_val } => {
-                        let ip = ast_add_pat(mut ast, .Ident(key.clone()))
-                        out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat: ip, default_val: .Some(default_val) })
-                    }
-                    .Prop { key, val } => {
-                        let vv = ast.exprs[val.raw.to_u64()].clone()
-                        match vv {
-                            .Assign { op, target, value, .. } if op == .Set => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, target) else { return .None }
-                                out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat: sp, default_val: .Some(value) })
-                            }
-                            .DestructAssign { pat, value } => {
-                                out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat, default_val: .Some(value) })
-                            }
-                            _ => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, val) else { return .None }
-                                out_entries.push(ObjPatEntry { key: move key, computed_key: .None, pat: sp, default_val: .None })
-                            }
-                        }
-                    }
-                    .Computed { key_expr, val } => {
-                        let vv = ast.exprs[val.raw.to_u64()].clone()
-                        match vv {
-                            .Assign { op, target, value, .. } if op == .Set => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, target) else { return .None }
-                                out_entries.push(ObjPatEntry { key: "", computed_key: .Some(key_expr), pat: sp, default_val: .Some(value) })
-                            }
-                            .DestructAssign { pat, value } => {
-                                out_entries.push(ObjPatEntry { key: "", computed_key: .Some(key_expr), pat, default_val: .Some(value) })
-                            }
-                            _ => {
-                                let .Some(sp) = expr_to_assign_pattern(mut ast, val) else { return .None }
-                                out_entries.push(ObjPatEntry { key: "", computed_key: .Some(key_expr), pat: sp, default_val: .None })
-                            }
-                        }
-                    }
-                    _ => return .None
-                }
-            }
-            .Some(ast_add_pat(mut ast, .Object { entries: move out_entries, rest }))
-        }
+        .ArrayLit(items) => array_lit_to_assign_pattern(mut ast, items)
+        .ObjectLit(entries) => obj_lit_to_assign_pattern(mut ast, entries)
         _ => .None
     }
 }
@@ -199,125 +181,105 @@ priv fn parse_comma_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Err
     ast_add_expr(mut ast, .Seq(move items))
 }
 
-priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
-    if p.parse_depth >= MAX_PARSE_DEPTH {
-        fail Error.Runtime("RangeError: Maximum call stack size exceeded")
+priv fn is_yield_terminator(nxt: Token) -> bool {
+    match nxt {
+        .Semi | .RBrace | .RParen | .RBracket | .Comma | .Colon | .Eof
+        | .TplMid { .. } | .TplTail { .. } => true
+        _ => false
     }
-    p.parse_depth += 1u32
-    defer { p.parse_depth -= 1u32 }
-    let eloc = peek_loc(p)
-    if eloc != 0u64 { ast.cur_loc = eloc }
-    if p.in_generator && peek_kw(p, "yield") {
-        if p.disallow_yield_expr {
-            fail Error.Syntax("Yield expression not allowed in formal parameters")
-        }
-        let kw_line = peek_line(p)
+}
+
+priv fn parse_yield_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    if p.disallow_yield_expr {
+        fail Error.Syntax("Yield expression not allowed in formal parameters")
+    }
+    let kw_line = peek_line(p)
+    let _ = bump(mut p)
+    let nxt = peek(p)
+    if nxt == .Star && peek_line(p) == kw_line {
         let _ = bump(mut p)
-        let nxt = peek(p)
-        if nxt == .Star && peek_line(p) == kw_line {
-            let _ = bump(mut p)
-            let expr = parse_expr(mut p, mut ast)?
-            return ast_add_expr(mut ast, .Yield { value: .Some(expr), delegate: true })
-        }
-        if nxt == .Semi
-            || nxt == .RBrace
-            || nxt == .RParen
-            || nxt == .RBracket
-            || nxt == .Comma
-            || nxt == .Colon
-            || nxt == .Eof
-            || nxt is .TplMid { .. }
-            || nxt is .TplTail { .. }
-            || peek_line(p) != kw_line
-        {
-            return ast_add_expr(mut ast, .Yield { value: .None, delegate: false })
-        }
         let expr = parse_expr(mut p, mut ast)?
-        return ast_add_expr(mut ast, .Yield { value: .Some(expr), delegate: false })
+        return ast_add_expr(mut ast, .Yield { value: .Some(expr), delegate: true })
     }
-
-    if detect_arrow(p) is .Some(kind) {
-        let is_async = match kind {
-            .Single { is_async } => is_async
-            .Paren { is_async } => is_async
-        }
-        let arrow_start = peek_start(p)
-        if is_async { let _ = bump(mut p) }
-        let prev_async = p.in_async
-        let prev_no_await = p.disallow_await_expr
-        let prev_no_yield = p.disallow_yield_expr
-        if is_async {
-            p.in_async = true
-            p.disallow_await_expr = true
-        } else if prev_async || p.in_static_block {
-            p.disallow_await_expr = true
-        }
-        if p.in_generator {
-            p.disallow_yield_expr = true
-        }
-        let params: Vec<Param> = match kind {
-            .Single { .. } => {
-                let .Ident(nm) = bump(mut p) else { fail Error.Syntax("expected arrow parameter") }
-                validate_binding_ident(nm, p.in_strict, false, p.in_async || p.in_static_block, p.in_generator)?
-                let pat = ast_add_pat(mut ast, .Ident(move nm))
-                [Param { pat }]
-            }
-            .Paren { .. } => parse_param_list(mut p, mut ast)?
-        }
-        p.in_async = prev_async
-        p.disallow_await_expr = prev_no_await
-        p.disallow_yield_expr = prev_no_yield
-        expect(mut p, .Arrow)?
-        let (body, is_strict): (Vec<StmtId>, bool) = if peek(p) == .LBrace {
-            parse_checked_fn_body(
-                mut p,
-                mut ast,
-                "",
-                params,
-                true,
-                false,
-                is_async,
-                false,
-                p.allow_super_call,
-                p.allow_super_prop,
-                true,
-            )?
-        } else {
-            validate_fn_params(ast, params, p.in_strict, true, is_async || p.in_static_block, p.in_generator)?
-            let prev_fn = p.in_function
-            let prev_a = p.in_async
-            let prev_na = p.disallow_await_expr
-            let prev_g = p.in_generator
-            let prev_sb = p.in_static_block
-            p.in_function = true
-            p.in_async = is_async
-            p.disallow_await_expr = false
-            p.in_generator = false
-            p.in_static_block = false
-            let expr = parse_expr(mut p, mut ast)?
-            p.in_function = prev_fn
-            p.in_async = prev_a
-            p.disallow_await_expr = prev_na
-            p.in_generator = prev_g
-            p.in_static_block = prev_sb
-            ([ast_add_stmt(mut ast, .Return(.Some(expr)))], p.in_strict)
-        }
-        let arrow_src = slice_source(p, arrow_start, prev_end(p))
-        return ast_add_expr(mut ast, .FnExpr {
-            name: ""
-            params: move params
-            body: move body
-            is_arrow: true
-            is_async
-            is_generator: false
-            is_strict
-            source_text: move arrow_src
-        })
+    if is_yield_terminator(nxt) || peek_line(p) != kw_line {
+        return ast_add_expr(mut ast, .Yield { value: .None, delegate: false })
     }
+    let expr = parse_expr(mut p, mut ast)?
+    ast_add_expr(mut ast, .Yield { value: .Some(expr), delegate: false })
+}
 
-    let lhs_was_paren = peek(p) == .LParen
-    let lhs = parse_ternary(mut p, mut ast)?
-    let op: Option<AssignOp> = match peek(p) {
+priv fn parse_arrow_expr(mut p: Parser, mut ast: AstArena, kind: ArrowLookahead) -> ExprId fails { Error } {
+    let is_async = match kind {
+        .Single { is_async } => is_async
+        .Paren { is_async } => is_async
+    }
+    let arrow_start = peek_start(p)
+    if is_async { let _ = bump(mut p) }
+    let prev_async = p.in_async
+    let prev_no_await = p.disallow_await_expr
+    let prev_no_yield = p.disallow_yield_expr
+    if is_async {
+        p.in_async = true
+        p.disallow_await_expr = true
+    } else if prev_async || p.in_static_block {
+        p.disallow_await_expr = true
+    }
+    if p.in_generator {
+        p.disallow_yield_expr = true
+    }
+    let params: Vec<Param> = match kind {
+        .Single { .. } => {
+            let .Ident(nm) = bump(mut p) else { fail Error.Syntax("expected arrow parameter") }
+            validate_binding_ident(nm, p.in_strict, false, p.in_async || p.in_static_block, p.in_generator)?
+            let pat = ast_add_pat(mut ast, .Ident(move nm))
+            [Param { pat }]
+        }
+        .Paren { .. } => parse_param_list(mut p, mut ast)?
+    }
+    p.in_async = prev_async
+    p.disallow_await_expr = prev_no_await
+    p.disallow_yield_expr = prev_no_yield
+    expect(mut p, .Arrow)?
+    let (body, is_strict): (Vec<StmtId>, bool) = if peek(p) == .LBrace {
+        parse_checked_fn_body(
+            mut p, mut ast, "", params, true, false, is_async, false,
+            p.allow_super_call, p.allow_super_prop, true,
+        )?
+    } else {
+        validate_fn_params(ast, params, p.in_strict, true, is_async || p.in_static_block, p.in_generator)?
+        let prev_fn = p.in_function
+        let prev_a = p.in_async
+        let prev_na = p.disallow_await_expr
+        let prev_g = p.in_generator
+        let prev_sb = p.in_static_block
+        p.in_function = true
+        p.in_async = is_async
+        p.disallow_await_expr = false
+        p.in_generator = false
+        p.in_static_block = false
+        let expr = parse_expr(mut p, mut ast)?
+        p.in_function = prev_fn
+        p.in_async = prev_a
+        p.disallow_await_expr = prev_na
+        p.in_generator = prev_g
+        p.in_static_block = prev_sb
+        ([ast_add_stmt(mut ast, .Return(.Some(expr)))], p.in_strict)
+    }
+    let arrow_src = slice_source(p, arrow_start, prev_end(p))
+    ast_add_expr(mut ast, .FnExpr {
+        name: ""
+        params: move params
+        body: move body
+        is_arrow: true
+        is_async
+        is_generator: false
+        is_strict
+        source_text: move arrow_src
+    })
+}
+
+priv fn peek_assign_op(tok: Token) -> Option<AssignOp> {
+    match tok {
         .Assign => .Some(.Set)
         .PlusEq => .Some(.Add)
         .MinusEq => .Some(.Sub)
@@ -336,7 +298,25 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
         .QuestionQuestionEq => .Some(.Nullish)
         _ => .None
     }
-    if op is .Some(aop) {
+}
+
+priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    if p.parse_depth >= MAX_PARSE_DEPTH {
+        fail Error.Runtime("RangeError: Maximum call stack size exceeded")
+    }
+    p.parse_depth += 1u32
+    defer { p.parse_depth -= 1u32 }
+    let eloc = peek_loc(p)
+    if eloc != 0u64 { ast.cur_loc = eloc }
+    if p.in_generator && peek_kw(p, "yield") {
+        return parse_yield_expr(mut p, mut ast)?
+    }
+    if detect_arrow(p) is .Some(kind) {
+        return parse_arrow_expr(mut p, mut ast, kind)?
+    }
+    let lhs_was_paren = peek(p) == .LParen
+    let lhs = parse_ternary(mut p, mut ast)?
+    if peek_assign_op(peek(p)) is .Some(aop) {
         let _ = bump(mut p)
         if aop == .Set && (ast.exprs[lhs.raw.to_u64()] is .ArrayLit(_) || ast.exprs[lhs.raw.to_u64()] is .ObjectLit(_)) {
             let .Some(pat) = expr_to_assign_pattern(mut ast, lhs) else {
@@ -772,6 +752,28 @@ priv fn parse_new_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error
     eid
 }
 
+priv fn parse_opt_chain_step(mut p: Parser, mut ast: AstArena, expr: ExprId) -> ExprId fails { Error } {
+    let _ = bump(mut p)
+    if peek_was_template(p) {
+        fail Error.Syntax("Tagged template literals are not permitted in an optional chain")
+    }
+    if peek(p) == .LBracket {
+        let _ = bump(mut p)
+        let index = parse_comma_expr(mut p, mut ast)?
+        expect(mut p, .RBracket)?
+        return ast_add_expr(mut ast, .OptIndex { object: expr, index })
+    }
+    if peek(p) == .LParen {
+        let args = parse_call_args(mut p, mut ast)?
+        return ast_add_expr(mut ast, .OptCall { callee: expr, args: move args })
+    }
+    let property: str = match bump(mut p) {
+        .Ident(nm) | .PrivateIdent(nm) => nm
+        _ => fail Error.Syntax("expected property name after `?.`")
+    }
+    ast_add_expr(mut ast, .OptMember { object: expr, property: move property })
+}
+
 priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     let expr = if peek_kw(p, "new") {
         parse_new_expr(mut p, mut ast)?
@@ -789,25 +791,7 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             expr = ast_add_expr(mut ast, .Member { object: expr, property: move property })
             ast_set_expr_loc(mut ast, expr, prop_loc)
         } else if peek(p) == .QuestionDot {
-            let _ = bump(mut p)
-            if peek_was_template(p) {
-                fail Error.Syntax("Tagged template literals are not permitted in an optional chain")
-            }
-            if peek(p) == .LBracket {
-                let _ = bump(mut p)
-                let index = parse_comma_expr(mut p, mut ast)?
-                expect(mut p, .RBracket)?
-                expr = ast_add_expr(mut ast, .OptIndex { object: expr, index })
-            } else if peek(p) == .LParen {
-                let args = parse_call_args(mut p, mut ast)?
-                expr = ast_add_expr(mut ast, .OptCall { callee: expr, args: move args })
-            } else {
-                let property: str = match bump(mut p) {
-                    .Ident(nm) | .PrivateIdent(nm) => nm
-                    _ => fail Error.Syntax("expected property name after `?.`")
-                }
-                expr = ast_add_expr(mut ast, .OptMember { object: expr, property: move property })
-            }
+            expr = parse_opt_chain_step(mut p, mut ast, expr)?
         } else if peek_was_template(p) && is_opt_chain_expr(ast, expr) {
             fail Error.Syntax("Tagged template literals are not permitted in an optional chain")
         } else if peek(p) is .TplNoSub { .. } || peek(p) is .TplHead { .. } {
@@ -985,6 +969,374 @@ priv fn parse_object_method_fn_expr(
     })
 }
 
+priv fn parse_template_literal_expr(mut p: Parser, mut ast: AstArena, move cooked: str) -> ExprId fails { Error } {
+    if cooked == "\0invalid_tpl" {
+        fail Error.Syntax("Invalid escape sequence in template string")
+    }
+    let acc = ast_add_expr(mut ast, .Str(move cooked))
+    loop {
+        let prev_no_in = p.no_in
+        p.no_in = false
+        let sub_e = parse_comma_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
+        let str_e = ast_add_expr(mut ast, .ToString(sub_e))
+        acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: str_e })
+        match bump(mut p) {
+            .TplMid { cooked: mc, .. } => {
+                if mc == "\0invalid_tpl" { fail Error.Syntax("Invalid escape sequence in template string") }
+                if !mc.is_empty() {
+                    let ms = ast_add_expr(mut ast, .Str(move mc))
+                    acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: ms })
+                }
+            }
+            .TplTail { cooked: tc, .. } => {
+                if tc == "\0invalid_tpl" { fail Error.Syntax("Invalid escape sequence in template string") }
+                if !tc.is_empty() {
+                    let ts = ast_add_expr(mut ast, .Str(move tc))
+                    acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: ts })
+                }
+                break
+            }
+            _ => fail Error.Syntax("unterminated template literal")
+        }
+    }
+    acc
+}
+
+priv fn parse_class_expr_body(
+    mut p: Parser,
+    mut ast: AstArena,
+    tok_start: u32,
+    move decorators: Vec<ExprId>,
+) -> ExprId fails { Error } {
+    let cls = parse_class_parts(mut p, mut ast, false, tok_start)?
+    ast_add_expr(mut ast, .ClassExpr {
+        name: move cls.name
+        class_id: cls.class_id
+        super_expr: cls.super_expr
+        ctor_params: move cls.ctor_params
+        ctor_body: move cls.ctor_body
+        methods: move cls.methods
+        fields: move cls.fields
+        static_blocks: move cls.static_blocks
+        static_block_orders: move cls.static_block_orders
+        decorators: move decorators
+        source_text: move cls.source_text
+    })
+}
+
+priv fn parse_primary_super(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    if peek(p) == .LParen {
+        if !p.allow_super_call { fail Error.Syntax("'super' call unexpected here") }
+        let args = parse_call_args(mut p, mut ast)?
+        return ast_add_expr(mut ast, .SuperCall(move args))
+    }
+    if peek(p) == .Dot {
+        if !p.allow_super_prop { fail Error.Syntax("'super' property access unexpected here") }
+        let _ = bump(mut p)
+        let .Ident(prop) = bump(mut p) else { fail Error.Syntax("expected property name after `super.`") }
+        return ast_add_expr(mut ast, .SuperMember(move prop))
+    }
+    if peek(p) == .LBracket {
+        if !p.allow_super_prop { fail Error.Syntax("'super' property access unexpected here") }
+        let _ = bump(mut p)
+        let prev_no_in = p.no_in
+        p.no_in = false
+        let idx_e = parse_comma_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
+        expect(mut p, .RBracket)?
+        return ast_add_expr(mut ast, .SuperIndex(idx_e))
+    }
+    fail Error.Syntax("unexpected `super`")
+}
+
+priv fn parse_primary_import(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    if peek(p) == .Dot {
+        let _ = bump(mut p)
+        if !peek_had_escape(p) && peek_kw(p, "meta") {
+            if !p.in_module { fail Error.Syntax("Cannot use 'import.meta' outside a module") }
+            let _ = bump(mut p)
+            return ast_add_expr(mut ast, .ImportMeta)
+        }
+        if !peek_had_escape(p) && peek_kw(p, "defer") {
+            if p.in_new_callee { fail Error.Syntax("Cannot use new with import.defer()") }
+            let _ = bump(mut p)
+            let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
+            return ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: true })
+        }
+        if peek_kw(p, "source") && !peek_had_escape(p) && peek_at(p, 1) == .LParen {
+            if p.in_new_callee { fail Error.Syntax("Cannot use new with import.source()") }
+            let _ = bump(mut p)
+            let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
+            return ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: false, is_source: true })
+        }
+        fail Error.Syntax("Unexpected import meta property")
+    }
+    if peek(p) == .LParen {
+        if p.in_new_callee { fail Error.Syntax("Cannot use new with import()") }
+        let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
+        return ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: false })
+    }
+    fail Error.Syntax("Unexpected reserved word `import`")
+}
+
+priv fn parse_primary_ident(
+    mut p: Parser,
+    mut ast: AstArena,
+    move s: str,
+    had_esc: bool,
+    tok_start: u32,
+) -> ExprId fails { Error } {
+    if !had_esc {
+        if s == "true" { return ast_add_expr(mut ast, .Bool(true)) }
+        if s == "false" { return ast_add_expr(mut ast, .Bool(false)) }
+        if s == "null" { return ast_add_expr(mut ast, .Null) }
+        if s == "undefined" { return ast_add_expr(mut ast, .Ident("undefined")) }
+        if s == "function" { return parse_fn_expr_after_kw(mut p, mut ast, false, tok_start)? }
+        if s == "async" && peek_kw(p, "function") && p.tokens[p.pos - 1].line == peek_line(p) {
+            let _ = bump(mut p)
+            return parse_fn_expr_after_kw(mut p, mut ast, true, tok_start)?
+        }
+        if s == "class" { return parse_class_expr_body(mut p, mut ast, tok_start, [])? }
+        if s == "super" { return parse_primary_super(mut p, mut ast)? }
+        if s == "import" { return parse_primary_import(mut p, mut ast)? }
+    }
+    validate_ident_ref(p, s, had_esc)?
+    if s == "arguments" && p.in_field_init {
+        fail Error.Syntax("'arguments' is not allowed in class field initializer")
+    }
+    ast_add_expr(mut ast, .Ident(move s))
+}
+
+priv fn parse_array_literal(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let prev_no_in = p.no_in
+    p.no_in = false
+    let items: Vec<ArrayItem> = []
+    while peek(p) != .RBracket && peek(p) != .Eof {
+        if peek(p) == .Comma {
+            let _ = bump(mut p)
+            items.push(ArrayItem { expr: .None, is_spread: false })
+            continue
+        }
+        let is_spread = if peek(p) == .DotDotDot {
+            let _ = bump(mut p)
+            true
+        } else {
+            false
+        }
+        let expr = parse_expr(mut p, mut ast)?
+        let has_comma = peek(p) == .Comma
+        if has_comma { let _ = bump(mut p) }
+        items.push(ArrayItem { expr: .Some(expr), is_spread, trailing_comma: has_comma })
+        if !has_comma { break }
+    }
+    p.no_in = prev_no_in
+    expect(mut p, .RBracket)?
+    ast_add_expr(mut ast, .ArrayLit(move items))
+}
+
+priv fn parse_computed_prop_key(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let _ = bump(mut p)
+    let prev_no_in = p.no_in
+    p.no_in = false
+    let key_expr = parse_comma_expr(mut p, mut ast)?
+    p.no_in = prev_no_in
+    expect(mut p, .RBracket)?
+    key_expr
+}
+
+priv fn parse_object_accessor(
+    mut p: Parser,
+    mut ast: AstArena,
+    entry_start: u32,
+    is_setter: bool,
+) -> ObjEntry fails { Error } {
+    let _ = bump(mut p)
+    let comp_key: Option<ExprId> = .None
+    let key = ""
+    if peek(p) == .LBracket {
+        comp_key = .Some(parse_computed_prop_key(mut p, mut ast)?)
+    } else {
+        let kh_oct = peek_has_legacy_octal(p)
+        key = match bump(mut p) {
+            .Ident(k) | .Str(k) => k
+            .Number(n) => format_js_number(n)
+            .BigInt(raw) => bigint_raw_to_prop_key(raw)
+            _ => if is_setter {
+                fail Error.Syntax("expected setter property name")
+            } else {
+                fail Error.Syntax("expected getter property name")
+            }
+        }
+        if kh_oct && p.in_strict {
+            fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
+        }
+    }
+    let prev_async = p.in_async
+    let prev_no_await = p.disallow_await_expr
+    let prev_gen = p.in_generator
+    let prev_sc = p.allow_super_call
+    let prev_sp = p.allow_super_prop
+    let prev_fi = p.in_field_init
+    p.in_async = false
+    p.disallow_await_expr = false
+    p.in_generator = false
+    p.allow_super_call = false
+    p.allow_super_prop = true
+    p.in_field_init = false
+    let params = parse_param_list(mut p, mut ast)?
+    if is_setter {
+        if params.len() != 1 || params[0].is_rest {
+            fail Error.Syntax("Setter must have exactly one non-rest formal parameter")
+        }
+    } else if !params.is_empty() {
+        fail Error.Syntax("Getter must not have any formal parameters")
+    }
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
+    p.in_async = prev_async
+    p.disallow_await_expr = prev_no_await
+    p.in_generator = prev_gen
+    p.allow_super_call = prev_sc
+    p.allow_super_prop = prev_sp
+    p.in_field_init = prev_fi
+    let m_src = slice_source(p, entry_start, prev_end(p))
+    let pfx = if is_setter { "set" } else { "get" }
+    let val = ast_add_expr(mut ast, .FnExpr {
+        name: if comp_key.is_some() { pfx } else { "$pfx $key" }
+        params: move params
+        body: move body
+        is_arrow: false
+        is_async: false
+        is_generator: false
+        is_method: true
+        is_strict
+        source_text: move m_src
+    })
+    if comp_key is .Some(ke) {
+        if is_setter { .SetterComputed { key_expr: ke, val } } else { .GetterComputed { key_expr: ke, val } }
+    } else if is_setter {
+        .Setter { key: move key, val }
+    } else {
+        .Getter { key: move key, val }
+    }
+}
+
+priv fn parse_object_named_entry(
+    mut p: Parser,
+    mut ast: AstArena,
+    entry_start: u32,
+    method_async: bool,
+    method_gen: bool,
+) -> ObjEntry fails { Error } {
+    let key_had_esc = peek_had_escape(p)
+    let key_has_oct = peek_has_legacy_octal(p)
+    let key_tok = bump(mut p)
+    if key_has_oct && p.in_strict {
+        fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
+    }
+    let key_is_ident = key_tok is .Ident(_)
+    let key: str = match key_tok {
+        .Ident(k) | .Str(k) => k
+        .Number(n) => format_js_number(n)
+        .BigInt(raw) => bigint_raw_to_prop_key(raw)
+        _ => fail Error.Syntax("expected object key")
+    }
+    if !method_async && !method_gen && peek(p) == .Colon {
+        let _ = bump(mut p)
+        let val = parse_expr(mut p, mut ast)?
+        return .Prop { key: move key, val }
+    }
+    if peek(p) == .LParen {
+        let val = parse_object_method_fn_expr(mut p, mut ast, entry_start, method_async, method_gen)?
+        return .Prop { key: move key, val }
+    }
+    if method_async || method_gen || !key_is_ident {
+        fail Error.Syntax("expected `:` after object property key")
+    }
+    if key == "this" { fail Error.Syntax("Unexpected token 'this'") }
+    validate_ident_ref(p, key, key_had_esc)?
+    if key == "arguments" && p.in_field_init {
+        fail Error.Syntax("'arguments' is not allowed in class field initializer")
+    }
+    if peek(p) == .Assign {
+        let _ = bump(mut p)
+        let prev_no_in = p.no_in
+        p.no_in = false
+        let def_e = parse_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
+        return .ShorthandInit { key: move key, default_val: def_e }
+    }
+    let val = ast_add_expr(mut ast, .Ident(key.clone()))
+    if key == "__proto__" {
+        let key_expr = ast_add_expr(mut ast, .Str("__proto__"))
+        .Computed { key_expr, val }
+    } else {
+        .Prop { key: move key, val }
+    }
+}
+
+priv fn parse_object_entry(mut p: Parser, mut ast: AstArena, entry_start: u32) -> ObjEntry fails { Error } {
+    if peek(p) == .LBracket {
+        let key_expr = parse_computed_prop_key(mut p, mut ast)?
+        let val = if peek(p) == .LParen {
+            parse_object_method_fn_expr(mut p, mut ast, entry_start, false, false)?
+        } else {
+            expect(mut p, .Colon)?
+            parse_expr(mut p, mut ast)?
+        }
+        return .Computed { key_expr, val }
+    }
+    let nxt1 = peek_at(p, 1)
+    let is_accessor_mod = nxt1 != .Colon && nxt1 != .Comma && nxt1 != .RBrace && nxt1 != .LParen && nxt1 != .Assign && nxt1 != .Eof
+    if peek_kw(p, "get") && is_accessor_mod {
+        return parse_object_accessor(mut p, mut ast, entry_start, false)?
+    }
+    if peek_kw(p, "set") && is_accessor_mod {
+        return parse_object_accessor(mut p, mut ast, entry_start, true)?
+    }
+    let method_async = false
+    if peek_kw(p, "async") && is_accessor_mod && peek_line(p) == peek_line_at(p, 1) {
+        let _ = bump(mut p)
+        method_async = true
+    }
+    let method_gen = false
+    if peek(p) == .Star {
+        let _ = bump(mut p)
+        method_gen = true
+    }
+    if (method_async || method_gen) && peek(p) == .LBracket {
+        let key_expr = parse_computed_prop_key(mut p, mut ast)?
+        let val = parse_object_method_fn_expr(mut p, mut ast, entry_start, method_async, method_gen)?
+        return .Computed { key_expr, val }
+    }
+    parse_object_named_entry(mut p, mut ast, entry_start, method_async, method_gen)?
+}
+
+priv fn parse_object_literal(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let prev_no_in_obj = p.no_in
+    p.no_in = false
+    let entries: Vec<ObjEntry> = []
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        let entry_start = peek_start(p)
+        if peek(p) == .DotDotDot {
+            let _ = bump(mut p)
+            let expr = parse_expr(mut p, mut ast)?
+            if peek(p) == .Comma {
+                let _ = bump(mut p)
+                entries.push(.SpreadTrailing(expr))
+                continue
+            }
+            entries.push(.Spread(expr))
+            break
+        }
+        entries.push(parse_object_entry(mut p, mut ast, entry_start)?)
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    p.no_in = prev_no_in_obj
+    expect(mut p, .RBrace)?
+    ast_add_expr(mut ast, .ObjectLit(move entries))
+}
+
 priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     if p.parse_depth >= MAX_PARSE_DEPTH {
         fail Error.Runtime("RangeError: Maximum call stack size exceeded")
@@ -998,179 +1350,28 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
     let has_oct = peek_has_legacy_octal(p)
     match bump(mut p) {
         .Number(n) => {
-            if has_oct && p.in_strict {
-                fail Error.Syntax("Octal literals are not allowed in strict mode")
-            }
+            if has_oct && p.in_strict { fail Error.Syntax("Octal literals are not allowed in strict mode") }
             ast_add_expr(mut ast, .Number(n))
         }
         .BigInt(raw) => ast_add_expr(mut ast, .BigInt(move raw))
         .Str(s) => {
-            if has_oct && p.in_strict {
-                fail Error.Syntax("Octal escape sequences are not allowed in strict mode")
-            }
+            if has_oct && p.in_strict { fail Error.Syntax("Octal escape sequences are not allowed in strict mode") }
             ast_add_expr(mut ast, .Str(move s))
         }
         .TplNoSub { cooked, .. } => {
-            if cooked == "\0invalid_tpl" {
-                fail Error.Syntax("Invalid escape sequence in template string")
-            }
+            if cooked == "\0invalid_tpl" { fail Error.Syntax("Invalid escape sequence in template string") }
             ast_add_expr(mut ast, .Str(move cooked))
         }
-        .TplHead { cooked, .. } => {
-            if cooked == "\0invalid_tpl" {
-                fail Error.Syntax("Invalid escape sequence in template string")
-            }
-            let acc = ast_add_expr(mut ast, .Str(move cooked))
-            loop {
-                let prev_no_in = p.no_in
-                p.no_in = false
-                let sub_e = parse_comma_expr(mut p, mut ast)?
-                p.no_in = prev_no_in
-                let str_e = ast_add_expr(mut ast, .ToString(sub_e))
-                acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: str_e })
-                match bump(mut p) {
-                    .TplMid { cooked: mc, .. } => {
-                        if mc == "\0invalid_tpl" {
-                            fail Error.Syntax("Invalid escape sequence in template string")
-                        }
-                        if !mc.is_empty() {
-                            let ms = ast_add_expr(mut ast, .Str(move mc))
-                            acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: ms })
-                        }
-                    }
-                    .TplTail { cooked: tc, .. } => {
-                        if tc == "\0invalid_tpl" {
-                            fail Error.Syntax("Invalid escape sequence in template string")
-                        }
-                        if !tc.is_empty() {
-                            let ts = ast_add_expr(mut ast, .Str(move tc))
-                            acc = ast_add_expr(mut ast, .Binary { op: .Add, lhs: acc, rhs: ts })
-                        }
-                        break
-                    }
-                    _ => fail Error.Syntax("unterminated template literal")
-                }
-            }
-            acc
-        }
+        .TplHead { cooked, .. } => parse_template_literal_expr(mut p, mut ast, move cooked)?
         .RegExp { pattern, flags } => ast_add_expr(mut ast, .RegExp { pattern: move pattern, flags: move flags })
         .At => {
             p.pos -= 1
             let decs = parse_decorator_list(mut p, mut ast)?
-            if !peek_kw(p, "class") {
-                fail Error.Syntax("decorators are only valid before class expressions")
-            }
+            if !peek_kw(p, "class") { fail Error.Syntax("decorators are only valid before class expressions") }
             let _ = bump(mut p)
-            let cls = parse_class_parts(mut p, mut ast, false, tok_start)?
-            ast_add_expr(mut ast, .ClassExpr {
-                name: move cls.name
-                class_id: cls.class_id
-                super_expr: cls.super_expr
-                ctor_params: move cls.ctor_params
-                ctor_body: move cls.ctor_body
-                methods: move cls.methods
-                fields: move cls.fields
-                static_blocks: move cls.static_blocks
-                static_block_orders: move cls.static_block_orders
-                decorators: move decs
-                source_text: move cls.source_text
-            })
+            parse_class_expr_body(mut p, mut ast, tok_start, move decs)?
         }
-        .Ident(s) => {
-            if !had_esc && s == "true" { ast_add_expr(mut ast, .Bool(true)) }
-            else if !had_esc && s == "false" { ast_add_expr(mut ast, .Bool(false)) }
-            else if !had_esc && s == "null" { ast_add_expr(mut ast, .Null) }
-            else if !had_esc && s == "undefined" { ast_add_expr(mut ast, .Ident("undefined")) }
-            else if !had_esc && s == "function" {
-                parse_fn_expr_after_kw(mut p, mut ast, false, tok_start)?
-            } else if !had_esc && s == "async" && peek_kw(p, "function") && p.tokens[p.pos - 1].line == peek_line(p) {
-                let _ = bump(mut p)
-                parse_fn_expr_after_kw(mut p, mut ast, true, tok_start)?
-            } else if !had_esc && s == "class" {
-                let cls = parse_class_parts(mut p, mut ast, false, tok_start)?
-                ast_add_expr(mut ast, .ClassExpr {
-                    name: move cls.name
-                    class_id: cls.class_id
-                    super_expr: cls.super_expr
-                    ctor_params: move cls.ctor_params
-                    ctor_body: move cls.ctor_body
-                    methods: move cls.methods
-                    fields: move cls.fields
-                    static_blocks: move cls.static_blocks
-                    static_block_orders: move cls.static_block_orders
-                    source_text: move cls.source_text
-                })
-            } else if !had_esc && s == "super" {
-                if peek(p) == .LParen {
-                    if !p.allow_super_call {
-                        fail Error.Syntax("'super' call unexpected here")
-                    }
-                    let args = parse_call_args(mut p, mut ast)?
-                    ast_add_expr(mut ast, .SuperCall(move args))
-                } else if peek(p) == .Dot {
-                    if !p.allow_super_prop {
-                        fail Error.Syntax("'super' property access unexpected here")
-                    }
-                    let _ = bump(mut p)
-                    let .Ident(prop) = bump(mut p) else { fail Error.Syntax("expected property name after `super.`") }
-                    ast_add_expr(mut ast, .SuperMember(move prop))
-                } else if peek(p) == .LBracket {
-                    if !p.allow_super_prop {
-                        fail Error.Syntax("'super' property access unexpected here")
-                    }
-                    let _ = bump(mut p)
-                    let prev_no_in = p.no_in
-                    p.no_in = false
-                    let idx_e = parse_comma_expr(mut p, mut ast)?
-                    p.no_in = prev_no_in
-                    expect(mut p, .RBracket)?
-                    ast_add_expr(mut ast, .SuperIndex(idx_e))
-                } else {
-                    fail Error.Syntax("unexpected `super`")
-                }
-            } else if !had_esc && s == "import" {
-                if peek(p) == .Dot {
-                    let _ = bump(mut p)
-                    if !peek_had_escape(p) && peek_kw(p, "meta") {
-                        if !p.in_module {
-                            fail Error.Syntax("Cannot use 'import.meta' outside a module")
-                        }
-                        let _ = bump(mut p)
-                        ast_add_expr(mut ast, .ImportMeta)
-                    } else if !peek_had_escape(p) && peek_kw(p, "defer") {
-                        if p.in_new_callee {
-                            fail Error.Syntax("Cannot use new with import.defer()")
-                        }
-                        let _ = bump(mut p)
-                        let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
-                        ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: true })
-                    } else if peek_kw(p, "source") && !peek_had_escape(p) && peek_at(p, 1) == .LParen {
-                        if p.in_new_callee {
-                            fail Error.Syntax("Cannot use new with import.source()")
-                        }
-                        let _ = bump(mut p) // consume 'source'
-                        let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
-                        ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: false, is_source: true })
-                    } else {
-                        fail Error.Syntax("Unexpected import meta property")
-                    }
-                } else if peek(p) == .LParen {
-                    if p.in_new_callee {
-                        fail Error.Syntax("Cannot use new with import()")
-                    }
-                    let (spec_e, opts_e) = parse_dynamic_import_args(mut p, mut ast)?
-                    ast_add_expr(mut ast, .DynamicImport { specifier: spec_e, options: opts_e, is_defer: false })
-                } else {
-                    fail Error.Syntax("Unexpected reserved word `import`")
-                }
-            } else {
-                validate_ident_ref(p, s, had_esc)?
-                if s == "arguments" && p.in_field_init {
-                    fail Error.Syntax("'arguments' is not allowed in class field initializer")
-                }
-                ast_add_expr(mut ast, .Ident(move s))
-            }
-        }
+        .Ident(s) => parse_primary_ident(mut p, mut ast, move s, had_esc, tok_start)?
         .LParen => {
             let prev_no_in = p.no_in
             let prev_nc = p.in_new_callee
@@ -1186,312 +1387,8 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                 inner
             }
         }
-        .LBracket => {
-            let prev_no_in = p.no_in
-            p.no_in = false
-            let items: Vec<ArrayItem> = []
-            while peek(p) != .RBracket && peek(p) != .Eof {
-                if peek(p) == .Comma {
-                    let _ = bump(mut p)
-                    items.push(ArrayItem { expr: .None, is_spread: false })
-                    continue
-                }
-                let is_spread = if peek(p) == .DotDotDot {
-                    let _ = bump(mut p)
-                    true
-                } else {
-                    false
-                }
-                let expr = parse_expr(mut p, mut ast)?
-                let has_comma = peek(p) == .Comma
-                if has_comma { let _ = bump(mut p) }
-                items.push(ArrayItem { expr: .Some(expr), is_spread, trailing_comma: has_comma })
-                if !has_comma { break }
-            }
-            p.no_in = prev_no_in
-            expect(mut p, .RBracket)?
-            ast_add_expr(mut ast, .ArrayLit(move items))
-        }
-        .LBrace => {
-            let prev_no_in_obj = p.no_in
-            p.no_in = false
-            let entries: Vec<ObjEntry> = []
-            while peek(p) != .RBrace && peek(p) != .Eof {
-                let entry_start = peek_start(p)
-                if peek(p) == .DotDotDot {
-                    let _ = bump(mut p)
-                    let expr = parse_expr(mut p, mut ast)?
-                    let has_comma = peek(p) == .Comma
-                    if has_comma {
-                        let _ = bump(mut p)
-                        entries.push(.SpreadTrailing(expr))
-                    } else {
-                        entries.push(.Spread(expr))
-                        break
-                    }
-                    continue
-                }
-                if peek(p) == .LBracket {
-                    let _ = bump(mut p)
-                    let prev_no_in = p.no_in
-                    p.no_in = false
-                    let key_expr = parse_comma_expr(mut p, mut ast)?
-                    p.no_in = prev_no_in
-                    expect(mut p, .RBracket)?
-                    if peek(p) == .LParen {
-                        let prev_async = p.in_async
-                        let prev_no_await = p.disallow_await_expr
-                        let prev_gen = p.in_generator
-                        let prev_sc = p.allow_super_call
-                        let prev_sp = p.allow_super_prop
-                        let prev_fi = p.in_field_init
-                        p.in_async = false
-                        p.disallow_await_expr = false
-                        p.in_generator = false
-                        p.allow_super_call = false
-                        p.allow_super_prop = true
-                        p.in_field_init = false
-                        let params = parse_param_list(mut p, mut ast)?
-                        let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
-                        p.in_async = prev_async
-                        p.disallow_await_expr = prev_no_await
-                        p.in_generator = prev_gen
-                        p.allow_super_call = prev_sc
-                        p.allow_super_prop = prev_sp
-                        p.in_field_init = prev_fi
-                        let m_src = slice_source(p, entry_start, prev_end(p))
-                        let val = ast_add_expr(mut ast, .FnExpr {
-                            name: ""
-                            params: move params
-                            body: move body
-                            is_arrow: false
-                            is_async: false
-                            is_generator: false
-                            is_method: true
-                            is_strict
-                            source_text: move m_src
-                        })
-                        entries.push(.Computed { key_expr, val })
-                    } else {
-                        expect(mut p, .Colon)?
-                        let val = parse_expr(mut p, mut ast)?
-                        entries.push(.Computed { key_expr, val })
-                    }
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-                    continue
-                }
-                let nxt1 = peek_at(p, 1)
-                let is_accessor_mod = nxt1 != .Colon && nxt1 != .Comma && nxt1 != .RBrace && nxt1 != .LParen && nxt1 != .Assign && nxt1 != .Eof
-                if peek_kw(p, "get") && is_accessor_mod {
-                    let _ = bump(mut p)
-                    let comp_key: Option<ExprId> = .None
-                    let key = ""
-                    if peek(p) == .LBracket {
-                        let _ = bump(mut p)
-                        let prev_no_in = p.no_in
-                        p.no_in = false
-                        let ke = parse_comma_expr(mut p, mut ast)?
-                        p.no_in = prev_no_in
-                        expect(mut p, .RBracket)?
-                        comp_key = .Some(ke)
-                    } else {
-                        let kh_oct = peek_has_legacy_octal(p)
-                        key = match bump(mut p) {
-                            .Ident(k) | .Str(k) => k
-                            .Number(n) => format_js_number(n)
-                            .BigInt(raw) => bigint_raw_to_prop_key(raw)
-                            _ => fail Error.Syntax("expected getter property name")
-                        }
-                        if kh_oct && p.in_strict {
-                            fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
-                        }
-                    }
-                    let prev_async = p.in_async
-                    let prev_no_await = p.disallow_await_expr
-                    let prev_gen = p.in_generator
-                    let prev_sc = p.allow_super_call
-                    let prev_sp = p.allow_super_prop
-                    let prev_fi = p.in_field_init
-                    p.in_async = false
-                    p.disallow_await_expr = false
-                    p.in_generator = false
-                    p.allow_super_call = false
-                    p.allow_super_prop = true
-                    p.in_field_init = false
-                    let params = parse_param_list(mut p, mut ast)?
-                    if !params.is_empty() {
-                        fail Error.Syntax("Getter must not have any formal parameters")
-                    }
-                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
-                    p.in_async = prev_async
-                    p.disallow_await_expr = prev_no_await
-                    p.in_generator = prev_gen
-                    p.allow_super_call = prev_sc
-                    p.allow_super_prop = prev_sp
-                    p.in_field_init = prev_fi
-                    let m_src = slice_source(p, entry_start, prev_end(p))
-                    let val = ast_add_expr(mut ast, .FnExpr {
-                        name: if comp_key.is_some() { "get" } else { "get $key" }
-                        params: move params
-                        body: move body
-                        is_arrow: false
-                        is_async: false
-                        is_generator: false
-                        is_method: true
-                        is_strict
-                        source_text: move m_src
-                    })
-                    if comp_key is .Some(ke) {
-                        entries.push(.GetterComputed { key_expr: ke, val })
-                    } else {
-                        entries.push(.Getter { key: move key, val })
-                    }
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-                    continue
-                }
-                if peek_kw(p, "set") && is_accessor_mod {
-                    let _ = bump(mut p)
-                    let comp_key: Option<ExprId> = .None
-                    let key = ""
-                    if peek(p) == .LBracket {
-                        let _ = bump(mut p)
-                        let prev_no_in = p.no_in
-                        p.no_in = false
-                        let ke = parse_comma_expr(mut p, mut ast)?
-                        p.no_in = prev_no_in
-                        expect(mut p, .RBracket)?
-                        comp_key = .Some(ke)
-                    } else {
-                        let kh_oct = peek_has_legacy_octal(p)
-                        key = match bump(mut p) {
-                            .Ident(k) | .Str(k) => k
-                            .Number(n) => format_js_number(n)
-                            .BigInt(raw) => bigint_raw_to_prop_key(raw)
-                            _ => fail Error.Syntax("expected setter property name")
-                        }
-                        if kh_oct && p.in_strict {
-                            fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
-                        }
-                    }
-                    let prev_async = p.in_async
-                    let prev_no_await = p.disallow_await_expr
-                    let prev_gen = p.in_generator
-                    let prev_sc = p.allow_super_call
-                    let prev_sp = p.allow_super_prop
-                    let prev_fi = p.in_field_init
-                    p.in_async = false
-                    p.disallow_await_expr = false
-                    p.in_generator = false
-                    p.allow_super_call = false
-                    p.allow_super_prop = true
-                    p.in_field_init = false
-                    let params = parse_param_list(mut p, mut ast)?
-                    if params.len() != 1 || params[0].is_rest {
-                        fail Error.Syntax("Setter must have exactly one non-rest formal parameter")
-                    }
-                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
-                    p.in_async = prev_async
-                    p.disallow_await_expr = prev_no_await
-                    p.in_generator = prev_gen
-                    p.allow_super_call = prev_sc
-                    p.allow_super_prop = prev_sp
-                    p.in_field_init = prev_fi
-                    let m_src = slice_source(p, entry_start, prev_end(p))
-                    let val = ast_add_expr(mut ast, .FnExpr {
-                        name: if comp_key.is_some() { "set" } else { "set $key" }
-                        params: move params
-                        body: move body
-                        is_arrow: false
-                        is_async: false
-                        is_generator: false
-                        is_method: true
-                        is_strict
-                        source_text: move m_src
-                    })
-                    if comp_key is .Some(ke) {
-                        entries.push(.SetterComputed { key_expr: ke, val })
-                    } else {
-                        entries.push(.Setter { key: move key, val })
-                    }
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-                    continue
-                }
-                let method_async = false
-                if peek_kw(p, "async") && is_accessor_mod && peek_line(p) == peek_line_at(p, 1) {
-                    let _ = bump(mut p)
-                    method_async = true
-                }
-                let method_gen = false
-                if peek(p) == .Star {
-                    let _ = bump(mut p)
-                    method_gen = true
-                }
-                if (method_async || method_gen) && peek(p) == .LBracket {
-                    let _ = bump(mut p)
-                    let prev_no_in = p.no_in
-                    p.no_in = false
-                    let key_expr = parse_comma_expr(mut p, mut ast)?
-                    p.no_in = prev_no_in
-                    expect(mut p, .RBracket)?
-                    let val = parse_object_method_fn_expr(mut p, mut ast, entry_start, method_async, method_gen)?
-                    entries.push(.Computed { key_expr, val })
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-                    continue
-                }
-                let key_had_esc = peek_had_escape(p)
-                let key_has_oct = peek_has_legacy_octal(p)
-                let key_tok = bump(mut p)
-                if key_has_oct && p.in_strict {
-                    fail Error.Syntax("Octal literals or escapes are not allowed in strict mode")
-                }
-                let key_is_ident = key_tok is .Ident(_)
-                let key: str = match key_tok {
-                    .Ident(k) | .Str(k) => k
-                    .Number(n) => format_js_number(n)
-                    .BigInt(raw) => bigint_raw_to_prop_key(raw)
-                    _ => fail Error.Syntax("expected object key")
-                }
-                if !method_async && !method_gen && peek(p) == .Colon {
-                    let _ = bump(mut p)
-                    let val = parse_expr(mut p, mut ast)?
-                    entries.push(.Prop { key: move key, val })
-                } else if peek(p) == .LParen {
-                    let val = parse_object_method_fn_expr(mut p, mut ast, entry_start, method_async, method_gen)?
-                    entries.push(.Prop { key: move key, val })
-                } else if !method_async && !method_gen && key_is_ident && peek(p) == .Assign {
-                    if key == "this" { fail Error.Syntax("Unexpected token 'this'") }
-                    validate_ident_ref(p, key, key_had_esc)?
-                    if key == "arguments" && p.in_field_init {
-                        fail Error.Syntax("'arguments' is not allowed in class field initializer")
-                    }
-                    let _ = bump(mut p)
-                    let prev_no_in = p.no_in
-                    p.no_in = false
-                    let def_e = parse_expr(mut p, mut ast)?
-                    p.no_in = prev_no_in
-                    entries.push(.ShorthandInit { key: move key, default_val: def_e })
-                } else if !method_async && !method_gen && key_is_ident {
-                    if key == "this" { fail Error.Syntax("Unexpected token 'this'") }
-                    validate_ident_ref(p, key, key_had_esc)?
-                    if key == "arguments" && p.in_field_init {
-                        fail Error.Syntax("'arguments' is not allowed in class field initializer")
-                    }
-                    let val = ast_add_expr(mut ast, .Ident(key.clone()))
-                    if key == "__proto__" {
-                        let key_expr = ast_add_expr(mut ast, .Str("__proto__"))
-                        entries.push(.Computed { key_expr, val })
-                    } else {
-                        entries.push(.Prop { key: move key, val })
-                    }
-                } else {
-                    fail Error.Syntax("expected `:` after object property key")
-                }
-                if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-            }
-            p.no_in = prev_no_in_obj
-            expect(mut p, .RBrace)?
-            ast_add_expr(mut ast, .ObjectLit(move entries))
-        }
+        .LBracket => parse_array_literal(mut p, mut ast)?
+        .LBrace => parse_object_literal(mut p, mut ast)?
         _ => fail Error.Syntax("unexpected token")
     }
 }
