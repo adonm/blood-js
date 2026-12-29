@@ -1030,3 +1030,62 @@ test "wasm_js e2e zero-copy large 16 MiB memory repeated calls are O(1)" {
     )?
     assert out == "true|16777216|500|500"
 }
+
+test "wasm_js imported JS callbacks stay GC-rooted across minor and full collections" {
+    let mv_js = bytes_to_js_u8(build_multivalue_custom_module())
+    let rt = std.sync.Mutex.new(WasmRuntime.new())
+    defer { let _ = rt.into_inner() }
+    let vm = web_js.Vm.new()
+
+    // Instantiate with an unreferenced closure capturing a fresh object; do NOT store the closure on globalThis.
+    let _ = eval_with_wasm(
+        mut vm,
+        rt,
+        """
+        const mvMod = new WebAssembly.Module($mv_js);
+        globalThis.__wasmInst = (() => {
+            const state = { bias: 7, calls: 0 };
+            return new WebAssembly.Instance(mvMod, {
+                env: {
+                    pair: (x) => {
+                        state.calls += 1;
+                        // Allocate inside the JS callback to trigger safepoint GC while Wasm is active.
+                        let acc = 0;
+                        for (let i = 0; i < 400; i++) {
+                            const o = { v: i };
+                            acc += o.v;
+                        }
+                        return [x + state.bias + (acc > 0 ? 0 : 1), x * 2 + state.calls];
+                    }
+                }
+            });
+        })();
+        """
+    )?
+
+    // Run both standalone GC (outside WasmHostBridge) and host-aware minor/full GC.
+    let _ = vm.collect_garbage()
+    provide { LiveWasmBridge(rt), web_js.HostBridge.None } {
+        provide { web_js.WasmHostBridge } {
+            let _ = vm.collect_minor_with_host()
+            let _ = vm.collect_garbage_with_host()
+        }
+    }
+
+    // Trigger safepoint GC pressure in JS, then invoke the Wasm export twice.
+    let out = eval_with_wasm(
+        mut vm,
+        rt,
+        """
+        for (let i = 0; i < 3000; i++) {
+            const garbage = { k: i, a: [i] };
+            if (garbage.k < 0) break;
+        }
+        const first = globalThis.__wasmInst.exports.sum_pair(10);
+        const second = globalThis.__wasmInst.exports.sum_pair(10);
+        first + "|" + second;
+        """
+    )?
+    // Call 1: (10 + 7) + (20 + 1) = 38; Call 2: (10 + 7) + (20 + 2) = 39
+    assert out.to_display(vm.heap) == "38|39"
+}

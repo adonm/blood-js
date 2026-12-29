@@ -207,6 +207,8 @@ pub struct Vm {
     priv cached_cap1_sid: StrId = StrId { raw: 0u32 }
     priv cached_cap1_valid: bool = false
     pub host_extra_props: Map<HostKey, ObjId> = Map.new()
+    priv host_roots: Vec<Option<Value>> = []
+    priv host_root_free: Vec<u32> = []
     pub global_obj: ObjId
     pub console_obj: ObjId
     priv math_obj: ObjId
@@ -1559,8 +1561,55 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         .Object(vm.intl_obj),
         .Object(vm.intl_dtf_proto),
     ]
+    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    collect_vm_module_and_realm_roots(vm, mut roots, mut env_roots)
+    collect_vm_queue_and_host_roots(vm, mut roots, mut env_roots)
+    for ch in vm.chunks {
+        for cv in ch.consts { roots.push(cv) }
+    }
+    for rch in vm.reg_chunks {
+        for rcv in rch.consts {
+            if rcv.is_gc_ref() { roots.push(rcv.to_value()) }
+        }
+    }
+    for er in extra_roots { roots.push(er) }
+    for ee in extra_envs { env_roots.push(ee) }
+
+    vm.heap.collect_garbage_with_envs(roots, env_roots)
+}
+
+/// Run mark-and-sweep garbage collection rooted at the VM's live globals, queues,
+/// pinned host roots, and ambient `HostBridge` roots (including `WasmHostBridge`).
+pub fn Vm.collect_garbage_with_host(mut vm: Vm) -> GcStats needs { HostBridge } {
+    let host_roots: Vec<Value> = []
+    HostBridge.host_collect_gc_roots(vm, mut host_roots)
+    vm.collect_garbage_with_extra(host_roots, [])
+}
+
+/// Run minor nursery garbage collection with all VM and ambient `HostBridge` roots.
+pub fn Vm.collect_minor_with_host(mut vm: Vm) -> u64 needs { HostBridge } {
+    let roots: Vec<Value> = [.Object(vm.global_obj)]
+    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
+    vm.heap.collect_minor_nursery(roots, env_roots)
+}
+
+@cold
+priv fn collect_vm_module_and_realm_roots(
+    vm: Vm,
+    mut roots: Vec<Value>,
+    mut env_roots: Vec<EnvId>,
+) {
     vm.modules.for_each { _, moid => roots.push(.Object(moid)) }
+    vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
+    vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_lex_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
+    if vm.current_realm_global is .Some(cgoid) {
+        roots.push(.Object(cgoid))
+    }
     for mr in vm.module_records {
+        if mr.has_env { env_roots.push(mr.mod_env) }
         if mr.has_ns_oid { roots.push(.Object(mr.ns_oid)) }
         if mr.ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
         if mr.defer_ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
@@ -1569,22 +1618,24 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
         roots.push(mr.synthetic_default)
     }
-    vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
-    vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
-    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
-    for mr in vm.module_records {
-        if mr.has_env { env_roots.push(mr.mod_env) }
-    }
-    vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
-    vm.realm_lex_envs.for_each { _, renv => env_roots.push(renv) }
-    vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
-    if vm.current_realm_global is .Some(cgoid) {
-        roots.push(.Object(cgoid))
-    }
+}
 
+@cold
+priv fn collect_vm_queue_and_host_roots(
+    vm: Vm,
+    mut roots: Vec<Value>,
+    mut env_roots: Vec<EnvId>,
+) {
+    for ar in vm.gc_active_roots { roots.push(ar) }
+    for hr in vm.host_roots {
+        if hr is .Some(v) { roots.push(v) }
+    }
+    vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
+    for buf in vm.spread_buf {
+        for v in buf { roots.push(v) }
+    }
     for mi in vm.microtask_head..vm.microtasks.len() {
-        let task = vm.microtasks[mi]
-        match task {
+        match vm.microtasks[mi] {
             .Callback(cb) => roots.push(cb)
             .PromiseReactionJob { handler, settled_val, child, .. } => {
                 if handler is .Some(cb) { roots.push(cb) }
@@ -1608,24 +1659,17 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
             for h in f.handlers { env_roots.push(h.env) }
         }
     }
-    for buf in vm.spread_buf {
-        for v in buf { roots.push(v) }
-    }
-    for ar in vm.gc_active_roots {
-        roots.push(ar)
-    }
-    for ch in vm.chunks {
-        for cv in ch.consts { roots.push(cv) }
-    }
-    for rch in vm.reg_chunks {
-        for rcv in rch.consts {
-            if rcv.is_gc_ref() { roots.push(rcv.to_value()) }
-        }
-    }
-    for er in extra_roots { roots.push(er) }
-    for ee in extra_envs { env_roots.push(ee) }
+}
 
-    vm.heap.collect_garbage_with_envs(roots, env_roots)
+@cold
+priv fn collect_safepoint_shared_roots(
+    vm: Vm,
+    mut roots: Vec<Value>,
+    mut env_roots: Vec<EnvId>,
+) needs { HostBridge } {
+    collect_vm_module_and_realm_roots(vm, mut roots, mut env_roots)
+    collect_vm_queue_and_host_roots(vm, mut roots, mut env_roots)
+    HostBridge.host_collect_gc_roots(vm, mut roots)
 }
 
 @cold
@@ -1652,49 +1696,11 @@ priv fn run_safepoint_gc(
     for h in handlers {
         env_roots.push(h.env)
     }
-    for ar in vm.gc_active_roots { roots.push(ar) }
-    for mi in vm.microtask_head..vm.microtasks.len() {
-        let task = vm.microtasks[mi]
-        match task {
-            .Callback(cb) => roots.push(cb)
-            .PromiseReactionJob { handler, settled_val, child, .. } => {
-                if handler is .Some(cb) { roots.push(cb) }
-                roots.push(settled_val)
-                roots.push(.Promise(child))
-            }
-            .ResumeAsync { value, .. } => roots.push(value)
-            .ResumeAsyncGen { gid, value, .. } => {
-                roots.push(.Generator(gid))
-                roots.push(value)
-            }
-            .Host { .. } => {}
-        }
-    }
-    for f in vm.async_frames {
-        if f.alive {
-            roots.push(.Promise(f.promise))
-            env_roots.push(f.cur_env)
-            env_roots.push(f.fn_env)
-            for v in f.stack { roots.push(v) }
-            for h in f.handlers { env_roots.push(h.env) }
-        }
-    }
-    for mr in vm.module_records {
-        if mr.has_env { env_roots.push(mr.mod_env) }
-        if mr.has_ns_oid { roots.push(.Object(mr.ns_oid)) }
-        if mr.ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
-        if mr.defer_ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
-        if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
-        if mr.eval_error is .Some(ev) { roots.push(ev) }
-        if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
-        roots.push(mr.synthetic_default)
-    }
-    if vm.has_host {
-        HostBridge.host_collect_gc_roots(vm, mut roots)
-    }
     if vm.heap.allocs_since_gc < vm.heap.next_full_gc_allocs {
+        collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
         let _ = vm.heap.collect_minor_nursery(roots, env_roots)
     } else {
+        HostBridge.host_collect_gc_roots(vm, mut roots)
         let _ = vm.collect_garbage_with_extra(roots, env_roots)
         vm.heap.safepoint_gc_count += 1u64
     }
