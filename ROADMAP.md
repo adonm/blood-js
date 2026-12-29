@@ -58,7 +58,7 @@ Our twin north stars:
 
 ---
 
-## Completed Blood-Idiomatic Redesign Milestones (Waves 1–3)
+## Completed Blood-Idiomatic Redesign Milestones (Waves 1–4)
 
 - [x] **Redesign Wave 1 — Layered Purity, Linear RAII & Typed Internals:**
   - Split Tier-2 AOT into `pkg/js_aot_core` (`caps: []`, zero FFI, `wasm32`-ready), `pkg/js_aot_dl` (isolated `dlopen` FFI leaf, `deps: []`), and `pkg/js_blood_aot` (opt-in disk cache & live driver, zero `ffi` block).
@@ -69,8 +69,12 @@ Our twin north stars:
   - Completed RegVM Phase 1A+1B synchronous ES2025 coverage (`try`/`catch`/`finally`, `class`/`extends`/`super`/`#private`, spread/rest, `for..of`/`for..in`, sync `using`, Annex B hoisting).
   - Established 4 explicit test lanes (`test-fast`, `test-budget`, `test-native`, `test-aot`) and `@tag("budget")` `@budget(max_heap_allocs, max_buffer_copies)` regression gates (`pkg/web_js/budget_tests.blood`).
   - Added formal `pkg/verify` & `std.Tape` property, model-checking, differential, and `verify.breaks` mutation-gate suites (`verify_gc_slots_tests.blood`, `verify_nanval_json_tests.blood`, `verify_regvm_parity_tests.blood`, `verify_wasm_fuel_tests.blood`, `aot_verify_tests.blood`).
-- [x] **Redesign Wave 3 — Module Decomposition, Deduplication & Tooling Zero-Findings:**
-  - Split monolithic engines into domain modules (`vm_*.blood`, `regvm_*.blood`, `heap_*.blood`, `lower_*.blood`, `es_intl*.blood`, `es_regexp*.blood`), ratcheting bandage duplication down to **0.18%** and clearing all **9/9** complexity findings across `tools/` (**0 bandage findings in `tools/`**).
+- [x] **Redesign Wave 3 — Module Decomposition & Deduplication:**
+  - Split monolithic engines into domain modules (`vm_*.blood`, `regvm_*.blood`, `heap_*.blood`, `lower_*.blood`, `es_intl*.blood`, `es_regexp*.blood`), driving baseline findings from **413 → 196** and duplication down to **0.18%**.
+- [x] **Redesign Wave 4 — Zero Bandage Findings Workspace-Wide & Tier-0.5 Codegen Surge:**
+  - Cleared all **196 / 196** remaining bandage findings across every package and tool (**0** errors, **0** warnings, **0** functions > 35 cognitive complexity, **0** code-duplication findings at **0.085%** duplication, zero new suppressions) across 9 disjoint tracks (`pkg/wasm`, `pkg/js_aot_core`, `tools/`, `bc_*`, core built-ins, arrays/buffers/ERM/iterators, RegExp/Proxy, Intl/Calendars/Temporal, and `tier05_*`).
+  - Ratcheted `bandage-baseline.json` to **0 findings**, tightened `bandage.toml` duplication threshold to **1.0%**, and promoted `dev verify` + CI bandage checks to `--fail-on warn`.
+  - Outlined cold Tier-0.5 numeric slow paths with `@cold` (`num_loop_exec_mixed` code size 13.9 KB → 4.7 KB), winning **-2.09%** cycles on `js-bench --suite` and **-3.44%** cycles on `js-bench --realworld` with 100% Test262 parity.
 
 ---
 
