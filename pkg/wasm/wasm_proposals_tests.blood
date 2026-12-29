@@ -1,0 +1,1199 @@
+namespace wasm
+
+// ============================================================================
+// Wasm 2.0/3.0 Proposals — Tail Call, Extended Const Exprs, Multi-Memory Tests
+// ============================================================================
+
+priv fn prop_push_uleb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v != 0 {
+            out.push(b | 0x80)
+        } else {
+            out.push(b)
+            break
+        }
+    }
+}
+
+priv fn prop_push_sleb32(mut out: Vec<u8>, val: i32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn prop_push_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn prop_push_i32_const(mut out: Vec<u8>, val: i32) {
+    out.push(0x41)
+    prop_push_sleb32(mut out, val)
+}
+
+priv fn prop_push_i64_const(mut out: Vec<u8>, val: i64) {
+    out.push(0x42)
+    prop_push_sleb64(mut out, val)
+}
+
+priv fn prop_push_memarg(mut out: Vec<u8>, align: u32, mem_idx: u32, offset: u32) {
+    if mem_idx == 0 {
+        prop_push_uleb(mut out, align)
+    } else {
+        prop_push_uleb(mut out, align | 0x40)
+        prop_push_uleb(mut out, mem_idx)
+    }
+    prop_push_uleb(mut out, offset)
+}
+
+priv fn prop_push_memarg_explicit(mut out: Vec<u8>, align: u32, mem_idx: u32, offset: u32) {
+    prop_push_uleb(mut out, align | 0x40)
+    prop_push_uleb(mut out, mem_idx)
+    prop_push_uleb(mut out, offset)
+}
+
+priv fn prop_push_name(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    prop_push_uleb(mut out, bs.len().to_u32())
+    for b in bs {
+        out.push(b)
+    }
+}
+
+priv fn prop_push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    prop_push_uleb(mut out, payload.len().to_u32())
+    for b in payload {
+        out.push(b)
+    }
+}
+
+priv fn prop_push_limits(mut out: Vec<u8>, min: u32, max: Option<u32>) {
+    match max {
+        .None => {
+            out.push(0x00)
+            prop_push_uleb(mut out, min)
+        },
+        .Some(m) => {
+            out.push(0x01)
+            prop_push_uleb(mut out, min)
+            prop_push_uleb(mut out, m)
+        },
+    }
+}
+
+priv fn prop_valtype_byte(t: ValType) -> u8 {
+    match t {
+        .I32 => 0x7F,
+        .I64 => 0x7E,
+        .F32 => 0x7D,
+        .F64 => 0x7C,
+        .V128 => 0x7B,
+        .FuncRef => 0x70,
+        .ExternRef => 0x6F,
+    }
+}
+
+priv struct PropWasmBuilder {
+    priv types: Vec<FuncType>
+    priv imports: Vec<Vec<u8>>
+    priv imported_funcs: u32
+    priv funcs: Vec<u32>
+    priv tables: Vec<Vec<u8>>
+    priv memories: Vec<(u32, Option<u32>)>
+    priv globals: Vec<Vec<u8>>
+    priv exports: Vec<(str, u8, u32)>
+    priv elems: Vec<Vec<u8>>
+    priv codes: Vec<Vec<u8>>
+    priv datas: Vec<Vec<u8>>
+    priv emit_data_count: bool
+}
+
+priv fn PropWasmBuilder.new() -> PropWasmBuilder {
+    PropWasmBuilder {
+        types: [],
+        imports: [],
+        imported_funcs: 0,
+        funcs: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        exports: [],
+        elems: [],
+        codes: [],
+        datas: [],
+        emit_data_count: false,
+    }
+}
+
+priv fn PropWasmBuilder.add_type(mut b: PropWasmBuilder, move params: Vec<ValType>, move results: Vec<ValType>) -> u32 {
+    let idx = b.types.len().to_u32()
+    b.types.push(FuncType { params, results })
+    idx
+}
+
+priv fn PropWasmBuilder.add_import_func(mut b: PropWasmBuilder, module: str, name: str, type_idx: u32) -> u32 {
+    let entry: Vec<u8> = []
+    prop_push_name(mut entry, module)
+    prop_push_name(mut entry, name)
+    entry.push(0x00)
+    prop_push_uleb(mut entry, type_idx)
+    b.imports.push(move entry)
+    let fidx = b.imported_funcs
+    b.imported_funcs += 1
+    fidx
+}
+
+priv fn PropWasmBuilder.add_import_global(
+    mut b: PropWasmBuilder,
+    module: str,
+    name: str,
+    ty: ValType,
+    mutable: bool,
+) {
+    let entry: Vec<u8> = []
+    prop_push_name(mut entry, module)
+    prop_push_name(mut entry, name)
+    entry.push(0x03)
+    entry.push(prop_valtype_byte(ty))
+    entry.push(if mutable { 0x01 } else { 0x00 })
+    b.imports.push(move entry)
+}
+
+priv fn PropWasmBuilder.add_func(mut b: PropWasmBuilder, type_idx: u32, locals: [(u32, ValType)], body: [u8]) -> u32 {
+    let fidx = b.imported_funcs + b.funcs.len().to_u32()
+    b.funcs.push(type_idx)
+    let code: Vec<u8> = []
+    prop_push_uleb(mut code, locals.len().to_u32())
+    for l in locals {
+        prop_push_uleb(mut code, l.0)
+        code.push(prop_valtype_byte(l.1))
+    }
+    for byte in body {
+        code.push(byte)
+    }
+    code.push(0x0B)
+    b.codes.push(move code)
+    fidx
+}
+
+priv fn PropWasmBuilder.add_table(mut b: PropWasmBuilder, elem_ty: ValType, min: u32, max: Option<u32>) {
+    let entry: Vec<u8> = [prop_valtype_byte(elem_ty)]
+    prop_push_limits(mut entry, min, max)
+    b.tables.push(move entry)
+}
+
+priv fn PropWasmBuilder.add_memory(mut b: PropWasmBuilder, min: u32, max: Option<u32>) {
+    b.memories.push((min, max))
+}
+
+priv fn PropWasmBuilder.add_global_raw(mut b: PropWasmBuilder, ty: ValType, mutable: bool, init_expr: [u8]) {
+    let entry: Vec<u8> = [prop_valtype_byte(ty), if mutable { 1 } else { 0 }]
+    for x in init_expr {
+        entry.push(x)
+    }
+    entry.push(0x0B)
+    b.globals.push(move entry)
+}
+
+priv fn PropWasmBuilder.add_export(mut b: PropWasmBuilder, name: str, kind: u8, idx: u32) {
+    b.exports.push((name.clone(), kind, idx))
+}
+
+priv fn PropWasmBuilder.add_active_elem_raw(mut b: PropWasmBuilder, offset_expr: [u8], func_indices: [u32]) {
+    let entry: Vec<u8> = [0x00]
+    for x in offset_expr {
+        entry.push(x)
+    }
+    entry.push(0x0B)
+    prop_push_uleb(mut entry, func_indices.len().to_u32())
+    for fi in func_indices {
+        prop_push_uleb(mut entry, fi)
+    }
+    b.elems.push(move entry)
+}
+
+priv fn PropWasmBuilder.add_active_data_mem(
+    mut b: PropWasmBuilder,
+    mem_idx: u32,
+    use_flag2: bool,
+    offset_expr: [u8],
+    payload: [u8],
+) {
+    let entry: Vec<u8> = []
+    if use_flag2 || mem_idx != 0 {
+        entry.push(0x02)
+        prop_push_uleb(mut entry, mem_idx)
+    } else {
+        entry.push(0x00)
+    }
+    for x in offset_expr {
+        entry.push(x)
+    }
+    entry.push(0x0B)
+    prop_push_uleb(mut entry, payload.len().to_u32())
+    for x in payload {
+        entry.push(x)
+    }
+    b.datas.push(move entry)
+}
+
+priv fn PropWasmBuilder.add_passive_data(mut b: PropWasmBuilder, payload: [u8]) {
+    let entry: Vec<u8> = [0x01]
+    prop_push_uleb(mut entry, payload.len().to_u32())
+    for x in payload {
+        entry.push(x)
+    }
+    b.datas.push(move entry)
+}
+
+priv fn PropWasmBuilder.finish(b: PropWasmBuilder) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+
+    if !b.types.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.types.len().to_u32())
+        for ft in b.types {
+            sec.push(0x60)
+            prop_push_uleb(mut sec, ft.params.len().to_u32())
+            for p in ft.params { sec.push(prop_valtype_byte(p)) }
+            prop_push_uleb(mut sec, ft.results.len().to_u32())
+            for r in ft.results { sec.push(prop_valtype_byte(r)) }
+        }
+        prop_push_section(mut out, 1, sec)
+    }
+    if !b.imports.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.imports.len().to_u32())
+        for imp in b.imports {
+            for x in imp { sec.push(x) }
+        }
+        prop_push_section(mut out, 2, sec)
+    }
+    if !b.funcs.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.funcs.len().to_u32())
+        for tidx in b.funcs { prop_push_uleb(mut sec, tidx) }
+        prop_push_section(mut out, 3, sec)
+    }
+    if !b.tables.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.tables.len().to_u32())
+        for t in b.tables {
+            for x in t { sec.push(x) }
+        }
+        prop_push_section(mut out, 4, sec)
+    }
+    if !b.memories.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.memories.len().to_u32())
+        for m in b.memories {
+            prop_push_limits(mut sec, m.0, m.1)
+        }
+        prop_push_section(mut out, 5, sec)
+    }
+    if !b.globals.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.globals.len().to_u32())
+        for g in b.globals {
+            for x in g { sec.push(x) }
+        }
+        prop_push_section(mut out, 6, sec)
+    }
+    if !b.exports.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.exports.len().to_u32())
+        for e in b.exports {
+            prop_push_name(mut sec, e.0)
+            sec.push(e.1)
+            prop_push_uleb(mut sec, e.2)
+        }
+        prop_push_section(mut out, 7, sec)
+    }
+    if !b.elems.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.elems.len().to_u32())
+        for el in b.elems {
+            for x in el { sec.push(x) }
+        }
+        prop_push_section(mut out, 9, sec)
+    }
+    if b.emit_data_count {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.datas.len().to_u32())
+        prop_push_section(mut out, 12, sec)
+    }
+    if !b.codes.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.codes.len().to_u32())
+        for c in b.codes {
+            prop_push_uleb(mut sec, c.len().to_u32())
+            for x in c { sec.push(x) }
+        }
+        prop_push_section(mut out, 10, sec)
+    }
+    if !b.datas.is_empty() {
+        let sec: Vec<u8> = []
+        prop_push_uleb(mut sec, b.datas.len().to_u32())
+        for d in b.datas {
+            for x in d { sec.push(x) }
+        }
+        prop_push_section(mut out, 11, sec)
+    }
+    out
+}
+
+priv fn prop_assert_validate_err(bytes: [u8]) {
+    let res = try compile(bytes)
+    assert res is .Err(.Validate(_))
+}
+
+// ============================================================================
+// 1. Tail Call Proposal Tests
+// ============================================================================
+
+test "proposals: direct return_call 100k iterations without stack overflow" {
+    let b = PropWasmBuilder.new()
+    let t_sum = b.add_type([.I32, .I64], [.I64])
+    // sum_tail(n: i32, acc: i64) -> i64:
+    //   if (n == 0) return acc
+    //   return_call 0 (n - 1, acc + i64.extend_i32_u(n))
+    let body: Vec<u8> = [
+        0x20, 0,          // local.get 0 (n)
+        0x45,             // i32.eqz
+        0x04, 0x40,       // if (empty)
+        0x20, 1,          //   local.get 1 (acc)
+        0x0F,             //   return
+        0x0B,             // end
+        0x20, 0,          // local.get 0 (n)
+        0x41, 1,          // i32.const 1
+        0x6B,             // i32.sub
+        0x20, 1,          // local.get 1 (acc)
+        0x20, 0,          // local.get 0 (n)
+        0xAD,             // i64.extend_i32_u
+        0x7C,             // i64.add
+        0x12, 0,          // return_call 0
+    ]
+    let f = b.add_func(t_sum, [], body)
+    b.add_export("sum_tail", 0x00, f)
+    let bytes = b.finish()
+
+    // Unfueled execution with tiny call-depth cap (32) proves O(1) call stack usage.
+    let store = Store.with_limits(32, 0)
+    let inst = instantiate(mut store, move compile(bytes)?, [])?
+    let out = inst.call(mut store, "sum_tail", [.I32(100_000), .I64(0)])?
+    assert out == [.I64(5_000_050_000)]
+
+    // Fueled execution loop also handles return_call in O(1) stack space.
+    let fstore = Store.with_limits(32, 5_000_000)
+    let finst = instantiate(mut fstore, move compile(bytes)?, [])?
+    let fout = finst.call(mut fstore, "sum_tail", [.I32(100_000), .I64(0)])?
+    assert fout == [.I64(5_000_050_000)]
+    assert fstore.fuel < 5_000_000
+
+    // AOT emitter accepts direct return_call cleanly.
+    let em = emit_blood_from_bytes(bytes, EmitConfig { package_name: "tail_direct", namespace_name: "tail_direct" })?
+    assert !em.source.contains("unsafe")
+    assert em.source.contains("wasm_fn_0")
+}
+
+test "proposals: mutual return_call_indirect 100k iterations without stack overflow" {
+    let b = PropWasmBuilder.new()
+    let t_step = b.add_type([.I32, .I32], [.I32])
+    b.add_table(.FuncRef, 3, .Some(4))
+
+    // ping(n, acc): if n == 0 return acc; else return_call_indirect (n - 1, acc + 1, table_slot = 1)
+    let ping_body: Vec<u8> = [
+        0x20, 0,          // local.get 0 (n)
+        0x45,             // i32.eqz
+        0x04, 0x40,       // if
+        0x20, 1,          //   local.get 1 (acc)
+        0x0F,             //   return
+        0x0B,             // end
+        0x20, 0,          // n
+        0x41, 1,          // 1
+        0x6B,             // n - 1
+        0x20, 1,          // acc
+        0x41, 1,          // 1
+        0x6A,             // acc + 1
+        0x41, 1,          // table index 1 -> pong
+        0x13, 0, 0,       // return_call_indirect type=0 table=0
+    ]
+    // pong(n, acc): if n == 0 return acc; else return_call_indirect (n - 1, acc + 2, table_slot = 0)
+    let pong_body: Vec<u8> = [
+        0x20, 0,          // local.get 0 (n)
+        0x45,             // i32.eqz
+        0x04, 0x40,       // if
+        0x20, 1,          //   local.get 1 (acc)
+        0x0F,             //   return
+        0x0B,             // end
+        0x20, 0,          // n
+        0x41, 1,          // 1
+        0x6B,             // n - 1
+        0x20, 1,          // acc
+        0x41, 2,          // 2
+        0x6A,             // acc + 2
+        0x41, 0,          // table index 0 -> ping
+        0x13, 0, 0,       // return_call_indirect type=0 table=0
+    ]
+    // call_slot(n, acc, slot): return_call_indirect (n, acc, slot) for trap testing (slot 2 is null)
+    let t_dispatch = b.add_type([.I32, .I32, .I32], [.I32])
+    let dispatch_body: Vec<u8> = [
+        0x20, 0,
+        0x20, 1,
+        0x20, 2,
+        0x13, 0, 0,       // return_call_indirect type=0 table=0
+    ]
+
+    let f_ping = b.add_func(t_step, [], ping_body)
+    let f_pong = b.add_func(t_step, [], pong_body)
+    let f_disp = b.add_func(t_dispatch, [], dispatch_body)
+    b.add_active_elem_raw([0x41, 0], [f_ping, f_pong])
+    b.add_export("ping", 0x00, f_ping)
+    b.add_export("dispatch", 0x00, f_disp)
+    let bytes = b.finish()
+
+    // Tiny call-depth limit (16) proves mutual indirect tail calls reuse the frame.
+    let store = Store.with_limits(16, 0)
+    let inst = instantiate(mut store, move compile(bytes)?, [])?
+    let out = inst.call(mut store, "ping", [.I32(100_000), .I32(0)])?
+    assert out == [.I32(150_000)]
+
+    // Fueled loop also succeeds.
+    let fstore = Store.with_limits(16, 5_000_000)
+    let finst = instantiate(mut fstore, move compile(bytes)?, [])?
+    assert finst.call(mut fstore, "ping", [.I32(100_000), .I32(0)])? == [.I32(150_000)]
+
+    // Uninitialized table slot (slot 2) traps.
+    let null_res = try inst.call(mut store, "dispatch", [.I32(1), .I32(0), .I32(2)])
+    assert null_res is .Err(.Trap(_))
+
+    // Out-of-bounds table slot (slot 9) traps.
+    let oob_res = try inst.call(mut store, "dispatch", [.I32(1), .I32(0), .I32(9)])
+    assert oob_res is .Err(.Trap(_))
+
+    // AOT emitter accepts return_call_indirect cleanly.
+    let em = emit_blood_from_bytes(bytes, EmitConfig { package_name: "tail_ind", namespace_name: "tail_ind" })?
+    assert !em.source.contains("unsafe")
+    assert em.source.contains("wasm_call_indirect_t0")
+}
+
+test "proposals: return_call and return_call_indirect to host import with multi-value" {
+    let b = PropWasmBuilder.new()
+    let t_mv = b.add_type([.I32], [.I32, .I64])
+    let f_host = b.add_import_func("env", "pair", t_mv)
+    b.add_table(.FuncRef, 1, .Some(1))
+    b.add_active_elem_raw([0x41, 0], [f_host])
+
+    // Direct return_call to host import
+    let f_dir = b.add_func(t_mv, [], [0x20, 0, 0x12, f_host.to_u8()])
+    // Indirect return_call to host import
+    let f_ind = b.add_func(t_mv, [], [0x20, 0, 0x41, 0, 0x13, 0, 0])
+    // Wrapper that calls f_dir so frames stack is non-empty on host tail-return
+    let f_wrap = b.add_func(t_mv, [], [0x20, 0, 0x10, f_dir.to_u8()])
+    b.add_export("dir", 0x00, f_dir)
+    b.add_export("ind", 0x00, f_ind)
+    b.add_export("wrap", 0x00, f_wrap)
+
+    let store = Store.new()
+    let imports: Vec<HostImport> = [HostImport.host_dispatch("env", "pair", [.I32], [.I32, .I64], 7)]
+    let inst = instantiate_with_host(mut store, move compile(b.finish())?, move imports) { _, hid, args =>
+        if hid == 7 && args.len() == 1 {
+            if args[0] is .I32(v) {
+                return .Ok([.I32(v + 10), .I64(v.to_i64() * 100)])
+            }
+        }
+        .Err(.Host("unexpected host call"))
+    }?
+
+    let r1 = inst.call_with_host(mut store, "dir", [.I32(5)]) { _, _, args =>
+        if args[0] is .I32(v) { .Ok([.I32(v + 10), .I64(v.to_i64() * 100)]) } else { .Err(.Host("bad")) }
+    }?
+    assert r1 == [.I32(15), .I64(500)]
+
+    let r2 = inst.call_with_host(mut store, "ind", [.I32(6)]) { _, _, args =>
+        if args[0] is .I32(v) { .Ok([.I32(v + 10), .I64(v.to_i64() * 100)]) } else { .Err(.Host("bad")) }
+    }?
+    assert r2 == [.I32(16), .I64(600)]
+
+    let r3 = inst.call_with_host(mut store, "wrap", [.I32(7)]) { _, _, args =>
+        if args[0] is .I32(v) { .Ok([.I32(v + 10), .I64(v.to_i64() * 100)]) } else { .Err(.Host("bad")) }
+    }?
+    assert r3 == [.I32(17), .I64(700)]
+}
+
+test "proposals: tail call validation errors and unreachable stack polymorphism" {
+    // 1. Mismatched return type on direct return_call (caller -> i32, callee -> i64)
+    {
+        let b = PropWasmBuilder.new()
+        let t_i32 = b.add_type([], [.I32])
+        let t_i64 = b.add_type([], [.I64])
+        let f_i64 = b.add_func(t_i64, [], [0x42, 1])
+        let _ = b.add_func(t_i32, [], [0x12, f_i64.to_u8()])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 2. Mismatched return type on direct return_call even after `unreachable`
+    {
+        let b = PropWasmBuilder.new()
+        let t_i32 = b.add_type([], [.I32])
+        let t_i64 = b.add_type([], [.I64])
+        let f_i64 = b.add_func(t_i64, [], [0x42, 1])
+        let _ = b.add_func(t_i32, [], [0x00, 0x12, f_i64.to_u8()])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 3. Mismatched return type on return_call_indirect
+    {
+        let b = PropWasmBuilder.new()
+        let t_i32 = b.add_type([], [.I32])
+        let t_i64 = b.add_type([], [.I64])
+        b.add_table(.FuncRef, 1, .None)
+        let _ = b.add_func(t_i32, [], [0x41, 0, 0x13, t_i64.to_u8(), 0])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 4. return_call_indirect on non-funcref (externref) table fails validation
+    {
+        let b = PropWasmBuilder.new()
+        let t_i32 = b.add_type([], [.I32])
+        b.add_table(.ExternRef, 1, .None)
+        let _ = b.add_func(t_i32, [], [0x41, 0, 0x13, t_i32.to_u8(), 0])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 5. Out-of-bounds function index on return_call
+    {
+        let b = PropWasmBuilder.new()
+        let t_void = b.add_type([], [])
+        let _ = b.add_func(t_void, [], [0x12, 5])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 6. Unreachable stack polymorphism AFTER return_call AND BEFORE return_call are VALID
+    {
+        let b = PropWasmBuilder.new()
+        let t_id = b.add_type([.I32], [.I32])
+        let f_callee = b.add_func(t_id, [], [0x20, 0, 0x41, 1, 0x6A])
+        // After return_call, stack is polymorphic: `i64.add` with no operands + `f32.const` must validate!
+        let f_after = b.add_func(t_id, [], [
+            0x20, 0,
+            0x12, f_callee.to_u8(),
+            0x7C,                   // unreachable i64.add (polymorphic pop)
+            0x1A,                   // drop
+            0x43, 0, 0, 0, 0,       // f32.const 0.0 (wrong type, unreachable)
+            0x1A,                   // drop
+            0x92,                   // unreachable f32.add (polymorphic)
+            0x1A,                   // drop (leaving concrete f32 at end of -> i32 would fail)
+        ])
+        // Before return_call, `unreachable` makes stack polymorphic so missing i32 arg validates!
+        let f_before = b.add_func(t_id, [], [
+            0x00,                   // unreachable
+            0x12, f_callee.to_u8(), // return_call pops polymorphic arg
+        ])
+        b.add_export("after", 0x00, f_after)
+        b.add_export("before", 0x00, f_before)
+
+        let store = Store.new()
+        let inst = instantiate(mut store, move compile(b.finish())?, [])?
+        assert inst.call(mut store, "after", [.I32(41)])? == [.I32(42)]
+        let trap_res = try inst.call(mut store, "before", [.I32(1)])
+        assert trap_res is .Err(.Trap(_))
+    }
+}
+
+// ============================================================================
+// 2. Extended Constant Expressions Tests
+// ============================================================================
+
+test "proposals: extended const exprs in globals, data offsets, and elem offsets" {
+    let b = PropWasmBuilder.new()
+    b.add_import_global("env", "base32", .I32, false) // global 0 = 16
+    b.add_import_global("env", "base64", .I64, false) // global 1 = 1000
+    b.add_memory(1, .Some(1))
+    b.add_table(.FuncRef, 8, .Some(8))
+
+    // Global 2 (i32): (base32 + 4) * 3 - 10 = (16 + 4) * 3 - 10 = 50
+    let g2_init: Vec<u8> = [0x23, 0]
+    prop_push_i32_const(mut g2_init, 4)
+    g2_init.push(0x6A) // i32.add
+    prop_push_i32_const(mut g2_init, 3)
+    g2_init.push(0x6C) // i32.mul
+    prop_push_i32_const(mut g2_init, 10)
+    g2_init.push(0x6B) // i32.sub
+    b.add_global_raw(.I32, false, g2_init)
+
+    // Global 3 (i64): (base64 - 250) * 4 + 7 = 750 * 4 + 7 = 3007
+    let g3_init: Vec<u8> = [0x23, 1]
+    prop_push_i64_const(mut g3_init, 250)
+    g3_init.push(0x7D) // i64.sub
+    prop_push_i64_const(mut g3_init, 4)
+    g3_init.push(0x7E) // i64.mul
+    prop_push_i64_const(mut g3_init, 7)
+    g3_init.push(0x7C) // i64.add
+    b.add_global_raw(.I64, false, g3_init)
+
+    // Global 4 (i32 wrapping): 0x7FFF_FFFF + 2 = -2147483647
+    let g4_init: Vec<u8> = []
+    prop_push_i32_const(mut g4_init, 2_147_483_647)
+    prop_push_i32_const(mut g4_init, 2)
+    g4_init.push(0x6A) // i32.add (wrapping)
+    b.add_global_raw(.I32, false, g4_init)
+
+    // Active data offset: base32 * 2 + 8 = 40
+    let data_off: Vec<u8> = [0x23, 0]
+    prop_push_i32_const(mut data_off, 2)
+    data_off.push(0x6C) // i32.mul
+    prop_push_i32_const(mut data_off, 8)
+    data_off.push(0x6A) // i32.add
+    b.add_active_data_mem(0, false, data_off, [0xDE, 0xAD, 0xBE, 0xEF])
+
+    // Functions
+    let t_i32 = b.add_type([], [.I32])
+    let t_i64 = b.add_type([], [.I64])
+    let t_call = b.add_type([.I32], [.I32])
+    // Use prop_push_i32_const so signed LEB128 is exact
+    let tag_body: Vec<u8> = []
+    prop_push_i32_const(mut tag_body, 777)
+    let f_target = b.add_func(t_i32, [], tag_body)
+    let f_g2 = b.add_func(t_i32, [], [0x23, 2])
+    let f_g3 = b.add_func(t_i64, [], [0x23, 3])
+    let f_g4 = b.add_func(t_i32, [], [0x23, 4])
+    let f_call_tbl = b.add_func(t_call, [], [0x20, 0, 0x11, t_i32.to_u8(), 0])
+
+    // Active elem offset: base32 - 13 = 3
+    let elem_off: Vec<u8> = [0x23, 0]
+    prop_push_i32_const(mut elem_off, 13)
+    elem_off.push(0x6B) // i32.sub
+    b.add_active_elem_raw(elem_off, [f_target])
+
+    b.add_export("g2", 0x00, f_g2)
+    b.add_export("g3", 0x00, f_g3)
+    b.add_export("g4", 0x00, f_g4)
+    b.add_export("call_tbl", 0x00, f_call_tbl)
+    b.add_export("mem", 0x02, 0)
+
+    let store = Store.new()
+    let g0 = store.add_global(Global.new(GlobalType { val_type: .I32, mutable: false }, .I32(16)))
+    let g1 = store.add_global(Global.new(GlobalType { val_type: .I64, mutable: false }, .I64(1000)))
+    let imports: Vec<HostImport> = [
+        HostImport.global("env", "base32", g0),
+        HostImport.global("env", "base64", g1),
+    ]
+    let inst = instantiate(mut store, move compile(b.finish())?, move imports)?
+    assert inst.call(mut store, "g2", [])? == [.I32(50)]
+    assert inst.call(mut store, "g3", [])? == [.I64(3007)]
+    assert inst.call(mut store, "g4", [])? == [.I32(-2_147_483_647)]
+    assert inst.call(mut store, "call_tbl", [.I32(3)])? == [.I32(777)]
+
+    let .Some(maddr) = inst.memory_addr("mem") else { assert false; return }
+    let mem = store.memories[maddr.to_u64()].data
+    assert mem[40] == 0xDE
+    assert mem[41] == 0xAD
+    assert mem[42] == 0xBE
+    assert mem[43] == 0xEF
+    assert mem[39] == 0x00
+    assert mem[44] == 0x00
+
+    // Also verify AOT emitter handles pure extended const expressions (no global imports).
+    let ab = PropWasmBuilder.new()
+    ab.add_memory(1, .Some(1))
+    ab.add_table(.FuncRef, 4, .Some(4))
+    let ag: Vec<u8> = []
+    prop_push_i32_const(mut ag, 10)
+    prop_push_i32_const(mut ag, 5)
+    ag.push(0x6C) // 50
+    prop_push_i32_const(mut ag, 8)
+    ag.push(0x6B) // 42
+    ab.add_global_raw(.I32, false, ag)
+    let ad: Vec<u8> = []
+    prop_push_i32_const(mut ad, 4)
+    prop_push_i32_const(mut ad, 8)
+    ad.push(0x6A) // 12
+    ab.add_active_data_mem(0, false, ad, [0x42])
+    let at = ab.add_type([], [.I32])
+    let af = ab.add_func(at, [], [0x23, 0])
+    ab.add_active_elem_raw([0x41, 1, 0x41, 1, 0x6A], [af])
+    ab.add_export("get", 0x00, af)
+    let em = emit_blood_from_bytes(ab.finish(), EmitConfig { package_name: "ext_const", namespace_name: "ext_const" })?
+    assert !em.source.contains("unsafe")
+    assert em.source.contains("0x000000000000002Au64")
+    assert em.source.contains("12u64")
+    assert em.source.contains("2u64")
+}
+
+test "proposals: extended const expr validation errors" {
+    // 1. Mutable imported global in extended const expr
+    {
+        let b = PropWasmBuilder.new()
+        b.add_import_global("env", "m", .I32, true)
+        b.add_global_raw(.I32, false, [0x23, 0, 0x41, 1, 0x6A])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 2. Local (non-imported) immutable global in extended const expr
+    {
+        let b = PropWasmBuilder.new()
+        b.add_global_raw(.I32, false, [0x41, 5])
+        b.add_global_raw(.I32, false, [0x23, 0, 0x41, 1, 0x6A])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 3. Operand type mismatch: i32.const 1, i64.const 2, i32.add
+    {
+        let b = PropWasmBuilder.new()
+        b.add_global_raw(.I32, false, [0x41, 1, 0x42, 2, 0x6A])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 4. Stack underflow: i32.const 1, i32.add
+    {
+        let b = PropWasmBuilder.new()
+        b.add_global_raw(.I32, false, [0x41, 1, 0x6A])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 5. Extra value left on stack: i32.const 1, i32.const 2
+    {
+        let b = PropWasmBuilder.new()
+        b.add_global_raw(.I32, false, [0x41, 1, 0x41, 2])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 6. Extended const expr producing i64 for active data offset (must be i32)
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        b.add_active_data_mem(0, false, [0x42, 1, 0x42, 2, 0x7C], [0x01])
+        prop_assert_validate_err(b.finish())
+    }
+}
+
+// ============================================================================
+// 3. Multi-Memory Proposal Tests
+// ============================================================================
+
+test "proposals: multi-memory isolation, size/grow per memidx, data flag 0x02, cross-memory copy" {
+    let b = PropWasmBuilder.new()
+    b.emit_data_count = true
+    // 3 memories with distinct max limits
+    b.add_memory(1, .Some(3)) // mem 0: min 1, max 3
+    b.add_memory(1, .Some(2)) // mem 1: min 1, max 2
+    b.add_memory(1, .None)    // mem 2: min 1, unbounded
+
+    // Active data 0 (flag 0x00) -> mem 0 at offset 0
+    b.add_active_data_mem(0, false, [0x41, 0], [0x11, 0x22, 0x33, 0x44])
+    // Active data 1 (flag 0x02, mem_idx = 1) -> mem 1 at extended offset (8 + 8 = 16)
+    b.add_active_data_mem(1, true, [0x41, 8, 0x41, 8, 0x6A], [0xAA, 0xBB, 0xCC, 0xDD])
+    // Passive data 2 for memory.init into mem 2
+    b.add_passive_data([0x55, 0x66, 0x77, 0x88])
+
+    let t_void = b.add_type([], [])
+    let t_i32_to_i32 = b.add_type([.I32], [.I32])
+    let t_get_sizes = b.add_type([], [.I32, .I32, .I32])
+    let t_store_i32 = b.add_type([.I32, .I32], [])
+
+    // sizes() -> (memory.size 0, memory.size 1, memory.size 2)
+    let f_sizes = b.add_func(t_get_sizes, [], [
+        0x3F, 0,
+        0x3F, 1,
+        0x3F, 2,
+    ])
+    // grow0(delta), grow1(delta)
+    let f_grow0 = b.add_func(t_i32_to_i32, [], [0x20, 0, 0x40, 0])
+    let f_grow1 = b.add_func(t_i32_to_i32, [], [0x20, 0, 0x40, 1])
+
+    // load0(addr), load1(addr), load2(addr)
+    let load0_body: Vec<u8> = [0x20, 0, 0x28]
+    prop_push_memarg(mut load0_body, 2, 0, 0)
+    let f_load0 = b.add_func(t_i32_to_i32, [], load0_body)
+
+    let load1_body: Vec<u8> = [0x20, 0, 0x28]
+    prop_push_memarg(mut load1_body, 2, 1, 0)
+    let f_load1 = b.add_func(t_i32_to_i32, [], load1_body)
+
+    let load2_body: Vec<u8> = [0x20, 0, 0x28]
+    prop_push_memarg(mut load2_body, 2, 2, 0)
+    let f_load2 = b.add_func(t_i32_to_i32, [], load2_body)
+
+    // store0(addr, val), store1(addr, val)
+    let store0_body: Vec<u8> = [0x20, 0, 0x20, 1, 0x36]
+    prop_push_memarg(mut store0_body, 2, 0, 0)
+    let f_store0 = b.add_func(t_store_i32, [], store0_body)
+
+    let store1_body: Vec<u8> = [0x20, 0, 0x20, 1, 0x36]
+    prop_push_memarg(mut store1_body, 2, 1, 0)
+    let f_store1 = b.add_func(t_store_i32, [], store1_body)
+
+    // copy_1_to_2(): memory.copy dst=2 src=1 (dst_off=32, src_off=16, len=4)
+    let copy_body: Vec<u8> = []
+    prop_push_i32_const(mut copy_body, 32)
+    prop_push_i32_const(mut copy_body, 16)
+    prop_push_i32_const(mut copy_body, 4)
+    copy_body.push(0xFC); copy_body.push(10); copy_body.push(2); copy_body.push(1)
+    let f_copy = b.add_func(t_void, [], copy_body)
+
+    // init_mem2(): memory.init data=2 mem=2 (dst=0, src=0, len=4)
+    let init_body: Vec<u8> = [0x41, 0, 0x41, 0, 0x41, 4, 0xFC, 8, 2, 2]
+    let f_init2 = b.add_func(t_void, [], init_body)
+
+    // fill_mem1(): memory.fill mem=1 (dst=64, val=0x99, len=4)
+    let fill_body: Vec<u8> = []
+    prop_push_i32_const(mut fill_body, 64)
+    prop_push_i32_const(mut fill_body, 0x99)
+    prop_push_i32_const(mut fill_body, 4)
+    fill_body.push(0xFC); fill_body.push(11); fill_body.push(1)
+    let f_fill1 = b.add_func(t_void, [], fill_body)
+
+    // simd_roundtrip_mem1(): v128.store mem=1 at 128, then v128.load mem=1 at 128 and extract i32 lane 0
+    let t_ret_i32 = b.add_type([], [.I32])
+    let simd_body: Vec<u8> = []
+    prop_push_i32_const(mut simd_body, 128)
+    simd_body.push(0xFD); simd_body.push(12) // v128.const
+    for k in 0..16 {
+        simd_body.push((k + 1).to_u8())
+    }
+    simd_body.push(0xFD); simd_body.push(11) // v128.store
+    prop_push_memarg(mut simd_body, 4, 1, 0)
+    prop_push_i32_const(mut simd_body, 128)
+    simd_body.push(0xFD); simd_body.push(0) // v128.load
+    prop_push_memarg(mut simd_body, 4, 1, 0)
+    simd_body.push(0xFD); simd_body.push(27); simd_body.push(0) // i32x4.extract_lane 0
+    let f_simd1 = b.add_func(t_ret_i32, [], simd_body)
+
+    b.add_export("sizes", 0x00, f_sizes)
+    b.add_export("grow0", 0x00, f_grow0)
+    b.add_export("grow1", 0x00, f_grow1)
+    b.add_export("load0", 0x00, f_load0)
+    b.add_export("load1", 0x00, f_load1)
+    b.add_export("load2", 0x00, f_load2)
+    b.add_export("store0", 0x00, f_store0)
+    b.add_export("store1", 0x00, f_store1)
+    b.add_export("copy_1_to_2", 0x00, f_copy)
+    b.add_export("init_mem2", 0x00, f_init2)
+    b.add_export("fill_mem1", 0x00, f_fill1)
+    b.add_export("simd1", 0x00, f_simd1)
+    b.add_export("m0", 0x02, 0)
+    b.add_export("m1", 0x02, 1)
+    b.add_export("m2", 0x02, 2)
+
+    let bytes = b.finish()
+    let store = Store.new()
+    let inst = instantiate(mut store, move compile(bytes)?, [])?
+
+    // Initial active data segments landed in the right memories only.
+    assert inst.call(mut store, "load0", [.I32(0)])? == [.I32(0x4433_2211u32.cast_signed())]
+    assert inst.call(mut store, "load1", [.I32(0)])? == [.I32(0)]
+    assert inst.call(mut store, "load1", [.I32(16)])? == [.I32(0xDDCC_BBAAu32.cast_signed())]
+    assert inst.call(mut store, "load0", [.I32(16)])? == [.I32(0)]
+    assert inst.call(mut store, "load2", [.I32(16)])? == [.I32(0)]
+
+    // Per-memory size and grow isolation.
+    assert inst.call(mut store, "sizes", [])? == [.I32(1), .I32(1), .I32(1)]
+    assert inst.call(mut store, "grow1", [.I32(1)])? == [.I32(1)]
+    assert inst.call(mut store, "sizes", [])? == [.I32(1), .I32(2), .I32(1)]
+    assert inst.call(mut store, "grow1", [.I32(1)])? == [.I32(-1)] // exceeds max=2
+    assert inst.call(mut store, "grow0", [.I32(2)])? == [.I32(1)]  // mem 0 max=3 succeeds
+    assert inst.call(mut store, "sizes", [])? == [.I32(3), .I32(2), .I32(1)]
+
+    // Write isolation between mem 0 and mem 1 at same offset 0x10000 (page 1 of both).
+    let _ = inst.call(mut store, "store0", [.I32(65536), .I32(0x1234_5678)])?
+    let _ = inst.call(mut store, "store1", [.I32(65536), .I32(0x0FED_CBA9)])?
+    assert inst.call(mut store, "load0", [.I32(65536)])? == [.I32(0x1234_5678)]
+    assert inst.call(mut store, "load1", [.I32(65536)])? == [.I32(0x0FED_CBA9)]
+
+    // Cross-memory memory.copy (mem 1 [16..20] -> mem 2 [32..36]).
+    let _ = inst.call(mut store, "copy_1_to_2", [])?
+    assert inst.call(mut store, "load2", [.I32(32)])? == [.I32(0xDDCC_BBAAu32.cast_signed())]
+    assert inst.call(mut store, "load0", [.I32(32)])? == [.I32(0)]
+
+    // Passive memory.init targeting mem 2 and memory.fill targeting mem 1.
+    let _ = inst.call(mut store, "init_mem2", [])?
+    assert inst.call(mut store, "load2", [.I32(0)])? == [.I32(0x8877_6655u32.cast_signed())]
+    let _ = inst.call(mut store, "fill_mem1", [])?
+    assert inst.call(mut store, "load1", [.I32(64)])? == [.I32(0x9999_9999u32.cast_signed())]
+    assert inst.call(mut store, "load0", [.I32(64)])? == [.I32(0)]
+    assert inst.call(mut store, "load2", [.I32(64)])? == [.I32(0)]
+
+    // SIMD v128.store / v128.load on mem 1 does not touch mem 0.
+    assert inst.call(mut store, "simd1", [])? == [.I32(0x0403_0201)]
+    assert inst.call(mut store, "load0", [.I32(128)])? == [.I32(0)]
+
+    // AOT emitter handles multi-memory cleanly.
+    let em = emit_blood_from_bytes(bytes, EmitConfig { package_name: "multi_mem", namespace_name: "multi_mem" })?
+    assert !em.source.contains("unsafe")
+    assert em.source.contains("extra_mems")
+}
+
+test "proposals: multi-memory out-of-bounds memidx validation errors" {
+    // 1. i32.load referencing mem_idx = 1 when only 1 memory exists
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [.I32])
+        let body: Vec<u8> = [0x41, 0, 0x28]
+        prop_push_memarg(mut body, 2, 1, 0)
+        let _ = b.add_func(t, [], body)
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 2. i32.store referencing mem_idx = 1 when only 1 memory exists
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [])
+        let body: Vec<u8> = [0x41, 0, 0x41, 1, 0x36]
+        prop_push_memarg(mut body, 2, 1, 0)
+        let _ = b.add_func(t, [], body)
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 3. memory.size 1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [.I32])
+        let _ = b.add_func(t, [], [0x3F, 1])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 4. memory.grow 1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [.I32])
+        let _ = b.add_func(t, [], [0x41, 1, 0x40, 1])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 5. memory.copy dst=1 src=0 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [])
+        let _ = b.add_func(t, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 10, 1, 0])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 6. memory.copy dst=0 src=1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [])
+        let _ = b.add_func(t, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 10, 0, 1])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 7. memory.fill 1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [])
+        let _ = b.add_func(t, [], [0x41, 0, 0x41, 1, 0x41, 1, 0xFC, 11, 1])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 8. memory.init data=0 mem=1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.emit_data_count = true
+        b.add_memory(1, .None)
+        b.add_passive_data([0x01])
+        let t = b.add_type([], [])
+        let _ = b.add_func(t, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 8, 0, 1])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 9. Active data segment flag 0x02 targeting mem_idx = 1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        b.add_active_data_mem(1, true, [0x41, 0], [0xAB])
+        prop_assert_validate_err(b.finish())
+    }
+
+    // 10. v128.load referencing mem_idx = 1 out of bounds
+    {
+        let b = PropWasmBuilder.new()
+        b.add_memory(1, .None)
+        let t = b.add_type([], [])
+        let body: Vec<u8> = [0x41, 0, 0xFD, 0]
+        prop_push_memarg(mut body, 4, 1, 0)
+        body.push(0x1A) // drop
+        let _ = b.add_func(t, [], body)
+        prop_assert_validate_err(b.finish())
+    }
+}
+
+// ============================================================================
+// 4. Property-Based Test: Multi-Memory Isolation vs. Blood Reference Model
+// ============================================================================
+
+@overflow(wrap)
+priv fn prop_mix_checksum(acc: i32, byte_val: i32) -> i32 {
+    acc * 31 + byte_val + 7
+}
+
+priv fn prop_model_copy(mut mems: Vec<Vec<u8>>, dst_m: u64, dst: u64, src_m: u64, src: u64, n: u64) {
+    let snap: Vec<u8> = Vec.with_capacity(n)
+    for k in 0..n {
+        snap.push(mems[src_m][src + k])
+    }
+    for k in 0..n {
+        mems[dst_m][dst + k] = snap[k]
+    }
+}
+
+@tag("pbt")
+test "pbt proposals: random multi-memory read/write/copy/fill isolation matches Blood reference model" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let win_len: u64 = 256
+    let model: Vec<Vec<u8>> = [
+        Vec.filled(win_len, 0u8),
+        Vec.filled(win_len, 0u8),
+        Vec.filled(win_len, 0u8),
+    ]
+
+    // Local 0 holds running checksum (i32)
+    let body: Vec<u8> = []
+    let expected_acc: i32 = 0
+
+    let steps = t.uint_span(8, 24)
+    for _ in 0..steps {
+        let op = t.pick(5)
+        if op == 0 {
+            // i32.store8 into random memory 0..3 (explicit 0x40 bit sometimes even for mem 0)
+            let midx = t.pick(3).to_u32()
+            let addr = t.pick(win_len).to_u32()
+            let val = t.pick(256).to_u8()
+            prop_push_i32_const(mut body, addr.cast_signed())
+            prop_push_i32_const(mut body, val.to_i32())
+            body.push(0x3A) // i32.store8
+            if midx == 0 && t.bool() {
+                prop_push_memarg_explicit(mut body, 0, 0, 0)
+            } else {
+                prop_push_memarg(mut body, 0, midx, 0)
+            }
+            model[midx.to_u64()][addr.to_u64()] = val
+        } else if op == 1 {
+            // i32.store (4-byte little-endian) into random memory 0..3
+            let midx = t.pick(3).to_u32()
+            let addr = t.pick(win_len - 3).to_u32()
+            let v_u32 = t.pick(0x1_0000_0000u64).to_u32()
+            prop_push_i32_const(mut body, addr.cast_signed())
+            prop_push_i32_const(mut body, v_u32.cast_signed())
+            body.push(0x36) // i32.store
+            prop_push_memarg(mut body, 2, midx, 0)
+            let a64 = addr.to_u64()
+            model[midx.to_u64()][a64] = (v_u32 & 0xFF).to_u8()
+            model[midx.to_u64()][a64 + 1] = ((v_u32 >> 8) & 0xFF).to_u8()
+            model[midx.to_u64()][a64 + 2] = ((v_u32 >> 16) & 0xFF).to_u8()
+            model[midx.to_u64()][a64 + 3] = ((v_u32 >> 24) & 0xFF).to_u8()
+        } else if op == 2 {
+            // memory.copy between any pair (dst_m, src_m) including overlapping same-mem & cross-mem
+            let dst_m = t.pick(3).to_u32()
+            let src_m = t.pick(3).to_u32()
+            let dst = t.pick(win_len).to_u32()
+            let src = t.pick(win_len).to_u32()
+            let rem_d = win_len.to_u32() - dst
+            let rem_s = win_len.to_u32() - src
+            let max_n = if rem_d < rem_s { rem_d } else { rem_s }
+            let cap_n = if max_n > 32 { 32u32 } else { max_n }
+            let n = t.pick((cap_n + 1).to_u64()).to_u32()
+            prop_push_i32_const(mut body, dst.cast_signed())
+            prop_push_i32_const(mut body, src.cast_signed())
+            prop_push_i32_const(mut body, n.cast_signed())
+            body.push(0xFC); body.push(10)
+            prop_push_uleb(mut body, dst_m)
+            prop_push_uleb(mut body, src_m)
+            prop_model_copy(mut model, dst_m.to_u64(), dst.to_u64(), src_m.to_u64(), src.to_u64(), n.to_u64())
+        } else if op == 3 {
+            // memory.fill on random memory 0..3
+            let midx = t.pick(3).to_u32()
+            let dst = t.pick(win_len).to_u32()
+            let rem = win_len.to_u32() - dst
+            let cap_n = if rem > 32 { 32u32 } else { rem }
+            let n = t.pick((cap_n + 1).to_u64()).to_u32()
+            let val = t.pick(256).to_u8()
+            prop_push_i32_const(mut body, dst.cast_signed())
+            prop_push_i32_const(mut body, val.to_i32())
+            prop_push_i32_const(mut body, n.cast_signed())
+            body.push(0xFC); body.push(11)
+            prop_push_uleb(mut body, midx)
+            for k in 0..n.to_u64() {
+                model[midx.to_u64()][dst.to_u64() + k] = val
+            }
+        } else {
+            // i32.load8_u from random memory 0..3 and fold into local 0 checksum
+            let midx = t.pick(3).to_u32()
+            let addr = t.pick(win_len).to_u32()
+            body.push(0x20); body.push(0) // local.get 0
+            prop_push_i32_const(mut body, 31)
+            body.push(0x6C) // i32.mul
+            prop_push_i32_const(mut body, addr.cast_signed())
+            body.push(0x2D) // i32.load8_u
+            prop_push_memarg(mut body, 0, midx, 0)
+            body.push(0x6A) // i32.add
+            prop_push_i32_const(mut body, 7)
+            body.push(0x6A) // i32.add
+            body.push(0x21); body.push(0) // local.set 0
+            expected_acc = prop_mix_checksum(expected_acc, model[midx.to_u64()][addr.to_u64()].to_i32())
+        }
+    }
+
+    // Return final checksum
+    body.push(0x20); body.push(0)
+
+    let b = PropWasmBuilder.new()
+    b.add_memory(1, .Some(1))
+    b.add_memory(1, .Some(1))
+    b.add_memory(1, .Some(1))
+    let t_run = b.add_type([], [.I32])
+    let f_run = b.add_func(t_run, [(1, .I32)], body)
+    b.add_export("run", 0x00, f_run)
+    b.add_export("m0", 0x02, 0)
+    b.add_export("m1", 0x02, 1)
+    b.add_export("m2", 0x02, 2)
+
+    let bytes = b.finish()
+    let store = Store.new()
+    let inst = instantiate(mut store, move compile(bytes)?, [])?
+    assert inst.call(mut store, "run", [])? == [.I32(expected_acc)]
+
+    // Byte-for-byte isolation check across all 3 memories.
+    let .Some(a0) = inst.memory_addr("m0") else { assert false; return }
+    let .Some(a1) = inst.memory_addr("m1") else { assert false; return }
+    let .Some(a2) = inst.memory_addr("m2") else { assert false; return }
+    for i in 0..win_len {
+        assert store.memories[a0.to_u64()].data[i] == model[0][i]
+        assert store.memories[a1.to_u64()].data[i] == model[1][i]
+        assert store.memories[a2.to_u64()].data[i] == model[2][i]
+    }
+
+    // Deterministic, safe AOT codegen on every generated multi-memory program.
+    let cfg = EmitConfig { package_name: "pbt_mm", namespace_name: "pbt_mm" }
+    let em1 = emit_blood_from_bytes(bytes, cfg)?
+    let em2 = emit_blood_from_bytes(bytes, cfg)?
+    assert em1 == em2
+    assert !em1.source.contains("unsafe")
+}

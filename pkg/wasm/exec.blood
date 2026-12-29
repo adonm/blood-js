@@ -35,6 +35,23 @@ priv struct CallFrame {
 // Instantiation & linking
 // ---------------------------------------------------------------------------
 
+priv fn pop_init_i32(mut stack: Vec<Val>) -> i32 {
+    let v = stack.pop() catch { NotFound => Val.I32(0) }
+    match v {
+        .I32(x) => x,
+        _ => 0,
+    }
+}
+
+priv fn pop_init_i64(mut stack: Vec<Val>) -> i64 {
+    let v = stack.pop() catch { NotFound => Val.I64(0) }
+    match v {
+        .I64(x) => x,
+        _ => 0,
+    }
+}
+
+@overflow(wrap)
 priv fn eval_init_expr(expr: InitExpr, store: Store, global_addrs: [u32]) -> Val {
     match expr {
         .I32Const(v) => .I32(v),
@@ -50,6 +67,58 @@ priv fn eval_init_expr(expr: InitExpr, store: Store, global_addrs: [u32]) -> Val
         .GlobalGet(gidx) => {
             let addr = global_addrs[gidx.to_u64()]
             store.globals[addr.to_u64()].get()
+        },
+        .Extended(ops) => {
+            let stack: Vec<Val> = []
+            for op in ops {
+                match op {
+                    .I32Const(v) => stack.push(.I32(v)),
+                    .I64Const(v) => stack.push(.I64(v)),
+                    .F32Const(bits) => stack.push(.F32(std.f32.from_bits(bits))),
+                    .F64Const(bits) => stack.push(.F64(std.f64.from_bits(bits))),
+                    .V128Const(v) => stack.push(.V128(v)),
+                    .RefNull(rt) => match rt {
+                        .FuncRef => stack.push(.FuncRef(.None)),
+                        _ => stack.push(.ExternRef(.None)),
+                    },
+                    .RefFunc(fidx) => stack.push(.FuncRef(.Some(fidx))),
+                    .GlobalGet(gidx) => {
+                        let addr = global_addrs[gidx.to_u64()]
+                        stack.push(store.globals[addr.to_u64()].get())
+                    },
+                    .I32Add => {
+                        let b = pop_init_i32(mut stack)
+                        let a = pop_init_i32(mut stack)
+                        stack.push(.I32(a + b))
+                    },
+                    .I32Sub => {
+                        let b = pop_init_i32(mut stack)
+                        let a = pop_init_i32(mut stack)
+                        stack.push(.I32(a - b))
+                    },
+                    .I32Mul => {
+                        let b = pop_init_i32(mut stack)
+                        let a = pop_init_i32(mut stack)
+                        stack.push(.I32(a * b))
+                    },
+                    .I64Add => {
+                        let b = pop_init_i64(mut stack)
+                        let a = pop_init_i64(mut stack)
+                        stack.push(.I64(a + b))
+                    },
+                    .I64Sub => {
+                        let b = pop_init_i64(mut stack)
+                        let a = pop_init_i64(mut stack)
+                        stack.push(.I64(a - b))
+                    },
+                    .I64Mul => {
+                        let b = pop_init_i64(mut stack)
+                        let a = pop_init_i64(mut stack)
+                        stack.push(.I64(a * b))
+                    },
+                }
+            }
+            if stack.is_empty() { .I32(0) } else { stack[stack.len() - 1] }
         },
     }
 }
@@ -1380,6 +1449,263 @@ pub fn Instance.call_func_idx_with_host(
                     },
                 }
             },
+            OP_RETURN_CALL => {
+                let callee_fidx = ins.b
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                        let c_ft = inst.module.types[c_tidx.to_u64()]
+                        store.fuel = fuel
+                        std.mem.swap(mut memories, mut store.memories)
+                        let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+                        std.mem.swap(mut memories, mut store.memories)
+                        mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
+                        let (nsp, nvsp) = match host_res {
+                            .Ok(x) => x,
+                            .Err(e) => fail e,
+                        }
+                        sp = nsp
+                        vsp = nvsp
+                        let rs = cur_cf_rs
+                        let rv = cur_cf_rv
+                        if rs == 1 {
+                            let top = store.stack[sp - 1]
+                            store.stack[s_locals] = top
+                            sp = s_locals + 1
+                        } else if rs == 0 {
+                            sp = s_locals
+                        } else {
+                            let src_s = sp - rs
+                            if s_locals != src_s {
+                                for k in 0..rs {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                            sp = s_locals + rs
+                        }
+                        if rv == 0 {
+                            vsp = v_locals
+                        } else if rv == 1 {
+                            let top_v = store.vstack[vsp - 1]
+                            store.vstack[v_locals] = top_v
+                            vsp = v_locals + 1
+                        } else {
+                            let src_v = vsp - rv
+                            if v_locals != src_v {
+                                for k in 0..rv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                            vsp = v_locals + rv
+                        }
+                        if frames.is_empty() {
+                            break
+                        }
+                        let prev = frames.pop() catch { NotFound => break }
+                        cur_func_idx = prev.local_func_idx
+                        pc = prev.pc
+                        s_locals = prev.s_locals
+                        v_locals = prev.v_locals
+                        sp_base = prev.sp_base
+                        vsp_base = prev.vsp_base
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                    },
+                    .Local(callee_local) => {
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        if ps > 0 {
+                            let src_s = sp - ps
+                            if s_locals != src_s {
+                                for k in 0..ps {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                        }
+                        if pv > 0 {
+                            let src_v = vsp - pv
+                            if v_locals != src_v {
+                                for k in 0..pv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                        }
+                        cur_func_idx = callee_local
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                        pc = 0
+                        sp_base = s_locals + ps + es
+                        vsp_base = v_locals + pv + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        init_extra_scalar_locals(
+                            mut store.stack,
+                            s_locals + ps,
+                            es,
+                            inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_defaults,
+                        )
+                        for k in (v_locals + pv)..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
+            OP_RETURN_CALL_INDIRECT => {
+                sp -= 1
+                let elem_idx = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.a.to_u64()].to_u64()
+                if elem_idx >= store.tables[taddr].elements.len() {
+                    store.fuel = fuel
+                    fail .Trap("undefined element")
+                }
+                let raw_ref = store.tables[taddr].elements[elem_idx]
+                if raw_ref == REF_NULL {
+                    store.fuel = fuel
+                    fail .Trap("uninitialized element")
+                }
+                let callee_fidx = raw_ref.to_u32()
+                if callee_fidx.to_u64() >= inst.module.func_types.len() {
+                    store.fuel = fuel
+                    fail .Trap("indirect call function index out of bounds")
+                }
+                let actual_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                let want_tidx = ins.b
+                if actual_tidx != want_tidx {
+                    if inst.module.types[actual_tidx.to_u64()] != inst.module.types[want_tidx.to_u64()] {
+                        store.fuel = fuel
+                        fail .Trap("indirect call type mismatch")
+                    }
+                }
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_ft = inst.module.types[actual_tidx.to_u64()]
+                        store.fuel = fuel
+                        std.mem.swap(mut memories, mut store.memories)
+                        let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+                        std.mem.swap(mut memories, mut store.memories)
+                        mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
+                        let (nsp, nvsp) = match host_res {
+                            .Ok(x) => x,
+                            .Err(e) => fail e,
+                        }
+                        sp = nsp
+                        vsp = nvsp
+                        let rs = cur_cf_rs
+                        let rv = cur_cf_rv
+                        if rs == 1 {
+                            let top = store.stack[sp - 1]
+                            store.stack[s_locals] = top
+                            sp = s_locals + 1
+                        } else if rs == 0 {
+                            sp = s_locals
+                        } else {
+                            let src_s = sp - rs
+                            if s_locals != src_s {
+                                for k in 0..rs {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                            sp = s_locals + rs
+                        }
+                        if rv == 0 {
+                            vsp = v_locals
+                        } else if rv == 1 {
+                            let top_v = store.vstack[vsp - 1]
+                            store.vstack[v_locals] = top_v
+                            vsp = v_locals + 1
+                        } else {
+                            let src_v = vsp - rv
+                            if v_locals != src_v {
+                                for k in 0..rv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                            vsp = v_locals + rv
+                        }
+                        if frames.is_empty() {
+                            break
+                        }
+                        let prev = frames.pop() catch { NotFound => break }
+                        cur_func_idx = prev.local_func_idx
+                        pc = prev.pc
+                        s_locals = prev.s_locals
+                        v_locals = prev.v_locals
+                        sp_base = prev.sp_base
+                        vsp_base = prev.vsp_base
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                    },
+                    .Local(callee_local) => {
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        if ps > 0 {
+                            let src_s = sp - ps
+                            if s_locals != src_s {
+                                for k in 0..ps {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                        }
+                        if pv > 0 {
+                            let src_v = vsp - pv
+                            if v_locals != src_v {
+                                for k in 0..pv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                        }
+                        cur_func_idx = callee_local
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                        pc = 0
+                        sp_base = s_locals + ps + es
+                        vsp_base = v_locals + pv + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        init_extra_scalar_locals(
+                            mut store.stack,
+                            s_locals + ps,
+                            es,
+                            inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_defaults,
+                        )
+                        for k in (v_locals + pv)..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
             OP_UNREACHABLE => {
                 store.fuel = fuel
                 fail .Trap("unreachable executed")
@@ -1534,91 +1860,91 @@ pub fn Instance.call_func_idx_with_host(
 
             // Memory loads & stores
             OP_I32_LOAD | OP_F32_LOAD => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_u32_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
             },
             OP_I64_LOAD | OP_F64_LOAD => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 8)?
-                store.stack[sp - 1] = std.bytes.load_u64_le(mem_view, ea)
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 8)?
+                store.stack[sp - 1] = std.bytes.load_u64_le(mv, ea)
             },
             OP_I32_LOAD8_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_i8().to_i32().cast_unsigned().to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_i8().to_i32().cast_unsigned().to_u64()
             },
             OP_I32_LOAD8_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_u64()
             },
             OP_I32_LOAD16_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_i16_le(mem_view, ea).to_i32().cast_unsigned().to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(mv, ea).to_i32().cast_unsigned().to_u64()
             },
             OP_I32_LOAD16_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_u16_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(mv, ea).to_u64()
             },
             OP_I64_LOAD8_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_i8().to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_i8().to_i64().cast_unsigned()
             },
             OP_I64_LOAD8_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_u64()
             },
             OP_I64_LOAD16_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_i16_le(mem_view, ea).to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(mv, ea).to_i64().cast_unsigned()
             },
             OP_I64_LOAD16_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_u16_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(mv, ea).to_u64()
             },
             OP_I64_LOAD32_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_i32_le(mem_view, ea).to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_i32_le(mv, ea).to_i64().cast_unsigned()
             },
             OP_I64_LOAD32_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_u32_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
             },
             OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                memories[_maddr].data.put_u32_le(ea, store.stack[sp + 1].to_u32())
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                memories[maddr].data.put_u32_le(ea, store.stack[sp + 1].to_u32())
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I64_STORE | OP_F64_STORE => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                memories[_maddr].data.put_u64_le(ea, store.stack[sp + 1])
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                memories[maddr].data.put_u64_le(ea, store.stack[sp + 1])
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I32_STORE8 | OP_I64_STORE8 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                memories[_maddr].data[ea] = (store.stack[sp + 1] & 0xFF).to_u8()
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                memories[maddr].data[ea] = (store.stack[sp + 1] & 0xFF).to_u8()
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I32_STORE16 | OP_I64_STORE16 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                memories[_maddr].data.put_u16_le(ea, (store.stack[sp + 1] & 0xFFFF).to_u16())
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                memories[maddr].data.put_u16_le(ea, (store.stack[sp + 1] & 0xFFFF).to_u16())
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_MEMORY_SIZE => {
@@ -2251,94 +2577,94 @@ pub fn Instance.call_func_idx_with_host(
             // SIMD128 memory ops
             OP_V128_LOAD => {
                 sp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 16)?
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 16)?
                 store.vstack[vsp] = V128 {
-                    lo: std.bytes.load_u64_le(mem_view, ea),
-                    hi: std.bytes.load_u64_le(mem_view, ea + 8),
+                    lo: std.bytes.load_u64_le(mv, ea),
+                    hi: std.bytes.load_u64_le(mv, ea + 8),
                 }
                 vsp += 1
             },
             OP_V128_STORE => {
                 sp -= 1
                 vsp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 16)?
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 16)?
                 let v = store.vstack[vsp]
-                memories[_maddr].data.put_u64_le(ea, v.lo)
-                memories[_maddr].data.put_u64_le(ea + 8, v.hi)
+                memories[maddr].data.put_u64_le(ea, v.lo)
+                memories[maddr].data.put_u64_le(ea + 8, v.hi)
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_LOAD8X8_S | OP_V128_LOAD8X8_U | OP_V128_LOAD16X4_S | OP_V128_LOAD16X4_U
             | OP_V128_LOAD32X2_S | OP_V128_LOAD32X2_U | OP_V128_LOAD8_SPLAT | OP_V128_LOAD16_SPLAT
             | OP_V128_LOAD32_SPLAT | OP_V128_LOAD64_SPLAT | OP_V128_LOAD32_ZERO | OP_V128_LOAD64_ZERO => {
                 sp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                store.vstack[vsp] = exec_simd_mem_load(ins.op, mem_view, store.stack[sp].to_u32(), ins.b)?
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                store.vstack[vsp] = exec_simd_mem_load(ins.op, mv, store.stack[sp].to_u32(), ins.b)?
                 vsp += 1
             },
             OP_V128_LOAD8_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], lane, mem_view[ea])
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 1)?
+                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], lane, mv[ea])
             },
             OP_V128_LOAD16_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], lane, std.bytes.load_u16_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 2)?
+                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], lane, std.bytes.load_u16_le(mv, ea))
             },
             OP_V128_LOAD32_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], lane, std.bytes.load_u32_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 4)?
+                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], lane, std.bytes.load_u32_le(mv, ea))
             },
             OP_V128_LOAD64_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], lane, std.bytes.load_u64_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 8)?
+                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], lane, std.bytes.load_u64_le(mv, ea))
             },
             OP_V128_STORE8_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                memories[_maddr].data[ea] = store.vstack[vsp].u8_lane(lane)
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                memories[maddr].data[ea] = store.vstack[vsp].u8_lane(lane)
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE16_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                memories[_maddr].data.put_u16_le(ea, store.vstack[vsp].u16_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                memories[maddr].data.put_u16_le(ea, store.vstack[vsp].u16_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE32_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                memories[_maddr].data.put_u32_le(ea, store.vstack[vsp].u32_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                memories[maddr].data.put_u32_le(ea, store.vstack[vsp].u32_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE64_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                memories[_maddr].data.put_u64_le(ea, store.vstack[vsp].u64_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                memories[maddr].data.put_u64_le(ea, store.vstack[vsp].u64_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
 
@@ -2549,60 +2875,63 @@ pub fn Instance.call_func_idx_with_host(
             },
             OP_FUSED_LOAD_LOCAL => {
                 let subkind = (ins.a >> 8u16).to_u32()
+                let midx = ins.a & 0xFFu16
+                let mv: view [u8] = if midx == 0u16 { mem_view } else { memories[inst.mem_addrs[midx.to_u64()].to_u64()].data.view_of() }
                 let addr = store.stack[s_locals + ins.b.to_u64()].to_u32()
                 let off = ins.imm.to_u32()
                 let val: u64 = if subkind == FUSED_LOAD_I32.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 8)?
-                    std.bytes.load_u64_le(mem_view, ea)
+                    let ea = check_mem_bounds(mv, addr, off, 8)?
+                    std.bytes.load_u64_le(mv, ea)
                 } else if subkind == FUSED_LOAD_F32.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_F64.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 8)?
-                    std.bytes.load_u64_le(mem_view, ea)
+                    let ea = check_mem_bounds(mv, addr, off, 8)?
+                    std.bytes.load_u64_le(mv, ea)
                 } else if subkind == FUSED_LOAD_I32_8S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_i8().to_i32().cast_unsigned().to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_i8().to_i32().cast_unsigned().to_u64()
                 } else if subkind == FUSED_LOAD_I32_8U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_u64()
                 } else if subkind == FUSED_LOAD_I32_16S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_i16_le(mem_view, ea).to_i32().cast_unsigned().to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_i16_le(mv, ea).to_i32().cast_unsigned().to_u64()
                 } else if subkind == FUSED_LOAD_I32_16U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_u16_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_u16_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64_8S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_i8().to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_i8().to_i64().cast_unsigned()
                 } else if subkind == FUSED_LOAD_I64_8U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_u64()
                 } else if subkind == FUSED_LOAD_I64_16S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_i16_le(mem_view, ea).to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_i16_le(mv, ea).to_i64().cast_unsigned()
                 } else if subkind == FUSED_LOAD_I64_16U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_u16_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_u16_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64_32S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_i32_le(mem_view, ea).to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_i32_le(mv, ea).to_i64().cast_unsigned()
                 } else {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 }
                 store.stack[sp] = val
                 sp += 1
             },
             OP_FUSED_V128_LOAD_LOCAL => {
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
                 let addr = store.stack[s_locals + ins.b.to_u64()].to_u32()
-                let ea = check_mem_bounds(mem_view, addr, ins.imm.to_u32(), 16)?
+                let ea = check_mem_bounds(mv, addr, ins.imm.to_u32(), 16)?
                 store.vstack[vsp] = V128 {
-                    lo: std.bytes.load_u64_le(mem_view, ea),
-                    hi: std.bytes.load_u64_le(mem_view, ea + 8u64),
+                    lo: std.bytes.load_u64_le(mv, ea),
+                    hi: std.bytes.load_u64_le(mv, ea + 8u64),
                 }
                 vsp += 1
             },
@@ -3009,6 +3338,257 @@ pub fn Instance.call_func_idx_with_host(
                     },
                 }
             },
+            OP_RETURN_CALL => {
+                let callee_fidx = ins.b
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                        let c_ft = inst.module.types[c_tidx.to_u64()]
+                        std.mem.swap(mut memories, mut store.memories)
+                        let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+                        std.mem.swap(mut memories, mut store.memories)
+                        mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
+                        let (nsp, nvsp) = match host_res {
+                            .Ok(x) => x,
+                            .Err(e) => fail e,
+                        }
+                        sp = nsp
+                        vsp = nvsp
+                        let rs = cur_cf_rs
+                        let rv = cur_cf_rv
+                        if rs == 1 {
+                            let top = store.stack[sp - 1]
+                            store.stack[s_locals] = top
+                            sp = s_locals + 1
+                        } else if rs == 0 {
+                            sp = s_locals
+                        } else {
+                            let src_s = sp - rs
+                            if s_locals != src_s {
+                                for k in 0..rs {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                            sp = s_locals + rs
+                        }
+                        if rv == 0 {
+                            vsp = v_locals
+                        } else if rv == 1 {
+                            let top_v = store.vstack[vsp - 1]
+                            store.vstack[v_locals] = top_v
+                            vsp = v_locals + 1
+                        } else {
+                            let src_v = vsp - rv
+                            if v_locals != src_v {
+                                for k in 0..rv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                            vsp = v_locals + rv
+                        }
+                        if frames.is_empty() {
+                            break
+                        }
+                        let prev = frames.pop() catch { NotFound => break }
+                        cur_func_idx = prev.local_func_idx
+                        pc = prev.pc
+                        s_locals = prev.s_locals
+                        v_locals = prev.v_locals
+                        sp_base = prev.sp_base
+                        vsp_base = prev.vsp_base
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                    },
+                    .Local(callee_local) => {
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        if ps > 0 {
+                            let src_s = sp - ps
+                            if s_locals != src_s {
+                                for k in 0..ps {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                        }
+                        if pv > 0 {
+                            let src_v = vsp - pv
+                            if v_locals != src_v {
+                                for k in 0..pv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                        }
+                        cur_func_idx = callee_local
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                        pc = 0
+                        sp_base = s_locals + ps + es
+                        vsp_base = v_locals + pv + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        init_extra_scalar_locals(
+                            mut store.stack,
+                            s_locals + ps,
+                            es,
+                            inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_defaults,
+                        )
+                        for k in (v_locals + pv)..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
+            OP_RETURN_CALL_INDIRECT => {
+                sp -= 1
+                let elem_idx = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.a.to_u64()].to_u64()
+                if elem_idx >= store.tables[taddr].elements.len() {
+                    fail .Trap("undefined element")
+                }
+                let raw_ref = store.tables[taddr].elements[elem_idx]
+                if raw_ref == REF_NULL {
+                    fail .Trap("uninitialized element")
+                }
+                let callee_fidx = raw_ref.to_u32()
+                if callee_fidx.to_u64() >= inst.module.func_types.len() {
+                    fail .Trap("indirect call function index out of bounds")
+                }
+                let actual_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                let want_tidx = ins.b
+                if actual_tidx != want_tidx {
+                    if inst.module.types[actual_tidx.to_u64()] != inst.module.types[want_tidx.to_u64()] {
+                        fail .Trap("indirect call type mismatch")
+                    }
+                }
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_ft = inst.module.types[actual_tidx.to_u64()]
+                        std.mem.swap(mut memories, mut store.memories)
+                        let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+                        std.mem.swap(mut memories, mut store.memories)
+                        mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
+                        let (nsp, nvsp) = match host_res {
+                            .Ok(x) => x,
+                            .Err(e) => fail e,
+                        }
+                        sp = nsp
+                        vsp = nvsp
+                        let rs = cur_cf_rs
+                        let rv = cur_cf_rv
+                        if rs == 1 {
+                            let top = store.stack[sp - 1]
+                            store.stack[s_locals] = top
+                            sp = s_locals + 1
+                        } else if rs == 0 {
+                            sp = s_locals
+                        } else {
+                            let src_s = sp - rs
+                            if s_locals != src_s {
+                                for k in 0..rs {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                            sp = s_locals + rs
+                        }
+                        if rv == 0 {
+                            vsp = v_locals
+                        } else if rv == 1 {
+                            let top_v = store.vstack[vsp - 1]
+                            store.vstack[v_locals] = top_v
+                            vsp = v_locals + 1
+                        } else {
+                            let src_v = vsp - rv
+                            if v_locals != src_v {
+                                for k in 0..rv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                            vsp = v_locals + rv
+                        }
+                        if frames.is_empty() {
+                            break
+                        }
+                        let prev = frames.pop() catch { NotFound => break }
+                        cur_func_idx = prev.local_func_idx
+                        pc = prev.pc
+                        s_locals = prev.s_locals
+                        v_locals = prev.v_locals
+                        sp_base = prev.sp_base
+                        vsp_base = prev.vsp_base
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                    },
+                    .Local(callee_local) => {
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        if ps > 0 {
+                            let src_s = sp - ps
+                            if s_locals != src_s {
+                                for k in 0..ps {
+                                    store.stack[s_locals + k] = store.stack[src_s + k]
+                                }
+                            }
+                        }
+                        if pv > 0 {
+                            let src_v = vsp - pv
+                            if v_locals != src_v {
+                                for k in 0..pv {
+                                    store.vstack[v_locals + k] = store.vstack[src_v + k]
+                                }
+                            }
+                        }
+                        cur_func_idx = callee_local
+                        cur_cf_idx = cur_func_idx
+                        cur_cf_code = inst.module.compiled_funcs[cur_cf_idx.to_u64()].code.view_of()
+                        cur_cf_br = inst.module.compiled_funcs[cur_cf_idx.to_u64()].br_tables.view_of()
+                        cur_cf_rs = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_scalar_count.to_u64()
+                        cur_cf_rv = inst.module.compiled_funcs[cur_cf_idx.to_u64()].result_v128_count.to_u64()
+                        pc = 0
+                        sp_base = s_locals + ps + es
+                        vsp_base = v_locals + pv + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        init_extra_scalar_locals(
+                            mut store.stack,
+                            s_locals + ps,
+                            es,
+                            inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_defaults,
+                        )
+                        for k in (v_locals + pv)..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
             OP_UNREACHABLE => {
                 fail .Trap("unreachable executed")
             },
@@ -3162,91 +3742,91 @@ pub fn Instance.call_func_idx_with_host(
 
             // Memory loads & stores
             OP_I32_LOAD | OP_F32_LOAD => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_u32_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
             },
             OP_I64_LOAD | OP_F64_LOAD => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 8)?
-                store.stack[sp - 1] = std.bytes.load_u64_le(mem_view, ea)
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 8)?
+                store.stack[sp - 1] = std.bytes.load_u64_le(mv, ea)
             },
             OP_I32_LOAD8_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_i8().to_i32().cast_unsigned().to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_i8().to_i32().cast_unsigned().to_u64()
             },
             OP_I32_LOAD8_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_u64()
             },
             OP_I32_LOAD16_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_i16_le(mem_view, ea).to_i32().cast_unsigned().to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(mv, ea).to_i32().cast_unsigned().to_u64()
             },
             OP_I32_LOAD16_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_u16_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(mv, ea).to_u64()
             },
             OP_I64_LOAD8_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_i8().to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_i8().to_i64().cast_unsigned()
             },
             OP_I64_LOAD8_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 1)?
-                store.stack[sp - 1] = mem_view[ea].to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = mv[ea].to_u64()
             },
             OP_I64_LOAD16_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_i16_le(mem_view, ea).to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(mv, ea).to_i64().cast_unsigned()
             },
             OP_I64_LOAD16_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 2)?
-                store.stack[sp - 1] = std.bytes.load_u16_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(mv, ea).to_u64()
             },
             OP_I64_LOAD32_S => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_i32_le(mem_view, ea).to_i64().cast_unsigned()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_i32_le(mv, ea).to_i64().cast_unsigned()
             },
             OP_I64_LOAD32_U => {
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp - 1].to_u32(), ins.b, 4)?
-                store.stack[sp - 1] = std.bytes.load_u32_le(mem_view, ea).to_u64()
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
             },
             OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                memories[_maddr].data.put_u32_le(ea, store.stack[sp + 1].to_u32())
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                memories[maddr].data.put_u32_le(ea, store.stack[sp + 1].to_u32())
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I64_STORE | OP_F64_STORE => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                memories[_maddr].data.put_u64_le(ea, store.stack[sp + 1])
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                memories[maddr].data.put_u64_le(ea, store.stack[sp + 1])
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I32_STORE8 | OP_I64_STORE8 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                memories[_maddr].data[ea] = (store.stack[sp + 1] & 0xFF).to_u8()
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                memories[maddr].data[ea] = (store.stack[sp + 1] & 0xFF).to_u8()
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_I32_STORE16 | OP_I64_STORE16 => {
                 sp -= 2
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                memories[_maddr].data.put_u16_le(ea, (store.stack[sp + 1] & 0xFFFF).to_u16())
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                memories[maddr].data.put_u16_le(ea, (store.stack[sp + 1] & 0xFFFF).to_u16())
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_MEMORY_SIZE => {
@@ -3879,94 +4459,94 @@ pub fn Instance.call_func_idx_with_host(
             // SIMD128 memory ops
             OP_V128_LOAD => {
                 sp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 16)?
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 16)?
                 store.vstack[vsp] = V128 {
-                    lo: std.bytes.load_u64_le(mem_view, ea),
-                    hi: std.bytes.load_u64_le(mem_view, ea + 8),
+                    lo: std.bytes.load_u64_le(mv, ea),
+                    hi: std.bytes.load_u64_le(mv, ea + 8),
                 }
                 vsp += 1
             },
             OP_V128_STORE => {
                 sp -= 1
                 vsp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 16)?
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 16)?
                 let v = store.vstack[vsp]
-                memories[_maddr].data.put_u64_le(ea, v.lo)
-                memories[_maddr].data.put_u64_le(ea + 8, v.hi)
+                memories[maddr].data.put_u64_le(ea, v.lo)
+                memories[maddr].data.put_u64_le(ea + 8, v.hi)
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_LOAD8X8_S | OP_V128_LOAD8X8_U | OP_V128_LOAD16X4_S | OP_V128_LOAD16X4_U
             | OP_V128_LOAD32X2_S | OP_V128_LOAD32X2_U | OP_V128_LOAD8_SPLAT | OP_V128_LOAD16_SPLAT
             | OP_V128_LOAD32_SPLAT | OP_V128_LOAD64_SPLAT | OP_V128_LOAD32_ZERO | OP_V128_LOAD64_ZERO => {
                 sp -= 1
-                let _maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
-                store.vstack[vsp] = exec_simd_mem_load(ins.op, mem_view, store.stack[sp].to_u32(), ins.b)?
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
+                store.vstack[vsp] = exec_simd_mem_load(ins.op, mv, store.stack[sp].to_u32(), ins.b)?
                 vsp += 1
             },
             OP_V128_LOAD8_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], lane, mem_view[ea])
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 1)?
+                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], lane, mv[ea])
             },
             OP_V128_LOAD16_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], lane, std.bytes.load_u16_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 2)?
+                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], lane, std.bytes.load_u16_le(mv, ea))
             },
             OP_V128_LOAD32_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], lane, std.bytes.load_u32_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 4)?
+                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], lane, std.bytes.load_u32_le(mv, ea))
             },
             OP_V128_LOAD64_LANE => {
                 sp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], lane, std.bytes.load_u64_le(mem_view, ea))
+                let lane = ins.a.to_u32()
+                let mv: view [u8] = if ins.imm == 0u64 { mem_view } else { memories[inst.mem_addrs[ins.imm].to_u64()].data.view_of() }
+                let ea = check_mem_bounds(mv, store.stack[sp].to_u32(), ins.b, 8)?
+                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], lane, std.bytes.load_u64_le(mv, ea))
             },
             OP_V128_STORE8_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 1)?
-                memories[_maddr].data[ea] = store.vstack[vsp].u8_lane(lane)
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                memories[maddr].data[ea] = store.vstack[vsp].u8_lane(lane)
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE16_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 2)?
-                memories[_maddr].data.put_u16_le(ea, store.vstack[vsp].u16_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                memories[maddr].data.put_u16_le(ea, store.vstack[vsp].u16_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE32_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 4)?
-                memories[_maddr].data.put_u32_le(ea, store.vstack[vsp].u32_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                memories[maddr].data.put_u32_le(ea, store.vstack[vsp].u32_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
             OP_V128_STORE64_LANE => {
                 sp -= 1
                 vsp -= 1
-                let lane = (ins.a & 0xFF).to_u32()
-                let _maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
-                let ea = check_mem_bounds(mem_view, store.stack[sp].to_u32(), ins.b, 8)?
-                memories[_maddr].data.put_u64_le(ea, store.vstack[vsp].u64_lane(lane))
+                let lane = ins.a.to_u32()
+                let maddr = inst.mem_addrs[ins.imm].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                memories[maddr].data.put_u64_le(ea, store.vstack[vsp].u64_lane(lane))
                 mem_view = if inst.mem_addrs.is_empty() { empty_mem.view_of() } else { memories[mem_addr0].data.view_of() }
             },
 
@@ -4177,60 +4757,63 @@ pub fn Instance.call_func_idx_with_host(
             },
             OP_FUSED_LOAD_LOCAL => {
                 let subkind = (ins.a >> 8u16).to_u32()
+                let midx = ins.a & 0xFFu16
+                let mv: view [u8] = if midx == 0u16 { mem_view } else { memories[inst.mem_addrs[midx.to_u64()].to_u64()].data.view_of() }
                 let addr = store.stack[s_locals + ins.b.to_u64()].to_u32()
                 let off = ins.imm.to_u32()
                 let val: u64 = if subkind == FUSED_LOAD_I32.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 8)?
-                    std.bytes.load_u64_le(mem_view, ea)
+                    let ea = check_mem_bounds(mv, addr, off, 8)?
+                    std.bytes.load_u64_le(mv, ea)
                 } else if subkind == FUSED_LOAD_F32.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_F64.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 8)?
-                    std.bytes.load_u64_le(mem_view, ea)
+                    let ea = check_mem_bounds(mv, addr, off, 8)?
+                    std.bytes.load_u64_le(mv, ea)
                 } else if subkind == FUSED_LOAD_I32_8S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_i8().to_i32().cast_unsigned().to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_i8().to_i32().cast_unsigned().to_u64()
                 } else if subkind == FUSED_LOAD_I32_8U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_u64()
                 } else if subkind == FUSED_LOAD_I32_16S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_i16_le(mem_view, ea).to_i32().cast_unsigned().to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_i16_le(mv, ea).to_i32().cast_unsigned().to_u64()
                 } else if subkind == FUSED_LOAD_I32_16U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_u16_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_u16_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64_8S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_i8().to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_i8().to_i64().cast_unsigned()
                 } else if subkind == FUSED_LOAD_I64_8U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 1)?
-                    mem_view[ea].to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 1)?
+                    mv[ea].to_u64()
                 } else if subkind == FUSED_LOAD_I64_16S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_i16_le(mem_view, ea).to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_i16_le(mv, ea).to_i64().cast_unsigned()
                 } else if subkind == FUSED_LOAD_I64_16U.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 2)?
-                    std.bytes.load_u16_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 2)?
+                    std.bytes.load_u16_le(mv, ea).to_u64()
                 } else if subkind == FUSED_LOAD_I64_32S.to_u32() {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_i32_le(mem_view, ea).to_i64().cast_unsigned()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_i32_le(mv, ea).to_i64().cast_unsigned()
                 } else {
-                    let ea = check_mem_bounds(mem_view, addr, off, 4)?
-                    std.bytes.load_u32_le(mem_view, ea).to_u64()
+                    let ea = check_mem_bounds(mv, addr, off, 4)?
+                    std.bytes.load_u32_le(mv, ea).to_u64()
                 }
                 store.stack[sp] = val
                 sp += 1
             },
             OP_FUSED_V128_LOAD_LOCAL => {
+                let mv: view [u8] = if ins.a == 0u16 { mem_view } else { memories[inst.mem_addrs[ins.a.to_u64()].to_u64()].data.view_of() }
                 let addr = store.stack[s_locals + ins.b.to_u64()].to_u32()
-                let ea = check_mem_bounds(mem_view, addr, ins.imm.to_u32(), 16)?
+                let ea = check_mem_bounds(mv, addr, ins.imm.to_u32(), 16)?
                 store.vstack[vsp] = V128 {
-                    lo: std.bytes.load_u64_le(mem_view, ea),
-                    hi: std.bytes.load_u64_le(mem_view, ea + 8u64),
+                    lo: std.bytes.load_u64_le(mv, ea),
+                    hi: std.bytes.load_u64_le(mv, ea + 8u64),
                 }
                 vsp += 1
             },
