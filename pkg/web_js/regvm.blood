@@ -146,6 +146,10 @@ pub enum RegOp {
     DeletePropR(u16, u16, u16)        // dst, obj_r, ni
     DeleteIndexR(u16, u16, u16)       // dst, obj_r, key_r
     DeleteVarR(u16, u16)              // dst, ni
+    ResolveWithRefR(u16, u16)         // dst, ni
+    GetWithRefR(u16, u16, u16)        // dst, ref_r, ni
+    PutWithRefR(u16, u16, u16, u16)   // dst, ref_r, val_r, ni
+    PostUpdateWithRefR(u16, u16, u16, u16, bool) // dst, ref_r, old_r, ni, is_inc
     DefineAccessorInitR(u16, u16, u16, bool)     // obj_r, fn_r, ni, is_setter
     DefineAccessorComputedR(u16, u16, u16, bool) // obj_r, key_r, fn_r, is_setter
     SetIndexInitR(u16, u16, u16)      // obj_r, key_r, val_r
@@ -785,6 +789,44 @@ priv fn lower_cold_scope_op(mut l: RegLowerer, op: Op) -> Option<bool> {
         .DeleteVar(ni) => {
             let dst = l.temp_reg(l.vstack.len())?
             let _ = l.emit(.DeleteVarR(dst, ni.to_u16()))
+            l.vstack.push(.Reg(dst))
+            .Some(true)
+        }
+        .ResolveWithRef(ni) => {
+            let dst = l.temp_reg(l.vstack.len())?
+            let _ = l.emit(.ResolveWithRefR(dst, ni.to_u16()))
+            l.vstack.push(.Reg(dst))
+            .Some(true)
+        }
+        .GetWithRef(ni) => {
+            if l.vstack.is_empty() { return .None }
+            let ri = l.vstack.len() - 1
+            let rr = l.materialize(l.vstack[ri], ri)?
+            l.vstack[ri] = .Reg(rr)
+            let dst = l.temp_reg(l.vstack.len())?
+            let _ = l.emit(.GetWithRefR(dst, rr, ni.to_u16()))
+            l.vstack.push(.Reg(dst))
+            .Some(true)
+        }
+        .PutWithRef(ni) => {
+            let .Some(vv) = l.vstack.try_pop() else { return .None }
+            let .Some(rv) = l.vstack.try_pop() else { return .None }
+            let base_d = l.vstack.len()
+            let rr = l.materialize(rv, base_d)?
+            let vr = l.materialize(vv, base_d + 1)?
+            let dst = l.temp_reg(base_d)?
+            let _ = l.emit(.PutWithRefR(dst, rr, vr, ni.to_u16()))
+            l.vstack.push(.Reg(dst))
+            .Some(true)
+        }
+        .PostUpdateWithRef(ni, is_inc) => {
+            let .Some(ov) = l.vstack.try_pop() else { return .None }
+            let .Some(rv) = l.vstack.try_pop() else { return .None }
+            let base_d = l.vstack.len()
+            let rr = l.materialize(rv, base_d)?
+            let or = l.materialize(ov, base_d + 1)?
+            let dst = l.temp_reg(base_d)?
+            let _ = l.emit(.PostUpdateWithRefR(dst, rr, or, ni.to_u16(), is_inc))
             l.vstack.push(.Reg(dst))
             .Some(true)
         }
@@ -2592,6 +2634,10 @@ priv fn encode_cold_reg_op_data(op: RegOp) -> RegOpData {
         .PushTryR(t, a, f) => RegOpData { a, imm0: t.to_i32(), imm1: if f { 74i32 } else { 73i32 } }
         .PopTryR => RegOpData { imm1: 75i32 }
         .ThrowR(a) => RegOpData { a, imm1: 76i32 }
+        .ResolveWithRefR(a, b) => RegOpData { a, b, imm1: 77i32 }
+        .GetWithRefR(a, b, c) => RegOpData { a, b, c, imm1: 78i32 }
+        .PutWithRefR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 79i32 }
+        .PostUpdateWithRefR(a, b, c, d, f) => RegOpData { a, b, c, d, imm0: if f { 1i32 } else { 0i32 }, imm1: 80i32 }
         _ => RegOpData {}
     }
 }
@@ -8509,6 +8555,22 @@ priv fn exec_reg_cold_scope_op(
         }
         .DeleteVarR(dst, ni) => {
             regs[bp + dst.to_u64()] = reg_fallible_0(mut vm, cid, .DeleteVar(ni.to_u32()), cur_env, fn_env)?
+            true
+        }
+        .ResolveWithRefR(dst, ni) => {
+            regs[bp + dst.to_u64()] = reg_fallible_0(mut vm, cid, .ResolveWithRef(ni.to_u32()), cur_env, fn_env)?
+            true
+        }
+        .GetWithRefR(dst, ref_r, ni) => {
+            regs[bp + dst.to_u64()] = reg_fallible_1(mut vm, cid, .GetWithRef(ni.to_u32()), cur_env, fn_env, regs[bp + ref_r.to_u64()])?
+            true
+        }
+        .PutWithRefR(dst, ref_r, val_r, ni) => {
+            regs[bp + dst.to_u64()] = reg_fallible_2(mut vm, cid, .PutWithRef(ni.to_u32()), cur_env, fn_env, regs[bp + ref_r.to_u64()], regs[bp + val_r.to_u64()])?
+            true
+        }
+        .PostUpdateWithRefR(dst, ref_r, old_r, ni, is_inc) => {
+            regs[bp + dst.to_u64()] = reg_fallible_2(mut vm, cid, .PostUpdateWithRef(ni.to_u32(), is_inc), cur_env, fn_env, regs[bp + ref_r.to_u64()], regs[bp + old_r.to_u64()])?
             true
         }
         _ => false

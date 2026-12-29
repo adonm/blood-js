@@ -1,0 +1,777 @@
+namespace wasm
+
+// ============================================================================
+// Pure-Blood Differential & Mutation-Gate Suite for `FuelPolicy` Monomorphization
+// (`Unfueled` vs `Fueled` in `pkg/wasm/exec.blood`)
+//
+// Uses only stable `pub` `wasm` APIs and `std.Tape` (zero extra package deps).
+// Verifies across randomized valid multi-function Wasm modules (arithmetic,
+// branches, `br_table`, bounded loops, local & host calls, linear memory
+// loads/stores, locals, multi-value returns, and controlled Wasm traps):
+//   1. `Unfueled` and `Fueled` (with sufficient fuel) produce bit-exact
+//      return values (including IEEE-754 f32/f64 bit patterns), identical
+//      traps, and byte-exact linear memory state.
+//   2. `Fueled` with any `fuel < exact_steps_used` traps cleanly with
+//      `Error.Trap("out of fuel")` and `store.fuel == 0`.
+//   3. Monotonic fuel increases (`exact_steps`, `exact_steps + 1`,
+//      `exact_steps + 37`) converge to the exact unfueled result with exact
+//      remaining-fuel accounting (`store.fuel == init_fuel - exact_steps`).
+//   4. Mutation gates prove the differential oracle catches result bit-flips,
+//      linear memory corruption, missed out-of-fuel traps, and fuel-accounting
+//      drift.
+// ============================================================================
+
+priv const VF_HI_FUEL: u64 = 200_000u64
+
+// ---------------------------------------------------------------------------
+// Minimal self-contained Wasm binary encoder (stable pub API boundary only)
+// ---------------------------------------------------------------------------
+
+priv fn vf_push_uleb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let b = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push(b | 0x80u8)
+        } else {
+            out.push(b)
+            break
+        }
+    }
+}
+
+priv fn vf_push_sleb32(mut out: Vec<u8>, val: i32) {
+    let v = val
+    while true {
+        let b = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let done = (v == 0i32 && (b & 0x40u8) == 0u8) || (v == -1i32 && (b & 0x40u8) != 0u8)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn vf_push_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let b = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let done = (v == 0i64 && (b & 0x40u8) == 0u8) || (v == -1i64 && (b & 0x40u8) != 0u8)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn vf_push_f64_const(mut out: Vec<u8>, x: f64) {
+    out.push(0x44u8)
+    let bits = std.f64.to_bits(x)
+    for i in 0u64..8u64 {
+        out.push(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn vf_push_name(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    vf_push_uleb(mut out, bs.len().to_u32())
+    for b in bs {
+        out.push(b)
+    }
+}
+
+priv fn vf_push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    vf_push_uleb(mut out, payload.len().to_u32())
+    for b in payload {
+        out.push(b)
+    }
+}
+
+priv fn vf_encode_body(locals: [(u32, u8)], code: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    vf_push_uleb(mut body, locals.len().to_u32())
+    for (cnt, vt) in locals {
+        vf_push_uleb(mut body, cnt)
+        body.push(vt)
+    }
+    for b in code {
+        body.push(b)
+    }
+    body.push(0x0Bu8)
+    body
+}
+
+/// Builds a valid 2-function Wasm module with 1 page of exported memory `"mem"`:
+///   - func 0: helper `(i32, i32) -> (i32)`
+///   - func 1: exported `"entry"` `(i32, i32, i32) -> (i32, i64, f64)`
+priv fn vf_build_two_func_module(helper_body: [u8], entry_body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Type section: type 0 = (i32, i32) -> (i32), type 1 = (i32, i32, i32) -> (i32, i64, f64)
+    let ty_sec: Vec<u8> = [
+        0x02u8,
+        0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        0x60u8, 0x03u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x03u8, 0x7Fu8, 0x7Eu8, 0x7Cu8,
+    ]
+    vf_push_section(mut out, 1u8, ty_sec.view_of())
+
+    // Function section: func 0 -> type 0, func 1 -> type 1
+    let fn_sec: Vec<u8> = [0x02u8, 0x00u8, 0x01u8]
+    vf_push_section(mut out, 3u8, fn_sec.view_of())
+
+    // Memory section: 1 memory (min=1, max=2)
+    let mem_sec: Vec<u8> = [0x01u8, 0x01u8, 0x01u8, 0x02u8]
+    vf_push_section(mut out, 5u8, mem_sec.view_of())
+
+    // Export section: "entry" -> func 1, "mem" -> memory 0
+    let exp_sec: Vec<u8> = [0x02u8]
+    vf_push_name(mut exp_sec, "entry")
+    exp_sec.push(0x00u8)
+    exp_sec.push(0x01u8)
+    vf_push_name(mut exp_sec, "mem")
+    exp_sec.push(0x02u8)
+    exp_sec.push(0x00u8)
+    vf_push_section(mut out, 7u8, exp_sec.view_of())
+
+    // Code section: 2 bodies
+    let code_sec: Vec<u8> = [0x02u8]
+    vf_push_uleb(mut code_sec, helper_body.len().to_u32())
+    for b in helper_body { code_sec.push(b) }
+    vf_push_uleb(mut code_sec, entry_body.len().to_u32())
+    for b in entry_body { code_sec.push(b) }
+    vf_push_section(mut out, 10u8, code_sec.view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Randomized valid Wasm program generator (arithmetic, branches, loops,
+// calls, locals, memory loads/stores, and optional controlled Wasm traps)
+// ---------------------------------------------------------------------------
+
+priv fn vf_pick_i32_binop(idx: u64) -> u8 {
+    let ops: [u8; 9] = [
+        0x6Au8, // i32.add
+        0x6Bu8, // i32.sub
+        0x6Cu8, // i32.mul
+        0x71u8, // i32.and
+        0x72u8, // i32.or
+        0x73u8, // i32.xor
+        0x74u8, // i32.shl
+        0x75u8, // i32.shr_s
+        0x77u8, // i32.rotl
+    ]
+    ops[idx % 9u64]
+}
+
+priv fn vf_pick_i64_binop(idx: u64) -> u8 {
+    let ops: [u8; 5] = [
+        0x7Cu8, // i64.add
+        0x7Du8, // i64.sub
+        0x7Eu8, // i64.mul
+        0x84u8, // i64.or
+        0x85u8, // i64.xor
+    ]
+    ops[idx % 5u64]
+}
+
+priv fn vf_pick_f64_binop(idx: u64) -> u8 {
+    let ops: [u8; 3] = [
+        0xA0u8, // f64.add
+        0xA1u8, // f64.sub
+        0xA2u8, // f64.mul
+    ]
+    ops[idx % 3u64]
+}
+
+priv fn vf_gen_helper_body(mut t: std.Tape) -> Vec<u8> {
+    // Params: 0=x(i32), 1=y(i32). Extra local: 2=tmp(i32).
+    // Performs masked memory load/store + conditional branch + arithmetic.
+    let code: Vec<u8> = []
+    let op1 = vf_pick_i32_binop(t.pick(9u64))
+    let op2 = vf_pick_i32_binop(t.pick(9u64))
+    let imm = t.int_span(-128i64, 128i64).to_i32()
+
+    // tmp = (x <op1> y) ^ imm
+    code.push(0x20u8); code.push(0x00u8)
+    code.push(0x20u8); code.push(0x01u8)
+    code.push(op1)
+    code.push(0x41u8); vf_push_sleb32(mut code, imm)
+    code.push(0x73u8) // i32.xor
+    code.push(0x22u8); code.push(0x02u8) // local.tee 2
+
+    // addr = ((x & 31) << 2) -> valid aligned offset in [0..124]
+    code.push(0x20u8); code.push(0x00u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 31i32)
+    code.push(0x71u8) // i32.and
+    code.push(0x41u8); vf_push_sleb32(mut code, 2i32)
+    code.push(0x74u8) // i32.shl
+    code.push(0x20u8); code.push(0x02u8)
+    // i32.store align=2 offset=0
+    code.push(0x36u8); code.push(0x02u8); code.push(0x00u8)
+
+    // if (y & 1) { tmp = tmp <op2> i32.load(addr) } else { tmp = tmp + 7 }
+    code.push(0x20u8); code.push(0x01u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 1i32)
+    code.push(0x71u8)
+    code.push(0x04u8); code.push(0x7Fu8) // if (result i32)
+    code.push(0x20u8); code.push(0x02u8)
+    code.push(0x20u8); code.push(0x00u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 31i32)
+    code.push(0x71u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 2i32)
+    code.push(0x74u8)
+    code.push(0x28u8); code.push(0x02u8); code.push(0x00u8) // i32.load
+    code.push(op2)
+    code.push(0x05u8) // else
+    code.push(0x20u8); code.push(0x02u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 7i32)
+    code.push(0x6Au8)
+    code.push(0x0Bu8) // end if
+    code.push(0x6Au8) // add with teed tmp on stack
+
+    vf_encode_body([(1u32, 0x7Fu8)], code.view_of())
+}
+
+priv fn vf_emit_br_table_step(mut code: Vec<u8>, mut t: std.Tape) {
+    // Uses local 4 (i) % 3 to branch through 3 nested blocks updating local 3 (acc).
+    let k0 = t.int_span(-30i64, 30i64).to_i32()
+    let k1 = t.int_span(-30i64, 30i64).to_i32()
+    let k2 = t.int_span(-30i64, 30i64).to_i32()
+    // block $done { block $b2 { block $b1 { block $b0 { br_table 0 1 2 (i & 3) } ... } } }
+    code.push(0x02u8); code.push(0x40u8) // $done
+    code.push(0x02u8); code.push(0x40u8) // $b2
+    code.push(0x02u8); code.push(0x40u8) // $b1
+    code.push(0x02u8); code.push(0x40u8) // $b0
+    code.push(0x20u8); code.push(0x04u8) // local.get i
+    code.push(0x41u8); vf_push_sleb32(mut code, 3i32)
+    code.push(0x71u8) // i & 3
+    code.push(0x0Eu8); code.push(0x02u8); code.push(0x00u8); code.push(0x01u8); code.push(0x02u8)
+    code.push(0x0Bu8) // end $b0
+    code.push(0x20u8); code.push(0x03u8); code.push(0x41u8); vf_push_sleb32(mut code, k0); code.push(0x6Au8)
+    code.push(0x21u8); code.push(0x03u8)
+    code.push(0x0Cu8); code.push(0x02u8) // br $done
+    code.push(0x0Bu8) // end $b1
+    code.push(0x20u8); code.push(0x03u8); code.push(0x41u8); vf_push_sleb32(mut code, k1); code.push(0x73u8)
+    code.push(0x21u8); code.push(0x03u8)
+    code.push(0x0Cu8); code.push(0x01u8) // br $done
+    code.push(0x0Bu8) // end $b2
+    code.push(0x20u8); code.push(0x03u8); code.push(0x41u8); vf_push_sleb32(mut code, k2); code.push(0x6Cu8)
+    code.push(0x21u8); code.push(0x03u8)
+    code.push(0x0Bu8) // end $done
+}
+
+priv fn vf_emit_loop_body(mut code: Vec<u8>, mut t: std.Tape, trap_mode: u64) {
+    // Locals: 0=a(i32), 1=b(i32), 2=n(i32), 3=acc(i32), 4=i(i32), 5=acc64(i64), 6=accf(f64)
+    let n_ops = t.uint_span(2u64, 5u64)
+    for _ in 0u64..n_ops {
+        let kind = t.pick(6u64)
+        if kind == 0u64 {
+            // i32 arithmetic on locals
+            let op = vf_pick_i32_binop(t.pick(9u64))
+            code.push(0x20u8); code.push(0x03u8)
+            code.push(0x20u8); code.push(if t.bool() { 0x04u8 } else { 0x01u8 })
+            code.push(op)
+            code.push(0x21u8); code.push(0x03u8)
+        } else if kind == 1u64 {
+            // Local function call `call 0` (helper)
+            code.push(0x20u8); code.push(0x03u8)
+            code.push(0x20u8); code.push(0x04u8)
+            code.push(0x10u8); code.push(0x00u8) // call 0
+            code.push(0x21u8); code.push(0x03u8)
+        } else if kind == 2u64 {
+            // Memory i32.store + i32.load8_u at offset in [128..255]
+            let off = (128u32 + (t.pick(30u64).to_u32() * 4u32))
+            code.push(0x41u8); vf_push_sleb32(mut code, off.cast_signed())
+            code.push(0x20u8); code.push(0x03u8)
+            code.push(0x36u8); code.push(0x02u8); code.push(0x00u8) // i32.store
+            code.push(0x20u8); code.push(0x03u8)
+            code.push(0x41u8); vf_push_sleb32(mut code, off.cast_signed())
+            code.push(0x2Du8); code.push(0x00u8); code.push(0x00u8) // i32.load8_u
+            code.push(0x6Au8)
+            code.push(0x21u8); code.push(0x03u8)
+        } else if kind == 3u64 {
+            // i64 arithmetic + memory i64.store/load at offset in [256..384]
+            let op = vf_pick_i64_binop(t.pick(5u64))
+            let imm64 = t.int_span(-10000i64, 10000i64)
+            let off = (256u32 + (t.pick(16u64).to_u32() * 8u32))
+            code.push(0x20u8); code.push(0x05u8)
+            code.push(0x42u8); vf_push_sleb64(mut code, imm64)
+            code.push(op)
+            code.push(0x22u8); code.push(0x05u8) // tee acc64
+            code.push(0x41u8); vf_push_sleb32(mut code, off.cast_signed())
+            code.push(0x20u8); code.push(0x05u8)
+            code.push(0x37u8); code.push(0x03u8); code.push(0x00u8) // i64.store
+            code.push(0x41u8); vf_push_sleb32(mut code, off.cast_signed())
+            code.push(0x29u8); code.push(0x03u8); code.push(0x00u8) // i64.load
+            code.push(0x85u8) // i64.xor
+            code.push(0x21u8); code.push(0x05u8)
+        } else if kind == 4u64 {
+            // f64 arithmetic + f64.store/load at offset in [384..504]
+            let op = vf_pick_f64_binop(t.pick(3u64))
+            let fval: f64 = match t.pick(5u64) {
+                0u64 => -0.0
+                1u64 => 0.5
+                2u64 => -1.25
+                3u64 => 3.5
+                _ => std.f64.NAN
+            }
+            let off = (384u32 + (t.pick(14u64).to_u32() * 8u32))
+            code.push(0x20u8); code.push(0x06u8)
+            vf_push_f64_const(mut code, fval)
+            code.push(op)
+            code.push(0x21u8); code.push(0x06u8)
+            code.push(0x41u8); vf_push_sleb32(mut code, off.cast_signed())
+            code.push(0x20u8); code.push(0x06u8)
+            code.push(0x39u8); code.push(0x03u8); code.push(0x00u8) // f64.store
+        } else {
+            vf_emit_br_table_step(mut code, mut t)
+        }
+    }
+
+    // Optional controlled trap when i == 2 (tests trap parity & sub-fuel trap before Wasm trap!)
+    if trap_mode > 0u64 {
+        code.push(0x20u8); code.push(0x04u8)
+        code.push(0x41u8); vf_push_sleb32(mut code, 2i32)
+        code.push(0x46u8) // i32.eq
+        code.push(0x04u8); code.push(0x40u8) // if void
+        if trap_mode == 1u64 {
+            // Integer divide by zero
+            code.push(0x20u8); code.push(0x03u8)
+            code.push(0x41u8); vf_push_sleb32(mut code, 0i32)
+            code.push(0x6Du8) // i32.div_s
+            code.push(0x1Au8) // drop
+        } else if trap_mode == 2u64 {
+            // Out-of-bounds memory load (1 page = 65536 bytes)
+            code.push(0x41u8); vf_push_sleb32(mut code, 65540i32)
+            code.push(0x28u8); code.push(0x02u8); code.push(0x00u8) // i32.load -> OOB trap
+            code.push(0x1Au8)
+        } else {
+            code.push(0x00u8) // unreachable
+        }
+        code.push(0x0Bu8) // end if
+    }
+}
+
+priv fn vf_gen_program(mut t: std.Tape, allow_traps: bool) -> (Vec<u8>, Vec<Val>) {
+    let a = t.int_span(-5000i64, 5000i64).to_i32()
+    let b = t.int_span(-5000i64, 5000i64).to_i32()
+    let n = t.uint_span(3u64, 9u64).to_i32()
+    let trap_mode: u64 = if allow_traps { t.uint_span(1u64, 3u64) } else { 0u64 }
+
+    let helper_body = vf_gen_helper_body(mut t)
+
+    // Entry locals: params 0=a(i32), 1=b(i32), 2=n(i32); extra: 3=acc(i32), 4=i(i32), 5=acc64(i64), 6=accf(f64)
+    let code: Vec<u8> = []
+    // Initialize acc = a ^ b, i = 0, acc64 = extend_s(a), accf = -0.0 or 1.5
+    code.push(0x20u8); code.push(0x00u8)
+    code.push(0x20u8); code.push(0x01u8)
+    code.push(0x73u8)
+    code.push(0x21u8); code.push(0x03u8)
+
+    code.push(0x20u8); code.push(0x00u8)
+    code.push(0xACu8) // i64.extend_i32_s
+    code.push(0x21u8); code.push(0x05u8)
+
+    vf_push_f64_const(mut code, if t.bool() { -0.0 } else { 1.5 })
+    code.push(0x21u8); code.push(0x06u8)
+
+    // Bounded loop: block $exit { loop $L { if i >= n br $exit; <body>; i += 1; br $L } }
+    code.push(0x02u8); code.push(0x40u8) // block $exit
+    code.push(0x03u8); code.push(0x40u8) // loop $L
+    code.push(0x20u8); code.push(0x04u8)
+    code.push(0x20u8); code.push(0x02u8)
+    code.push(0x4Eu8) // i32.ge_s
+    code.push(0x0Du8); code.push(0x01u8) // br_if $exit
+
+    vf_emit_loop_body(mut code, mut t, trap_mode)
+
+    // i = i + 1; br $L
+    code.push(0x20u8); code.push(0x04u8)
+    code.push(0x41u8); vf_push_sleb32(mut code, 1i32)
+    code.push(0x6Au8)
+    code.push(0x21u8); code.push(0x04u8)
+    code.push(0x0Cu8); code.push(0x00u8) // br $L
+    code.push(0x0Bu8) // end loop
+    code.push(0x0Bu8) // end block
+
+    // Return (acc, acc64, accf)
+    code.push(0x20u8); code.push(0x03u8)
+    code.push(0x20u8); code.push(0x05u8)
+    code.push(0x20u8); code.push(0x06u8)
+
+    let entry_body = vf_encode_body(
+        [(2u32, 0x7Fu8), (1u32, 0x7Eu8), (1u32, 0x7Cu8)],
+        code.view_of(),
+    )
+    let bytes = vf_build_two_func_module(helper_body.view_of(), entry_body.view_of())
+    (move bytes, [.I32(a), .I32(b), .I32(n)])
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact differential oracle & mutation-gate harness
+// ---------------------------------------------------------------------------
+
+priv fn vf_val_bit_exact(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.I32(x), .I32(y)) => x == y
+        (.I64(x), .I64(y)) => x == y
+        (.F32(x), .F32(y)) => std.f32.to_bits(x) == std.f32.to_bits(y)
+        (.F64(x), .F64(y)) => std.f64.to_bits(x) == std.f64.to_bits(y)
+        (.V128(x), .V128(y)) => x == y
+        (.FuncRef(x), .FuncRef(y)) => x == y
+        (.ExternRef(x), .ExternRef(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn vf_results_bit_exact(a: Result<Vec<Val>, Error>, b: Result<Vec<Val>, Error>) -> bool {
+    match (a, b) {
+        (.Ok(va), .Ok(vb)) => {
+            if va.len() != vb.len() { return false }
+            for i in 0u64..va.len() {
+                if !vf_val_bit_exact(va[i], vb[i]) { return false }
+            }
+            true
+        }
+        (.Err(ea), .Err(eb)) => ea == eb
+        _ => false
+    }
+}
+
+priv fn vf_mem_byte_exact(sa: Store, sb: Store, maddr: Option<u32>) -> bool {
+    let .Some(addr) = maddr else { return true }
+    let idx = addr.to_u64()
+    if idx >= sa.memories.len() || idx >= sb.memories.len() { return false }
+    let da = sa.memories[idx].data.view_of()
+    let db = sb.memories[idx].data.view_of()
+    if da.len() != db.len() { return false }
+    for i in 0u64..da.len() {
+        if da[i] != db[i] { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum WasmFuelMutant {
+    Sound
+    FlipResultBit
+    CorruptMemoryByte
+    UnderchargeBoundaryTrap
+    SkewFuelAccounting
+}
+
+priv fn vf_run_once(
+    bytes: [u8],
+    args: [Val],
+    fuel_enabled: bool,
+    fuel_budget: u64,
+) -> (Result<Vec<Val>, Error>, Store, Option<u32>) {
+    let store = Store.new()
+    store.fuel_enabled = fuel_enabled
+    store.fuel = fuel_budget
+    let compiled = match try compile(bytes) {
+        .Ok(cm) => cm
+        .Err(e) => return (.Err(e), move store, .None)
+    }
+    let inst = match try instantiate(mut store, move compiled, []) {
+        .Ok(ins) => ins
+        .Err(e) => return (.Err(e), move store, .None)
+    }
+    let maddr = inst.memory_addr("mem")
+    let res = try inst.call(mut store, "entry", args)
+    (move res, move store, maddr)
+}
+
+priv fn vf_mutate_result(move res: Result<Vec<Val>, Error>, mutant: WasmFuelMutant) -> Result<Vec<Val>, Error> {
+    if mutant != .FlipResultBit { return move res }
+    match move res {
+        .Ok(vals) => {
+            if !vals.is_empty() {
+                match vals[0] {
+                    .I32(x) => vals[0] = .I32(x ^ 1i32)
+                    .I64(x) => vals[0] = .I64(x ^ 1i64)
+                    .F64(x) => vals[0] = .F64(std.f64.from_bits(std.f64.to_bits(x) ^ 1u64))
+                    _ => ()
+                }
+            }
+            .Ok(move vals)
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+priv fn vf_check_sub_fuel_probes(
+    bytes: [u8],
+    args: [Val],
+    exact_steps: u64,
+    mutant: WasmFuelMutant,
+) -> Result<(), str> {
+    let probes: Vec<u64> = [0u64]
+    if exact_steps > 1u64 { probes.push(1u64) }
+    if exact_steps > 3u64 { probes.push(exact_steps / 2u64) }
+    if exact_steps > 2u64 { probes.push(exact_steps - 1u64) }
+
+    for p in probes {
+        let eff_budget = if mutant == .UnderchargeBoundaryTrap && p == exact_steps - 1u64 {
+            exact_steps
+        } else {
+            p
+        }
+        let (r_sub, st_sub, _) = vf_run_once(bytes, args, true, eff_budget)
+        if r_sub != .Err(.Trap("out of fuel")) {
+            return .Err("expected out-of-fuel trap at fuel=${p} (exact_steps=${exact_steps})")
+        }
+        if st_sub.fuel != 0u64 {
+            return .Err("expected 0 remaining fuel after out-of-fuel trap at fuel=${p}, got ${st_sub.fuel}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn vf_check_fuel_oracle(
+    bytes: [u8],
+    args: [Val],
+    mutant: WasmFuelMutant,
+) -> Result<u64, str> {
+    // 1. Unfueled reference execution (`Unfueled` policy)
+    let (u_res, st_u, maddr_u) = vf_run_once(bytes, args, false, 0u64)
+    if st_u.fuel_enabled || st_u.fuel != 0u64 {
+        return .Err("unfueled store modified fuel state")
+    }
+
+    // 2. Generous fueled execution (`Fueled` policy) -> discover exact_steps
+    let (f_hi_raw, st_hi, maddr_hi) = vf_run_once(bytes, args, true, VF_HI_FUEL)
+    if st_hi.fuel >= VF_HI_FUEL {
+        return .Err("fueled execution consumed 0 steps")
+    }
+    let exact_steps = VF_HI_FUEL - st_hi.fuel
+    if exact_steps >= VF_HI_FUEL {
+        return .Err("program exceeded VF_HI_FUEL budget")
+    }
+    if mutant == .CorruptMemoryByte {
+        if maddr_hi is .Some(ma) {
+            st_hi.memories[ma.to_u64()].data[0] ^= 0xFFu8
+        }
+    }
+    let f_hi = vf_mutate_result(move f_hi_raw, mutant)
+    if !vf_results_bit_exact(u_res, f_hi) {
+        return .Err("Unfueled vs Fueled(HI) result/trap mismatch")
+    }
+    if !vf_mem_byte_exact(st_u, st_hi, maddr_u) {
+        return .Err("Unfueled vs Fueled(HI) linear memory mismatch")
+    }
+
+    // 3. Sub-fuel probes (< exact_steps) MUST trap cleanly with "out of fuel"
+    vf_check_sub_fuel_probes(bytes, args, exact_steps, mutant)?
+
+    // 4. Exact boundary & monotonic convergence (>= exact_steps)
+    let extras: [u64; 3] = [0u64, 1u64, 37u64]
+    for extra in extras {
+        let budget = exact_steps + extra
+        let (f_res, st_f, _) = vf_run_once(bytes, args, true, budget)
+        if !vf_results_bit_exact(u_res, f_res) {
+            return .Err("Unfueled vs Fueled(${budget}) convergence result mismatch")
+        }
+        if !vf_mem_byte_exact(st_u, st_f, maddr_u) {
+            return .Err("Unfueled vs Fueled(${budget}) convergence memory mismatch")
+        }
+        let got_rem = if mutant == .SkewFuelAccounting { st_f.fuel + 1u64 } else { st_f.fuel }
+        if got_rem != extra {
+            return .Err("fuel accounting drift at budget=${budget}: got remaining=${got_rem}, expected=${extra}")
+        }
+    }
+    .Ok(exact_steps)
+}
+
+priv enum FuelBreakVerdict {
+    Caught(str, str)
+    Survived(str)
+}
+
+@overflow(wrap)
+priv fn vf_mix_seed(seed: u64, i: u64) -> u64 {
+    seed ^ (i * 0x9E37_79B9_7F4A_7C15u64)
+}
+
+priv fn vf_check_mutant_breaks(label: str, seed: u64, trials: u64, mutant: WasmFuelMutant) -> FuelBreakVerdict {
+    for i in 0u64..trials {
+        let t = std.tape.fresh(vf_mix_seed(seed, i))
+        let (bytes, args) = vf_gen_program(mut t, false)
+        match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), mutant) {
+            .Ok(_) => ()
+            .Err(why) => return .Caught(label.clone(), move why)
+        }
+    }
+    .Survived(label.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn vf_run_oracle_batch(seed: u64, start: u64, end: u64, allow_traps: bool, tag: str) -> u64 {
+    let total_steps: u64 = 0u64
+    for i in start..end {
+        let t = std.tape.fresh(vf_mix_seed(seed, i))
+        let (bytes, args) = vf_gen_program(mut t, allow_traps)
+        match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), .Sound) {
+            .Ok(steps) => {
+                assert steps >= 10u64
+                total_steps += steps
+            }
+            .Err(why) => {
+                assert "${tag}_${i}:ok" == "${tag}_${i}:${why}"
+            }
+        }
+    }
+    total_steps
+}
+
+test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 1)" {
+    let steps = vf_run_oracle_batch(0x5741_534D_4655_0001u64, 0u64, 15u64, false, "trial")
+    assert steps >= 500u64
+}
+
+test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 2)" {
+    let steps = vf_run_oracle_batch(0x5741_534D_4655_0001u64, 15u64, 30u64, false, "trial")
+    assert steps >= 500u64
+}
+
+test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 3)" {
+    let steps = vf_run_oracle_batch(0x5741_534D_4655_0001u64, 30u64, 45u64, false, "trial")
+    assert steps >= 500u64
+}
+
+test "verify wasm fuel: trapping programs match Unfueled traps and trap out-of-fuel below exact trap step (batch 1)" {
+    let _ = vf_run_oracle_batch(0x5741_534D_5452_0002u64, 0u64, 15u64, true, "trap_trial")
+}
+
+test "verify wasm fuel: trapping programs match Unfueled traps and trap out-of-fuel below exact trap step (batch 2)" {
+    let _ = vf_run_oracle_batch(0x5741_534D_5452_0002u64, 15u64, 30u64, true, "trap_trial")
+}
+
+test "verify wasm fuel: host-call fuel.sync_to and fuel.sync_from preserve accounting across imports" {
+    // Module: imports env.bump(i32)->i32 as func 0; exports run(n: i32)->i32 as func 1
+    // Loops n times calling env.bump(acc) and summing results.
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let ty_sec: Vec<u8> = [0x01u8, 0x60u8, 0x01u8, 0x7Fu8, 0x01u8, 0x7Fu8]
+    vf_push_section(mut out, 1u8, ty_sec.view_of())
+
+    let imp_sec: Vec<u8> = [0x01u8]
+    vf_push_name(mut imp_sec, "env")
+    vf_push_name(mut imp_sec, "bump")
+    imp_sec.push(0x00u8)
+    imp_sec.push(0x00u8)
+    vf_push_section(mut out, 2u8, imp_sec.view_of())
+
+    let fn_sec: Vec<u8> = [0x01u8, 0x00u8]
+    vf_push_section(mut out, 3u8, fn_sec.view_of())
+
+    let exp_sec: Vec<u8> = [0x01u8]
+    vf_push_name(mut exp_sec, "run")
+    exp_sec.push(0x00u8)
+    exp_sec.push(0x01u8)
+    vf_push_section(mut out, 7u8, exp_sec.view_of())
+
+    // Locals: 0=n, 1=i, 2=acc
+    let code: Vec<u8> = [
+        0x02u8, 0x40u8, // block $exit
+        0x03u8, 0x40u8, // loop $L
+        0x20u8, 0x01u8, 0x20u8, 0x00u8, 0x4Eu8, // i >= n
+        0x0Du8, 0x01u8, // br_if $exit
+        0x20u8, 0x02u8, 0x10u8, 0x00u8, // call env.bump(acc)
+        0x21u8, 0x02u8, // acc = result
+        0x20u8, 0x01u8, 0x41u8, 0x01u8, 0x6Au8, 0x21u8, 0x01u8, // i += 1
+        0x0Cu8, 0x00u8, // br $L
+        0x0Bu8, 0x0Bu8, // end loop, end block
+        0x20u8, 0x02u8, // return acc
+    ]
+    let body = vf_encode_body([(2u32, 0x7Fu8)], code.view_of())
+    let code_sec: Vec<u8> = [0x01u8]
+    vf_push_uleb(mut code_sec, body.len().to_u32())
+    for b in body { code_sec.push(b) }
+    vf_push_section(mut out, 10u8, code_sec.view_of())
+
+    // 1. Unfueled reference
+    let st_u = Store.new()
+    let imps_u: Vec<HostImport> = [HostImport.host_dispatch("env", "bump", [.I32], [.I32], 0u32)]
+    let cm_u = compile(out.view_of())?
+    let inst_u = instantiate_with_host(mut st_u, move cm_u, move imps_u) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    let res_u = inst_u.call_with_host(mut st_u, "run", [.I32(6i32)]) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    assert res_u == [.I32(30i32)]
+
+    // 2. Generous fueled -> measure exact steps (including host fuel deductions!)
+    let st_f = Store.with_limits(1024u32, 10_000u64)
+    let imps_f: Vec<HostImport> = [HostImport.host_dispatch("env", "bump", [.I32], [.I32], 0u32)]
+    let cm_f = compile(out.view_of())?
+    let inst_f = instantiate_with_host(mut st_f, move cm_f, move imps_f) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    let res_f = inst_f.call_with_host(mut st_f, "run", [.I32(6i32)]) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    assert res_f == res_u
+    let exact = 10_000u64 - st_f.fuel
+    assert exact > 18u64
+
+    // 3. Exact boundary passes with 0 remaining fuel; exact - 1 traps with out of fuel
+    let st_eq = Store.with_limits(1024u32, exact)
+    let imps_eq: Vec<HostImport> = [HostImport.host_dispatch("env", "bump", [.I32], [.I32], 0u32)]
+    let cm_eq = compile(out.view_of())?
+    let inst_eq = instantiate_with_host(mut st_eq, move cm_eq, move imps_eq) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    let res_eq = inst_eq.call_with_host(mut st_eq, "run", [.I32(6i32)]) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    assert res_eq == res_u
+    assert st_eq.fuel == 0u64
+
+    let st_low = Store.with_limits(1024u32, exact - 1u64)
+    let imps_low: Vec<HostImport> = [HostImport.host_dispatch("env", "bump", [.I32], [.I32], 0u32)]
+    let cm_low = compile(out.view_of())?
+    let inst_low = instantiate_with_host(mut st_low, move cm_low, move imps_low) { mut st, hid, args => vf_host_bump(mut st, hid, args) }?
+    let res_low = try inst_low.call_with_host(mut st_low, "run", [.I32(6i32)]) { mut st, hid, args => vf_host_bump(mut st, hid, args) }
+    assert res_low == .Err(.Trap("out of fuel"))
+    assert st_low.fuel == 0u64
+}
+
+priv fn vf_host_bump(mut st: Store, _hid: u32, args: [Val]) -> Result<Vec<Val>, Error> {
+    let x = match args[0] { .I32(v) => v, _ => 0i32 }
+    // Charge 3 extra host fuel units when fueled to test sync_to / sync_from!
+    if st.fuel_enabled {
+        if st.fuel < 3u64 {
+            st.fuel = 0u64
+            return .Err(.Trap("out of fuel"))
+        }
+        st.fuel -= 3u64
+    }
+    .Ok([.I32(x + 5i32)])
+}
+
+test "verify wasm fuel mutation gates: differential oracle catches result flip, memory drift, missed trap, and accounting skew" {
+    let v_sound = vf_check_mutant_breaks("sound_control", 0x4D55_5400u64, 5u64, .Sound)
+    assert v_sound is .Survived(_)
+
+    let mutants: [(str, WasmFuelMutant); 4] = [
+        ("flip_result_bit", .FlipResultBit),
+        ("corrupt_memory_byte", .CorruptMemoryByte),
+        ("undercharge_boundary_trap", .UnderchargeBoundaryTrap),
+        ("skew_fuel_accounting", .SkewFuelAccounting),
+    ]
+    for (name, mut_kind) in mutants {
+        let verdict = vf_check_mutant_breaks(name, 0x4D55_5401u64, 8u64, mut_kind)
+        assert verdict is .Caught(_, _)
+    }
+}
+
+@tag("pbt")
+test "pbt wasm fuel: Unfueled vs Fueled bit-exact differential parity and monotonic convergence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let allow_traps = t.pick(4u64) == 0u64
+    let (bytes, args) = vf_gen_program(mut t, allow_traps)
+    match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), .Sound) {
+        .Ok(steps) => assert steps >= 1u64
+        .Err(why) => {
+            assert "pbt_wasm_fuel:ok" == "pbt_wasm_fuel:${why}"
+        }
+    }
+}
