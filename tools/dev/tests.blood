@@ -2,7 +2,7 @@ namespace dev
 
 test "usage_text documents all commands" {
     let u = usage_text()
-    for cmd in ["fetch", "check", "lint", "test-fast", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "bench-build", "bench", "bench-all", "verify", "test262"] {
+    for cmd in ["fetch", "check", "lint", "test-fast", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "worktree", "worktree-clean", "bench-build", "bench", "bench-all", "verify", "test262", "--pgo", "--single", "--single-pgo", "--lto"] {
         assert(u.contains(cmd))
     }
 }
@@ -41,36 +41,92 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     assert(!aot.contains("--skip-tag"))
 }
 
-test "parse_build_mode_args accepts build flags and rejects unknown bench-build flags" {
-    let .Ok(d) = parse_build_mode_args([], "release", "bench-build") else {
-        assert(false)
-        return
-    }
-    assert(d.mode == "release")
-    assert(!d.help)
-    assert(d.rest.is_empty())
+test "build_flags_for_mode supports ThinLTO, PGO generate/use, fast, and dev" {
+    assert(build_flags_for_mode("release", "", true, "") == ["--release", "--lto", "thin"])
+    assert(build_flags_for_mode("release", "", false, "") == ["--release"])
+    assert(build_flags_for_mode("release", "", false, "thin") == ["--release", "--lto", "thin"])
+    assert(build_flags_for_mode("release", "", true, "off") == ["--release", "--lto", "off"])
+    assert(build_flags_for_mode("fast", "", true, "") == ["--opt", "1", "--lto", "off"])
+    assert(build_flags_for_mode("dev", "", true, "") == ["--dev"])
+    assert(build_flags_for_mode("pgo", "/tmp/p.profdata", true, "") == ["--release", "--lto", "thin", "--pgo", "use=/tmp/p.profdata"])
+    assert(build_flags_for_mode("pgo-generate", "/tmp/raw", true, "") == ["--release", "--lto", "thin", "--pgo", "generate=/tmp/raw"])
+}
 
-    let .Ok(dev_m) = parse_build_mode_args(["--dev"], "release", "bench-build") else {
+test "parse_build_cmd_args handles lto, pgo, single, single-pgo, and errors" {
+    let .Ok(d) = parse_build_cmd_args([], "release", "", "bench-build") else {
         assert(false)
         return
     }
-    assert(dev_m.mode == "dev")
+    assert(d.mode == "release" && d.lto.is_empty() && !d.help)
 
-    let .Ok(fast_m) = parse_build_mode_args(["--fast"], "release", "bench-build") else {
+    let .Ok(lto_m) = parse_build_cmd_args(["--release", "--lto", "thin"], "release", "", "bench-build") else {
         assert(false)
         return
     }
-    assert(fast_m.mode == "fast")
+    assert(lto_m.mode == "release" && lto_m.lto == "thin")
 
-    assert(parse_build_mode_args(["--bogus"], "release", "bench-build").is_err())
-    let .Ok(bench_p) = parse_build_mode_args(["--bogus", "--suite"], "release", "bench") else {
+    let .Ok(pgo_gen) = parse_build_cmd_args(["--pgo=generate=/tmp/pgo-raw"], "release", "", "bench-build") else {
         assert(false)
         return
     }
-    assert(bench_p.rest.len() == 2u64)
-    assert(build_flags_for_mode("release")[0] == "--release")
-    assert(build_flags_for_mode("fast").contains("--opt"))
-    assert(build_flags_for_mode("dev")[0] == "--dev")
+    assert(pgo_gen.mode == "pgo-generate" && pgo_gen.pgo_generate_dir == "/tmp/pgo-raw")
+
+    let .Ok(pgo_use) = parse_build_cmd_args(["--pgo", "use=/tmp/a.profdata"], "release", "", "bench-build") else {
+        assert(false)
+        return
+    }
+    assert(pgo_use.mode == "pgo" && pgo_use.profdata == "/tmp/a.profdata")
+
+    let .Ok(sp) = parse_build_cmd_args(["--single-pgo", "--no-order", "--profdata=/tmp/b.profdata"], "release", "", "bench-build") else {
+        assert(false)
+        return
+    }
+    assert(sp.mode == "single-pgo" && sp.no_order && sp.profdata == "/tmp/b.profdata")
+
+    assert(parse_build_cmd_args(["--bogus"], "release", "", "bench-build").is_err())
+    assert(parse_build_cmd_args(["--lto", "bogus"], "release", "", "bench-build").is_err())
+
+    let .Ok(sp_bench) = split_bench_cli_args(["--single", "--lto", "thin", "--suite"]) else {
+        assert(false)
+        return
+    }
+    assert(sp_bench.build_args == ["--single", "--lto", "thin"])
+    assert(sp_bench.pass_args == ["--suite"])
+}
+
+test "worktree validation, safe db naming, and single-module helpers" {
+    assert(validate_worktree_name("wave1-perf"))
+    assert(validate_worktree_name("feat/my_branch.1"))
+    assert(!validate_worktree_name(""))
+    assert(!validate_worktree_name("../escape"))
+    assert(!validate_worktree_name("bad name"))
+    assert(worktree_safe_db_name("feat/sub/branch") == "feat__sub__branch")
+    assert(resolve_worktree_base("/work/blood-js") == "/work/.blood-js-wt")
+
+    let manifest = parse_ir_manifest("cflags: -O2 -Werror=frame-larger-than=8192 -fPIC\nshard0.ll 1234\nnative-cflags: -O3\nnative-src: dl_loader.c 50\n")
+    assert(manifest.cflags.contains("-O2"))
+    assert(!manifest.cflags.contains("-Werror=frame-larger-than=8192"))
+    assert(manifest.ll_files == ["shard0.ll"])
+    assert(manifest.native_sources.len() == 1u64 && manifest.native_sources[0].path == "dl_loader.c")
+
+    let syms = parse_profdata_topn_symbols("Function, foo.ll;hot_fn, max count = 999\nFunction, cold_fn, max count = 0\n", 10u64)
+    assert(syms == ["hot_fn"])
+
+    let clang_args = build_single_module_clang_args(ClangLinkSpec {
+        manifest_cflags: ["-O2", "-fPIC"]
+        opt_override: "-O3"
+        use_tail_dup: true
+        pgo_flag: "-fprofile-use=/tmp/a.profdata"
+        order_file: "/tmp/a.order"
+        link_target: ""
+        bc_path: "/tmp/merged.bc"
+        native_objs: ["/tmp/native-1.o"]
+        out_bin: "/tmp/js-bench-single-pgo"
+    })
+    assert(clang_args.contains("-O3"))
+    assert(clang_args.contains("-fuse-ld=lld"))
+    assert(clang_args.contains("-ldl"))
+    assert(clang_args.contains("-Wl,--symbol-ordering-file=/tmp/a.order"))
 }
 
 test "resolve_program_in_path resolves host binaries from augmented PATH" {

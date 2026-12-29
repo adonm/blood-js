@@ -17,6 +17,7 @@ pub struct BenchResult {
     pub tier2_hits: u64 = 0
     pub tier2_compiles: u64 = 0
     pub deopts: u64 = 0
+    pub peak_rss_kib: u64 = 0
     pub iters: u64
     pub warmup: u64
     pub console_logs: Vec<str>
@@ -33,6 +34,7 @@ priv struct SuiteReport {
     total_tier2_hits: u64
     total_tier2_compiles: u64
     total_deopts: u64
+    peak_rss_kib: u64 = 0
     benchmarks: Vec<BenchResult>
 }
 
@@ -177,6 +179,38 @@ priv fn pick_result_str(val: web_js.Value, heap: web_js.Heap, logs: Vec<str>) ->
     } else {
         val.to_display(heap)
     }
+}
+
+pub fn parse_proc_status_vm_hwm_kib(status_text: str) -> u64 {
+    for raw_line in status_text.lines() {
+        let line = raw_line.trim()
+        if !line.starts_with("VmHWM:") {
+            continue
+        }
+        let raw: [u8] = line
+        let i: u64 = 6
+        while i < raw.len && (raw[i] == ' ' || raw[i] == '\t') {
+            i += 1
+        }
+        let val: u64 = 0
+        let digits: u64 = 0
+        while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+            let d = (raw[i] - '0').to_u64()
+            if val > (std.u64.MAX - d) / 10u64 {
+                return 0u64
+            }
+            val = val * 10u64 + d
+            digits += 1
+            i += 1
+        }
+        return if digits > 0 { val } else { 0u64 }
+    }
+    0u64
+}
+
+pub fn read_peak_rss_kib() -> u64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? return 0u64
+    parse_proc_status_vm_hwm_kib(text)
 }
 
 pub fn error_result(name: str, msg: str, iters: u64, warmup: u64) -> BenchResult {
@@ -374,6 +408,7 @@ pub fn bench_js_source_tier2(
         tier2_hits: eng.tier2_hits - hits_start
         tier2_compiles: eng.tier2_compiles - compiles_start
         deopts: eng.deopt_count - deopts_start
+        peak_rss_kib: read_peak_rss_kib()
         iters
         warmup
         console_logs: last_logs
@@ -419,6 +454,7 @@ priv fn run_suite(
     } else {
         for entry in entries {
             let res = bench_js_source(entry.name, entry.source, iters, warmup, max_insns)
+            res.peak_rss_kib = read_peak_rss_kib()
             if !res.ok {
                 all_ok = false
             }
@@ -437,6 +473,7 @@ priv fn run_suite(
         total_tier2_hits: total_t2_hits
         total_tier2_compiles: total_t2_compiles
         total_deopts
+        peak_rss_kib: read_peak_rss_kib()
         benchmarks: move results
     }
 }
@@ -841,6 +878,9 @@ pub fn main() -> u8 {
             } else {
                 bench_js_source(nm, opts.target, opts.iters, warmup, opts.max_insns)
             }
+            if res.peak_rss_kib == 0u64 {
+                res.peak_rss_kib = read_peak_rss_kib()
+            }
             let ok = res.ok
             write_stdout("${std.json.encode(res)}\n")
             return if ok { 0u8 } else { 1u8 }
@@ -864,6 +904,9 @@ pub fn main() -> u8 {
                 bench_js_source_tier2(nm, src, opts.iters, warmup, opts.max_insns, mut eng)
             } else {
                 bench_js_source(nm, src, opts.iters, warmup, opts.max_insns)
+            }
+            if res.peak_rss_kib == 0u64 {
+                res.peak_rss_kib = read_peak_rss_kib()
             }
             let ok = res.ok
             write_stdout("${std.json.encode(res)}\n")
@@ -898,8 +941,22 @@ test "bench_js_source runs JS with metrics and JSON roundtrip" {
     assert res.median_ms >= 0.0
     let encoded = std.json.encode(res)
     assert encoded.contains("\"result\":\"5050\"")
+    assert encoded.contains("\"peak_rss_kib\":")
     let decoded = (try std.json.decode<BenchResult>(encoded)).ok()
     assert decoded.is_some()
+    let legacy_json = "{\"ok\":true,\"name\":\"old\",\"result\":\"1\",\"parse_ms\":0.1,\"exec_ms\":0.2,\"median_ms\":0.3,\"min_ms\":0.3,\"max_ms\":0.3,\"instructions\":10,\"ic_hits\":0,\"ic_misses\":0,\"gc_reclaimed\":0,\"iters\":1,\"warmup\":0,\"console_logs\":[],\"error\":\"\"}"
+    let .Some(legacy_dec) = (try std.json.decode<BenchResult>(legacy_json)).ok() else {
+        assert false
+        return
+    }
+    assert legacy_dec.peak_rss_kib == 0u64
+}
+
+test "parse_proc_status_vm_hwm_kib parses Linux VmHWM and falls back to 0" {
+    let sample = "Name:\tjs-bench\nVmPeak:\t  123456 kB\nVmHWM:\t   42188 kB\nVmRSS:\t   40000 kB\n"
+    assert parse_proc_status_vm_hwm_kib(sample) == 42188u64
+    assert parse_proc_status_vm_hwm_kib("Name:\tno-hwm\n") == 0u64
+    assert parse_proc_status_vm_hwm_kib("") == 0u64
 }
 
 test "builtin_corpus provides all 12 canonical pure-JS workloads" {
