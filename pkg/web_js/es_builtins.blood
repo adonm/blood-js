@@ -380,6 +380,7 @@ priv fn require_object_coercible(mut vm: Vm, val: Value, ctx: str) -> () fails {
 // =========================================================================
 
 pub fn is_callable_proxy(vm: Vm, val: Value) -> bool {
+    if !(val is .Proxy(_)) { return false }
     let cur = val
     let steps: u32 = 0
     while cur is .Proxy(pid) && steps < 32 {
@@ -2844,22 +2845,7 @@ priv fn call_generic_array_proto(
             if native_id == NAT_ARRAY_PUSH { return call_array_method(mut vm, aid, "push", args)? }
             if native_id == NAT_ARRAY_UNSHIFT { return call_array_method(mut vm, aid, "unshift", args)? }
             if native_id == NAT_ARRAY_REVERSE { return call_array_method(mut vm, aid, "reverse", args)? }
-            if native_id == NAT_ARRAY_FIND { return call_array_method(mut vm, aid, "find", args)? }
             if native_id == NAT_ARRAY_SORT { return call_array_method(mut vm, aid, "sort", args)? }
-        }
-        if native_id == NAT_ARRAY_FIND_INDEX {
-            if args.is_empty() || !is_callable_value(vm, args[0]) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "findIndex requires a callback"))
-            }
-            let cb = args[0]
-            let this_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
-            let len = vm.heap.array_len(aid)
-            for i in 0..len {
-                let item = vm.heap.array_get(aid, i)
-                let hit = invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), receiver])?
-                if hit.is_truthy(vm.heap) { return .Number(i.to_f64()) }
-            }
-            return .Number(-1.0)
         }
         if native_id == NAT_ARRAY_FILL && is_plain {
             let fill_v = if args.is_empty() { Value.Undefined } else { args[0] }
@@ -4856,6 +4842,46 @@ priv fn construct_function_from_strings_env(
 // Unified Dispatcher for ES Built-in Natives (`300..499`)
 // =========================================================================
 
+priv fn call_promise_then_native(
+    mut vm: Vm,
+    receiver: Value,
+    args: [Value],
+) -> Value needs { HostBridge } fails { ExecError } {
+    let .Promise(pid) = receiver else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Method Promise.prototype called on incompatible receiver"))
+    }
+    let on_f = if args.is_empty() { Value.Undefined } else { args[0] }
+    let on_r = if args.len() < 2 { Value.Undefined } else { args[1] }
+    let pidx = pid.raw.to_u64()
+    if vm.realm_by_env.is_empty()
+        && pidx < vm.heap.promises.len()
+        && vm.heap.promises[pidx].alive
+        && vm.heap.promises[pidx].extra_props.is_none()
+        && vm.heap.promises[pidx].custom_proto.is_none()
+        && promise_fast_default_species(vm)
+        && !is_callable_proxy(vm, on_f)
+        && !is_callable_proxy(vm, on_r)
+    {
+        return promise_then(mut vm, pid, on_f, on_r)
+    }
+    let ctor = promise_species_constructor(mut vm, receiver)?
+    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, ctor)?
+    let wf_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(wf_oid, "handler", on_f)
+    vm.heap.set_prop(wf_oid, "resolve", cap_res)
+    vm.heap.set_prop(wf_oid, "reject", cap_rej)
+    vm.heap.set_prop(wf_oid, "is_rej", .Bool(false))
+    let wr_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(wr_oid, "handler", on_r)
+    vm.heap.set_prop(wr_oid, "resolve", cap_res)
+    vm.heap.set_prop(wr_oid, "reject", cap_rej)
+    vm.heap.set_prop(wr_oid, "is_rej", .Bool(true))
+    let wf = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THEN_CAP_WRAP, "", .Some(.Object(wf_oid)))
+    let wr = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THEN_CAP_WRAP, "", .Some(.Object(wr_oid)))
+    let _ = promise_then(mut vm, pid, .Function(wf), .Function(wr))
+    cap_prom
+}
+
 pub fn call_es_native(
     mut vm: Vm,
     fid: FnId,
@@ -5893,27 +5919,7 @@ pub fn call_es_native(
         return .Some(invoke_value(mut vm, then_fn, receiver, [tf_val, cf_val])?)
     }
     if native_id == NAT_PROMISE_THEN {
-        let .Promise(pid) = receiver else {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Method Promise.prototype called on incompatible receiver"))
-        }
-        let ctor = promise_species_constructor(mut vm, receiver)?
-        let on_f = if args.is_empty() { Value.Undefined } else { args[0] }
-        let on_r = if args.len() < 2 { Value.Undefined } else { args[1] }
-        let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, ctor)?
-        let wf_oid = vm.heap.alloc_object()
-        vm.heap.set_prop(wf_oid, "handler", on_f)
-        vm.heap.set_prop(wf_oid, "resolve", cap_res)
-        vm.heap.set_prop(wf_oid, "reject", cap_rej)
-        vm.heap.set_prop(wf_oid, "is_rej", .Bool(false))
-        let wr_oid = vm.heap.alloc_object()
-        vm.heap.set_prop(wr_oid, "handler", on_r)
-        vm.heap.set_prop(wr_oid, "resolve", cap_res)
-        vm.heap.set_prop(wr_oid, "reject", cap_rej)
-        vm.heap.set_prop(wr_oid, "is_rej", .Bool(true))
-        let wf = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THEN_CAP_WRAP, "", .Some(.Object(wf_oid)))
-        let wr = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THEN_CAP_WRAP, "", .Some(.Object(wr_oid)))
-        let _ = promise_then(mut vm, pid, .Function(wf), .Function(wr))
-        return .Some(cap_prom)
+        return .Some(call_promise_then_native(mut vm, receiver, args)?)
     }
     if native_id == NAT_GEN_NEXT || native_id == NAT_GEN_RETURN || native_id == NAT_GEN_THROW {
         let .Generator(gid) = receiver else {

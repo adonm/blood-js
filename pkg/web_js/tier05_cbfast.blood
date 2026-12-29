@@ -721,17 +721,23 @@ pub fn cb_fast_learn_prop(mut vm: Vm, cid: u64, pidx: u8, oid_raw: u32) -> bool 
     }
     let s16 = slot.to_u16()
     let sraw = shp.raw
-    if vm.reg_chunks[cid].cb_fast_arms[pu].shape0 == CB_FAST_SHAPE_NONE
-        || vm.reg_chunks[cid].cb_fast_arms[pu].shape0 == sraw
-    {
+    if vm.reg_chunks[cid].cb_fast_arms[pu].shape0 == CB_FAST_SHAPE_NONE {
         vm.reg_chunks[cid].cb_fast_arms[pu].shape0 = sraw
         vm.reg_chunks[cid].cb_fast_arms[pu].slot0 = s16
         vm.ic_misses += 1u64
         true
-    } else if vm.reg_chunks[cid].cb_fast_arms[pu].shape1 == CB_FAST_SHAPE_NONE
-        || vm.reg_chunks[cid].cb_fast_arms[pu].shape1 == sraw
-    {
+    } else if vm.reg_chunks[cid].cb_fast_arms[pu].shape0 == sraw {
+        if vm.reg_chunks[cid].cb_fast_arms[pu].slot0 == s16 { return false }
+        vm.reg_chunks[cid].cb_fast_arms[pu].slot0 = s16
+        vm.ic_misses += 1u64
+        true
+    } else if vm.reg_chunks[cid].cb_fast_arms[pu].shape1 == CB_FAST_SHAPE_NONE {
         vm.reg_chunks[cid].cb_fast_arms[pu].shape1 = sraw
+        vm.reg_chunks[cid].cb_fast_arms[pu].slot1 = s16
+        vm.ic_misses += 1u64
+        true
+    } else if vm.reg_chunks[cid].cb_fast_arms[pu].shape1 == sraw {
+        if vm.reg_chunks[cid].cb_fast_arms[pu].slot1 == s16 { return false }
         vm.reg_chunks[cid].cb_fast_arms[pu].slot1 = s16
         vm.ic_misses += 1u64
         true
@@ -740,7 +746,8 @@ pub fn cb_fast_learn_prop(mut vm: Vm, cid: u64, pidx: u8, oid_raw: u32) -> bool 
     }
 }
 
-/// Evaluate a callback via `cb_fast` with automatic 1-retry cold shape learning.
+/// Evaluate a callback via `cb_fast` with bounded cold shape learning across
+/// all property arms touched on the first call for a given shape.
 /// Charges `vm.instructions` and enforces `vm.max_instructions` fuel limit.
 pub fn cb_fast_call(
     mut vm: Vm,
@@ -752,40 +759,31 @@ pub fn cb_fast_call(
     a3: u64,
     argc: u8,
 ) -> Option<NanVal> fails { ExecError } {
-    let .Some(plan) = vm.reg_chunks[cid].cb_fast else { return .None }
-    let hits: u64 = 0u64
-    let r1 = cb_fast_eval(plan, vm.reg_chunks[cid].cb_fast_arms, vm.reg_chunks[cid].consts, vm.reg_chunks[cid].ics, vm.heap, fn_env, a0, a1, a2, a3, argc, mut hits)
-    match r1 {
-        .Hit(rv, used) => {
-            if cid < vm.chunk_hot_calls.len() {
-                vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
+    for _ in 0u8..8u8 {
+        let .Some(plan) = vm.reg_chunks[cid].cb_fast else { return .None }
+        let hits: u64 = 0u64
+        let r = cb_fast_eval(plan, vm.reg_chunks[cid].cb_fast_arms, vm.reg_chunks[cid].consts, vm.reg_chunks[cid].ics, vm.heap, fn_env, a0, a1, a2, a3, argc, mut hits)
+        match r {
+            .Hit(rv, used) => {
+                if cid < vm.chunk_hot_calls.len() {
+                    vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
+                }
+                vm.instructions += used.to_u64()
+                vm.ic_hits += hits
+                if vm.instructions > vm.max_instructions {
+                    fail ExecError.VmError(Error.FuelExhausted)
+                }
+                return .Some(NanVal.from_raw(rv))
             }
-            vm.instructions += used.to_u64()
-            vm.ic_hits += hits
-            if vm.instructions > vm.max_instructions {
-                fail ExecError.VmError(Error.FuelExhausted)
-            }
-            .Some(NanVal.from_raw(rv))
-        }
-        .PropMiss(pidx, oid_raw, _) => {
-            if cb_fast_learn_prop(mut vm, cid, pidx, oid_raw) {
-                let hits2: u64 = 0u64
-                if vm.reg_chunks[cid].cb_fast is .Some(plan2) {
-                    let r2 = cb_fast_eval(plan2, vm.reg_chunks[cid].cb_fast_arms, vm.reg_chunks[cid].consts, vm.reg_chunks[cid].ics, vm.heap, fn_env, a0, a1, a2, a3, argc, mut hits2)
-                    if r2 is .Hit(rv2, used2) {
-                        vm.instructions += used2.to_u64()
-                        vm.ic_hits += hits2
-                        if vm.instructions > vm.max_instructions {
-                            fail ExecError.VmError(Error.FuelExhausted)
-                        }
-                        return .Some(NanVal.from_raw(rv2))
-                    }
+            .PropMiss(pidx, oid_raw, _) => {
+                if !cb_fast_learn_prop(mut vm, cid, pidx, oid_raw) {
+                    return .None
                 }
             }
-            .None
+            .Bailout(_) => return .None
         }
-        .Bailout(_) => .None
     }
+    .None
 }
 
 /// Resolve a JS `.Function(fid)` to `(cid, fn_env)` if it is eligible for `cb_fast`.

@@ -5410,19 +5410,23 @@ priv fn exec_reg_lite(
                         if mslot == NAT_MAP_SET && argc == 2u8 {
                             let k = regs[bp + arg_base.to_u64()].to_value()
                             let v = regs[bp + arg_base.to_u64() + 1u64].to_value()
+                            ic_hits += 1u64
                             heap.map_set(mid, k, v)
                             regs[bp + dst.to_u64()] = recv
                             continue
                         } else if mslot == NAT_MAP_GET && argc == 1u8 {
                             let k = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             regs[bp + dst.to_u64()] = heap.map_get(mid, k).to_nan()
                             continue
                         } else if mslot == NAT_MAP_HAS && argc == 1u8 {
                             let k = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             regs[bp + dst.to_u64()] = NanVal.from_bool(heap.map_has(mid, k))
                             continue
                         } else if mslot == NAT_MAP_DELETE && argc == 1u8 {
                             let k = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             regs[bp + dst.to_u64()] = NanVal.from_bool(heap.map_delete(mid, k))
                             continue
                         }
@@ -5434,15 +5438,18 @@ priv fn exec_reg_lite(
                         let sslot = reg_chunks[cid].ics[ic_u].slot0
                         if sslot == NAT_SET_ADD && argc == 1u8 {
                             let v = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             heap.set_add(sid, v)
                             regs[bp + dst.to_u64()] = recv
                             continue
                         } else if sslot == NAT_SET_HAS && argc == 1u8 {
                             let v = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             regs[bp + dst.to_u64()] = NanVal.from_bool(heap.set_has(sid, v))
                             continue
                         } else if sslot == NAT_SET_DELETE && argc == 1u8 {
                             let v = regs[bp + arg_base.to_u64()].to_value()
+                            ic_hits += 1u64
                             regs[bp + dst.to_u64()] = NanVal.from_bool(heap.set_delete(sid, v))
                             continue
                         }
@@ -5569,6 +5576,55 @@ priv fn recycle_reg_buffers(mut vm: Vm, move regs: Vec<NanVal>, move frames: Vec
         frames.clear()
         vm.reg_frame_pool.push(move frames)
     }
+}
+
+priv fn take_args_buf(mut vm: Vm, regs: Vec<NanVal>, base: u64, argc: u8) -> Vec<Value> {
+    let args: Vec<Value> = vm.args_pool.try_pop() ?? Vec.with_capacity(if argc < 8u8 { 8u64 } else { argc.to_u64() })
+    args.clear()
+    for i in 0..argc.to_u64() {
+        args.push(regs[base + i].to_value())
+    }
+    args
+}
+
+priv fn recycle_args_buf(mut vm: Vm, move args: Vec<Value>) {
+    if vm.args_pool.len() < 16 {
+        args.clear()
+        vm.args_pool.push(move args)
+    }
+}
+
+priv fn invoke_reg_args(
+    mut vm: Vm,
+    callee: Value,
+    recv: Value,
+    regs: Vec<NanVal>,
+    base: u64,
+    argc: u8,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if argc == 0u8 {
+        return invoke_value(mut vm, callee, recv, [])?
+    }
+    let args = take_args_buf(mut vm, regs, base, argc)
+    let res = try invoke_value(mut vm, callee, recv, args)
+    recycle_args_buf(mut vm, move args)
+    res?
+}
+
+priv fn construct_reg_args(
+    mut vm: Vm,
+    callee: Value,
+    regs: Vec<NanVal>,
+    base: u64,
+    argc: u8,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if argc == 0u8 {
+        return construct_value(mut vm, callee, [])?
+    }
+    let args = take_args_buf(mut vm, regs, base, argc)
+    let res = try construct_value(mut vm, callee, args)
+    recycle_args_buf(mut vm, move args)
+    res?
 }
 
 priv fn reg_unwind_on_throw(mut vm: Vm, mut frames: Vec<RegFrame>) {
@@ -6821,10 +6877,7 @@ priv fn exec_reg_slow_op(
             if try_push_reg_call_frame(mut vm, callee, .None, dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
-            let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
-            let base = bp + arg_base.to_u64()
-            for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, .Undefined, args)?
+            let ret = invoke_reg_args(mut vm, callee, .Undefined, regs, bp + arg_base.to_u64(), argc)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallBoundR(dst, recv_r, callee_r, arg_base, argc) => {
@@ -6833,10 +6886,7 @@ priv fn exec_reg_slow_op(
             if try_push_reg_call_frame(mut vm, callee, .Some(recv), dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
-            let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
-            let base = bp + arg_base.to_u64()
-            for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, recv.to_value(), args)?
+            let ret = invoke_reg_args(mut vm, callee, recv.to_value(), regs, bp + arg_base.to_u64(), argc)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallVar1SubRI(dst, arg_r, sub_imm, ni, ic_i) => {
@@ -6993,10 +7043,7 @@ priv fn exec_reg_slow_op(
                 }
                 return
             }
-            let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
-            let base = bp + arg_base.to_u64()
-            for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, .Undefined, args)?
+            let ret = invoke_reg_args(mut vm, callee, .Undefined, regs, bp + arg_base.to_u64(), argc)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallMethodR(dst, recv_r, ni, arg_base, argc, ic_i) => {
@@ -7243,18 +7290,12 @@ priv fn exec_reg_slow_op(
             if recv.is_obj() && try_push_reg_call_frame(mut vm, callee, .Some(recv), dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
-            let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
-            let base = bp + arg_base.to_u64()
-            for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, recv_v, args)?
+            let ret = invoke_reg_args(mut vm, callee, recv_v, regs, bp + arg_base.to_u64(), argc)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .ConstructR(dst, callee_r, arg_base, argc) => {
             let callee = regs[bp + callee_r.to_u64()].to_value()
-            let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
-            let base = bp + arg_base.to_u64()
-            for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = construct_value(mut vm, callee, args)?
+            let ret = construct_reg_args(mut vm, callee, regs, bp + arg_base.to_u64(), argc)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .AddReturnR(a, b) => {
