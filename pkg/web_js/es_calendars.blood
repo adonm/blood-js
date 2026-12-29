@@ -1153,34 +1153,38 @@ priv fn cal_ord_to_mc_parts(cal: str, y: i64, m: i64) -> (i64, bool) {
     (m, false)
 }
 
+priv fn cal_mc_to_ord_hebrew(y: i64, mc_num: i64, mc_leap: bool, overflow: str) -> Option<i64> {
+    if mc_leap {
+        if mc_num != 5 { return .None }
+        if cal_hebrew_is_leap(y) { return .Some(6) }
+        if overflow == "reject" { return .None }
+        return .Some(6) // Common-year Hebrew constrains M05L (Adar I) -> M06 (Adar, ordinal 6)
+    }
+    if mc_num < 1 || mc_num > 12 { return .None }
+    if cal_hebrew_is_leap(y) && mc_num >= 6 { return .Some(mc_num + 1) }
+    .Some(mc_num)
+}
+
+priv fn cal_mc_to_ord_luni(is_da: bool, y: i64, mc_num: i64, mc_leap: bool, overflow: str) -> Option<i64> {
+    if mc_num < 1 || mc_num > 12 { return .None }
+    let info = cal_luni_year_info(is_da, y)
+    if mc_leap {
+        if info.leap_month == mc_num { return .Some(mc_num + 1) }
+        if overflow == "reject" { return .None }
+    }
+    if info.leap_month > 0 && mc_num > info.leap_month { return .Some(mc_num + 1) }
+    .Some(mc_num)
+}
+
 // Resolve (mc_num, mc_leap) in calendar year y under overflow ("constrain" | "reject") -> Option<ordinal_month>
 priv fn cal_mc_to_ord(cal: str, y: i64, mc_num: i64, mc_leap: bool, overflow: str) -> Option<i64> {
     if cal == "coptic" || cal == "ethiopic" || cal == "ethioaa" {
         if mc_leap || mc_num < 1 || mc_num > 13 { return .None }
         return .Some(mc_num)
     }
-    if cal == "hebrew" {
-        if mc_leap {
-            if mc_num != 5 { return .None }
-            if cal_hebrew_is_leap(y) { return .Some(6) }
-            if overflow == "reject" { return .None }
-            return .Some(6) // Common-year Hebrew constrains M05L (Adar I) -> M06 (Adar, ordinal 6)
-        }
-        if mc_num < 1 || mc_num > 12 { return .None }
-        if cal_hebrew_is_leap(y) && mc_num >= 6 { return .Some(mc_num + 1) }
-        return .Some(mc_num)
-    }
+    if cal == "hebrew" { return cal_mc_to_ord_hebrew(y, mc_num, mc_leap, overflow) }
     if cal == "chinese" || cal == "dangi" {
-        if mc_num < 1 || mc_num > 12 { return .None }
-        let info = cal_luni_year_info(cal == "dangi", y)
-        if mc_leap {
-            if info.leap_month == mc_num { return .Some(mc_num + 1) }
-            if overflow == "reject" { return .None }
-            if info.leap_month > 0 && mc_num > info.leap_month { return .Some(mc_num + 1) }
-            return .Some(mc_num)
-        }
-        if info.leap_month > 0 && mc_num > info.leap_month { return .Some(mc_num + 1) }
-        return .Some(mc_num)
+        return cal_mc_to_ord_luni(cal == "dangi", y, mc_num, mc_leap, overflow)
     }
     if mc_leap || mc_num < 1 || mc_num > 12 { return .None }
     .Some(mc_num)
@@ -1279,129 +1283,142 @@ priv fn cal_ymd_to_iso(cal: str, y: i64, m: i64, d: i64) -> TDate {
     }
 }
 
-priv fn cal_iso_to_ymd_doy(cal: str, d: TDate) -> (i64, i64, i64, i64) {
-    if cal == "iso8601" || cal == "gregory" || cal == "japanese" {
-        return (d.year, d.month, d.day, t_day_of_year(d))
+priv fn cal_indian_from_iso(d: TDate, rd: i64) -> (i64, i64, i64, i64) {
+    let leap = t_is_leap_year(d.year)
+    let c1 = cal_iso_to_rd(TDate { year: d.year, month: 3, day: if leap { 21 } else { 22 } })
+    let (sy, start, m1_len) = if rd < c1 {
+        let lp = t_is_leap_year(d.year - 1)
+        (d.year - 79, cal_iso_to_rd(TDate { year: d.year - 1, month: 3, day: if lp { 21 } else { 22 } }), if lp { 31i64 } else { 30i64 })
+    } else {
+        (d.year - 78, c1, if leap { 31i64 } else { 30i64 })
     }
-    if cal == "buddhist" {
-        return (d.year + 543, d.month, d.day, t_day_of_year(d))
+    let doy0 = rd - start
+    if doy0 < m1_len { return (sy, 1, doy0 + 1, doy0 + 1) }
+    let rem = doy0 - m1_len
+    if rem < 155 { return (sy, 2 + rem / 31, rem % 31 + 1, doy0 + 1) }
+    let rem2 = rem - 155
+    (sy, 7 + rem2 / 30, rem2 % 30 + 1, doy0 + 1)
+}
+
+priv fn cal_islamic_tab_from_rd(ep: i64, rd: i64) -> (i64, i64, i64, i64) {
+    let y = t_floor_div_i64(30 * (rd - ep) + 10646, 10631)
+    while cal_islamic_tab_year_start(ep, y) > rd { y -= 1 }
+    while cal_islamic_tab_year_start(ep, y + 1) <= rd { y += 1 }
+    let doy0 = rd - cal_islamic_tab_year_start(ep, y)
+    let m = t_floor_div_i64(2 * doy0 + 59, 59)
+    if m > 12 { m = 12 }
+    while m > 1 && cal_islamic_tab_days_before_m(m) > doy0 { m -= 1 }
+    while m < 12 && cal_islamic_tab_days_before_m(m + 1) <= doy0 { m += 1 }
+    (y, m, doy0 - cal_islamic_tab_days_before_m(m) + 1, doy0 + 1)
+}
+
+priv fn cal_uq_from_rd(rd: i64) -> (i64, i64, i64, i64) {
+    let lo: i64 = CAL_UQ_MIN_Y
+    let hi: i64 = CAL_UQ_MAX_Y
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if cal_uq_year_start(mid) <= rd { lo = mid } else { hi = mid - 1 }
     }
-    if cal == "roc" {
-        return (d.year - 1911, d.month, d.day, t_day_of_year(d))
+    let y = lo
+    let doy0 = rd - cal_uq_year_start(y)
+    let rem = doy0
+    let m: i64 = 1
+    while m < 12 {
+        let ml = cal_uq_month_len(y, m)
+        if rem < ml { break }
+        rem -= ml
+        m += 1
     }
-    let rd = cal_iso_to_rd(d)
-    if cal == "coptic" || cal == "ethiopic" || cal == "ethioaa" {
-        let ep = cal_coptic_epoch(cal)
-        let y = t_floor_div_i64(4 * (rd - ep) + 1463, 1461)
-        let doy0 = rd - cal_coptic_year_start(cal, y)
-        return (y, doy0 / 30 + 1, doy0 % 30 + 1, doy0 + 1)
+    (y, m, rem + 1, doy0 + 1)
+}
+
+priv fn cal_hebrew_from_rd(rd: i64) -> (i64, i64, i64, i64) {
+    let y = t_floor_div_i64((rd - CAL_HEBREW_EPOCH) * 10000, 3652468) + 1
+    while cal_hebrew_year_start(y) > rd { y -= 1 }
+    while cal_hebrew_year_start(y + 1) <= rd { y += 1 }
+    let doy0 = rd - cal_hebrew_year_start(y)
+    let rem = doy0
+    let nm = if cal_hebrew_is_leap(y) { 13 } else { 12 }
+    let m: i64 = 1
+    while m < nm {
+        let ml = cal_hebrew_month_len(y, m)
+        if rem < ml { break }
+        rem -= ml
+        m += 1
     }
-    if cal == "indian" {
-        let leap = t_is_leap_year(d.year)
-        let c1 = cal_iso_to_rd(TDate { year: d.year, month: 3, day: if leap { 21 } else { 22 } })
-        let (sy, start, m1_len) = if rd < c1 {
-            let lp = t_is_leap_year(d.year - 1)
-            (d.year - 79, cal_iso_to_rd(TDate { year: d.year - 1, month: 3, day: if lp { 21 } else { 22 } }), if lp { 31i64 } else { 30i64 })
-        } else {
-            (d.year - 78, c1, if leap { 31i64 } else { 30i64 })
-        }
-        let doy0 = rd - start
-        if doy0 < m1_len { return (sy, 1, doy0 + 1, doy0 + 1) }
-        let rem = doy0 - m1_len
-        if rem < 155 { return (sy, 2 + rem / 31, rem % 31 + 1, doy0 + 1) }
-        let rem2 = rem - 155
-        return (sy, 7 + rem2 / 30, rem2 % 30 + 1, doy0 + 1)
-    }
-    if cal == "islamic-civil" || cal == "islamic-tbla" {
-        let ep = if cal == "islamic-civil" { CAL_ISLAMIC_CIVIL_EPOCH } else { CAL_ISLAMIC_TBLA_EPOCH }
-        let y = t_floor_div_i64(30 * (rd - ep) + 10646, 10631)
-        while cal_islamic_tab_year_start(ep, y) > rd { y -= 1 }
-        while cal_islamic_tab_year_start(ep, y + 1) <= rd { y += 1 }
-        let doy0 = rd - cal_islamic_tab_year_start(ep, y)
-        let m = t_floor_div_i64(2 * doy0 + 59, 59)
-        if m > 12 { m = 12 }
-        while m > 1 && cal_islamic_tab_days_before_m(m) > doy0 { m -= 1 }
-        while m < 12 && cal_islamic_tab_days_before_m(m + 1) <= doy0 { m += 1 }
-        return (y, m, doy0 - cal_islamic_tab_days_before_m(m) + 1, doy0 + 1)
-    }
-    if cal == "islamic-umalqura" {
-        if rd < CAL_UQ_BASE_RD || rd >= CAL_UQ_END_RD {
-            return cal_iso_to_ymd_doy("islamic-civil", d)
-        }
-        let lo: i64 = CAL_UQ_MIN_Y
-        let hi: i64 = CAL_UQ_MAX_Y
+    (y, m, rem + 1, doy0 + 1)
+}
+
+priv fn cal_persian_from_rd(rd: i64) -> (i64, i64, i64, i64) {
+    let y = t_floor_div_i64((rd - CAL_PERSIAN_EPOCH) * 10000, 3652424) + 1
+    while cal_persian_year_start(y) > rd { y -= 1 }
+    while cal_persian_year_start(y + 1) <= rd { y += 1 }
+    let doy0 = rd - cal_persian_year_start(y)
+    if doy0 < 186 { return (y, doy0 / 31 + 1, doy0 % 31 + 1, doy0 + 1) }
+    let rem = doy0 - 186
+    (y, 7 + rem / 30, rem % 30 + 1, doy0 + 1)
+}
+
+priv fn cal_luni_from_rd(is_da: bool, iso_year: i64, rd: i64) -> (i64, i64, i64, i64) {
+    let base_rd = if is_da { CAL_DA_BASE_RD } else { CAL_CH_BASE_RD }
+    let end_rd = if is_da { CAL_DA_END_RD } else { CAL_CH_END_RD }
+    let y: i64 = if rd >= base_rd && rd < end_rd {
+        let lo: i64 = CAL_LUNI_MIN_Y
+        let hi: i64 = CAL_LUNI_MAX_Y
         while lo < hi {
             let mid = lo + (hi - lo + 1) / 2
-            if cal_uq_year_start(mid) <= rd { lo = mid } else { hi = mid - 1 }
+            if cal_luni_year_info(is_da, mid).start_rd <= rd { lo = mid } else { hi = mid - 1 }
         }
-        let y = lo
-        let doy0 = rd - cal_uq_year_start(y)
-        let rem = doy0
-        let m: i64 = 1
-        while m < 12 {
-            let ml = cal_uq_month_len(y, m)
-            if rem < ml { break }
-            rem -= ml
-            m += 1
-        }
-        return (y, m, rem + 1, doy0 + 1)
+        lo
+    } else {
+        let est = iso_year
+        while cal_luni_year_info(is_da, est).start_rd > rd { est -= 1 }
+        while cal_luni_year_info(is_da, est + 1).start_rd <= rd { est += 1 }
+        est
     }
-    if cal == "hebrew" {
-        let y = t_floor_div_i64((rd - CAL_HEBREW_EPOCH) * 10000, 3652468) + 1
-        while cal_hebrew_year_start(y) > rd { y -= 1 }
-        while cal_hebrew_year_start(y + 1) <= rd { y += 1 }
-        let doy0 = rd - cal_hebrew_year_start(y)
-        let rem = doy0
-        let nm = if cal_hebrew_is_leap(y) { 13 } else { 12 }
-        let m: i64 = 1
-        while m < nm {
-            let ml = cal_hebrew_month_len(y, m)
-            if rem < ml { break }
-            rem -= ml
-            m += 1
-        }
-        return (y, m, rem + 1, doy0 + 1)
+    let info = cal_luni_year_info(is_da, y)
+    let doy0 = rd - info.start_rd
+    let rem = doy0
+    let m: i64 = 1
+    while m < info.months_in_year {
+        let ml: i64 = if ((info.month_mask >> (m - 1).to_u32()) & 1u32) != 0u32 { 30 } else { 29 }
+        if rem < ml { break }
+        rem -= ml
+        m += 1
     }
-    if cal == "persian" {
-        let y = t_floor_div_i64((rd - CAL_PERSIAN_EPOCH) * 10000, 3652424) + 1
-        while cal_persian_year_start(y) > rd { y -= 1 }
-        while cal_persian_year_start(y + 1) <= rd { y += 1 }
-        let doy0 = rd - cal_persian_year_start(y)
-        if doy0 < 186 { return (y, doy0 / 31 + 1, doy0 % 31 + 1, doy0 + 1) }
-        let rem = doy0 - 186
-        return (y, 7 + rem / 30, rem % 30 + 1, doy0 + 1)
-    }
-    if cal == "chinese" || cal == "dangi" {
-        let is_da = cal == "dangi"
-        let base_rd = if is_da { CAL_DA_BASE_RD } else { CAL_CH_BASE_RD }
-        let end_rd = if is_da { CAL_DA_END_RD } else { CAL_CH_END_RD }
-        let y: i64 = if rd >= base_rd && rd < end_rd {
-            let lo: i64 = CAL_LUNI_MIN_Y
-            let hi: i64 = CAL_LUNI_MAX_Y
-            while lo < hi {
-                let mid = lo + (hi - lo + 1) / 2
-                if cal_luni_year_info(is_da, mid).start_rd <= rd { lo = mid } else { hi = mid - 1 }
+    (y, m, rem + 1, doy0 + 1)
+}
+
+priv fn cal_iso_to_ymd_doy(cal: str, d: TDate) -> (i64, i64, i64, i64) {
+    match cal {
+        "iso8601" | "gregory" | "japanese" => (d.year, d.month, d.day, t_day_of_year(d))
+        "buddhist" => (d.year + 543, d.month, d.day, t_day_of_year(d))
+        "roc" => (d.year - 1911, d.month, d.day, t_day_of_year(d))
+        _ => {
+            let rd = cal_iso_to_rd(d)
+            match cal {
+                "coptic" | "ethiopic" | "ethioaa" => {
+                    let ep = cal_coptic_epoch(cal)
+                    let y = t_floor_div_i64(4 * (rd - ep) + 1463, 1461)
+                    let doy0 = rd - cal_coptic_year_start(cal, y)
+                    (y, doy0 / 30 + 1, doy0 % 30 + 1, doy0 + 1)
+                }
+                "indian" => cal_indian_from_iso(d, rd)
+                "islamic-civil" => cal_islamic_tab_from_rd(CAL_ISLAMIC_CIVIL_EPOCH, rd)
+                "islamic-tbla" => cal_islamic_tab_from_rd(CAL_ISLAMIC_TBLA_EPOCH, rd)
+                "islamic-umalqura" => if rd < CAL_UQ_BASE_RD || rd >= CAL_UQ_END_RD {
+                    cal_islamic_tab_from_rd(CAL_ISLAMIC_CIVIL_EPOCH, rd)
+                } else {
+                    cal_uq_from_rd(rd)
+                }
+                "hebrew" => cal_hebrew_from_rd(rd)
+                "persian" => cal_persian_from_rd(rd)
+                "chinese" => cal_luni_from_rd(false, d.year, rd)
+                "dangi" => cal_luni_from_rd(true, d.year, rd)
+                _ => (d.year, d.month, d.day, t_day_of_year(d))
             }
-            lo
-        } else {
-            let est = d.year
-            while cal_luni_year_info(is_da, est).start_rd > rd { est -= 1 }
-            while cal_luni_year_info(is_da, est + 1).start_rd <= rd { est += 1 }
-            est
         }
-        let info = cal_luni_year_info(is_da, y)
-        let doy0 = rd - info.start_rd
-        let rem = doy0
-        let m: i64 = 1
-        while m < info.months_in_year {
-            let ml: i64 = if ((info.month_mask >> (m - 1).to_u32()) & 1u32) != 0u32 { 30 } else { 29 }
-            if rem < ml { break }
-            rem -= ml
-            m += 1
-        }
-        return (y, m, rem + 1, doy0 + 1)
     }
-    (d.year, d.month, d.day, t_day_of_year(d))
 }
 
 priv fn cal_iso_to_fields(cal: str, d: TDate) -> CalDate {
@@ -1529,29 +1546,54 @@ priv fn cal_iso_to_ym_ref(cal: str, d: TDate) -> TDate {
     cal_ymd_to_iso(cal, y, m, 1)
 }
 
-// Find canonical ISO reference date (latest <= 1972-12-31, or earliest > 1972-12-31 for rare leap months)
-priv fn cal_find_md_ref_iso(cal: str, mc_num: i64, mc_leap: bool, day: i64, overflow: str) -> Option<TDate> {
-    if cal == "iso8601" || cal == "gregory" || cal == "buddhist" || cal == "japanese" || cal == "roc" {
-        if mc_leap || mc_num < 1 || mc_num > 12 || day < 1 { return .None }
-        let max_d = t_days_in_month(1972, mc_num)
-        let eff_d = if day > max_d {
-            if overflow == "reject" { return .None }
-            max_d
-        } else {
-            day
-        }
-        return .Some(TDate { year: 1972, month: mc_num, day: eff_d })
+priv fn cal_find_md_ref_iso_greg(mc_num: i64, mc_leap: bool, day: i64, overflow: str) -> Option<TDate> {
+    if mc_leap || mc_num < 1 || mc_num > 12 || day < 1 { return .None }
+    let max_d = t_days_in_month(1972, mc_num)
+    let eff_d = if day > max_d {
+        if overflow == "reject" { return .None }
+        max_d
+    } else {
+        day
     }
-    if !cal_mc_ever_valid(cal, mc_num, mc_leap) || day < 1 { return .None }
-    let rd_limit = cal_iso_to_rd(TDate { year: 1972, month: 12, day: 31 })
-    let rd_1900 = cal_iso_to_rd(TDate { year: 1900, month: 1, day: 1 })
-    let max_possible_d: i64 = match cal {
+    .Some(TDate { year: 1972, month: mc_num, day: eff_d })
+}
+
+priv fn cal_max_possible_day(cal: str, mc_num: i64, mc_leap: bool) -> i64 {
+    match cal {
         "persian" | "indian" => if mc_num <= 6 { 31 } else { 30 }
         "coptic" | "ethiopic" | "ethioaa" => if mc_num <= 12 { 30 } else { 6 }
         "hebrew" => if mc_num == 4 || (!mc_leap && mc_num == 6) || mc_num == 8 || mc_num == 10 || mc_num == 12 { 29 } else { 30 }
         "islamic-civil" | "islamic-tbla" => if mc_num % 2 == 1 || mc_num == 12 { 30 } else { 29 }
         _ => 30
     }
+}
+
+priv fn cal_try_md_ref_in_year(cal: str, y: i64, mc_num: i64, mc_leap: bool, eff_d: i64) -> Option<i64> {
+    let .Some(ord_m) = cal_mc_to_ord(cal, y, mc_num, mc_leap, "reject") else { return .None }
+    if eff_d > cal_days_in_month(cal, y, ord_m) { return .None }
+    .Some(cal_ymd_to_rd(cal, y, ord_m, eff_d))
+}
+
+priv fn cal_search_md_ref_luni_fwd(cal: str, y1972: i64, mc_num: i64, mc_leap: bool, eff_d: i64, rd_limit: i64) -> Option<TDate> {
+    let fy = y1972
+    while fy <= 2050 {
+        if cal_try_md_ref_in_year(cal, fy, mc_num, mc_leap, eff_d) is .Some(cand_rd) && cand_rd > rd_limit {
+            return .Some(cal_rd_to_iso(cand_rd))
+        }
+        fy += 1
+    }
+    .None
+}
+
+// Find canonical ISO reference date (latest <= 1972-12-31, or earliest > 1972-12-31 for rare leap months)
+priv fn cal_find_md_ref_iso(cal: str, mc_num: i64, mc_leap: bool, day: i64, overflow: str) -> Option<TDate> {
+    if cal == "iso8601" || cal == "gregory" || cal == "buddhist" || cal == "japanese" || cal == "roc" {
+        return cal_find_md_ref_iso_greg(mc_num, mc_leap, day, overflow)
+    }
+    if !cal_mc_ever_valid(cal, mc_num, mc_leap) || day < 1 { return .None }
+    let rd_limit = cal_iso_to_rd(TDate { year: 1972, month: 12, day: 31 })
+    let rd_1900 = cal_iso_to_rd(TDate { year: 1900, month: 1, day: 1 })
+    let max_possible_d = cal_max_possible_day(cal, mc_num, mc_leap)
     let eff_d = if day > max_possible_d {
         if overflow == "reject" { return .None }
         max_possible_d
@@ -1559,40 +1601,51 @@ priv fn cal_find_md_ref_iso(cal: str, mc_num: i64, mc_leap: bool, day: i64, over
         day
     }
     let (y1972, _, _, _) = cal_iso_to_ymd_doy(cal, TDate { year: 1972, month: 12, day: 31 })
+    let is_luni = cal == "chinese" || cal == "dangi"
     let y = y1972 + 1
-    let min_y = if cal == "chinese" || cal == "dangi" { 1900 } else { y1972 - 60 }
+    let min_y = if is_luni { 1900 } else { y1972 - 60 }
     while y >= min_y {
-        if cal_mc_to_ord(cal, y, mc_num, mc_leap, "reject") is .Some(ord_m) {
-            let ml = cal_days_in_month(cal, y, ord_m)
-            if eff_d <= ml {
-                let cand_rd = cal_ymd_to_rd(cal, y, ord_m, eff_d)
-                if cand_rd <= rd_limit && (cal != "chinese" && cal != "dangi" || cand_rd >= rd_1900) {
-                    return .Some(cal_rd_to_iso(cand_rd))
-                }
+        if cal_try_md_ref_in_year(cal, y, mc_num, mc_leap, eff_d) is .Some(cand_rd) {
+            if cand_rd <= rd_limit && (!is_luni || cand_rd >= rd_1900) {
+                return .Some(cal_rd_to_iso(cand_rd))
             }
         }
         y -= 1
     }
-    if cal == "chinese" || cal == "dangi" {
-        let fy = y1972
-        while fy <= 2050 {
-            if cal_mc_to_ord(cal, fy, mc_num, mc_leap, "reject") is .Some(ord_m) {
-                let ml = cal_days_in_month(cal, fy, ord_m)
-                if eff_d <= ml {
-                    let cand_rd = cal_ymd_to_rd(cal, fy, ord_m, eff_d)
-                    if cand_rd > rd_limit {
-                        return .Some(cal_rd_to_iso(cand_rd))
-                    }
-                }
-            }
-            fy += 1
+    if is_luni {
+        if cal_search_md_ref_luni_fwd(cal, y1972, mc_num, mc_leap, eff_d, rd_limit) is .Some(iso) {
+            return .Some(iso)
         }
-        if mc_leap {
-            if overflow == "reject" { return .None }
+        if mc_leap && overflow != "reject" {
             return cal_find_md_ref_iso(cal, mc_num, false, eff_d, "constrain")
         }
     }
     .None
+}
+
+priv fn cal_fields_to_iso_md_with_year(cal: str, f: TBagFields, overflow: str) -> CalResolveResult {
+    let y = match cal_resolve_year(cal, f) {
+        .Ok(v) => v
+        .Err(e) => return .RangeErr(e)
+    }
+    if cal != "iso8601" && !cal_year_in_coarse_range(y) { return .RangeErr("Year out of range") }
+    let ord_m = match cal_resolve_month_in_year(cal, y, f, overflow) {
+        .Ok(v) => v
+        .Err(e) => return .RangeErr(e)
+    }
+    let max_d = cal_days_in_month(cal, y, ord_m)
+    if f.day < 1 { return .RangeErr("Day must be positive") }
+    let reg_d = if f.day > max_d {
+        if overflow == "reject" { return .RangeErr("Day out of range") }
+        max_d
+    } else {
+        f.day
+    }
+    let (mc_num, mc_leap) = cal_ord_to_mc_parts(cal, y, ord_m)
+    let .Some(ref_iso) = cal_find_md_ref_iso(cal, mc_num, mc_leap, reg_d, overflow) else {
+        return .RangeErr("PlainMonthDay out of range")
+    }
+    .Ok(ref_iso)
 }
 
 priv fn cal_fields_to_iso_md(cal: str, f: TBagFields, overflow: str) -> CalResolveResult {
@@ -1606,28 +1659,7 @@ priv fn cal_fields_to_iso_md(cal: str, f: TBagFields, overflow: str) -> CalResol
         return .TypeErr("Non-ISO PlainMonthDay requires year when month is provided")
     }
     if has_any_year {
-        let y = match cal_resolve_year(cal, f) {
-            .Ok(v) => v
-            .Err(e) => return .RangeErr(e)
-        }
-        if cal != "iso8601" && !cal_year_in_coarse_range(y) { return .RangeErr("Year out of range") }
-        let ord_m = match cal_resolve_month_in_year(cal, y, f, overflow) {
-            .Ok(v) => v
-            .Err(e) => return .RangeErr(e)
-        }
-        let max_d = cal_days_in_month(cal, y, ord_m)
-        if f.day < 1 { return .RangeErr("Day must be positive") }
-        let reg_d = if f.day > max_d {
-            if overflow == "reject" { return .RangeErr("Day out of range") }
-            max_d
-        } else {
-            f.day
-        }
-        let (mc_num, mc_leap) = cal_ord_to_mc_parts(cal, y, ord_m)
-        let .Some(ref_iso) = cal_find_md_ref_iso(cal, mc_num, mc_leap, reg_d, overflow) else {
-            return .RangeErr("PlainMonthDay out of range")
-        }
-        return .Ok(ref_iso)
+        return cal_fields_to_iso_md_with_year(cal, f, overflow)
     }
     let (mc_num, mc_leap) = if f.has_mc {
         if f.has_month && (f.mc_leap || f.month != f.mc_num) {
