@@ -4937,7 +4937,8 @@ priv fn exec_fallible_op(
         .In => {
             let rhs = stack.try_pop() ?? .Undefined
             let lhs = stack.try_pop() ?? .Undefined
-            vm.current_priv_env = .Some(cur_env)
+            let pg = priv_env_enter(mut vm, cur_env)
+            defer { priv_env_leave(move pg, mut vm) }
             .Some(.Bool(eval_in_op(mut vm, lhs, rhs)?))
         }
         .InstanceOf => {
@@ -5462,12 +5463,18 @@ priv fn exec_fallible_op(
         .PostIncProp(ni) => {
             let obj = stack.try_pop() ?? .Undefined
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let raw_old = get_member(mut vm, obj, prop)?
+            let raw_old = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                get_member(mut vm, obj, prop)?
+            }
             let old = to_numeric_vm(mut vm, raw_old)?
             let next_v = numeric_step_vm(mut vm.heap, old, true)
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let ok = set_member(mut vm, obj, prop, next_v)?
+            let ok = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                set_member(mut vm, obj, prop, next_v)?
+            }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to property '$prop'"))
             }
@@ -5476,12 +5483,18 @@ priv fn exec_fallible_op(
         .PostDecProp(ni) => {
             let obj = stack.try_pop() ?? .Undefined
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let raw_old = get_member(mut vm, obj, prop)?
+            let raw_old = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                get_member(mut vm, obj, prop)?
+            }
             let old = to_numeric_vm(mut vm, raw_old)?
             let next_v = numeric_step_vm(mut vm.heap, old, false)
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let ok = set_member(mut vm, obj, prop, next_v)?
+            let ok = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                set_member(mut vm, obj, prop, next_v)?
+            }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to property '$prop'"))
             }
@@ -5657,14 +5670,16 @@ priv fn exec_fallible_op(
             let args = pop_n_args(mut stack, argc)
             let receiver = stack.try_pop() ?? .Undefined
             let method = vm.chunks[cid].names[ni.to_u64()].clone()
-            if method.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
+            let pg = priv_env_enter_if_priv(mut vm, method, cur_env)
+            defer { priv_env_leave(move pg, mut vm) }
             .Some(call_method(mut vm, receiver, method, args)?)
         }
         .CallMethodSpread(ni) => {
             let args = pop_spread_args(mut vm)
             let receiver = stack.try_pop() ?? .Undefined
             let method = vm.chunks[cid].names[ni.to_u64()].clone()
-            if method.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
+            let pg = priv_env_enter_if_priv(mut vm, method, cur_env)
+            defer { priv_env_leave(move pg, mut vm) }
             .Some(call_method(mut vm, receiver, method, args)?)
         }
         .CallBound(argc) => {
@@ -6067,6 +6082,9 @@ priv fn handle_js_throw(
     if handlers.try_pop() is .Some(h) {
         unwind_frames_to_handler(mut vm, h, mut frames, mut cid, mut bp, mut fn_env, mut result_slot)
         stack.truncate(h.stack_len)
+        if vm.spread_buf.len() > h.spread_depth {
+            vm.spread_buf.truncate(h.spread_depth)
+        }
         cur_env = h.env
         stack.push(thrown)
         pc = h.catch_pc.to_u64()
@@ -6319,18 +6337,13 @@ priv fn run_chunk_from(
     allow_await: bool,
     allow_yield: bool,
 ) -> RunOutcome needs { HostBridge } fails { ExecError } {
-    if vm.call_depth >= MAX_CALL_DEPTH {
-        let err = new_js_error(mut vm.heap, "RangeError", "Maximum call stack size exceeded")
-        fail ExecError.JsThrow(err)
-    }
-    let entry_call_depth = vm.call_depth
-    vm.call_depth += 1
-    defer { vm.call_depth = entry_call_depth }
-    let prev_realm = vm.current_realm_global
-    if !vm.realm_by_env.is_empty() {
-        vm.current_realm_global = realm_global_of_env(vm, init_fn_env)
-    }
-    defer { vm.current_realm_global = prev_realm }
+    let cd_guard = call_depth_enter(mut vm)?
+    let entry_call_depth = call_depth_saved(cd_guard)
+    defer { call_depth_leave(move cd_guard, mut vm) }
+    let realm_guard = realm_global_enter_if_realms(mut vm, init_fn_env)
+    defer { realm_global_leave(move realm_guard, mut vm) }
+    let sb_guard = spread_buf_enter(vm)
+    defer { spread_buf_leave(move sb_guard, mut vm) }
 
     let fn_env = init_fn_env
     if start_pc > 0 && start_env != init_fn_env {
@@ -6347,15 +6360,16 @@ priv fn run_chunk_from(
         }
     }
     let cid = chunk_id.to_u64()
+    let init_stack_was_empty = init_stack.is_empty()
     if start_pc == 0 && init_handlers.is_empty() && !allow_await && !allow_yield && ensure_reg_chunk(mut vm, cid) {
-        let rv = exec_reg_chunk(mut vm, chunk_id, init_stack, start_env, fn_env, entry_call_depth)?
+        let init_guard = init_stack_pool_wrap(move init_stack, !init_stack_was_empty)
+        defer { init_stack_pool_recycle(move init_guard, mut vm) }
+        let rv = exec_reg_chunk(mut vm, chunk_id, init_guard.stack, start_env, fn_env, entry_call_depth)?
         return .Returned(rv)
     }
     let entry_tf = take_next_frame_meta(mut vm, cid, start_env, false)
-    let saved_trace_len = vm.trace_frames.len()
-    vm.trace_frames.push(entry_tf)
-    defer { vm.trace_frames.truncate(saved_trace_len) }
-    let init_stack_was_empty = init_stack.is_empty()
+    let trace_guard = trace_frames_push(mut vm, entry_tf)
+    defer { trace_frames_leave(move trace_guard, mut vm) }
     let stack: Vec<Value> = if init_stack_was_empty {
         vm.stack_pool.try_pop() ?? Vec.with_capacity(16)
     } else {
@@ -6363,6 +6377,8 @@ priv fn run_chunk_from(
     }
     let handlers = move init_handlers
     let frames: Vec<CallFrame> = vm.frame_pool.try_pop() ?? []
+    let pool_guard = run_pools_enter()
+    defer { run_pools_leave(move pool_guard, mut vm, move stack, move frames) }
     let bp: u64 = 0
     let cur_env = start_env
     let result_slot: Value = .Undefined
@@ -6728,8 +6744,11 @@ priv fn run_chunk_from(
                     }
                 }
                 let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-                if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-                let gres = try get_member(mut vm, obj, prop)
+                let gres = {
+                    let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                    defer { priv_env_leave(move pg, mut vm) }
+                    try get_member(mut vm, obj, prop)
+                }
                 match move gres {
                     .Ok(v) => stack.push(v)
                     .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?; continue }
@@ -6803,7 +6822,8 @@ priv fn run_chunk_from(
                 let gres: Result<Value, ExecError> = try {
                     let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
                     let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-                    if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
+                    let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                    defer { priv_env_leave(move pg, mut vm) }
                     get_member(mut vm, obj, prop)?
                 }
                 match move gres {
@@ -6892,7 +6912,8 @@ priv fn run_chunk_from(
                 let sres: Result<bool, ExecError> = try {
                     let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
                     let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-                    if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
+                    let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                    defer { priv_env_leave(move pg, mut vm) }
                     set_member(mut vm, obj, prop, val)?
                 }
                 match move sres {
@@ -7491,6 +7512,8 @@ priv fn run_chunk_from(
                         .None => {
                             let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
                             let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
+                            let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                            defer { priv_env_leave(move pg, mut vm) }
                             get_member(mut vm, obj, prop)?
                         }
                     }
@@ -7704,8 +7727,6 @@ priv fn run_chunk_from(
                             stack.truncate(fr.stack_base + 1)
                             continue
                         }
-                        recycle_vm_stack(mut vm, move stack)
-                        recycle_vm_frames(mut vm, move frames)
                         return .Returned(ret_val)
                     }
                     continue
@@ -7730,8 +7751,6 @@ priv fn run_chunk_from(
                             stack.truncate(fr.stack_base + 1)
                             continue
                         }
-                        recycle_vm_stack(mut vm, move stack)
-                        recycle_vm_frames(mut vm, move frames)
                         return .Returned(ret_val)
                     }
                     .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?; continue }
@@ -7905,8 +7924,6 @@ priv fn run_chunk_from(
                     stack.truncate(fr.stack_base + 1)
                     continue
                 }
-                recycle_vm_stack(mut vm, move stack)
-                recycle_vm_frames(mut vm, move frames)
                 return .Returned(ret_val)
             }
             .ReturnLocal(slot) => {
@@ -7927,8 +7944,6 @@ priv fn run_chunk_from(
                     stack.truncate(fr.stack_base + 1)
                     continue
                 }
-                recycle_vm_stack(mut vm, move stack)
-                recycle_vm_frames(mut vm, move frames)
                 return .Returned(ret_val)
             }
             .LoadVar(ni) => {
@@ -9148,10 +9163,13 @@ priv fn run_chunk_from(
             .Await => {
                 let awaited = stack.try_pop() ?? .Undefined
                 if allow_await {
+                    let susp_stack = std.mem.replace(mut stack, [])
+                    run_pools_mark_stack_taken(mut pool_guard)
+                    spread_buf_disarm(mut sb_guard)
                     return .Suspended {
                         awaited
                         pc
-                        stack: move stack
+                        stack: move susp_stack
                         handlers: move handlers
                         cur_env
                     }
@@ -9161,10 +9179,13 @@ priv fn run_chunk_from(
             .Yield => {
                 let val = stack.try_pop() ?? .Undefined
                 if allow_yield {
+                    let yield_stack = std.mem.replace(mut stack, [])
+                    run_pools_mark_stack_taken(mut pool_guard)
+                    spread_buf_disarm(mut sb_guard)
                     return .Yielded {
                         value: val
                         pc
-                        stack: move stack
+                        stack: move yield_stack
                         handlers: move handlers
                         cur_env
                     }
@@ -9472,8 +9493,11 @@ priv fn run_chunk_from(
                 }
                 let _ = stack.try_pop()
                 let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-                if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-                let gres = try get_member(mut vm, obj, prop)
+                let gres = {
+                    let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                    defer { priv_env_leave(move pg, mut vm) }
+                    try get_member(mut vm, obj, prop)
+                }
                 match move gres {
                     .Ok(v) => stack.push(v)
                     .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?; continue }
@@ -9565,8 +9589,11 @@ priv fn run_chunk_from(
                     }
                 }
                 let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-                if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-                let sres = try set_member(mut vm, obj, prop, val)
+                let sres = {
+                    let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                    defer { priv_env_leave(move pg, mut vm) }
+                    try set_member(mut vm, obj, prop, val)
+                }
                 match move sres {
                     .Ok(true) => {
                         if !is_pop { stack.push(val) }
@@ -9732,16 +9759,22 @@ priv fn run_chunk_from(
                             let args = pop_n_args(mut stack, argc)
                             let recv = stack.try_pop() ?? .Undefined
                             let method = vm.chunks[cid].names[ni.to_u64()].clone()
-                            if method.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-                            let callee = get_member(mut vm, recv, method)?
+                            let callee = {
+                                let pg = priv_env_enter_if_priv(mut vm, method, cur_env)
+                                defer { priv_env_leave(move pg, mut vm) }
+                                get_member(mut vm, recv, method)?
+                            }
                             (callee, recv, move args, false)
                         }
                         .TailCallMethodSpread(ni) => {
                             let args = pop_spread_args(mut vm)
                             let recv = stack.try_pop() ?? .Undefined
                             let method = vm.chunks[cid].names[ni.to_u64()].clone()
-                            if method.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-                            let callee = get_member(mut vm, recv, method)?
+                            let callee = {
+                                let pg = priv_env_enter_if_priv(mut vm, method, cur_env)
+                                defer { priv_env_leave(move pg, mut vm) }
+                                get_member(mut vm, recv, method)?
+                            }
                             (callee, recv, move args, false)
                         }
                         .TailCallBound(argc) => {
@@ -9780,7 +9813,6 @@ priv fn run_chunk_from(
                             stack.push(ev_res)
                             continue
                         }
-                        recycle_vm_stack(mut vm, move stack)
                         return .Returned(ev_res)
                     }
                 }
@@ -9845,7 +9877,6 @@ priv fn run_chunk_from(
                             stack.push(ret_v)
                             continue
                         }
-                        recycle_vm_stack(mut vm, move stack)
                         return .Returned(ret_v)
                     }
                     .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?; continue }
@@ -10260,8 +10291,6 @@ priv fn run_chunk_from(
                     stack.truncate(fr.stack_base + 1)
                     continue
                 }
-                recycle_vm_stack(mut vm, move stack)
-                recycle_vm_frames(mut vm, move frames)
                 return .Returned(ret_val)
             }
             .PushTry(catch_pc) => {
@@ -10271,6 +10300,7 @@ priv fn run_chunk_from(
                     env: cur_env
                     is_finally: false
                     frame_depth: frames.len()
+                    spread_depth: vm.spread_buf.len()
                 })
             }
             .PushFinally(catch_pc) => {
@@ -10280,6 +10310,7 @@ priv fn run_chunk_from(
                     env: cur_env
                     is_finally: true
                     frame_depth: frames.len()
+                    spread_depth: vm.spread_buf.len()
                 })
             }
             .PopTry => {
@@ -10293,6 +10324,9 @@ priv fn run_chunk_from(
                         if h.is_finally {
                             unwind_frames_to_handler(mut vm, h, mut frames, mut cid, mut bp, mut fn_env, mut result_slot)
                             stack.truncate(h.stack_len)
+                            if vm.spread_buf.len() > h.spread_depth {
+                                vm.spread_buf.truncate(h.spread_depth)
+                            }
                             cur_env = h.env
                             stack.push(thrown)
                             pc = h.catch_pc.to_u64()
@@ -10301,7 +10335,6 @@ priv fn run_chunk_from(
                         }
                     }
                     if jumped { continue }
-                    recycle_vm_stack(mut vm, move stack)
                     return .Returned(ret_val)
                 }
                 handle_js_throw(mut vm, thrown, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
@@ -10309,8 +10342,6 @@ priv fn run_chunk_from(
             }
         }
     }
-    recycle_vm_stack(mut vm, move stack)
-    recycle_vm_frames(mut vm, move frames)
     .Returned(result_slot)
 }
 
@@ -13217,37 +13248,35 @@ priv fn call_native(
         && native_id != NAT_EVAL
         && native_id != NAT_REALM_EVAL
         && native_id != NAT_EVAL_SCRIPT
-    let saved_trace_len = vm.trace_frames.len()
-    if push_trace {
-        vm.trace_frames.push(ActiveTraceFrame {
-            cid: 0xFFFF_FFFFu32
-            pc: 0u32
-            is_reg: false
-            is_native: true
-            is_constructor: false
-            is_toplevel: false
-            func: .Some(fid)
-            receiver
-        })
+    let res = {
+        let tf_guard = trace_frames_enter(vm)
+        defer { trace_frames_leave(move tf_guard, mut vm) }
+        if push_trace {
+            vm.trace_frames.push(ActiveTraceFrame {
+                cid: 0xFFFF_FFFFu32
+                pc: 0u32
+                is_reg: false
+                is_native: true
+                is_constructor: false
+                is_toplevel: false
+                func: .Some(fid)
+                receiver
+            })
+        }
+        let r = try call_native_inner(mut vm, fid, native_id, receiver, args)
+        if r is .Err(.JsThrow(thrown)) {
+            ensure_error_stack_captured(mut vm, thrown)
+        }
+        r
     }
-    let res = try call_native_inner(mut vm, fid, native_id, receiver, args)
     match move res {
         .Ok(v) => {
-            vm.trace_frames.truncate(saved_trace_len)
             if native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
                 ensure_error_stack_captured(mut vm, v)
             }
             v
         }
-        .Err(.JsThrow(thrown)) => {
-            ensure_error_stack_captured(mut vm, thrown)
-            vm.trace_frames.truncate(saved_trace_len)
-            fail ExecError.JsThrow(thrown)
-        }
-        .Err(e) => {
-            vm.trace_frames.truncate(saved_trace_len)
-            fail e
-        }
+        .Err(e) => fail e
     }
 }
 

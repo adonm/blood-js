@@ -1089,3 +1089,54 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
     // Call 1: (10 + 7) + (20 + 1) = 38; Call 2: (10 + 7) + (20 + 2) = 39
     assert out.to_display(vm.heap) == "38|39"
 }
+
+test "wasm_js linear guards restore lent memory and store across throwing host callback and memory grow" {
+    let mod_js = bytes_to_js_u8(build_zero_copy_lend_module())
+    let out = eval_wasm_str(
+        """
+        const mod = new WebAssembly.Module($mod_js);
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const origBuf = mem.buffer;
+        let shouldThrow = true;
+        let seenBeforeThrow = -1;
+        const inst = new WebAssembly.Instance(mod, {
+            env: {
+                mem,
+                cb: () => {
+                    seenBeforeThrow = new DataView(mem.buffer).getInt32(0, true);
+                    if (shouldThrow) {
+                        mem.grow(1);
+                        new DataView(mem.buffer).setInt32(65536, 4321, true);
+                        throw new RangeError("host cb boom");
+                    }
+                    new DataView(mem.buffer).setInt32(65536, 8765, true);
+                }
+            }
+        });
+
+        // 1. Host callback grows memory then throws: WasmHostPauseGuard + WasmMemLendGuard must restore
+        //    store, stacks, and grown JS ArrayBuffer cleanly.
+        let caughtMsg = "";
+        try {
+            inst.exports.cb_then_read(65536, 321);
+        } catch (e) {
+            caughtMsg = (e instanceof RangeError) + ":" + e.message;
+        }
+        const afterThrowOk = seenBeforeThrow === 321
+            && origBuf.byteLength === 0
+            && mem.buffer.byteLength === 131072
+            && new DataView(mem.buffer).getInt32(0, true) === 321
+            && new DataView(mem.buffer).getInt32(65536, true) === 4321;
+
+        // 2. Subsequent normal export call on the same instance works cleanly (store & stacks restored).
+        shouldThrow = false;
+        const packed = inst.exports.cb_then_read(65536, 654);
+        const followUpOk = seenBeforeThrow === 654
+            && (packed >>> 16) === 2
+            && (packed & 0xFFFF) === 8765;
+
+        caughtMsg + "|" + afterThrowOk + "|" + followUpOk;
+        """
+    )?
+    assert out == "true:host cb boom|true|true"
+}
