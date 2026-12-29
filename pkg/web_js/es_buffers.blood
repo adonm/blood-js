@@ -595,20 +595,26 @@ priv fn construct_array_buffer_v2(
     .ArrayBuffer(bid)
 }
 
-priv fn array_buffer_slice_impl(
+priv fn require_non_shared_array_buffer(
     mut vm: Vm,
     receiver: Value,
-    args: Vec<Value>,
-    to_immutable: bool,
-) -> Value needs { HostBridge } fails { ExecError } {
+    label: str,
+) -> BufferId fails { ExecError } {
     let .ArrayBuffer(bid) = receiver else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "ArrayBuffer.prototype.slice called on non-ArrayBuffer"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$label called on non-ArrayBuffer"))
     }
     let bidx = bid.raw.to_u64()
-    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot slice a detached ArrayBuffer"))
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].is_shared {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$label called on SharedArrayBuffer"))
     }
-    let len = vm.heap.array_buffers[bidx].bytes.len()
+    bid
+}
+
+priv fn buffer_slice_bounds(
+    mut vm: Vm,
+    len: u64,
+    args: Vec<Value>,
+) -> (u64, u64) needs { HostBridge } fails { ExecError } {
     let ilen = len.to_i64()
     let start = if args.is_empty() || args[0] is .Undefined {
         0u64
@@ -621,6 +627,21 @@ priv fn array_buffer_slice_impl(
         clamp_slice_index(to_number_vm(mut vm, args[1])?, ilen)
     }
     let new_len = if end > start { end - start } else { 0u64 }
+    (start, new_len)
+}
+
+priv fn array_buffer_slice_impl(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    to_immutable: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let bid = require_non_shared_array_buffer(mut vm, receiver, "ArrayBuffer.prototype.slice")?
+    let bidx = bid.raw.to_u64()
+    if vm.heap.array_buffers[bidx].detached {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot slice a detached ArrayBuffer"))
+    }
+    let (start, new_len) = buffer_slice_bounds(mut vm, vm.heap.array_buffers[bidx].bytes.len(), args)?
 
     let custom_out: Option<Value> = if !to_immutable {
         let ctor = get_member(mut vm, receiver, "constructor")?
@@ -643,7 +664,7 @@ priv fn array_buffer_slice_impl(
                         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned same ArrayBuffer"))
                     }
                     let nbidx = new_bid.raw.to_u64()
-                    if nbidx < vm.heap.array_buffers.len() && (vm.heap.array_buffers[nbidx].detached || vm.heap.array_buffers[nbidx].immutable) {
+                    if nbidx < vm.heap.array_buffers.len() && (vm.heap.array_buffers[nbidx].detached || vm.heap.array_buffers[nbidx].immutable || vm.heap.array_buffers[nbidx].is_shared) {
                         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned detached or immutable ArrayBuffer"))
                     }
                     if vm.heap.buffer_len(new_bid) < new_len {
@@ -702,7 +723,7 @@ priv fn array_buffer_transfer_impl(
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "ArrayBuffer.prototype.transfer called on non-ArrayBuffer"))
     }
     let bidx = bid.raw.to_u64()
-    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive {
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].is_shared {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid ArrayBuffer"))
     }
     let new_len: u64 = if args.is_empty() || args[0] is .Undefined {
@@ -1501,9 +1522,7 @@ priv fn call_buffer_ta_dv_native(
         return .Some(.Bool(ok))
     }
     if native_id >= NAT_AB_MAX_BYTE_LEN_GET && native_id <= NAT_AB_SLICE_IMMUTABLE {
-        let .ArrayBuffer(bid) = receiver else {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "ArrayBuffer.prototype method called on non-ArrayBuffer"))
-        }
+        let bid = require_non_shared_array_buffer(mut vm, receiver, "ArrayBuffer.prototype method")?
         let bidx = bid.raw.to_u64()
         if native_id == NAT_AB_MAX_BYTE_LEN_GET {
             if vm.heap.array_buffers[bidx].detached { return .Some(.Number(0.0)) }
