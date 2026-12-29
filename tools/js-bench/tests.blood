@@ -172,3 +172,115 @@ test "differential fuzzer achieves 20/20 Tier-0 == Live Tier-2 parity and passes
         assert rep.tier2_hits > 0
     }
 }
+
+priv layer FakeBenchProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("--version") {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: "v22.0.0\n", stderr: "" }
+        }
+        if cmd.args.contains("--help") {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: "quickjs\n", stderr: "" }
+        }
+        if cmd.program == "git" {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: "main\n", stderr: "" }
+        }
+        let sample = BenchResult {
+            ok: true
+            name: "fib"
+            result: "42"
+            parse_ms: 0.2
+            exec_ms: 1.0
+            median_ms: 1.2
+            min_ms: 1.1
+            max_ms: 1.3
+            instructions: 100
+            ic_hits: 10
+            ic_misses: 1
+            gc_reclaimed: 0
+            iters: 1
+            warmup: 0
+            console_logs: []
+            error: ""
+        }
+        std.sys.Output {
+            status: .Code { code: 0u8 }
+            stdout: "${std.json.encode(sample)}\n"
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/fake/js-bench" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "dispatch_cli and compare pipeline run cleanly under fake Env, MemFs, Process, and Stdio" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs(),
+        FakeBenchProcess,
+        std.sys.Stdio.Capture,
+        js_aot_dl.Tier2Loader,
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Env.Test.set("PATH", "/bin")
+        assert (try std.sys.Fs.make_dir_all("/tmp")).is_ok()
+        assert (try std.sys.Fs.make_dir_all(".tmp")).is_ok()
+        assert (try std.sys.write_text(".tmp/js-bench-release", "bin")).is_ok()
+        assert (try std.sys.write_text(".tmp/js-bench-pgo", "bin")).is_ok()
+        assert (try std.sys.write_text(".tmp/js-bench-single", "bin")).is_ok()
+        assert (try std.sys.write_text(".tmp/js-bench-single-pgo", "bin")).is_ok()
+        assert (try std.sys.write_text("/tmp/sample.js", "let x = 21 * 2; x")).is_ok()
+
+        // CLI modes: empty, help, list, inline, file
+        assert dispatch_cli([]) == 0u8
+        assert dispatch_cli(["--help"]) == 0u8
+        assert dispatch_cli(["--list"]) == 0u8
+        assert dispatch_cli(["--inline", "20 + 22", "--iters", "1", "--warmup", "0"]) == 0u8
+        assert dispatch_cli(["--file", "/tmp/sample.js", "--iters", "1", "--warmup", "0"]) == 0u8
+
+        // Compare CLI end-to-end with out report + baseline diff
+        let rc = dispatch_cli([
+            "--compare",
+            "--filter",
+            "fib",
+            "--rounds",
+            "2",
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+            "--no-optional",
+            "--out",
+            "/tmp/cmp-out.json",
+        ])
+        assert rc == 0u8
+        assert (try std.sys.Fs.exists("/tmp/cmp-out.json")).ok() == .Some(true)
+
+        // Compare with explicit requested engines + baseline diff
+        let rc2 = dispatch_cli([
+            "--compare",
+            "--engines",
+            "blood-release,blood-pgo",
+            "--filter",
+            "fib",
+            "--rounds",
+            "1",
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+            "--diff",
+            "/tmp/cmp-out.json",
+        ])
+        assert rc2 == 0u8
+
+        // Failure aggregation path
+        let parity = ParityTracker {}
+        let bad_run = error_result("fib", "boom", 1, 0)
+        let bad_pair = aggregate_engine_runs("fib", "blood-release", [bad_run], mut parity)
+        assert !bad_pair.stats.ok
+        assert !parity.parity_ok
+    }
+}
