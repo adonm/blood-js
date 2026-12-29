@@ -774,21 +774,9 @@ priv fn compile_module_body(
     if has_using {
         disp_seq = comp.temp_seq
         comp.temp_seq += 1
-        disp_ni = comp.chunk.add_name("\0ds_$disp_seq")
-        let _ = comp.chunk.emit(.NewDisposeScope)
-        let _ = comp.chunk.emit(.DefineLet(disp_ni))
-        comp.dispose_scope_stack.push(disp_ni)
-        let outer_try_depth = comp.try_depth
-        let outer_env_depth = comp.env_depth
-        disp_try = comp.chunk.emit(.PushFinally(0))
-        comp.try_depth += 1
-        comp.finally_stack.push(FinallyContext {
-            fin_stmts: []
-            outer_try_depth
-            outer_env_depth
-            dispose_var: .Some(disp_ni)
-            is_async_dispose: has_await_using
-        })
+        let (dni, dtry) = emit_enter_dispose_scope(mut comp, "\0ds_$disp_seq", has_await_using, true)
+        disp_ni = dni
+        disp_try = dtry
     }
     for sid in stmts {
         match ast.stmts[sid.raw.to_u64()] {
@@ -860,42 +848,7 @@ priv fn compile_module_body(
         }
     }
     if has_using {
-        let _ = comp.dispose_scope_stack.try_pop()
-        let _ = comp.finally_stack.try_pop()
-        let _ = comp.chunk.emit(.PopTry)
-        comp.try_depth -= 1
-        if has_await_using {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
-            let _ = comp.chunk.emit(.Await)
-            let _ = comp.chunk.emit(.Pop)
-            let after_a = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk, after_a)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(false))
-        }
-        let skip_catch = comp.chunk.emit(.Jump(0))
-        let catch_pc = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(disp_try, catch_pc)
-        let err_ni = comp.chunk.add_name("\0dse_$disp_seq")
-        let _ = comp.chunk.emit(.DefineLet(err_ni))
-        if has_await_using {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
-            let _ = comp.chunk.emit(.Await)
-            let after_e = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk2, after_e)
-            let _ = comp.chunk.emit(.Throw)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(true))
-            let _ = comp.chunk.emit(.Throw)
-        }
-        let end_disp = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(skip_catch, end_disp)
+        emit_exit_dispose_scope(mut comp, disp_ni, disp_try, "\0dse_$disp_seq", has_await_using, true)
     }
 }
 priv fn collect_pat_names(ast: AstArena, pat: PatId, mut out: Vec<str>) {
@@ -1311,18 +1264,7 @@ priv fn compile_pattern_bind(
                     match te {
                         .Member { object, property } => {
                             compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                            for pair in excl_key_nis {
-                                match pair.0 {
-                                    .Some(kni) => { let _ = comp.chunk.emit(.LoadVar(kni)) }
-                                    .None => {
-                                        let sid = heap.alloc_str(pair.1)
-                                        let ci = comp.chunk.add_const(.Str(sid))
-                                        let _ = comp.chunk.emit(.Const(ci))
-                                    }
-                                }
-                            }
-                            let _ = comp.chunk.emit(.ObjectRest(entries.len().to_u32()))
+                            emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
                             let resolved = resolve_prop_name(comp.priv_scopes, property)?
                             let pni = comp.chunk.add_name(resolved)
                             let _ = comp.chunk.emit(.SetProp(pni))
@@ -1331,41 +1273,40 @@ priv fn compile_pattern_bind(
                         .Index { object, index } => {
                             compile_expr(mut comp, object, ast, mut chunks, mut heap)?
                             compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                            for pair in excl_key_nis {
-                                match pair.0 {
-                                    .Some(kni) => { let _ = comp.chunk.emit(.LoadVar(kni)) }
-                                    .None => {
-                                        let sid = heap.alloc_str(pair.1)
-                                        let ci = comp.chunk.add_const(.Str(sid))
-                                        let _ = comp.chunk.emit(.Const(ci))
-                                    }
-                                }
-                            }
-                            let _ = comp.chunk.emit(.ObjectRest(entries.len().to_u32()))
+                            emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
                             let _ = comp.chunk.emit(.SetIndex)
                             let _ = comp.chunk.emit(.Pop)
                         }
                         _ => fail Error.Syntax("invalid assignment target")
                     }
                 } else {
-                    let _ = comp.chunk.emit(.LoadVar(obj_ni))
-                    for pair in excl_key_nis {
-                        match pair.0 {
-                            .Some(kni) => { let _ = comp.chunk.emit(.LoadVar(kni)) }
-                            .None => {
-                                let sid = heap.alloc_str(pair.1)
-                                let ci = comp.chunk.add_const(.Str(sid))
-                                let _ = comp.chunk.emit(.Const(ci))
-                            }
-                        }
-                    }
-                    let _ = comp.chunk.emit(.ObjectRest(entries.len().to_u32()))
+                    emit_object_rest(mut comp, mut heap, obj_ni, excl_key_nis.view_of(), entries.len().to_u32())
                     compile_pattern_bind(mut comp, rest_pat, mode, ast, mut chunks, mut heap)?
                 }
             }
         }
     }
+}
+
+priv fn emit_object_rest(
+    mut comp: Compiler,
+    mut heap: Heap,
+    obj_ni: u32,
+    excl_key_nis: [(Option<u32>, str)],
+    count: u32,
+) {
+    let _ = comp.chunk.emit(.LoadVar(obj_ni))
+    for pair in excl_key_nis {
+        match pair.0 {
+            .Some(kni) => { let _ = comp.chunk.emit(.LoadVar(kni)) }
+            .None => {
+                let sid = heap.alloc_str(pair.1)
+                let ci = comp.chunk.add_const(.Str(sid))
+                let _ = comp.chunk.emit(.Const(ci))
+            }
+        }
+    }
+    let _ = comp.chunk.emit(.ObjectRest(count))
 }
 
 priv fn push_pat_exprs(ast: AstArena, pid: PatId, mut exprs: Vec<ExprId>) {
@@ -1847,6 +1788,81 @@ priv fn validate_scope_decls(
 }
 
 /// Returns `.Some(uses_this)` if the function can compile to a flat fast-frame, or `.None` otherwise.
+priv fn push_common_stmt_children(
+    ast: AstArena,
+    sid: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
+) {
+    match ast.stmts[sid.raw.to_u64()] {
+        .Return(opt_e) => if opt_e is .Some(e) { work_exprs.push(e) }
+        .Throw(e) | .Expr(e) => work_exprs.push(e)
+        .Labeled { body: b, .. } => work_stmts.push(b)
+        .Block(ss) => for s in ss { work_stmts.push(s) }
+        .If { cond: c, then_branch, else_branch } => {
+            work_exprs.push(c)
+            work_stmts.push(then_branch)
+            if else_branch is .Some(eb) { work_stmts.push(eb) }
+        }
+        .While { cond: c, body: b } | .DoWhile { body: b, cond: c } => {
+            work_exprs.push(c)
+            work_stmts.push(b)
+        }
+        .For { init: fi, cond: fc, update: fu, body: fb } => {
+            if fi is .Some(s) { work_stmts.push(s) }
+            if fc is .Some(e) { work_exprs.push(e) }
+            if fu is .Some(e) { work_exprs.push(e) }
+            work_stmts.push(fb)
+        }
+        _ => {}
+    }
+}
+
+priv fn push_common_expr_children(ast: AstArena, eid: ExprId, mut work_exprs: Vec<ExprId>) {
+    match ast.exprs[eid.raw.to_u64()] {
+        .ArrayLit(items) => {
+            for it in items {
+                if it.expr is .Some(e) { work_exprs.push(e) }
+            }
+        }
+        .ObjectLit(entries) => {
+            for en in entries {
+                match en {
+                    .Prop { val, .. } | .Getter { val, .. } | .Setter { val, .. } => work_exprs.push(val)
+                    .GetterComputed { key_expr, val } | .SetterComputed { key_expr, val } | .Computed { key_expr, val } => {
+                        work_exprs.push(key_expr)
+                        work_exprs.push(val)
+                    }
+                    .ShorthandInit { default_val, .. } => work_exprs.push(default_val)
+                    .Spread(e) | .SpreadTrailing(e) => work_exprs.push(e)
+                }
+            }
+        }
+        .Seq(es) => for e in es { work_exprs.push(e) }
+        .PrivateIn { rhs, .. } => work_exprs.push(rhs)
+        .Binary { lhs, rhs, .. } => {
+            work_exprs.push(lhs)
+            work_exprs.push(rhs)
+        }
+        .Ternary { cond: c, then_expr, else_expr } => {
+            work_exprs.push(c)
+            work_exprs.push(then_expr)
+            work_exprs.push(else_expr)
+        }
+        .Member { object, .. } | .OptMember { object, .. } => work_exprs.push(object)
+        .Index { object, index } | .OptIndex { object, index } => {
+            work_exprs.push(object)
+            work_exprs.push(index)
+        }
+        .Call { callee, args } | .OptCall { callee, args } | .New { callee, args } => {
+            work_exprs.push(callee)
+            for a in args { work_exprs.push(a.expr) }
+        }
+        .ToString(e) | .SuperIndex(e) => work_exprs.push(e)
+        _ => {}
+    }
+}
+
 priv fn fast_frame_mode(
     ast: AstArena,
     stmts: Vec<StmtId>,
@@ -1888,24 +1904,9 @@ priv fn fast_frame_mode(
                         if d.init is .Some(ie) { work_exprs.push(ie) }
                     }
                 }
-                .Return(opt_e) => if opt_e is .Some(e) { work_exprs.push(e) }
-                .Throw(e) | .Expr(e) => work_exprs.push(e)
-                .Labeled { body: b, .. } => work_stmts.push(b)
-                .Block(ss) => for s in ss { work_stmts.push(s) }
-                .If { cond: c, then_branch, else_branch } => {
-                    work_exprs.push(c)
-                    work_stmts.push(then_branch)
-                    if else_branch is .Some(eb) { work_stmts.push(eb) }
-                }
-                .While { cond: c, body: b } | .DoWhile { body: b, cond: c } => {
-                    work_exprs.push(c)
-                    work_stmts.push(b)
-                }
-                .For { init: fi, cond: fc, update: fu, body: fb } => {
-                    if fi is .Some(s) { work_stmts.push(s) }
-                    if fc is .Some(e) { work_exprs.push(e) }
-                    if fu is .Some(e) { work_exprs.push(e) }
-                    work_stmts.push(fb)
+                .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
+                | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
+                    push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
                 }
             }
             continue
@@ -1926,26 +1927,6 @@ priv fn fast_frame_mode(
                         uses_this = true
                     }
                 }
-                .ArrayLit(items) => {
-                    for it in items {
-                        if it.expr is .Some(e) { work_exprs.push(e) }
-                    }
-                }
-                .ObjectLit(entries) => {
-                    for en in entries {
-                        match en {
-                            .Prop { val, .. } | .Getter { val, .. } | .Setter { val, .. } => work_exprs.push(val)
-                            .GetterComputed { key_expr, val } | .SetterComputed { key_expr, val } | .Computed { key_expr, val } => {
-                                work_exprs.push(key_expr)
-                                work_exprs.push(val)
-                            }
-                            .ShorthandInit { default_val, .. } => work_exprs.push(default_val)
-                            .Spread(e) | .SpreadTrailing(e) => work_exprs.push(e)
-                        }
-                    }
-                }
-                .Seq(es) => for e in es { work_exprs.push(e) }
-                .PrivateIn { rhs, .. } => work_exprs.push(rhs)
                 .Unary { op, rhs } => {
                     if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) {
                         return .None
@@ -1958,15 +1939,6 @@ priv fn fast_frame_mode(
                     }
                     work_exprs.push(target)
                 }
-                .Binary { lhs, rhs, .. } => {
-                    work_exprs.push(lhs)
-                    work_exprs.push(rhs)
-                }
-                .Ternary { cond: c, then_expr, else_expr } => {
-                    work_exprs.push(c)
-                    work_exprs.push(then_expr)
-                    work_exprs.push(else_expr)
-                }
                 .Assign { op, target, value, .. } => {
                     if (op == .And || op == .Or || op == .Nullish) && !(ast.exprs[target.raw.to_u64()] is .Ident(_)) {
                         return .None
@@ -1977,16 +1949,11 @@ priv fn fast_frame_mode(
                     work_exprs.push(target)
                     work_exprs.push(value)
                 }
-                .Member { object, .. } => work_exprs.push(object)
-                .Index { object, index } => {
-                    work_exprs.push(object)
-                    work_exprs.push(index)
+                .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
+                | .Binary { .. } | .Ternary { .. } | .Member { .. } | .Index { .. }
+                | .Call { .. } | .New { .. } | .ToString(_) => {
+                    push_common_expr_children(ast, eid, mut work_exprs)
                 }
-                .Call { callee, args } | .New { callee, args } => {
-                    work_exprs.push(callee)
-                    for a in args { work_exprs.push(a.expr) }
-                }
-                .ToString(e) => work_exprs.push(e)
             }
         }
     }
@@ -2015,24 +1982,9 @@ priv fn stmts_and_exprs_allow_flat_locals(
                         if d.init is .Some(ie) { work_exprs.push(ie) }
                     }
                 }
-                .Return(opt_e) => if opt_e is .Some(e) { work_exprs.push(e) }
-                .Throw(e) | .Expr(e) => work_exprs.push(e)
-                .Labeled { body: b, .. } => work_stmts.push(b)
-                .Block(ss) => for s in ss { work_stmts.push(s) }
-                .If { cond: c, then_branch, else_branch } => {
-                    work_exprs.push(c)
-                    work_stmts.push(then_branch)
-                    if else_branch is .Some(eb) { work_stmts.push(eb) }
-                }
-                .While { cond: c, body: b } | .DoWhile { body: b, cond: c } => {
-                    work_exprs.push(c)
-                    work_stmts.push(b)
-                }
-                .For { init: fi, cond: fc, update: fu, body: fb } => {
-                    if fi is .Some(s) { work_stmts.push(s) }
-                    if fc is .Some(e) { work_exprs.push(e) }
-                    if fu is .Some(e) { work_exprs.push(e) }
-                    work_stmts.push(fb)
+                .Return(_) | .Throw(_) | .Expr(_) | .Labeled { .. } | .Block(_)
+                | .If { .. } | .While { .. } | .DoWhile { .. } | .For { .. } => {
+                    push_common_stmt_children(ast, sid, mut work_stmts, mut work_exprs)
                 }
             }
             continue
@@ -2047,27 +1999,7 @@ priv fn stmts_and_exprs_allow_flat_locals(
                     work_exprs.push(specifier)
                     if options is .Some(o) { work_exprs.push(o) }
                 }
-                .ArrayLit(items) => {
-                    for it in items {
-                        if it.expr is .Some(e) { work_exprs.push(e) }
-                    }
-                }
-                .ObjectLit(entries) => {
-                    for en in entries {
-                        match en {
-                            .Prop { val, .. } | .Getter { val, .. } | .Setter { val, .. } => work_exprs.push(val)
-                            .GetterComputed { key_expr, val } | .SetterComputed { key_expr, val } | .Computed { key_expr, val } => {
-                                work_exprs.push(key_expr)
-                                work_exprs.push(val)
-                            }
-                            .ShorthandInit { default_val, .. } => work_exprs.push(default_val)
-                            .Spread(e) | .SpreadTrailing(e) => work_exprs.push(e)
-                        }
-                    }
-                }
-                .Seq(es) => for e in es { work_exprs.push(e) }
                 .Yield { value, .. } => if value is .Some(e) { work_exprs.push(e) }
-                .PrivateIn { rhs, .. } => work_exprs.push(rhs)
                 .Unary { op, rhs } => {
                     if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) {
                         return false
@@ -2075,15 +2007,6 @@ priv fn stmts_and_exprs_allow_flat_locals(
                     work_exprs.push(rhs)
                 }
                 .Update { target, .. } => work_exprs.push(target)
-                .Binary { lhs, rhs, .. } => {
-                    work_exprs.push(lhs)
-                    work_exprs.push(rhs)
-                }
-                .Ternary { cond: c, then_expr, else_expr } => {
-                    work_exprs.push(c)
-                    work_exprs.push(then_expr)
-                    work_exprs.push(else_expr)
-                }
                 .Assign { target, value, .. } => {
                     work_exprs.push(target)
                     work_exprs.push(value)
@@ -2092,21 +2015,17 @@ priv fn stmts_and_exprs_allow_flat_locals(
                     push_pat_exprs(ast, pat, mut work_exprs)
                     work_exprs.push(value)
                 }
-                .Member { object, .. } | .OptMember { object, .. } => work_exprs.push(object)
-                .Index { object, index } | .OptIndex { object, index } => {
-                    work_exprs.push(object)
-                    work_exprs.push(index)
-                }
-                .Call { callee, args } | .OptCall { callee, args } | .New { callee, args } => {
-                    work_exprs.push(callee)
-                    for a in args { work_exprs.push(a.expr) }
-                }
                 .SuperCall(args) => for a in args { work_exprs.push(a.expr) }
                 .TaggedTemplate { tag, exprs: tes, .. } => {
                     work_exprs.push(tag)
                     for e in tes { work_exprs.push(e) }
                 }
-                .ToString(e) | .SuperIndex(e) => work_exprs.push(e)
+                .ArrayLit(_) | .ObjectLit(_) | .Seq(_) | .PrivateIn { .. }
+                | .Binary { .. } | .Ternary { .. } | .Member { .. } | .OptMember { .. }
+                | .Index { .. } | .OptIndex { .. } | .Call { .. } | .OptCall { .. }
+                | .New { .. } | .ToString(_) | .SuperIndex(_) => {
+                    push_common_expr_children(ast, eid, mut work_exprs)
+                }
             }
         }
     }

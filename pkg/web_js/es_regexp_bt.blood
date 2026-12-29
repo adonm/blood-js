@@ -99,25 +99,29 @@ priv fn v_fold_str_ic(s: str, ic: bool) -> str {
     out
 }
 
+priv fn parse_q_escape_alts(inner: str, k: u64, mut alts: Vec<str>) -> u64 {
+    let qstart = k + 3
+    let qend = qstart
+    while qend < inner.len() {
+        if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
+        if inner.byte(qend) == '}' { break }
+        qend += 1
+    }
+    let qbody_v: view str = inner[qstart..qend]
+    let qbody = qbody_v.to_owned()
+    for part in qbody.split("|") {
+        let dec_p = decode_q_item_str(part)
+        if !alts.contains(dec_p) { alts.push(dec_p) }
+    }
+    if qend < inner.len() { qend + 1 } else { qend }
+}
+
 priv fn extract_q_alts(inner: str) -> Vec<str> {
     let alts: Vec<str> = []
     let k: u64 = 0
     while k < inner.len() {
         if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
-            let qstart = k + 3
-            let qend = qstart
-            while qend < inner.len() {
-                if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
-                if inner.byte(qend) == '}' { break }
-                qend += 1
-            }
-            let qbody_v: view str = inner[qstart..qend]
-            let qbody = qbody_v.to_owned()
-            for part in qbody.split("|") {
-                let dec_p = decode_q_item_str(part)
-                if !alts.contains(dec_p) { alts.push(dec_p) }
-            }
-            k = if qend < inner.len() { qend + 1 } else { qend }
+            k = parse_q_escape_alts(inner, k, mut alts)
         } else {
             k += 1
         }
@@ -676,20 +680,7 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                     let k: u64 = 0
                     while k < inner.len() {
                         if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
-                            let qstart = k + 3
-                            let qend = qstart
-                            while qend < inner.len() {
-                                if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
-                                if inner.byte(qend) == '}' { break }
-                                qend += 1
-                            }
-                            let qbody_v: view str = inner[qstart..qend]
-                            let qbody = qbody_v.to_owned()
-                            for part in qbody.split("|") {
-                                let dec_p = decode_q_item_str(part)
-                                if !alts.contains(dec_p) { alts.push(dec_p) }
-                            }
-                            k = if qend < inner.len() { qend + 1 } else { qend }
+                            k = parse_q_escape_alts(inner, k, mut alts)
                         } else if inner.byte(k) == '\\' && k + 25 <= inner.len() && std.text.matches_at(inner, k, "\\p{Emoji_Keycap_Sequence}") {
                             include_keycap = true
                             k += 25
@@ -1554,6 +1545,30 @@ priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escap
     if negated { !final_hit } else { final_hit }
 }
 
+priv fn bt_match_backref_span(
+    cps: [u32],
+    cur_pos: u64,
+    dir: i32,
+    clo: u64,
+    chi: u64,
+    ignore_case: bool,
+) -> Option<u64> {
+    let mlen = chi - clo
+    let (base, next_pos): (u64, u64) = if dir >= 0 {
+        if cur_pos + mlen > cps.len() { return .None }
+        (cur_pos, cur_pos + mlen)
+    } else {
+        if cur_pos < mlen { return .None }
+        (cur_pos - mlen, cur_pos - mlen)
+    }
+    for j in 0..mlen {
+        if bt_fold_cp(cps[base + j], ignore_case) != bt_fold_cp(cps[clo + j], ignore_case) {
+            return .None
+        }
+    }
+    .Some(next_pos)
+}
+
 priv fn bt_run(
     prog: BtProgram,
     opts: RegExpFlags,
@@ -1699,25 +1714,10 @@ priv fn bt_run(
                         let ki = k.to_u64()
                         if ki < caps.len() {
                             if caps[ki] is .Some((clo, chi)) {
-                                let mlen = chi - clo
-                                if dir >= 0 {
-                                    if cur_pos + mlen > n { return .None }
-                                    for j in 0..mlen {
-                                        if bt_fold_cp(cps[cur_pos + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
-                                            return .None
-                                        }
-                                    }
-                                    cur_pos += mlen
-                                } else {
-                                    if cur_pos < mlen { return .None }
-                                    let base = cur_pos - mlen
-                                    for j in 0..mlen {
-                                        if bt_fold_cp(cps[base + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
-                                            return .None
-                                        }
-                                    }
-                                    cur_pos = base
+                                let .Some(next_pos) = bt_match_backref_span(cps.view_of(), cur_pos, dir, clo, chi, cur_opts.ignore_case) else {
+                                    return .None
                                 }
+                                cur_pos = next_pos
                             }
                         }
                     }
@@ -1732,25 +1732,10 @@ priv fn bt_run(
                             }
                         }
                         if found_span is .Some((clo, chi)) {
-                            let mlen = chi - clo
-                            if dir >= 0 {
-                                if cur_pos + mlen > n { return .None }
-                                for j in 0..mlen {
-                                    if bt_fold_cp(cps[cur_pos + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
-                                        return .None
-                                    }
-                                }
-                                cur_pos += mlen
-                            } else {
-                                if cur_pos < mlen { return .None }
-                                let base = cur_pos - mlen
-                                for j in 0..mlen {
-                                    if bt_fold_cp(cps[base + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
-                                        return .None
-                                    }
-                                }
-                                cur_pos = base
+                            let .Some(next_pos) = bt_match_backref_span(cps.view_of(), cur_pos, dir, clo, chi, cur_opts.ignore_case) else {
+                                return .None
                             }
+                            cur_pos = next_pos
                         }
                     }
                     .Seq(items) => {

@@ -621,7 +621,12 @@ priv fn compile_stmt_list_with_flat(
     } else {
         let shadow_names: Vec<str> = []
         for sid in stmts {
-            match ast.stmts[sid.raw.to_u64()] {
+            let is_export = ast.stmts[sid.raw.to_u64()] is .ExportDecl { .. }
+            let decl_sid = match ast.stmts[sid.raw.to_u64()] {
+                .ExportDecl { stmt, .. } => stmt
+                _ => sid
+            }
+            match ast.stmts[decl_sid.raw.to_u64()] {
                 .VarDecl { kind, decls } => {
                     if kind == .Using { has_using = true }
                     if kind == .AwaitUsing { has_using = true; has_await_using = true }
@@ -641,30 +646,7 @@ priv fn compile_stmt_list_with_flat(
                     let _ = comp.chunk.emit(.DefineLetUninit(ni))
                 }
                 .FnDecl { name, .. } => {
-                    if !comp.local_scopes.is_empty() { shadow_names.push(name.clone()) }
-                }
-                .ExportDecl { stmt, .. } => {
-                    match ast.stmts[stmt.raw.to_u64()] {
-                        .VarDecl { kind, decls } => {
-                            if kind == .Using { has_using = true }
-                            if kind == .AwaitUsing { has_using = true; has_await_using = true }
-                            if is_lex_var_kind(kind) {
-                                let names: Vec<str> = []
-                                for d in decls { collect_pat_names(ast, d.pat, mut names) }
-                                for nm in names {
-                                    if !comp.local_scopes.is_empty() { shadow_names.push(nm.clone()) }
-                                    let ni = comp.chunk.add_name(nm)
-                                    let _ = comp.chunk.emit(.DefineLetUninit(ni))
-                                }
-                            }
-                        }
-                        .ClassDecl { name, .. } => {
-                            if !comp.local_scopes.is_empty() { shadow_names.push(name.clone()) }
-                            let ni = comp.chunk.add_name(name)
-                            let _ = comp.chunk.emit(.DefineLetUninit(ni))
-                        }
-                        _ => {}
-                    }
+                    if !is_export && !comp.local_scopes.is_empty() { shadow_names.push(name.clone()) }
                 }
                 _ => {}
             }
@@ -682,21 +664,9 @@ priv fn compile_stmt_list_with_flat(
     if has_using {
         disp_seq = comp.temp_seq
         comp.temp_seq += 1
-        disp_ni = comp.chunk.add_name("\0ds_$disp_seq")
-        let _ = comp.chunk.emit(.NewDisposeScope)
-        let _ = comp.chunk.emit(.DefineLet(disp_ni))
-        comp.dispose_scope_stack.push(disp_ni)
-        let outer_try_depth = comp.try_depth
-        let outer_env_depth = comp.env_depth
-        disp_try = comp.chunk.emit(.PushFinally(0))
-        comp.try_depth += 1
-        comp.finally_stack.push(FinallyContext {
-            fin_stmts: []
-            outer_try_depth
-            outer_env_depth
-            dispose_var: .Some(disp_ni)
-            is_async_dispose: has_await_using
-        })
+        let (dni, dtry) = emit_enter_dispose_scope(mut comp, "\0ds_$disp_seq", has_await_using, true)
+        disp_ni = dni
+        disp_try = dtry
     }
     // Execute import declarations first (ES module binding phase).
     for sid in stmts {
@@ -759,46 +729,85 @@ priv fn compile_stmt_list_with_flat(
         }
     }
     if has_using {
-        let _ = comp.dispose_scope_stack.try_pop()
-        let _ = comp.finally_stack.try_pop()
-        let _ = comp.chunk.emit(.PopTry)
-        comp.try_depth -= 1
-        if has_await_using {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
-            let _ = comp.chunk.emit(.Await)
-            let _ = comp.chunk.emit(.Pop)
-            let after_a = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk, after_a)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(false))
-        }
-        let skip_catch = comp.chunk.emit(.Jump(0))
-        let catch_pc = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(disp_try, catch_pc)
-        let err_ni = comp.chunk.add_name("\0dse_$disp_seq")
-        let _ = comp.chunk.emit(.DefineLet(err_ni))
-        if has_await_using {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
-            let _ = comp.chunk.emit(.Await)
-            let after_e = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk2, after_e)
-            let _ = comp.chunk.emit(.Throw)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(true))
-            let _ = comp.chunk.emit(.Throw)
-        }
-        let end_pc = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(skip_catch, end_pc)
+        emit_exit_dispose_scope(mut comp, disp_ni, disp_try, "\0dse_$disp_seq", has_await_using, true)
     }
     if pushed_shadow {
         let _ = comp.local_scopes.try_pop()
     }
+}
+
+priv fn emit_enter_dispose_scope(
+    mut comp: Compiler,
+    name: str,
+    is_async: bool,
+    push_dispose_stack: bool,
+) -> (u32, u32) {
+    let disp_ni = comp.chunk.add_name(name)
+    let _ = comp.chunk.emit(.NewDisposeScope)
+    let _ = comp.chunk.emit(.DefineLet(disp_ni))
+    if push_dispose_stack {
+        comp.dispose_scope_stack.push(disp_ni)
+    }
+    let outer_try_depth = comp.try_depth
+    let outer_env_depth = comp.env_depth
+    let disp_try = comp.chunk.emit(.PushFinally(0))
+    comp.try_depth += 1
+    comp.finally_stack.push(FinallyContext {
+        fin_stmts: []
+        outer_try_depth
+        outer_env_depth
+        dispose_var: .Some(disp_ni)
+        is_async_dispose: is_async
+    })
+    (disp_ni, disp_try)
+}
+
+priv fn emit_exit_dispose_scope(
+    mut comp: Compiler,
+    disp_ni: u32,
+    disp_try: u32,
+    err_name: str,
+    is_async: bool,
+    pop_dispose_stack: bool,
+) {
+    if pop_dispose_stack {
+        let _ = comp.dispose_scope_stack.try_pop()
+    }
+    let _ = comp.finally_stack.try_pop()
+    let _ = comp.chunk.emit(.PopTry)
+    comp.try_depth -= 1
+    if is_async {
+        let _ = comp.chunk.emit(.LoadVar(disp_ni))
+        let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+        let _ = comp.chunk.emit(.Await)
+        let _ = comp.chunk.emit(.Pop)
+        let after_a = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(sk, after_a)
+    } else {
+        let _ = comp.chunk.emit(.LoadVar(disp_ni))
+        let _ = comp.chunk.emit(.DisposeScopeSync(false))
+    }
+    let skip_catch = comp.chunk.emit(.Jump(0))
+    let catch_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(disp_try, catch_pc)
+    let err_ni = comp.chunk.add_name(err_name)
+    let _ = comp.chunk.emit(.DefineLet(err_ni))
+    if is_async {
+        let _ = comp.chunk.emit(.LoadVar(disp_ni))
+        let _ = comp.chunk.emit(.LoadVar(err_ni))
+        let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
+        let _ = comp.chunk.emit(.Await)
+        let after_e = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(sk2, after_e)
+        let _ = comp.chunk.emit(.Throw)
+    } else {
+        let _ = comp.chunk.emit(.LoadVar(disp_ni))
+        let _ = comp.chunk.emit(.LoadVar(err_ni))
+        let _ = comp.chunk.emit(.DisposeScopeSync(true))
+        let _ = comp.chunk.emit(.Throw)
+    }
+    let end_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(skip_catch, end_pc)
 }
 
 priv fn emit_unwind_pops(mut comp: Compiler, target_try: u32, target_env: u32) {
@@ -1556,20 +1565,9 @@ priv fn compile_stmt_labeled(
             if head_using {
                 for_disp_seq = comp.temp_seq
                 comp.temp_seq += 1
-                for_disp_ni = comp.chunk.add_name("\0fds_$for_disp_seq")
-                let _ = comp.chunk.emit(.NewDisposeScope)
-                let _ = comp.chunk.emit(.DefineLet(for_disp_ni))
-                comp.dispose_scope_stack.push(for_disp_ni)
-                let outer_env_depth = comp.env_depth
-                for_disp_try = comp.chunk.emit(.PushFinally(0))
-                comp.try_depth += 1
-                comp.finally_stack.push(FinallyContext {
-                    fin_stmts: []
-                    outer_try_depth: for_outer_try
-                    outer_env_depth
-                    dispose_var: .Some(for_disp_ni)
-                    is_async_dispose: head_await_using
-                })
+                let (fni, ftry) = emit_enter_dispose_scope(mut comp, "\0fds_$for_disp_seq", head_await_using, true)
+                for_disp_ni = fni
+                for_disp_try = ftry
             }
             if init is .Some(init_sid) {
                 compile_stmt(mut comp, init_sid, ast, mut chunks, mut heap)?
@@ -1671,41 +1669,7 @@ priv fn compile_stmt_labeled(
                 comp.chunk.patch_jump(ej, cond_exit_pc)
             }
             if head_using {
-                let _ = comp.finally_stack.try_pop()
-                let _ = comp.chunk.emit(.PopTry)
-                comp.try_depth -= 1
-                if head_await_using {
-                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
-                    let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
-                    let _ = comp.chunk.emit(.Await)
-                    let _ = comp.chunk.emit(.Pop)
-                    let after_a = comp.chunk.ops.len().to_u32()
-                    comp.chunk.patch_jump(sk, after_a)
-                } else {
-                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
-                    let _ = comp.chunk.emit(.DisposeScopeSync(false))
-                }
-                let skip_fcatch = comp.chunk.emit(.Jump(0))
-                let fcatch_pc = comp.chunk.ops.len().to_u32()
-                comp.chunk.patch_jump(for_disp_try, fcatch_pc)
-                let err_ni = comp.chunk.add_name("\0fdse_$for_disp_seq")
-                let _ = comp.chunk.emit(.DefineLet(err_ni))
-                if head_await_using {
-                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
-                    let _ = comp.chunk.emit(.LoadVar(err_ni))
-                    let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
-                    let _ = comp.chunk.emit(.Await)
-                    let after_e = comp.chunk.ops.len().to_u32()
-                    comp.chunk.patch_jump(sk2, after_e)
-                    let _ = comp.chunk.emit(.Throw)
-                } else {
-                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
-                    let _ = comp.chunk.emit(.LoadVar(err_ni))
-                    let _ = comp.chunk.emit(.DisposeScopeSync(true))
-                    let _ = comp.chunk.emit(.Throw)
-                }
-                let fdone_pc = comp.chunk.ops.len().to_u32()
-                comp.chunk.patch_jump(skip_fcatch, fdone_pc)
+                emit_exit_dispose_scope(mut comp, for_disp_ni, for_disp_try, "\0fdse_$for_disp_seq", head_await_using, false)
             }
             if needs_per_iter {
                 let _ = comp.chunk.emit(.PopEnv)
@@ -1998,21 +1962,10 @@ priv fn compile_for_of_lazy(
     }
     let iter_disp_ni: u32 = 0
     let iter_disp_try: u32 = 0
-    let iter_disp_outer_try = comp.try_depth
     if iter_using {
-        iter_disp_ni = comp.chunk.add_name("\0ids_$seq")
-        let _ = comp.chunk.emit(.NewDisposeScope)
-        let _ = comp.chunk.emit(.DefineLet(iter_disp_ni))
-        let outer_iter_env = comp.env_depth
-        iter_disp_try = comp.chunk.emit(.PushFinally(0))
-        comp.try_depth += 1
-        comp.finally_stack.push(FinallyContext {
-            fin_stmts: []
-            outer_try_depth: iter_disp_outer_try
-            outer_env_depth: outer_iter_env
-            dispose_var: .Some(iter_disp_ni)
-            is_async_dispose: iter_await_using
-        })
+        let (ini, itry) = emit_enter_dispose_scope(mut comp, "\0ids_$seq", iter_await_using, false)
+        iter_disp_ni = ini
+        iter_disp_try = itry
     }
     match target {
         .Decl { kind, pat } => {
@@ -2078,41 +2031,7 @@ priv fn compile_for_of_lazy(
         comp.chunk.patch_jump(cp, continue_pc)
     }
     if iter_using {
-        let _ = comp.finally_stack.try_pop()
-        let _ = comp.chunk.emit(.PopTry)
-        comp.try_depth -= 1
-        if iter_await_using {
-            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
-            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
-            let _ = comp.chunk.emit(.Await)
-            let _ = comp.chunk.emit(.Pop)
-            let after_a = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk, after_a)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(false))
-        }
-        let skip_icatch = comp.chunk.emit(.Jump(0))
-        let icatch_pc = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(iter_disp_try, icatch_pc)
-        let err_ni = comp.chunk.add_name("\0idse_$seq")
-        let _ = comp.chunk.emit(.DefineLet(err_ni))
-        if iter_await_using {
-            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
-            let _ = comp.chunk.emit(.Await)
-            let after_e = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(sk2, after_e)
-            let _ = comp.chunk.emit(.Throw)
-        } else {
-            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
-            let _ = comp.chunk.emit(.LoadVar(err_ni))
-            let _ = comp.chunk.emit(.DisposeScopeSync(true))
-            let _ = comp.chunk.emit(.Throw)
-        }
-        let idone_pc = comp.chunk.ops.len().to_u32()
-        comp.chunk.patch_jump(skip_icatch, idone_pc)
+        emit_exit_dispose_scope(mut comp, iter_disp_ni, iter_disp_try, "\0idse_$seq", iter_await_using, false)
     }
     if has_iter_env {
         let _ = comp.chunk.emit(.PopEnv)
