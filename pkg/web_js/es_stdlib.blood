@@ -27,48 +27,42 @@ priv fn char_offset_of_byte(s: str, byte_idx: u64) -> u64 {
     ccount
 }
 
+priv fn parse_basic_regexp_flags(mut heap: Heap, flags: str) -> RegExpFlags fails { ExecError } {
+    let global = false
+    let ignore_case = false
+    let multiline = false
+    let dot_all = false
+    let sticky = false
+    let unicode = false
+    for i in 0..flags.len() {
+        let dup = match flags.byte(i) {
+            'g' => { let d = global; global = true; d }
+            'i' => { let d = ignore_case; ignore_case = true; d }
+            'm' => { let d = multiline; multiline = true; d }
+            's' => { let d = dot_all; dot_all = true; d }
+            'u' => { let d = unicode; unicode = true; d }
+            'y' => { let d = sticky; sticky = true; d }
+            _ => fail ExecError.JsThrow(new_js_error(mut heap, "SyntaxError", "Invalid regular expression flags: `$flags`"))
+        }
+        if dup {
+            fail ExecError.JsThrow(new_js_error(mut heap, "SyntaxError", "Invalid regular expression flags"))
+        }
+    }
+    RegExpFlags { global, ignore_case, multiline, dot_all, sticky, unicode }
+}
+
 priv fn compile_js_regexp(
     mut vm: Vm,
     pattern: str,
     flags: str,
 ) -> RegExpId fails { ExecError } {
-    let global = false
-    let ignore_case = false
-    let multiline = false
-    let dot_all = false
-    let seen_u = false
-    let seen_y = false
-    for i in 0..flags.len() {
-        let b = flags.byte(i)
-        if b == 'g' {
-            if global { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            global = true
-        } else if b == 'i' {
-            if ignore_case { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            ignore_case = true
-        } else if b == 'm' {
-            if multiline { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            multiline = true
-        } else if b == 's' {
-            if dot_all { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            dot_all = true
-        } else if b == 'u' {
-            if seen_u { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            seen_u = true
-        } else if b == 'y' {
-            if seen_y { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            seen_y = true
-        } else {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags: `$flags`"))
-        }
-    }
-
+    let re_flags = parse_basic_regexp_flags(mut vm.heap, flags)?
     let prefix = ""
-    if ignore_case || multiline || dot_all {
+    if re_flags.ignore_case || re_flags.multiline || re_flags.dot_all {
         prefix.push("(?")
-        if ignore_case { prefix.push("i") }
-        if multiline { prefix.push("m") }
-        if dot_all { prefix.push("s") }
+        if re_flags.ignore_case { prefix.push("i") }
+        if re_flags.multiline { prefix.push("m") }
+        if re_flags.dot_all { prefix.push("s") }
         prefix.push(")")
     }
     let eff_pat = if pattern.is_empty() { "(?:)" } else { pattern }
@@ -78,12 +72,72 @@ priv fn compile_js_regexp(
         let err = new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression `/$pattern/$flags`")
         fail ExecError.JsThrow(err)
     }
-    vm.heap.alloc_regexp(
-        pattern,
-        flags,
-        RegExpFlags { global, ignore_case, multiline, dot_all, sticky: seen_y, unicode: seen_u },
-        move matcher,
-    )
+    vm.heap.alloc_regexp(pattern, flags, re_flags, move matcher)
+}
+
+priv fn find_named_group_span(m: JsRegExpMatch, nm: str) -> Option<(u64, u64)> {
+    for gi in 1..m.group_names.len() {
+        if m.group_names[gi] == nm {
+            if m.spans[gi] is .Some(sp) { return .Some(sp) }
+        }
+    }
+    .None
+}
+
+priv fn build_regexp_named_groups(
+    mut heap: Heap,
+    m: JsRegExpMatch,
+    input_sidx: u64,
+    is_ascii: bool,
+) -> Value {
+    if m.distinct_names.is_empty() { return .Undefined }
+    let goid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names {
+        let gval: Value = match find_named_group_span(m, nm) {
+            .Some((lo, hi)) => .Str(heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii))
+            .None => .Undefined
+        }
+        heap.set_prop(goid, nm, gval)
+    }
+    .Object(goid)
+}
+
+priv fn build_regexp_indices_array(mut heap: Heap, m: JsRegExpMatch, input: str) -> ArrId {
+    let n = m.spans.len()
+    let ind_items: Vec<Value> = Vec.with_capacity(n)
+    for g in 0..n {
+        match m.spans[g] {
+            .Some((lo, hi)) => {
+                let pair = heap.alloc_array_with([
+                    .Number(char_offset_of_byte(input, lo).to_f64()),
+                    .Number(char_offset_of_byte(input, hi).to_f64()),
+                ])
+                ind_items.push(.Array(pair))
+            }
+            .None => ind_items.push(.Undefined)
+        }
+    }
+    let ind_aid = heap.alloc_array_with(move ind_items)
+    if m.distinct_names.is_empty() {
+        heap.set_array_extra_prop(ind_aid, "groups", .Undefined)
+        return ind_aid
+    }
+    let igoid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names {
+        let gval: Value = match find_named_group_span(m, nm) {
+            .Some((lo, hi)) => {
+                let pair = heap.alloc_array_with([
+                    .Number(char_offset_of_byte(input, lo).to_f64()),
+                    .Number(char_offset_of_byte(input, hi).to_f64()),
+                ])
+                .Array(pair)
+            }
+            .None => .Undefined
+        }
+        heap.set_prop(igoid, nm, gval)
+    }
+    heap.set_array_extra_prop(ind_aid, "groups", .Object(igoid))
+    ind_aid
 }
 
 pub fn regexp_exec_into_array(
@@ -124,68 +178,17 @@ pub fn regexp_exec_into_array(
     let items: Vec<Value> = Vec.with_capacity(n)
     for g in 0..n {
         match m.spans[g] {
-            .Some((lo, hi)) => {
-                items.push(.Str(vm.heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii)))
-            }
+            .Some((lo, hi)) => items.push(.Str(vm.heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii)))
             .None => items.push(.Undefined)
         }
     }
     let aid = vm.heap.alloc_array_with(move items)
     vm.heap.set_array_extra_prop(aid, "index", .Number(char_offset_of_byte(input, match_lo).to_f64()))
     vm.heap.set_array_extra_prop(aid, "input", .Str(input_sid))
-    if !m.distinct_names.is_empty() {
-        let goid = vm.heap.alloc_object_with_proto(.None)
-        for nm in m.distinct_names {
-            let gval = Value.Undefined
-            for gi in 1..m.group_names.len() {
-                if m.group_names[gi] == nm {
-                    if m.spans[gi] is .Some((lo, hi)) {
-                        gval = .Str(vm.heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii))
-                        break
-                    }
-                }
-            }
-            vm.heap.set_prop(goid, nm, gval)
-        }
-        vm.heap.set_array_extra_prop(aid, "groups", .Object(goid))
-    } else {
-        vm.heap.set_array_extra_prop(aid, "groups", .Undefined)
-    }
+    let groups_val = build_regexp_named_groups(mut vm.heap, m, input_sidx, is_ascii)
+    vm.heap.set_array_extra_prop(aid, "groups", groups_val)
     if vm.heap.regexps[idx].options.has_indices {
-        let ind_items: Vec<Value> = Vec.with_capacity(n)
-        for g in 0..n {
-            match m.spans[g] {
-                .Some((lo, hi)) => {
-                    let lo_c = char_offset_of_byte(input, lo).to_f64()
-                    let hi_c = char_offset_of_byte(input, hi).to_f64()
-                    let pair = vm.heap.alloc_array_with([.Number(lo_c), .Number(hi_c)])
-                    ind_items.push(.Array(pair))
-                }
-                .None => ind_items.push(.Undefined)
-            }
-        }
-        let ind_aid = vm.heap.alloc_array_with(move ind_items)
-        if !m.distinct_names.is_empty() {
-            let igoid = vm.heap.alloc_object_with_proto(.None)
-            for nm in m.distinct_names {
-                let gval = Value.Undefined
-                for gi in 1..m.group_names.len() {
-                    if m.group_names[gi] == nm {
-                        if m.spans[gi] is .Some((lo, hi)) {
-                            let lo_c = char_offset_of_byte(input, lo).to_f64()
-                            let hi_c = char_offset_of_byte(input, hi).to_f64()
-                            let pair = vm.heap.alloc_array_with([.Number(lo_c), .Number(hi_c)])
-                            gval = .Array(pair)
-                            break
-                        }
-                    }
-                }
-                vm.heap.set_prop(igoid, nm, gval)
-            }
-            vm.heap.set_array_extra_prop(ind_aid, "groups", .Object(igoid))
-        } else {
-            vm.heap.set_array_extra_prop(ind_aid, "groups", .Undefined)
-        }
+        let ind_aid = build_regexp_indices_array(mut vm.heap, m, input)
         vm.heap.set_array_extra_prop(aid, "indices", .Array(ind_aid))
     }
     .Array(aid)
@@ -241,62 +244,70 @@ priv fn call_regexp_method(
     fail ExecError.JsThrow(err)
 }
 
+priv fn parse_dollar_capture_idx(rb: [u8], pos: u64, max_group: u64) -> Option<(u64, u64)> {
+    let c = rb[pos + 1u64]
+    if c < '0' || c > '9' { return .None }
+    let d1 = (c - '0').to_u64()
+    if pos + 2u64 < rb.len {
+        let c2 = rb[pos + 2u64]
+        if c2 >= '0' && c2 <= '9' {
+            let two = d1 * 10u64 + (c2 - '0').to_u64()
+            if two >= 1u64 && two <= max_group {
+                return .Some((two, 3u64))
+            }
+        }
+    }
+    if d1 >= 1u64 && d1 <= max_group {
+        return .Some((d1, 2u64))
+    }
+    .None
+}
+
+priv fn try_expand_dollar_escape(
+    rb: [u8],
+    i: u64,
+    input: str,
+    m: JsRegExpMatch,
+    mut out: str,
+) -> Option<u64> {
+    let nxt = rb[i + 1u64]
+    let span0: Option<(u64, u64)> = if !m.spans.is_empty() { m.spans[0] } else { .None }
+    match nxt {
+        '$' => { out.push("$"); .Some(2u64) }
+        '&' => {
+            if span0 is .Some((lo, hi)) { let tv: view str = input[lo..hi]; out.push(tv.to_owned()) }
+            .Some(2u64)
+        }
+        '`' => {
+            if span0 is .Some((lo, _)) { let pv: view str = input[0..lo]; out.push(pv.to_owned()) }
+            .Some(2u64)
+        }
+        '\'' => {
+            if span0 is .Some((_, hi)) { let sv: view str = input[hi..]; out.push(sv.to_owned()) }
+            .Some(2u64)
+        }
+        _ => {
+            let max_g = if m.spans.len() > 0 { m.spans.len() - 1 } else { 0 }
+            let .Some((g, consumed)) = parse_dollar_capture_idx(rb, i, max_g) else { return .None }
+            if m.spans[g] is .Some((lo, hi)) {
+                let tv: view str = input[lo..hi]
+                out.push(tv.to_owned())
+            }
+            .Some(consumed)
+        }
+    }
+}
+
 priv fn expand_regex_replacement(repl: str, input: str, m: JsRegExpMatch) -> str {
     let out = ""
-    let n = repl.len()
+    let rb: [u8] = repl
+    let n = rb.len
     let i: u64 = 0
     while i < n {
-        let b = repl.byte(i)
-        if b == '$' && i + 1 < n {
-            let nxt = repl.byte(i + 1)
-            if nxt == '$' {
-                out.push("$")
-                i += 2
+        if rb[i] == '$' && i + 1 < n {
+            if try_expand_dollar_escape(rb, i, input, m, mut out) is .Some(consumed) {
+                i += consumed
                 continue
-            }
-            if nxt == '&' {
-                if !m.spans.is_empty() && m.spans[0] is .Some((lo, hi)) {
-                    let tv: view str = input[lo..hi]
-                    out.push(tv.to_owned())
-                }
-                i += 2
-                continue
-            }
-            if nxt == '`' {
-                if !m.spans.is_empty() && m.spans[0] is .Some((lo, _)) {
-                    let pv: view str = input[0..lo]
-                    out.push(pv.to_owned())
-                }
-                i += 2
-                continue
-            }
-            if nxt == '\'' {
-                if !m.spans.is_empty() && m.spans[0] is .Some((_, hi)) {
-                    let sv: view str = input[hi..]
-                    out.push(sv.to_owned())
-                }
-                i += 2
-                continue
-            }
-            if nxt >= '1' && nxt <= '9' {
-                let d1 = (nxt - '0').to_u64()
-                let g = d1
-                let consumed: u64 = 2
-                if i + 2 < n && repl.byte(i + 2) >= '0' && repl.byte(i + 2) <= '9' {
-                    let d2 = d1 * 10 + (repl.byte(i + 2) - '0').to_u64()
-                    if d2 < m.spans.len() {
-                        g = d2
-                        consumed = 3
-                    }
-                }
-                if g < m.spans.len() {
-                    if m.spans[g] is .Some((lo, hi)) {
-                        let tv: view str = input[lo..hi]
-                        out.push(tv.to_owned())
-                    }
-                    i += consumed
-                    continue
-                }
             }
         }
         let dec = std.text.decode_char(repl, i)
@@ -321,60 +332,32 @@ priv fn push_regex_replacement_stream(
     let rb: [u8] = repl
     let rlen = rb.len
     let ib: [u8] = input
-    let first_dollar = std.bytes.find_byte(rb, 0u64, rlen, '$')
-    if first_dollar >= rlen {
+    let next_d = std.bytes.find_byte(rb, 0u64, rlen, '$')
+    if next_d >= rlen {
         out.push_bytes(rb)
         return
     }
     let pos: u64 = 0u64
-    let next_d = first_dollar
     loop {
-        if next_d > pos {
-            out.push_bytes(rb[pos..next_d])
-        }
+        if next_d > pos { out.push_bytes(rb[pos..next_d]) }
         if next_d + 1u64 >= rlen {
             if next_d < rlen { out.push_byte('$') }
             return
         }
-        let c = rb[next_d + 1u64]
-        if c == '$' {
-            out.push_byte('$')
-            pos = next_d + 2u64
-        } else if c == '&' {
-            out.push_bytes(ib[lo0..hi0])
-            pos = next_d + 2u64
-        } else if c == '`' {
-            out.push_bytes(ib[0u64..lo0])
-            pos = next_d + 2u64
-        } else if c == '\'' {
-            out.push_bytes(ib[hi0..ib.len])
-            pos = next_d + 2u64
-        } else if c >= '0' && c <= '9' {
-            let d1 = (c - '0').to_u64()
-            let used2 = false
-            let grp = d1
-            if next_d + 2u64 < rlen {
-                let c2 = rb[next_d + 2u64]
-                if c2 >= '0' && c2 <= '9' {
-                    let two = d1 * 10u64 + (c2 - '0').to_u64()
-                    if two >= 1u64 && two <= ncaps {
-                        grp = two
-                        used2 = true
+        pos = match rb[next_d + 1u64] {
+            '$' => { out.push_byte('$'); next_d + 2u64 }
+            '&' => { out.push_bytes(ib[lo0..hi0]); next_d + 2u64 }
+            '`' => { out.push_bytes(ib[0u64..lo0]); next_d + 2u64 }
+            '\'' => { out.push_bytes(ib[hi0..ib.len]); next_d + 2u64 }
+            _ => match parse_dollar_capture_idx(rb, next_d, ncaps) {
+                .Some((grp, consumed)) => {
+                    if grp <= 16u64 && cap_set[grp] {
+                        out.push_bytes(ib[cap_lo[grp]..cap_hi[grp]])
                     }
+                    next_d + consumed
                 }
+                .None => { out.push_byte('$'); next_d + 1u64 }
             }
-            if grp >= 1u64 && grp <= ncaps {
-                if grp <= 16u64 && cap_set[grp] {
-                    out.push_bytes(ib[cap_lo[grp]..cap_hi[grp]])
-                }
-                pos = next_d + (if used2 { 3u64 } else { 2u64 })
-            } else {
-                out.push_byte('$')
-                pos = next_d + 1u64
-            }
-        } else {
-            out.push_byte('$')
-            pos = next_d + 1u64
         }
         if pos >= rlen { return }
         next_d = std.bytes.find_byte(rb, pos, rlen, '$')
@@ -383,6 +366,160 @@ priv fn push_regex_replacement_stream(
             return
         }
     }
+}
+
+priv fn invoke_ascii_replace_cb(
+    mut vm: Vm,
+    repl_val: Value,
+    isid: StrId,
+    lo: u64,
+    hi: u64,
+    ncaps: u64,
+    cap_lo: [u64; 17],
+    cap_hi: [u64; 17],
+    cap_set: [bool; 17],
+) -> str needs { HostBridge } fails { ExecError } {
+    let isidx = isid.raw.to_u64()
+    let cb_args: Vec<Value> = Vec.with_capacity(ncaps + 3u64)
+    cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, lo, hi)))
+    for g in 1u64..=ncaps {
+        if cap_set[g] {
+            cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, cap_lo[g], cap_hi[g])))
+        } else {
+            cb_args.push(.Undefined)
+        }
+    }
+    cb_args.push(.Number(lo.to_f64()))
+    cb_args.push(.Str(isid))
+    let res = invoke_value(mut vm, repl_val, .Undefined, cb_args)?
+    res.to_display(vm.heap)
+}
+
+priv fn string_replace_regexp_ascii_fast(
+    mut vm: Vm,
+    idx: u64,
+    input: str,
+    repl_val: Value,
+    is_global: bool,
+    is_sticky: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let ilen = input.len()
+    let ib: [u8] = input
+    let is_fn = repl_val is .Function(_)
+    let repl_str = if is_fn { "" } else { repl_val.to_display(vm.heap) }
+    let ncaps = match vm.heap.regexps[idx].ascii_fast {
+        .Some(af0) => af0.num_caps.to_u64()
+        .None => 0u64
+    }
+    let need_caps = is_fn || (ncaps > 0u64 && std.bytes.find_byte(repl_str, 0u64, repl_str.len(), '$') < repl_str.len())
+    let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let scan_pos: u64 = if is_global {
+        vm.heap.regexps[idx].last_index = 0u64
+        0u64
+    } else if is_sticky {
+        vm.heap.regexps[idx].last_index
+    } else {
+        0u64
+    }
+    if scan_pos > ilen {
+        if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
+        return .Str(vm.heap.alloc_str(input))
+    }
+    let first_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+        .Some(af1) => exec_ascii_fast_re_match_inline(af1, input, scan_pos, is_sticky && !is_global, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
+        .None => .None
+    }
+    let .Some((lo_init, hi_init)) = first_hit else {
+        if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
+        return .Str(vm.heap.alloc_str(input))
+    }
+    let out = std.bytes.Bytes.with_capacity(ilen + 16u64)
+    let input_sid_opt: Option<StrId> = if is_fn { .Some(vm.heap.alloc_str(input)) } else { .None }
+    let cursor: u64 = 0u64
+    let lo = lo_init
+    let hi = hi_init
+    loop {
+        if is_sticky && !is_global { vm.heap.regexps[idx].last_index = hi }
+        if lo > cursor { out.push_bytes(ib[cursor..lo]) }
+        if is_fn {
+            let isid = input_sid_opt ?? vm.heap.alloc_str(input)
+            out.push_str(invoke_ascii_replace_cb(mut vm, repl_val, isid, lo, hi, ncaps, cap_lo, cap_hi, cap_set)?)
+        } else {
+            push_regex_replacement_stream(mut out, repl_str, input, lo, hi, ncaps, cap_lo, cap_hi, cap_set)
+        }
+        cursor = hi
+        if !is_global { break }
+        let next_start = if hi == lo { hi + 1u64 } else { hi }
+        if next_start > ilen { break }
+        let next_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+            .Some(af2) => exec_ascii_fast_re_match_inline(af2, input, next_start, is_sticky, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
+            .None => .None
+        }
+        let .Some((nlo, nhi)) = next_hit else { break }
+        lo = nlo
+        hi = nhi
+    }
+    if cursor < ilen { out.push_bytes(ib[cursor..ilen]) }
+    let out_s = (try out.to_str()).ok() ?? ""
+    .Str(vm.heap.alloc_str_owned(move out_s))
+}
+
+priv fn collect_regexp_replace_matches(
+    mut vm: Vm,
+    idx: u64,
+    input: str,
+    is_global: bool,
+    is_sticky: bool,
+) -> Vec<JsRegExpMatch> {
+    if is_global {
+        vm.heap.regexps[idx].last_index = 0
+        return regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
+    }
+    if !is_sticky {
+        return match regexp_match_at(vm.heap, vm.heap.regexps[idx], input, 0, false, false) {
+            .Some(c) => [move c]
+            .None => []
+        }
+    }
+    let .Some(start_byte) = byte_offset_of_char(input, vm.heap.regexps[idx].last_index) else {
+        vm.heap.regexps[idx].last_index = 0
+        return []
+    }
+    let .Some(c) = regexp_match_at(vm.heap, vm.heap.regexps[idx], input, start_byte, true, false) else {
+        vm.heap.regexps[idx].last_index = 0
+        return []
+    }
+    if !c.spans.is_empty() && c.spans[0] is .Some((_, hi)) {
+        vm.heap.regexps[idx].last_index = char_offset_of_byte(input, hi)
+        return [move c]
+    }
+    vm.heap.regexps[idx].last_index = 0
+    []
+}
+
+priv fn invoke_regexp_replace_cb(
+    mut vm: Vm,
+    repl_val: Value,
+    input: str,
+    c: JsRegExpMatch,
+    lo: u64,
+) -> str needs { HostBridge } fails { ExecError } {
+    let cb_args: Vec<Value> = []
+    for g in 0..c.spans.len() {
+        match c.spans[g] {
+            .Some((glo, ghi)) => {
+                let tv: view str = input[glo..ghi]
+                cb_args.push(.Str(vm.heap.alloc_str(tv.to_owned())))
+            }
+            .None => cb_args.push(.Undefined)
+        }
+    }
+    cb_args.push(.Number(char_offset_of_byte(input, lo).to_f64()))
+    cb_args.push(.Str(vm.heap.alloc_str(input)))
+    let res = invoke_value(mut vm, repl_val, .Undefined, cb_args)?
+    res.to_display(vm.heap)
 }
 
 priv fn string_replace_regexp(
@@ -397,125 +534,15 @@ priv fn string_replace_regexp(
     }
     let is_global = vm.heap.regexps[idx].options.global
     let is_sticky = vm.heap.regexps[idx].options.sticky
-    // Streaming zero-Vec fast path for compiled ASCII RegExps
     if vm.heap.regexps[idx].fast_kind == 0u8
         && !vm.heap.regexps[idx].use_bt
         && !vm.heap.regexps[idx].has_named_groups
         && vm.heap.regexps[idx].ascii_fast.is_some()
         && bytes_are_ascii_simd(input)
     {
-        let ilen = input.len()
-        let ib: [u8] = input
-        let is_fn = repl_val is .Function(_)
-        let repl_str = if is_fn { "" } else { repl_val.to_display(vm.heap) }
-        let ncaps = match vm.heap.regexps[idx].ascii_fast {
-            .Some(af0) => af0.num_caps.to_u64()
-            .None => 0u64
-        }
-        let need_caps = is_fn || (ncaps > 0u64 && std.bytes.find_byte(repl_str, 0u64, repl_str.len(), '$') < repl_str.len())
-        let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-        let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-        let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
-        let scan_pos: u64 = if is_global {
-            vm.heap.regexps[idx].last_index = 0u64
-            0u64
-        } else if is_sticky {
-            vm.heap.regexps[idx].last_index
-        } else {
-            0u64
-        }
-        if scan_pos > ilen {
-            if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
-            return .Str(vm.heap.alloc_str(input))
-        }
-        let first_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
-            .Some(af1) => exec_ascii_fast_re_match_inline(af1, input, scan_pos, is_sticky && !is_global, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
-            .None => .None
-        }
-        let .Some((lo0_init, hi0_init)) = first_hit else {
-            if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
-            return .Str(vm.heap.alloc_str(input))
-        }
-        let out = std.bytes.Bytes.with_capacity(ilen + 16u64)
-        let input_sid_opt: Option<StrId> = if is_fn { .Some(vm.heap.alloc_str(input)) } else { .None }
-        let cursor: u64 = 0u64
-        let lo = lo0_init
-        let hi = hi0_init
-        loop {
-            if is_sticky && !is_global {
-                vm.heap.regexps[idx].last_index = hi
-            }
-            if lo > cursor {
-                out.push_bytes(ib[cursor..lo])
-            }
-            if is_fn {
-                let isid = input_sid_opt ?? vm.heap.alloc_str(input)
-                let isidx = isid.raw.to_u64()
-                let cb_args: Vec<Value> = Vec.with_capacity(ncaps + 3u64)
-                cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, lo, hi)))
-                for g in 1u64..=ncaps {
-                    if cap_set[g] {
-                        cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, cap_lo[g], cap_hi[g])))
-                    } else {
-                        cb_args.push(.Undefined)
-                    }
-                }
-                cb_args.push(.Number(lo.to_f64()))
-                cb_args.push(.Str(isid))
-                let res = invoke_value(mut vm, repl_val, .Undefined, cb_args)?
-                out.push_str(res.to_display(vm.heap))
-            } else {
-                push_regex_replacement_stream(mut out, repl_str, input, lo, hi, ncaps, cap_lo, cap_hi, cap_set)
-            }
-            cursor = hi
-            if !is_global { break }
-            let next_start = if hi == lo { hi + 1u64 } else { hi }
-            if next_start > ilen { break }
-            let next_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
-                .Some(af2) => exec_ascii_fast_re_match_inline(af2, input, next_start, is_sticky, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
-                .None => .None
-            }
-            let .Some((nlo, nhi)) = next_hit else { break }
-            lo = nlo
-            hi = nhi
-        }
-        if cursor < ilen {
-            out.push_bytes(ib[cursor..ilen])
-        }
-        let out_s = (try out.to_str()).ok() ?? ""
-        return .Str(vm.heap.alloc_str_owned(move out_s))
+        return string_replace_regexp_ascii_fast(mut vm, idx, input, repl_val, is_global, is_sticky)?
     }
-    let all_caps: Vec<JsRegExpMatch> = if is_global {
-        vm.heap.regexps[idx].last_index = 0
-        regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
-    } else if is_sticky {
-        let start_byte_opt = byte_offset_of_char(input, vm.heap.regexps[idx].last_index)
-        if start_byte_opt is .Some(start_byte) {
-            match regexp_match_at(vm.heap, vm.heap.regexps[idx], input, start_byte, true, false) {
-                .Some(c) => {
-                    if !c.spans.is_empty() && c.spans[0] is .Some((_, hi)) {
-                        vm.heap.regexps[idx].last_index = char_offset_of_byte(input, hi)
-                        [move c]
-                    } else {
-                        vm.heap.regexps[idx].last_index = 0
-                        []
-                    }
-                }
-                .None => {
-                    vm.heap.regexps[idx].last_index = 0
-                    []
-                }
-            }
-        } else {
-            vm.heap.regexps[idx].last_index = 0
-            []
-        }
-    } else {
-        match regexp_match_at(vm.heap, vm.heap.regexps[idx], input, 0, false, false) {
-            .Some(c) => [move c]
-            .None => []
-        }
-    }
+    let all_caps = collect_regexp_replace_matches(mut vm, idx, input, is_global, is_sticky)
     if all_caps.is_empty() {
         return .Str(vm.heap.alloc_str(input))
     }
@@ -529,20 +556,7 @@ priv fn string_replace_regexp(
         let pre_v: view str = input[cursor..lo]
         out.push(pre_v.to_owned())
         if is_fn {
-            let cb_args: Vec<Value> = []
-            for g in 0..c.spans.len() {
-                match c.spans[g] {
-                    .Some((glo, ghi)) => {
-                        let tv: view str = input[glo..ghi]
-                        cb_args.push(.Str(vm.heap.alloc_str(tv.to_owned())))
-                    }
-                    .None => cb_args.push(.Undefined)
-                }
-            }
-            cb_args.push(.Number(char_offset_of_byte(input, lo).to_f64()))
-            cb_args.push(.Str(vm.heap.alloc_str(input)))
-            let res = invoke_value(mut vm, repl_val, .Undefined, cb_args)?
-            out.push(res.to_display(vm.heap))
+            out.push(invoke_regexp_replace_cb(mut vm, repl_val, input, c, lo)?)
         } else {
             out.push(expand_regex_replacement(repl_str, input, c))
         }
@@ -571,59 +585,55 @@ priv fn string_search_regexp(vm: Vm, input: str, rid: RegExpId) -> Value {
     }
 }
 
+priv fn string_split_regexp_ascii_fast(
+    mut vm: Vm,
+    idx: u64,
+    input: str,
+    limit: Option<u64>,
+) -> Option<Value> {
+    if vm.heap.regexps[idx].fast_kind != 0u8 || vm.heap.regexps[idx].use_bt || !bytes_are_ascii_simd(input) {
+        return .None
+    }
+    let .Some(af) = vm.heap.regexps[idx].ascii_fast else { return .None }
+    let ilen = input.len()
+    if ilen == 0u64 {
+        if exec_ascii_fast_re_test(af, input, 0u64, false).is_some() {
+            return .Some(.Array(vm.heap.alloc_array()))
+        }
+        return .Some(.Array(vm.heap.alloc_array_with_nan([NanVal.from_str(vm.heap.empty_str_id())])))
+    }
+    let src_sid = vm.heap.alloc_str(input)
+    let src_idx = src_sid.raw.to_u64()
+    let items: Vec<NanVal> = Vec.with_capacity(16)
+    let cursor: u64 = 0u64
+    let scan_pos: u64 = 0u64
+    while scan_pos <= ilen {
+        if limit is .Some(lim) && items.len() >= lim { break }
+        let .Some((lo, hi)) = exec_ascii_fast_re_test(af, input, scan_pos, false) else { break }
+        if lo < cursor { scan_pos = cursor; continue }
+        if lo == hi && (lo == cursor || lo == ilen) { scan_pos = hi + 1u64; continue }
+        items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, lo)))
+        cursor = hi
+        scan_pos = if hi == lo { hi + 1u64 } else { hi }
+    }
+    if limit.is_none() || items.len() < (limit ?? 0u64) {
+        items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, ilen)))
+    }
+    .Some(.Array(vm.heap.alloc_array_with_nan(move items)))
+}
+
 priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option<u64>) -> Value {
     let idx = rid.raw.to_u64()
     if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive {
         return .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(input))]))
     }
-    if limit == .Some(0u64) {
-        return .Array(vm.heap.alloc_array())
-    }
-    // Streaming zero-copy ASCII RegExp split (zero Vec<JsRegExpMatch>, zero per-segment byte-buffer allocs)
-    if vm.heap.regexps[idx].fast_kind == 0u8
-        && !vm.heap.regexps[idx].use_bt
-        && vm.heap.regexps[idx].ascii_fast is .Some(af)
-        && bytes_are_ascii_simd(input)
-    {
-        let ilen = input.len()
-        if ilen == 0u64 {
-            if exec_ascii_fast_re_test(af, input, 0u64, false).is_some() {
-                return .Array(vm.heap.alloc_array())
-            }
-            return .Array(vm.heap.alloc_array_with_nan([NanVal.from_str(vm.heap.empty_str_id())]))
-        }
-        let src_sid = vm.heap.alloc_str(input)
-        let src_idx = src_sid.raw.to_u64()
-        let items: Vec<NanVal> = Vec.with_capacity(16)
-        let cursor: u64 = 0u64
-        let scan_pos: u64 = 0u64
-        while scan_pos <= ilen {
-            if limit is .Some(lim) && items.len() >= lim { break }
-            let .Some((lo, hi)) = exec_ascii_fast_re_test(af, input, scan_pos, false) else {
-                break
-            }
-            if lo < cursor {
-                scan_pos = cursor
-                continue
-            }
-            if lo == hi && (lo == cursor || lo == ilen) {
-                scan_pos = hi + 1u64
-                continue
-            }
-            items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, lo)))
-            cursor = hi
-            scan_pos = if hi == lo { hi + 1u64 } else { hi }
-        }
-        if limit.is_none() || items.len() < (limit ?? 0u64) {
-            items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, ilen)))
-        }
-        return .Array(vm.heap.alloc_array_with_nan(move items))
+    if limit == .Some(0u64) { return .Array(vm.heap.alloc_array()) }
+    if string_split_regexp_ascii_fast(mut vm, idx, input, limit) is .Some(fast_val) {
+        return fast_val
     }
     let matches = regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
     if input.is_empty() {
-        if !matches.is_empty() {
-            return .Array(vm.heap.alloc_array())
-        }
+        if !matches.is_empty() { return .Array(vm.heap.alloc_array()) }
         return .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(""))]))
     }
     let items: Vec<Value> = []
@@ -632,9 +642,7 @@ priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option
         if limit is .Some(lim) && items.len() >= lim { break }
         let (lo, hi) = if !c.spans.is_empty() && c.spans[0] is .Some(sp) { sp } else { continue }
         if lo < cursor { continue }
-        if lo == hi && (lo == cursor || lo == input.len()) {
-            continue
-        }
+        if lo == hi && (lo == cursor || lo == input.len()) { continue }
         let seg_v: view str = input[cursor..lo]
         items.push(.Str(vm.heap.alloc_str(seg_v.to_owned())))
         cursor = hi
@@ -692,6 +700,47 @@ pub fn map_set_entry(mut vm: Vm, mid: MapId, key: Value, val: Value) {
     vm.heap.map_set(mid, key, val)
 }
 
+priv fn map_collect_array(mut vm: Vm, idx: u64, want_values: bool) -> Value {
+    let items: Vec<Value> = []
+    for e in vm.heap.maps[idx].entries {
+        if !(e.key is .Uninitialized) {
+            items.push(if want_values { e.value } else { e.key })
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn map_entries_array(mut vm: Vm, idx: u64) -> Value {
+    let snapshot = vm.heap.maps[idx].entries.clone()
+    let items: Vec<Value> = Vec.with_capacity(vm.heap.maps[idx].live_count)
+    for e in snapshot {
+        if !(e.key is .Uninitialized) {
+            let pair = vm.heap.alloc_array_with([e.key, e.value])
+            items.push(.Array(pair))
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn map_foreach_vm(
+    mut vm: Vm,
+    mid: MapId,
+    idx: u64,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Map.prototype.forEach requires a callback"))
+    }
+    let cb = args[0]
+    let snapshot = vm.heap.maps[idx].entries.clone()
+    for e in snapshot {
+        if e.key is .Uninitialized { continue }
+        tick(mut vm)?
+        let _ = invoke_value(mut vm, cb, .Undefined, [e.value, e.key, .Map(mid)])?
+    }
+    .Undefined
+}
+
 priv fn call_map_method(
     mut vm: Vm,
     mid: MapId,
@@ -700,67 +749,23 @@ priv fn call_map_method(
 ) -> Value needs { HostBridge } fails { ExecError } {
     let idx = mid.raw.to_u64()
     if idx >= vm.heap.maps.len() || !vm.heap.maps[idx].alive { return .Undefined }
-    if method == "set" {
-        let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        let v = if args.len() < 2 { Value.Undefined } else { args[1] }
-        vm.heap.map_set(mid, k, v)
-        return .Map(mid)
-    }
-    if method == "get" {
-        let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        return vm.heap.map_get(mid, k)
-    }
-    if method == "has" {
-        let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        return .Bool(vm.heap.map_has(mid, k))
-    }
-    if method == "delete" {
-        let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        return .Bool(vm.heap.map_delete(mid, k))
-    }
-    if method == "clear" {
-        vm.heap.map_clear(mid)
-        return .Undefined
-    }
-    if method == "keys" {
-        let items: Vec<Value> = []
-        for e in vm.heap.maps[idx].entries {
-            if !(e.key is .Uninitialized) { items.push(e.key) }
+    let k = if args.is_empty() { Value.Undefined } else { args[0] }
+    match method {
+        "set" => {
+            let v = if args.len() < 2 { Value.Undefined } else { args[1] }
+            vm.heap.map_set(mid, k, v)
+            .Map(mid)
         }
-        return .Array(vm.heap.alloc_array_with(move items))
+        "get" => vm.heap.map_get(mid, k)
+        "has" => .Bool(vm.heap.map_has(mid, k))
+        "delete" => .Bool(vm.heap.map_delete(mid, k))
+        "clear" => { vm.heap.map_clear(mid); .Undefined }
+        "keys" => map_collect_array(mut vm, idx, false)
+        "values" => map_collect_array(mut vm, idx, true)
+        "entries" => map_entries_array(mut vm, idx)
+        "forEach" => map_foreach_vm(mut vm, mid, idx, args)?
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Map method `$method` is not a function"))
     }
-    if method == "values" {
-        let items: Vec<Value> = []
-        for e in vm.heap.maps[idx].entries {
-            if !(e.key is .Uninitialized) { items.push(e.value) }
-        }
-        return .Array(vm.heap.alloc_array_with(move items))
-    }
-    if method == "entries" {
-        let snapshot = vm.heap.maps[idx].entries.clone()
-        let items: Vec<Value> = Vec.with_capacity(vm.heap.maps[idx].live_count)
-        for e in snapshot {
-            if !(e.key is .Uninitialized) {
-                let pair = vm.heap.alloc_array_with([e.key, e.value])
-                items.push(.Array(pair))
-            }
-        }
-        return .Array(vm.heap.alloc_array_with(move items))
-    }
-    if method == "forEach" {
-        if args.is_empty() {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Map.prototype.forEach requires a callback"))
-        }
-        let cb = args[0]
-        let snapshot = vm.heap.maps[idx].entries.clone()
-        for e in snapshot {
-            if e.key is .Uninitialized { continue }
-            tick(mut vm)?
-            let _ = invoke_value(mut vm, cb, .Undefined, [e.value, e.key, .Map(mid)])?
-        }
-        return .Undefined
-    }
-    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Map method `$method` is not a function"))
 }
 
 pub fn set_add_item(mut vm: Vm, sid: SetId, val: Value) {
@@ -903,49 +908,29 @@ priv fn push_zero_padded(mut out: str, val: u64, width: u64) {
 }
 
 priv fn format_date_iso_ms(ms: f64) -> Option<str> {
-    let norm = normalize_date_ms(ms)
-    if std.f64.is_nan(norm) { return .None }
-    let total_ms = norm.to_i64()
-    let day_ms: i64 = 86_400_000
-    let days = if total_ms >= 0 {
-        total_ms / day_ms
-    } else {
-        let rem = total_ms % day_ms
-        if rem == 0 { total_ms / day_ms } else { total_ms / day_ms - 1 }
-    }
-    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
-        return .None
-    }
-    let rem_ms = (total_ms - days * day_ms).to_u64()
-    let msec = rem_ms % 1000
-    let total_secs = rem_ms / 1000
-    let sec = total_secs % 60
-    let total_mins = total_secs / 60
-    let min = total_mins % 60
-    let hour = total_mins / 60
-    let d = std.time.civil_from_days(days)
+    let .Some(p) = date_decompose_utc(ms) else { return .None }
     let out = ""
-    if d.year < 0 {
+    if p.year < 0 {
         out.push("-")
-        push_zero_padded(mut out, (0 - d.year).to_u64(), 6)
-    } else if d.year > 9999 {
+        push_zero_padded(mut out, (0 - p.year).to_u64(), 6)
+    } else if p.year > 9999 {
         out.push("+")
-        push_zero_padded(mut out, d.year.to_u64(), 6)
+        push_zero_padded(mut out, p.year.to_u64(), 6)
     } else {
-        push_zero_padded(mut out, d.year.to_u64(), 4)
+        push_zero_padded(mut out, p.year.to_u64(), 4)
     }
     out.push("-")
-    push_zero_padded(mut out, d.month.to_u64(), 2)
+    push_zero_padded(mut out, (p.month0 + 1).to_u64(), 2)
     out.push("-")
-    push_zero_padded(mut out, d.day.to_u64(), 2)
+    push_zero_padded(mut out, p.day.to_u64(), 2)
     out.push("T")
-    push_zero_padded(mut out, hour, 2)
+    push_zero_padded(mut out, p.hour.to_u64(), 2)
     out.push(":")
-    push_zero_padded(mut out, min, 2)
+    push_zero_padded(mut out, p.min.to_u64(), 2)
     out.push(":")
-    push_zero_padded(mut out, sec, 2)
+    push_zero_padded(mut out, p.sec.to_u64(), 2)
     out.push(".")
-    push_zero_padded(mut out, msec, 3)
+    push_zero_padded(mut out, p.msec.to_u64(), 3)
     out.push("Z")
     .Some(move out)
 }
@@ -1580,6 +1565,16 @@ priv fn module_cache_key(specifier: str, attr_type: str) -> str {
     if attr_type.is_empty() { specifier.clone() } else { "$specifier\0type:$attr_type" }
 }
 
+priv fn push_norm_path_seg(seg: str, is_abs: bool, mut parts: Vec<str>, leading_up: u64) -> u64 {
+    if seg.is_empty() || seg == "." { return leading_up }
+    if seg == ".." {
+        if !parts.is_empty() { let _ = parts.try_pop(); return leading_up }
+        return if !is_abs { leading_up + 1 } else { leading_up }
+    }
+    parts.push(seg.clone())
+    leading_up
+}
+
 priv fn normalize_rel_specifier(referrer: str, raw_spec: str) -> str {
     if !(raw_spec.starts_with("./") || raw_spec.starts_with("../")) {
         return raw_spec.clone()
@@ -1591,22 +1586,11 @@ priv fn normalize_rel_specifier(referrer: str, raw_spec: str) -> str {
         let ref_segs = referrer.split("/")
         let n = if ref_segs.len() > 0 { ref_segs.len() - 1 } else { 0 }
         for i in 0..n {
-            let seg = ref_segs[i]
-            if seg.is_empty() || seg == "." { continue }
-            if seg == ".." {
-                if !parts.is_empty() { let _ = parts.try_pop() } else if !is_abs { leading_up += 1 }
-            } else {
-                parts.push(seg.clone())
-            }
+            leading_up = push_norm_path_seg(ref_segs[i], is_abs, mut parts, leading_up)
         }
     }
     for seg in raw_spec.split("/") {
-        if seg.is_empty() || seg == "." { continue }
-        if seg == ".." {
-            if !parts.is_empty() { let _ = parts.try_pop() } else if !is_abs { leading_up += 1 }
-        } else {
-            parts.push(seg.clone())
-        }
+        leading_up = push_norm_path_seg(seg, is_abs, mut parts, leading_up)
     }
     let out = ""
     if is_abs {
@@ -1833,6 +1817,48 @@ priv fn resolved_exports_equal(a: ResolvedExport, b: ResolvedExport) -> bool {
     }
 }
 
+priv fn resolve_local_binding_export(
+    vm: Vm,
+    mod_id: u32,
+    local_name: str,
+    mut visited: Vec<(u32, str)>,
+) -> Option<ResolvedExport> {
+    for ie in vm.module_records[mod_id.to_u64()].meta.import_entries {
+        if ie.local != local_name { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ie.specifier, ie.attr_type) else {
+            return .None
+        }
+        if ie.imported == "\0source" { return .Some(.Source(dep_id)) }
+        if ie.imported == "*" {
+            if ie.is_defer { return .Some(.Binding { mod_id, local_name: local_name.clone() }) }
+            return .Some(.Namespace(dep_id))
+        }
+        return resolve_export_rec(vm, dep_id, ie.imported, mut visited)
+    }
+    .Some(.Binding { mod_id, local_name: local_name.clone() })
+}
+
+priv fn resolve_star_exports(
+    vm: Vm,
+    mod_id: u32,
+    export_name: str,
+    mut visited: Vec<(u32, str)>,
+) -> Option<ResolvedExport> {
+    let star_res: Option<ResolvedExport> = .None
+    for st in vm.module_records[mod_id.to_u64()].meta.star_exports {
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, st.0, st.1) else { continue }
+        let sub = resolve_export_rec(vm, dep_id, export_name, mut visited)
+        if sub is .Some(.Ambiguous) { return .Some(.Ambiguous) }
+        if sub is .Some(res) {
+            match star_res {
+                .None => star_res = .Some(res)
+                .Some(prev) => if !resolved_exports_equal(prev, res) { return .Some(.Ambiguous) }
+            }
+        }
+    }
+    star_res
+}
+
 priv fn resolve_export_rec(
     vm: Vm,
     mod_id: u32,
@@ -1840,76 +1866,27 @@ priv fn resolve_export_rec(
     mut visited: Vec<(u32, str)>,
 ) -> Option<ResolvedExport> {
     for pair in visited {
-        if pair.0 == mod_id && pair.1 == export_name {
-            return .None
-        }
+        if pair.0 == mod_id && pair.1 == export_name { return .None }
     }
     visited.push((mod_id, export_name.clone()))
     let rec = vm.module_records[mod_id.to_u64()]
-    if rec.kind == .Source {
-        return .None
-    }
+    if rec.kind == .Source { return .None }
     if rec.kind == .Json || rec.kind == .Bytes || rec.kind == .Text {
-        if export_name == "default" {
-            return .Some(.Binding { mod_id, local_name: "\0default" })
-        }
-        return .None
+        return if export_name == "default" { .Some(.Binding { mod_id, local_name: "\0default" }) } else { .None }
     }
     for le in rec.meta.local_exports {
         if le.exported == export_name {
-            for ie in rec.meta.import_entries {
-                if ie.local == le.local {
-                    let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ie.specifier, ie.attr_type) else {
-                        return .None
-                    }
-                    if ie.imported == "\0source" {
-                        return .Some(.Source(dep_id))
-                    }
-                    if ie.imported == "*" {
-                        if ie.is_defer {
-                            return .Some(.Binding { mod_id, local_name: le.local.clone() })
-                        }
-                        return .Some(.Namespace(dep_id))
-                    }
-                    return resolve_export_rec(vm, dep_id, ie.imported, mut visited)
-                }
-            }
-            return .Some(.Binding { mod_id, local_name: le.local.clone() })
+            return resolve_local_binding_export(vm, mod_id, le.local, mut visited)
         }
     }
     for ind in rec.meta.indirect_exports {
-        if ind.exported == export_name {
-            let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ind.specifier, ind.attr_type) else {
-                return .None
-            }
-            if ind.import_name == "*" {
-                return .Some(.Namespace(dep_id))
-            }
-            return resolve_export_rec(vm, dep_id, ind.import_name, mut visited)
-        }
+        if ind.exported != export_name { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ind.specifier, ind.attr_type) else { return .None }
+        if ind.import_name == "*" { return .Some(.Namespace(dep_id)) }
+        return resolve_export_rec(vm, dep_id, ind.import_name, mut visited)
     }
-    if export_name == "default" {
-        return .None
-    }
-    let star_res: Option<ResolvedExport> = .None
-    for st in rec.meta.star_exports {
-        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, st.0, st.1) else { continue }
-        let sub = resolve_export_rec(vm, dep_id, export_name, mut visited)
-        if sub is .Some(.Ambiguous) {
-            return .Some(.Ambiguous)
-        }
-        if sub is .Some(res) {
-            match star_res {
-                .None => star_res = .Some(res)
-                .Some(prev) => {
-                    if !resolved_exports_equal(prev, res) {
-                        return .Some(.Ambiguous)
-                    }
-                }
-            }
-        }
-    }
-    star_res
+    if export_name == "default" { return .None }
+    resolve_star_exports(vm, mod_id, export_name, mut visited)
 }
 
 priv fn resolve_export(vm: Vm, mod_id: u32, export_name: str) -> Option<ResolvedExport> {
@@ -1981,17 +1958,7 @@ priv fn ensure_module_env_allocated(mut vm: Vm, mod_id: u32) -> EnvId {
     env
 }
 
-priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { ExecError } {
-    let kind = vm.module_records[mod_id.to_u64()].kind
-    let mod_env = ensure_module_env_allocated(mut vm, mod_id)
-    if kind == .Source {
-        return
-    }
-    if kind == .Json || kind == .Bytes || kind == .Text {
-        let syn_val = vm.module_records[mod_id.to_u64()].synthetic_default
-        vm.heap.env_define_const(mod_env, "\0default", syn_val)
-        return
-    }
+priv fn validate_module_indirect_exports(mut vm: Vm, mod_id: u32) -> () fails { ExecError } {
     let indirect_exports = vm.module_records[mod_id.to_u64()].meta.indirect_exports.clone()
     for ind in indirect_exports {
         if ind.import_name == "*" { continue }
@@ -2003,6 +1970,22 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
             _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "The requested module '${ind.specifier}' does not provide an export named '${ind.import_name}'"))
         }
     }
+}
+
+priv fn define_source_phase_import(
+    mut vm: Vm,
+    mod_env: EnvId,
+    target_mid: u32,
+    local_name: str,
+    specifier: str,
+) -> () fails { ExecError } {
+    match vm.module_records[target_mid.to_u64()].module_source {
+        .Some(src_obj) => vm.heap.env_define_const(mod_env, local_name, src_obj)
+        .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '$specifier'"))
+    }
+}
+
+priv fn bind_module_imports(mut vm: Vm, mod_id: u32, mod_env: EnvId) -> () fails { ExecError } {
     let import_entries = vm.module_records[mod_id.to_u64()].meta.import_entries.clone()
     let imap: Map<str, IndirectBindingTarget> = Map.new()
     for ie in import_entries {
@@ -2010,16 +1993,9 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Cannot resolve module '${ie.specifier}'"))
         }
         if ie.imported == "\0source" {
-            match vm.module_records[dep_id.to_u64()].module_source {
-                .Some(src_obj) => vm.heap.env_define_const(mod_env, ie.local, src_obj)
-                .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '${ie.specifier}'"))
-            }
+            define_source_phase_import(mut vm, mod_env, dep_id, ie.local, ie.specifier)?
         } else if ie.imported == "*" {
-            let ns_val: Value = if ie.is_defer {
-                .Proxy(get_module_namespace_proxy(mut vm, dep_id, true))
-            } else {
-                .Proxy(get_module_namespace_proxy(mut vm, dep_id, false))
-            }
+            let ns_val = Value.Proxy(get_module_namespace_proxy(mut vm, dep_id, ie.is_defer))
             vm.heap.env_define_const(mod_env, ie.local, ns_val)
         } else {
             match resolve_export(vm, dep_id, ie.imported) {
@@ -2027,12 +2003,7 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
                     let ns_val = Value.Proxy(get_module_namespace_proxy(mut vm, ns_mid, false))
                     vm.heap.env_define_const(mod_env, ie.local, ns_val)
                 }
-                .Some(.Source(src_mid)) => {
-                    match vm.module_records[src_mid.to_u64()].module_source {
-                        .Some(src_obj) => vm.heap.env_define_const(mod_env, ie.local, src_obj)
-                        .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '${ie.specifier}'"))
-                    }
-                }
+                .Some(.Source(src_mid)) => define_source_phase_import(mut vm, mod_env, src_mid, ie.local, ie.specifier)?
                 .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
                     let orig_env = ensure_module_env_allocated(mut vm, orig_mid)
                     imap.insert(ie.local.clone(), IndirectBindingTarget { env: orig_env, name: orig_local })
@@ -2046,11 +2017,22 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
         vm.module_indirect_bindings.insert(mod_env.raw, move imap)
         vm.heap.env_set_indirect(mod_env)
     }
+}
+
+priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { ExecError } {
+    let kind = vm.module_records[mod_id.to_u64()].kind
+    let mod_env = ensure_module_env_allocated(mut vm, mod_id)
+    if kind == .Source { return }
+    if kind == .Json || kind == .Bytes || kind == .Text {
+        let syn_val = vm.module_records[mod_id.to_u64()].synthetic_default
+        vm.heap.env_define_const(mod_env, "\0default", syn_val)
+        return
+    }
+    validate_module_indirect_exports(mut vm, mod_id)?
+    bind_module_imports(mut vm, mod_id, mod_env)?
 
     let var_names = vm.module_records[mod_id.to_u64()].meta.var_names.clone()
-    for vn in var_names {
-        vm.heap.env_define(mod_env, vn, .Undefined)
-    }
+    for vn in var_names { vm.heap.env_define(mod_env, vn, .Undefined) }
     let lex_names = vm.module_records[mod_id.to_u64()].meta.lex_names.clone()
     let const_names = vm.module_records[mod_id.to_u64()].meta.const_names.clone()
     for ln in lex_names {
@@ -2291,6 +2273,61 @@ priv fn async_module_execution_rejected(mut vm: Vm, mod_id: u32, error: Value) {
     }
 }
 
+priv fn collect_module_eval_deps(vm: Vm, mod_id: u32) -> Vec<u32> {
+    let eval_list: Vec<u32> = []
+    let reqs = vm.module_records[mod_id.to_u64()].meta.requested.clone()
+    for req in reqs {
+        if req.is_source { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else { continue }
+        if req.is_defer {
+            let seen: Vec<u32> = []
+            let add_mods: Vec<u32> = []
+            gather_async_transitive_deps(vm, dep_id, mut seen, mut add_mods)
+            for am in add_mods {
+                if !eval_list.contains(am) { eval_list.push(am) }
+            }
+        } else if !eval_list.contains(dep_id) {
+            eval_list.push(dep_id)
+        }
+    }
+    eval_list
+}
+
+priv fn link_evaluated_dep_to_module(mut vm: Vm, mod_id: u32, dep_id: u32) -> () fails { ExecError } {
+    let dst = vm.module_records[dep_id.to_u64()].status
+    let eff_dep = dep_id
+    if dst == .Evaluating {
+        let danc = vm.module_records[dep_id.to_u64()].dfs_ancestor_index
+        if danc < vm.module_records[mod_id.to_u64()].dfs_ancestor_index {
+            vm.module_records[mod_id.to_u64()].dfs_ancestor_index = danc
+        }
+    } else {
+        eff_dep = vm.module_records[dep_id.to_u64()].cycle_root
+        if vm.module_records[eff_dep.to_u64()].eval_error is .Some(err) {
+            fail ExecError.JsThrow(err)
+        }
+    }
+    if vm.module_records[eff_dep.to_u64()].async_eval
+        && !vm.module_records[eff_dep.to_u64()].async_parent_modules.contains(mod_id)
+    {
+        vm.module_records[mod_id.to_u64()].pending_async_deps += 1u32
+        vm.module_records[eff_dep.to_u64()].async_parent_modules.push(mod_id)
+    }
+}
+
+priv fn finalize_module_eval_scc(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>) {
+    loop {
+        let .Some(popped) = stack.try_pop() else { break }
+        vm.module_records[popped.to_u64()].cycle_root = mod_id
+        vm.module_records[popped.to_u64()].status = if vm.module_records[popped.to_u64()].async_eval {
+            .EvaluatingAsync
+        } else {
+            .Evaluated
+        }
+        if popped == mod_id { break }
+    }
+}
+
 priv fn inner_module_evaluation(
     mut vm: Vm,
     mod_id: u32,
@@ -2304,9 +2341,7 @@ priv fn inner_module_evaluation(
         }
         return index
     }
-    if st == .Evaluating {
-        return index
-    }
+    if st == .Evaluating { return index }
     if vm.module_records[mod_id.to_u64()].kind != .SourceText {
         vm.module_records[mod_id.to_u64()].status = .Evaluated
         vm.module_records[mod_id.to_u64()].cycle_root = mod_id
@@ -2320,55 +2355,18 @@ priv fn inner_module_evaluation(
     let cur_index = index + 1u32
     stack.push(mod_id)
 
-    let eval_list: Vec<u32> = []
-    let reqs = vm.module_records[mod_id.to_u64()].meta.requested.clone()
-    for req in reqs {
-        if req.is_source { continue }
-        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else { continue }
-        if req.is_defer {
-            let seen: Vec<u32> = []
-            let add_mods: Vec<u32> = []
-            gather_async_transitive_deps(vm, dep_id, mut seen, mut add_mods)
-            for am in add_mods {
-                if !eval_list.contains(am) { eval_list.push(am) }
-            }
-        } else {
-            if !eval_list.contains(dep_id) { eval_list.push(dep_id) }
-        }
-    }
-
+    let eval_list = collect_module_eval_deps(vm, mod_id)
     for dep_id in eval_list {
         cur_index = inner_module_evaluation(mut vm, dep_id, mut stack, cur_index)?
-        let dst = vm.module_records[dep_id.to_u64()].status
-        let eff_dep = dep_id
-        if dst == .Evaluating {
-            let danc = vm.module_records[dep_id.to_u64()].dfs_ancestor_index
-            if danc < vm.module_records[mod_id.to_u64()].dfs_ancestor_index {
-                vm.module_records[mod_id.to_u64()].dfs_ancestor_index = danc
-            }
-        } else {
-            eff_dep = vm.module_records[dep_id.to_u64()].cycle_root
-            if vm.module_records[eff_dep.to_u64()].eval_error is .Some(err) {
-                fail ExecError.JsThrow(err)
-            }
-        }
-        if vm.module_records[eff_dep.to_u64()].async_eval {
-            if !vm.module_records[eff_dep.to_u64()].async_parent_modules.contains(mod_id) {
-                vm.module_records[mod_id.to_u64()].pending_async_deps += 1u32
-                vm.module_records[eff_dep.to_u64()].async_parent_modules.push(mod_id)
-            }
-        }
+        link_evaluated_dep_to_module(mut vm, mod_id, dep_id)?
     }
 
     let pending = vm.module_records[mod_id.to_u64()].pending_async_deps
-    let has_tla = vm.module_records[mod_id.to_u64()].has_tla
-    if pending > 0u32 || has_tla {
+    if pending > 0u32 || vm.module_records[mod_id.to_u64()].has_tla {
         vm.module_async_eval_seq += 1u64
         vm.module_records[mod_id.to_u64()].async_eval = true
         vm.module_records[mod_id.to_u64()].async_eval_order = vm.module_async_eval_seq
-        if pending == 0u32 {
-            execute_async_module(mut vm, mod_id)?
-        }
+        if pending == 0u32 { execute_async_module(mut vm, mod_id)? }
     } else {
         let cid = vm.module_records[mod_id.to_u64()].chunk_id
         let menv = vm.module_records[mod_id.to_u64()].mod_env
@@ -2377,16 +2375,7 @@ priv fn inner_module_evaluation(
     }
 
     if vm.module_records[mod_id.to_u64()].dfs_ancestor_index == vm.module_records[mod_id.to_u64()].dfs_index {
-        loop {
-            let .Some(popped) = stack.try_pop() else { break }
-            vm.module_records[popped.to_u64()].cycle_root = mod_id
-            if !vm.module_records[popped.to_u64()].async_eval {
-                vm.module_records[popped.to_u64()].status = .Evaluated
-            } else {
-                vm.module_records[popped.to_u64()].status = .EvaluatingAsync
-            }
-            if popped == mod_id { break }
-        }
+        finalize_module_eval_scc(mut vm, mod_id, mut stack)
     }
     cur_index
 }
