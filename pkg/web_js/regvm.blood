@@ -4417,7 +4417,7 @@ priv fn exec_reg_lite(
                 return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
             }
             72u8 => { // NewArrayR
-                if !heap.needs_safepoint_gc() {
+                if !has_realms && !heap.needs_safepoint_gc() {
                     let len_u = d.c.to_u64()
                     let aid = if len_u == 0u64 {
                         heap.alloc_array()
@@ -6411,7 +6411,9 @@ priv fn exec_reg_slow_op(
         .DefineVarR(ni, src) => {
             let val = regs[bp + src.to_u64()].to_value()
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
-            if fn_env == vm.global_env {
+            if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                define_isolated_global_var(mut vm, cid, global, name, .Some(val))?
+            } else if fn_env == vm.global_env {
                 if vm.heap.get_prop_meta(vm.global_obj, name) is .Some(gm) {
                     if !gm.configurable {
                         if val is .Function(_) && (!gm.writable || !gm.enumerable || gm.is_accessor) {
@@ -6423,20 +6425,20 @@ priv fn exec_reg_slow_op(
                 } else {
                     vm.heap.set_prop_meta(vm.global_obj, name, PropMeta { writable: true, enumerable: true, configurable: false })
                 }
-            }
-            vm.heap.env_define(fn_env, name, val)
-            if !vm.realm_by_env.is_empty() {
-                if vm.realm_by_env.lookup(fn_env.raw) is .Some(rgoid) {
-                    vm.heap.set_prop(rgoid, name, val)
+                if vm.realm_by_env.is_empty() {
+                    vm.heap.set_prop(vm.global_obj, name, val)
                 }
-            } else if fn_env == vm.global_env {
-                vm.heap.set_prop(vm.global_obj, name, val)
+                vm.heap.env_define(fn_env, name, val)
+            } else {
+                vm.heap.env_define(fn_env, name, val)
             }
         }
         .DefineVarIfAbsentR(ni) => {
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let fidx = fn_env.raw.to_u64()
-            if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive && !vm.heap.envs[fidx].bindings.contains(name) {
+            if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                define_isolated_global_var(mut vm, cid, global, name, .None)?
+            } else if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive && !vm.heap.envs[fidx].bindings.contains(name) {
                 let skip_existing_global = fn_env == vm.global_env && global_obj_has_own(vm, name)
                 if !skip_existing_global {
                     vm.heap.env_define(fn_env, name, .Undefined)
@@ -6665,10 +6667,7 @@ priv fn exec_reg_slow_op(
                 let live_top = bp + vm.reg_chunks[cid].num_regs.to_u64()
                 run_reg_safepoint_gc(mut vm, regs, live_top, frames, cur_env, fn_env, result_slot)
             }
-            let oid = vm.heap.alloc_object()
-            if vm.current_realm_global is .Some(rg) {
-                vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
-            }
+            let oid = alloc_object_literal(mut vm)
             regs[bp + dst.to_u64()] = NanVal.from_obj(oid)
         }
         .NewArrayR(dst, arg_base, len) => {
@@ -6683,20 +6682,11 @@ priv fn exec_reg_slow_op(
                 items.push(regs[base + i])
             }
             let aid = vm.heap.alloc_array_with_nan(move items)
+            set_array_literal_realm(mut vm, aid)
             regs[bp + dst.to_u64()] = NanVal.from_arr(aid)
         }
         .MakeClosureR(dst, fn_cid) => {
-            let fidx = fn_cid.to_u64()
-            let fname = vm.chunks[fidx].name.clone()
-            let is_async = vm.chunks[fidx].is_async
-            let is_generator = vm.chunks[fidx].is_generator
-            let is_arrow = vm.chunks[fidx].is_arrow
-            let is_method = vm.chunks[fidx].is_method
-            let fid = heap_alloc_closure_full(mut vm.heap, [], fn_cid, .Some(cur_env), fname, is_async, is_generator)
-            let fi = fid.raw.to_u64()
-            vm.heap.functions[fi].is_arrow = is_arrow
-            vm.heap.functions[fi].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
-            vm.heap.functions[fi].arity = .Some(vm.chunks[fidx].arity ?? vm.chunks[fidx].params.len().to_u32())
+            let fid = make_bytecode_closure(mut vm, fn_cid, cur_env)
             regs[bp + dst.to_u64()] = NanVal.from_fn(fid)
         }
         .MakeRegExpR(dst, pni, fni) => {

@@ -9,6 +9,83 @@ priv fn eval_display(source: str) -> str {
     }
 }
 
+test "evalScript uses the created realm's Script globals and function realm" {
+    let vm = Vm.new()
+    let global = vm.create_realm()
+    let evaluator = vm.heap.alloc_bound_native_fn(NAT_EVAL_SCRIPT, "evalScript", .Some(.Object(global)))
+    vm.set_global_val("other", .Object(global))
+    vm.set_global_val("evaluate", .Function(evaluator))
+    let result = try vm.eval_standalone("""
+        let scriptLexical = 90;
+        const f = evaluate.call(null, `
+            "use strict";
+            let scriptLexical = 2;
+            var scriptVar = 40;
+            function f() { return scriptLexical + scriptVar; }
+            f;
+        `);
+        const topLevelThis = evaluate('"use strict"; this');
+        const descriptor = Object.getOwnPropertyDescriptor(other, "scriptVar");
+        other.scriptVar++;
+        evaluate("scriptVar++");
+
+        other.configurableVar = 1;
+        evaluate("var configurableVar;");
+        let declarationError;
+        try { evaluate("let configurableVar;"); }
+        catch (e) { declarationError = e; }
+        evaluate("delete configurableVar");
+        const afterDelete = evaluate("let configurableVar = 3; configurableVar;");
+
+        let syntaxError;
+        try { evaluate("var neverDeclared; var scriptLexical;"); }
+        catch (e) { syntaxError = e; }
+
+        const originalSyntaxError = other.SyntaxError;
+        other.SyntaxError = Error;
+        let parseError;
+        try { evaluate("return 1;"); }
+        catch (e) { parseError = e; }
+
+        const revokeAndCall = evaluate(`
+            (function() {
+                "use strict";
+                const pair = Proxy.revocable(function() {}, {});
+                pair.revoke();
+                return pair.proxy();
+            })
+        `);
+        function callInTailPosition() {
+            "use strict";
+            return revokeAndCall();
+        }
+        let proxyError;
+        try { callInTailPosition(); }
+        catch (e) { proxyError = e; }
+
+        topLevelThis === other &&
+            f() === 44 &&
+            Object.getPrototypeOf(f) === other.Function.prototype &&
+            Object.getPrototypeOf(f.prototype) === other.Object.prototype &&
+            Object.getPrototypeOf(evaluate("({})")) === other.Object.prototype &&
+            Object.getPrototypeOf(evaluate("[]")) === other.Array.prototype &&
+            scriptLexical === 90 &&
+            typeof scriptVar === "undefined" &&
+            !("scriptLexical" in other) &&
+            descriptor.value === 40 && !descriptor.configurable &&
+            other.scriptVar === 42 &&
+            !("neverDeclared" in other) &&
+            syntaxError.constructor === originalSyntaxError &&
+            declarationError.constructor === originalSyntaxError &&
+            afterDelete === 3 &&
+            parseError.constructor === originalSyntaxError &&
+            proxyError.constructor === other.TypeError &&
+            Function("return scriptLexical")() === 90 &&
+            other.Function("return scriptLexical")() === 2;
+        """)
+    assert result == .Ok(.Bool(true))
+}
+
 test "bytecode compiler emits chunks and enforces fuel budget" {
     let vm = Vm.new()
     let res = try vm.eval_standalone("let a = 6; let b = 7; a * b;")
@@ -2056,6 +2133,27 @@ test "delete property/index, void operator, and comma operator" {
     assert eval_display(src) == "true|true|true|false|false|a|true|undefined|3|undefined|true|8|80|8"
 }
 
+test "strict delete this evaluates a value without deleting a binding" {
+    let src = """
+        "use strict";
+        const receiver = { this: 7 };
+        function removeThis() { return delete this; }
+        let beforeSuper;
+        class Derived extends Object {
+            constructor() {
+                try { delete this; }
+                catch (error) { beforeSuper = error instanceof ReferenceError; }
+                super();
+            }
+        }
+        new Derived();
+        [delete (this), this === globalThis, removeThis.call(receiver), receiver.this, beforeSuper].join("|");
+        """
+    assert eval_display(src) == "true|true|true|7|true"
+    let res = try eval("\"use strict\"; let binding; delete (binding);")
+    assert res is .Err(.Syntax(_))
+}
+
 test "labeled break and continue across nested loops, blocks, and try unwinding" {
     let src = """
         const hits = [];
@@ -2470,6 +2568,33 @@ test "eval, Function constructor, and script completion values" {
         [sameObj, evalSum, fnRes, fnNoNew, tryFin, emptyLoop, sw].join("|");
         """
     assert eval_display(src) == "true|42|43|15|15|true|11"
+}
+
+test "strict eval and assignment resolve inherited global bindings" {
+    let src = """
+        "use strict";
+        Object.defineProperty(Object.prototype, "inheritedGlobal", {
+            get() { return this; },
+            set(value) { this.inheritedWrite = value; }
+        });
+        Object.defineProperty(Object.prototype, "fixedGlobal", { value: 1 });
+        Object.defineProperty(Object.prototype, "undefinedGlobal", { value: undefined });
+        Object.prototype.inheritedMethod = function () { return this === undefined; };
+        Object.prototype.inheritedNumber = 3;
+
+        const readsWithGlobalReceiver = eval("inheritedGlobal === this");
+        inheritedGlobal = 17;
+        let rejectsWrite = false;
+        try { fixedGlobal = 2; }
+        catch (error) { rejectsWrite = error instanceof TypeError; }
+        const old = inheritedNumber++;
+        inheritedNumber += 5;
+
+        [readsWithGlobalReceiver, this.inheritedWrite, Object.hasOwn(this, "inheritedGlobal"),
+         rejectsWrite, undefinedGlobal === undefined, typeof inheritedMethod, inheritedMethod(),
+         old, this.inheritedNumber, Object.prototype.inheritedNumber].join("|");
+        """
+    assert eval_display(src) == "true|17|false|true|true|function|true|3|9|3"
 }
 
 test "ToPrimitive order of evaluation, Symbol.toPrimitive, and coercion errors" {

@@ -109,6 +109,8 @@ pub struct Vm {
     pub has_exotic_arrays: bool = false
     priv module_sources: Map<str, str> = Map.new()
     pub realm_envs: Map<u32, EnvId> = Map.new()
+    priv realm_lex_envs: Map<u32, EnvId> = Map.new()
+    priv realm_var_names: Map<u32, Set<str>> = Map.new()
     pub realm_by_env: Map<u32, ObjId> = Map.new()
     pub realm_globals: Map<u32, ObjId> = Map.new()
     pub current_realm_global: Option<ObjId> = .None
@@ -1492,6 +1494,7 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
     vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
     let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
     vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_lex_envs.for_each { _, renv => env_roots.push(renv) }
     vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
     if vm.current_realm_global is .Some(cgoid) {
         roots.push(.Object(cgoid))
@@ -1632,7 +1635,7 @@ pub fn Vm.create_realm(mut vm: Vm) -> ObjId {
 }
 
 pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
-    let .Some(renv) = vm.realm_envs.lookup(goid.raw) else { return }
+    if !vm.realm_envs.contains(goid.raw) { return }
     if vm.heap.get_own_prop(goid, "Object") is .Some(.Function(r_obj_ctor)) {
         vm.heap.functions[r_obj_ctor.raw.to_u64()].bound_data = .Some(.Object(goid))
     }
@@ -1669,7 +1672,6 @@ pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
         vm.heap.functions[r_eval.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
     }
     vm.heap.set_prop(goid, "eval", .Function(r_eval))
-    vm.heap.env_define(renv, "eval", .Function(r_eval))
 
     // Distinct per-realm String constructor & String.prototype
     let r_str_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
@@ -1715,7 +1717,6 @@ pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
         vm.heap.set_prop_meta(r_str_proto, mname, PropMeta { writable: true, enumerable: false, configurable: true })
     }
     vm.heap.set_prop(goid, "String", .Function(r_str_ctor))
-    vm.heap.env_define(renv, "String", .Function(r_str_ctor))
 
     // Distinct per-realm BigInt.prototype
     if vm.heap.get_own_prop(goid, "BigInt") is .Some(.Function(r_bi_ctor)) {
@@ -1765,7 +1766,6 @@ pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
         }
     }
     vm.heap.set_prop(goid, "Symbol", .Function(r_sym_ctor))
-    vm.heap.env_define(renv, "Symbol", .Function(r_sym_ctor))
 
     // Distinct per-realm TypedArray prototypes and constructors (including BigInt64Array / BigUint64Array)
     let r_ta_proto = vm.heap.alloc_object_with_proto(.Some(vm.typed_array_proto))
@@ -1796,7 +1796,6 @@ pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
         vm.heap.set_prop_meta(tproto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
         bind_builtin_const(mut vm.heap, tproto, "BYTES_PER_ELEMENT", .Number(bpe))
         vm.heap.set_prop(goid, tnm, .Function(tctor))
-        vm.heap.env_define(renv, tnm, .Function(tctor))
     }
 }
 
@@ -1933,20 +1932,8 @@ pub fn fn_realm_global(vm: Vm, fid: FnId) -> Option<ObjId> {
 
 pub fn realm_intrinsic_proto_val(vm: Vm, realm_global: Option<ObjId>, ctor_name: str, fallback: Value) -> Value {
     if realm_global is .Some(goid) {
-        if ctor_name == "GeneratorFunction" {
-            if vm.heap.get_own_prop(goid, "\0GeneratorFunctionProto") is .Some(.Object(p)) {
-                return .Object(p)
-            }
-        }
-        if ctor_name == "AsyncGeneratorFunction" {
-            if vm.heap.get_own_prop(goid, "\0AsyncGeneratorFunctionProto") is .Some(.Object(p)) {
-                return .Object(p)
-            }
-        }
-        if ctor_name == "AsyncFunction" {
-            if vm.heap.get_own_prop(goid, "\0AsyncFunctionProto") is .Some(.Object(p)) {
-                return .Object(p)
-            }
+        if vm.heap.get_own_prop(goid, "\0${ctor_name}Proto") is .Some(.Object(p)) {
+            return .Object(p)
         }
         if vm.heap.get_own_prop(goid, ctor_name) is .Some(.Function(cfid)) {
             if realm_ctor_proto(vm, cfid) is .Some(poid) {
@@ -1958,23 +1945,58 @@ pub fn realm_intrinsic_proto_val(vm: Vm, realm_global: Option<ObjId>, ctor_name:
 }
 
 pub fn new_realm_js_error(mut vm: Vm, realm_global: Option<ObjId>, kind: str, msg: str) -> Value {
-    if realm_global is .Some(goid) {
-        if vm.heap.get_own_prop(goid, kind) is .Some(.Function(cfid)) {
-            if realm_ctor_proto(vm, cfid) is .Some(eproto) {
-                let oid = vm.heap.alloc_object_with_proto(.Some(eproto))
-                vm.heap.set_prop(oid, "\0is_error", .Bool(true))
-                vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
-                let ks = vm.heap.alloc_str(kind)
-                let ms = vm.heap.alloc_str(msg)
-                vm.heap.set_prop(oid, "name", .Str(ks))
-                vm.heap.set_prop_meta(oid, "name", PropMeta { writable: true, enumerable: false, configurable: true })
-                vm.heap.set_prop(oid, "message", .Str(ms))
-                vm.heap.set_prop_meta(oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
-                return .Object(oid)
-            }
-        }
+    if realm_intrinsic_proto_val(vm, realm_global, kind, .Undefined) is .Object(eproto) {
+        let oid = vm.heap.alloc_object_with_proto(.Some(eproto))
+        vm.heap.set_prop(oid, "\0is_error", .Bool(true))
+        vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
+        let ks = vm.heap.alloc_str(kind)
+        let ms = vm.heap.alloc_str(msg)
+        vm.heap.set_prop(oid, "name", .Str(ks))
+        vm.heap.set_prop_meta(oid, "name", PropMeta { writable: true, enumerable: false, configurable: true })
+        vm.heap.set_prop(oid, "message", .Str(ms))
+        vm.heap.set_prop_meta(oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
+        return .Object(oid)
     }
     new_js_error(mut vm.heap, kind, msg)
+}
+
+priv fn alloc_object_literal(mut vm: Vm) -> ObjId {
+    if vm.current_realm_global is .Some(rg)
+        && vm.heap.get_own_prop(rg, "\0ObjectProto") is .Some(.Object(proto))
+    {
+        let oid = vm.heap.alloc_object_with_proto(.Some(proto))
+        vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
+        return oid
+    }
+    vm.heap.alloc_object()
+}
+
+priv fn set_array_literal_realm(mut vm: Vm, array: ArrId) {
+    if vm.current_realm_global is .Some(rg)
+        && vm.heap.get_own_prop(rg, "\0ArrayProto") is .Some(.Object(proto))
+    {
+        vm.heap.arrays[array.raw.to_u64()].custom_proto = .Some(proto)
+    }
+}
+
+priv fn make_bytecode_closure(mut vm: Vm, chunk: u32, env: EnvId) -> FnId {
+    let cidx = chunk.to_u64()
+    let name = vm.chunks[cidx].name.clone()
+    let is_async = vm.chunks[cidx].is_async
+    let is_generator = vm.chunks[cidx].is_generator
+    let is_arrow = vm.chunks[cidx].is_arrow
+    let is_method = vm.chunks[cidx].is_method
+    let fid = heap_alloc_closure_full(mut vm.heap, [], chunk, .Some(env), name, is_async, is_generator)
+    let idx = fid.raw.to_u64()
+    vm.heap.functions[idx].is_arrow = is_arrow
+    vm.heap.functions[idx].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
+    vm.heap.functions[idx].arity = .Some(vm.chunks[cidx].arity ?? vm.chunks[cidx].params.len().to_u32())
+    if !is_async && !is_generator && vm.current_realm_global is .Some(rg)
+        && vm.heap.get_own_prop(rg, "\0FunctionProto") is .Some(proto)
+    {
+        vm.heap.functions[idx].fn_proto_override = .Some(proto)
+    }
+    fid
 }
 
 priv fn get_function_realm_global(mut vm: Vm, val: Value) -> Option<ObjId> fails { ExecError } {
@@ -2548,10 +2570,14 @@ priv fn build_ascii_fast_re_result(mut vm: Vm, rid: RegExpId, sid: StrId, s_len:
     .Null
 }
 
-priv fn global_decl_has_binding(vm: Vm, name: str) -> bool {
-    let idx = vm.global_lex_env.raw.to_u64()
-    idx < vm.heap.envs.len() && vm.heap.envs[idx].alive
-        && vm.heap.envs[idx].bindings.contains(name)
+priv fn script_envs(vm: Vm, realm: Option<ObjId>) -> (EnvId, EnvId) {
+    if realm is .Some(global)
+        && vm.realm_envs.lookup(global.raw) is .Some(vars)
+        && vm.realm_lex_envs.lookup(global.raw) is .Some(lexical)
+    {
+        return (lexical, vars)
+    }
+    (vm.global_lex_env, vm.global_env)
 }
 
 priv fn global_obj_has_own(vm: Vm, name: str) -> bool {
@@ -2561,32 +2587,19 @@ priv fn global_obj_has_own(vm: Vm, name: str) -> bool {
     in_env || vm.heap.has_prop(vm.global_obj, name)
 }
 
-priv fn global_own_meta(vm: Vm, name: str) -> PropMeta {
-    vm.heap.get_prop_meta(vm.global_obj, name) ?? PropMeta { writable: true, enumerable: true, configurable: true }
-}
-
-priv fn global_has_restricted_prop(vm: Vm, name: str) -> bool {
-    if !global_obj_has_own(vm, name) { return false }
-    !global_own_meta(vm, name).configurable
-}
-
-priv fn can_declare_global_var(vm: Vm, name: str) -> bool {
-    if global_obj_has_own(vm, name) { return true }
-    let gidx = vm.global_obj.raw.to_u64()
-    gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
-}
-
-priv fn can_declare_global_function(vm: Vm, name: str) -> bool {
-    if !global_obj_has_own(vm, name) {
-        let gidx = vm.global_obj.raw.to_u64()
-        return gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
+priv fn script_global_has_own(vm: Vm, global: ObjId, name: str) -> bool {
+    if global == vm.global_obj {
+        return global_obj_has_own(vm, name)
     }
-    let m = global_own_meta(vm, name)
-    if m.configurable { return true }
-    !m.is_accessor && m.writable && m.enumerable
+    vm.heap.get_own_prop(global, name).is_some()
 }
 
-priv fn validate_global_declaration_instantiation(mut vm: Vm, chunk_id: u32) -> () fails { ExecError } {
+priv fn validate_global_declaration_instantiation(
+    mut vm: Vm,
+    chunk_id: u32,
+    realm: Option<ObjId>,
+    lexical: EnvId,
+) -> () fails { ExecError } {
     let cid = chunk_id.to_u64()
     if cid >= vm.chunks.len() { return }
     if vm.chunks[cid].script_lex_names.is_empty()
@@ -2598,29 +2611,73 @@ priv fn validate_global_declaration_instantiation(mut vm: Vm, chunk_id: u32) -> 
     let lex = vm.chunks[cid].script_lex_names.clone()
     let vars = vm.chunks[cid].script_var_names.clone()
     let fns = vm.chunks[cid].script_fn_names.clone()
+    let global = realm ?? vm.global_obj
+    let extensible = vm.heap.objects[global.raw.to_u64()].extensible
     for name in lex {
-        if global_decl_has_binding(vm, name) || global_has_restricted_prop(vm, name) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        let restricted = script_global_has_own(vm, global, name)
+            && vm.heap.get_prop_meta(global, name) is .Some(meta) && !meta.configurable
+        let declared_var = vm.realm_var_names.get_view(global.raw) is .Some(names) && names.contains(name)
+        if vm.heap.envs[lexical.raw.to_u64()].bindings.contains(name) || restricted || declared_var {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$name' has already been declared"))
         }
     }
     for name in vars {
-        if global_decl_has_binding(vm, name) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        if vm.heap.envs[lexical.raw.to_u64()].bindings.contains(name) {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$name' has already been declared"))
         }
     }
     let fn_names: Vec<str> = []
     for name in fns {
         if !fn_names.contains(name) {
             fn_names.push(name.clone())
-            if !can_declare_global_function(vm, name) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$name'"))
+            let allowed = if script_global_has_own(vm, global, name) {
+                if vm.heap.get_prop_meta(global, name) is .Some(meta) {
+                    meta.configurable || (!meta.is_accessor && meta.writable && meta.enumerable)
+                } else {
+                    true
+                }
+            } else {
+                extensible
+            }
+            if !allowed {
+                fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$name'"))
             }
         }
     }
     for name in vars {
         if fn_names.contains(name) { continue }
-        if !can_declare_global_var(vm, name) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
+        if !extensible && !script_global_has_own(vm, global, name) {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
+        }
+    }
+    if realm.is_some() && !vars.is_empty() {
+        let names = vm.realm_var_names.remove(global.raw) ?? Set.new()
+        for name in vars { let _ = names.insert(name.clone()) }
+        vm.realm_var_names.insert(global.raw, move names)
+    }
+}
+
+priv fn define_isolated_global_var(
+    mut vm: Vm,
+    cid: u64,
+    global: ObjId,
+    name: str,
+    value: Option<Value>,
+) -> () needs { HostBridge } fails { ExecError } {
+    let is_function = value.is_some() && vm.chunks[cid].script_fn_names.contains(name)
+    let has_own = vm.heap.get_own_prop(global, name).is_some()
+    let replace = is_function && (vm.heap.get_prop_meta(global, name) ?? PropMeta {}).configurable
+    if !has_own || replace {
+        vm.heap.set_prop(global, name, value ?? .Undefined)
+        vm.heap.set_prop_meta(global, name, PropMeta {
+            writable: true
+            enumerable: true
+            configurable: vm.chunks[cid].is_eval
+        })
+    } else if value is .Some(val) {
+        let ok = set_object_prop_with_accessors(mut vm, global, .Object(global), name, val)?
+        if !ok && vm.chunks[cid].is_strict {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, .Some(global), "TypeError", "Cannot assign to read only property '$name'"))
         }
     }
 }
@@ -2631,17 +2688,15 @@ pub fn run_chunk(
     start_env: EnvId,
     fn_env: EnvId,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let eff_start_env = if start_env == vm.global_env && fn_env == vm.global_env {
-        vm.global_lex_env
-    } else {
-        start_env
-    }
-    let is_global_script = fn_env == vm.global_env
-        && eff_start_env == vm.global_lex_env
+    let realm = vm.realm_by_env.lookup(fn_env.raw)
+    let (lexical, vars) = script_envs(vm, realm)
+    let eff_start_env = if start_env == vars && fn_env == vars { lexical } else { start_env }
+    let is_global_script = fn_env == vars
+        && eff_start_env == lexical
         && chunk_id.to_u64() < vm.chunks.len()
         && !vm.chunks[chunk_id.to_u64()].is_eval
     if is_global_script {
-        validate_global_declaration_instantiation(mut vm, chunk_id)?
+        validate_global_declaration_instantiation(mut vm, chunk_id, realm, lexical)?
     }
     let outcome = run_chunk_from(
         mut vm,
@@ -4085,23 +4140,42 @@ priv fn env_resolve_for_read(
     env_resolve_for_read_strict(mut vm, start_env, name, false)?
 }
 
+// Global object bindings include inherited properties. Keep an undefined
+// property value distinct from an unresolvable name.
+priv fn global_object_has_binding(mut vm: Vm, global_obj: ObjId, name: str) -> bool needs { HostBridge } fails { ExecError } {
+    let key = Value.Str(vm.heap.alloc_str(name))
+    eval_in_op(mut vm, key, .Object(global_obj))?
+}
+
+priv fn get_global_object_binding(mut vm: Vm, global_obj: ObjId, name: str) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if global_object_has_binding(mut vm, global_obj, name)? {
+        return .Some(lookup_object_prop_with_accessors(mut vm, global_obj, .Object(global_obj), name)?)
+    }
+    .None
+}
+
 priv fn put_resolved_with_ref(
     mut vm: Vm,
     cid: u64,
     ref_val: Value,
     name: str,
     val: Value,
+    env: EnvId,
 ) -> () needs { HostBridge } fails { ExecError } {
     if ref_val is .Object(roid) {
         let kind = vm.heap.get_prop(roid, "\0kind").to_number(vm.heap).to_u64()
-        if kind == 1 {
+        if kind == 1 || kind == 4 {
             let base = vm.heap.get_prop(roid, "\0base")
             let key_val = Value.Str(vm.heap.alloc_str(name))
             let still_exists = eval_in_op(mut vm, key_val, base)?
             if !still_exists && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "$name is not defined"))
             }
-            let ok = set_member(mut vm, base, name, val)?
+            let ok = if kind == 4 && base is .Object(global_obj) {
+                set_object_prop_with_accessors(mut vm, global_obj, base, name, val)?
+            } else {
+                set_member(mut vm, base, name, val)?
+            }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$name'"))
             }
@@ -4138,14 +4212,17 @@ priv fn put_resolved_with_ref(
             }
         }
     }
-    if vm.heap.has_prop(vm.global_obj, name) {
-        let go = vm.global_obj
+    let realm = realm_global_of_env(vm, env)
+    let go = realm ?? vm.global_obj
+    if vm.heap.has_prop(go, name) {
         let ok = set_object_prop_with_accessors(mut vm, go, .Object(go), name, val)?
         if !ok && vm.chunks[cid].is_strict {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$name'"))
         }
     } else if vm.chunks[cid].is_strict {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "$name is not defined"))
+    } else if realm.is_some() {
+        let _ = set_object_prop_with_accessors(mut vm, go, .Object(go), name, val)?
     } else {
         vm.heap.env_define(vm.global_env, name, val)
     }
@@ -4178,7 +4255,7 @@ priv fn exec_fallible_op(
                     if name == "\0new_target" {
                         return .Some(.Undefined)
                     }
-                    if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         .Some(gv)
                     } else if eff_global_obj == vm.global_obj && vm.has_host {
                         match HostBridge.host_lookup_global_fallback(mut vm, name) {
@@ -4210,7 +4287,7 @@ priv fn exec_fallible_op(
                     .Some(v)
                 }
                 .None => {
-                    if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         stack.push(.Undefined)
                         .Some(gv)
                     } else {
@@ -4237,9 +4314,7 @@ priv fn exec_fallible_op(
                     if name == "this" {
                         return .Some(.Str(vm.heap.alloc_str("object")))
                     }
-                    let kv = Value.Str(vm.heap.alloc_str(name))
-                    if eval_in_op(mut vm, kv, .Object(eff_global_obj))? {
-                        let gv = get_member(mut vm, .Object(eff_global_obj), name)?
+                    if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
                         let t = if gv is .Proxy(_) && is_callable_proxy(vm, gv) { "function" } else { gv.type_of() }
                         .Some(.Str(vm.heap.alloc_str(t)))
                     } else if eff_global_obj == vm.global_obj && vm.has_host && HostBridge.host_lookup_global_fallback(mut vm, name).is_some() {
@@ -4255,11 +4330,6 @@ priv fn exec_fallible_op(
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let eff_realm_opt = realm_global_of_env(vm, cur_env)
             let eff_global_obj = eff_realm_opt ?? vm.global_obj
-            let eff_global_env = if eff_realm_opt is .Some(rg) {
-                vm.realm_envs.lookup(rg.raw) ?? vm.global_env
-            } else {
-                vm.global_env
-            }
             let cur: Option<EnvId> = .Some(cur_env)
             while cur is .Some(eid) {
                 let idx = eid.raw.to_u64()
@@ -4292,7 +4362,7 @@ priv fn exec_fallible_op(
                         }
                         return .None
                     }
-                    if eid == eff_global_env {
+                    if eid == vm.global_env {
                         if vm.heap.get_prop_meta(eff_global_obj, name) is .Some(gm) && !gm.writable {
                             if vm.chunks[cid].is_strict {
                                 fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Cannot assign to read only property '$name'"))
@@ -4303,25 +4373,21 @@ priv fn exec_fallible_op(
                     let nval = val.to_nan()
                     vm.heap.write_barrier_env_nan(eid, nval)
                     vm.heap.envs[idx].bindings.insert(name.clone(), nval)
-                    if eid == eff_global_env && eff_global_obj != vm.global_obj {
-                        vm.heap.set_prop(eff_global_obj, name, val)
-                    }
                     return .None
                 }
                 cur = vm.heap.envs[idx].parent
             }
-            if vm.heap.has_prop(eff_global_obj, name) {
+            if global_object_has_binding(mut vm, eff_global_obj, name)? {
                 let ok = set_object_prop_with_accessors(mut vm, eff_global_obj, .Object(eff_global_obj), name, val)?
                 if !ok && vm.chunks[cid].is_strict {
                     fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Cannot assign to read only property '$name'"))
                 }
             } else if vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "ReferenceError", "$name is not defined"))
+            } else if eff_realm_opt.is_some() {
+                let _ = set_object_prop_with_accessors(mut vm, eff_global_obj, .Object(eff_global_obj), name, val)?
             } else {
-                vm.heap.env_define(eff_global_env, name, val)
-                if eff_global_obj != vm.global_obj {
-                    vm.heap.set_prop(eff_global_obj, name, val)
-                }
+                vm.heap.env_define(vm.global_env, name, val)
             }
             .None
         }
@@ -4361,8 +4427,13 @@ priv fn exec_fallible_op(
                 }
                 cur = vm.heap.envs[idx].parent
             }
-            if vm.heap.has_prop(vm.global_obj, name) {
-                let ok = delete_prop_vm(mut vm, .Object(vm.global_obj), name)?
+            let global = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+            if vm.heap.has_prop(global, name) {
+                let ok = delete_prop_vm(mut vm, .Object(global), name)?
+                if ok && vm.realm_var_names.remove(global.raw) is .Some(names) {
+                    let _ = names.remove(name)
+                    vm.realm_var_names.insert(global.raw, move names)
+                }
                 return .Some(.Bool(ok))
             }
             .Some(.Bool(true))
@@ -4594,9 +4665,11 @@ priv fn exec_fallible_op(
                 cur = vm.heap.envs[idx].parent
             }
             if !found {
-                if vm.heap.has_prop(vm.global_obj, name) {
-                    vm.heap.set_prop(roid, "\0kind", .Number(1.0))
-                    vm.heap.set_prop(roid, "\0base", .Object(vm.global_obj))
+                let global_obj = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+                if global_object_has_binding(mut vm, global_obj, name)? {
+                    // Property-backed global, distinct from a with-object binding.
+                    vm.heap.set_prop(roid, "\0kind", .Number(4.0))
+                    vm.heap.set_prop(roid, "\0base", .Object(global_obj))
                 } else {
                     vm.heap.set_prop(roid, "\0kind", .Number(3.0))
                 }
@@ -4608,7 +4681,7 @@ priv fn exec_fallible_op(
             let ref_val = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }
             if ref_val is .Object(roid) {
                 let kind = vm.heap.get_prop(roid, "\0kind").to_number(vm.heap).to_u64()
-                if kind == 1 {
+                if kind == 1 || kind == 4 {
                     let base = vm.heap.get_prop(roid, "\0base")
                     let key_val = Value.Str(vm.heap.alloc_str(name))
                     if !eval_in_op(mut vm, key_val, base)? {
@@ -4633,16 +4706,17 @@ priv fn exec_fallible_op(
                     }
                 }
             }
-            if vm.heap.get_own_prop(vm.global_obj, name) is .Some(gv) {
+            let realm = realm_global_of_env(vm, cur_env)
+            if vm.heap.get_own_prop(realm ?? vm.global_obj, name) is .Some(gv) {
                 return .Some(gv)
             }
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "$name is not defined"))
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "ReferenceError", "$name is not defined"))
         }
         .PutWithRef(ni) => {
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let val = stack.try_pop() ?? .Undefined
             let ref_val = stack.try_pop() ?? .Undefined
-            put_resolved_with_ref(mut vm, cid, ref_val, name, val)?
+            put_resolved_with_ref(mut vm, cid, ref_val, name, val, cur_env)?
             .Some(val)
         }
         .PostUpdateWithRef(ni, is_inc) => {
@@ -4659,7 +4733,7 @@ priv fn exec_fallible_op(
                     .Number(if is_inc { n + 1.0 } else { n - 1.0 })
                 }
             }
-            put_resolved_with_ref(mut vm, cid, ref_val, name, new_val)?
+            put_resolved_with_ref(mut vm, cid, ref_val, name, new_val, cur_env)?
             .Some(old_num)
         }
         .IterStep => {
@@ -8509,6 +8583,12 @@ priv fn run_chunk_from(
             .DefineVar(ni) => {
                 let val = stack.try_pop() ?? .Undefined
                 let name = vm.chunks[cid].names[ni.to_u64()].clone()
+                if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                    try { define_isolated_global_var(mut vm, cid, global, name, .Some(val))? } catch {
+                        err => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
+                    }
+                    continue
+                }
                 let is_eval_chunk = vm.chunks[cid].is_eval
                 if fn_env == vm.global_env {
                     if vm.heap.get_prop_meta(vm.global_obj, name) is .Some(gm) {
@@ -8530,14 +8610,13 @@ priv fn run_chunk_from(
                     }
                 }
                 vm.heap.env_define(fn_env, name, val)
-                if !vm.realm_by_env.is_empty() {
-                    if vm.realm_by_env.lookup(fn_env.raw) is .Some(rgoid) {
-                        vm.heap.set_prop(rgoid, name, val)
-                    }
-                }
             }
             .DefineVarIfAbsent(ni) => {
                 let name = vm.chunks[cid].names[ni.to_u64()].clone()
+                if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) {
+                    define_isolated_global_var(mut vm, cid, global, name, .None)?
+                    continue
+                }
                 let fidx = fn_env.raw.to_u64()
                 if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive {
                     if !vm.heap.envs[fidx].bindings.contains(name) {
@@ -8563,10 +8642,6 @@ priv fn run_chunk_from(
                             vm.heap.env_define(fn_env, name, init_val)
                             if fn_env == vm.global_env && vm.heap.get_prop_meta(vm.global_obj, name).is_none() {
                                 vm.heap.set_prop_meta(vm.global_obj, name, PropMeta { writable: true, enumerable: true, configurable: vm.chunks[cid].is_eval })
-                            } else if !vm.realm_by_env.is_empty() {
-                                if vm.realm_by_env.lookup(fn_env.raw) is .Some(rgoid) && !vm.heap.has_prop(rgoid, name) {
-                                    vm.heap.set_prop(rgoid, name, init_val)
-                                }
                             }
                         }
                     }
@@ -8638,11 +8713,7 @@ priv fn run_chunk_from(
                 if entry_call_depth == 0 && vm.heap.needs_safepoint_gc() {
                     run_safepoint_gc(mut vm, stack, frames, handlers, cur_env, fn_env, result_slot)
                 }
-                let oid = vm.heap.alloc_object()
-                if vm.current_realm_global is .Some(rg) {
-                    vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
-                }
-                stack.push(.Object(oid))
+                stack.push(.Object(alloc_object_literal(mut vm)))
             }
             .SetPropInit(ni) => {
                 let slen = stack.len()
@@ -8817,6 +8888,7 @@ priv fn run_chunk_from(
                 }
                 let items = pop_n_args(mut stack, count)
                 let aid = vm.heap.alloc_array_with(move items)
+                set_array_literal_realm(mut vm, aid)
                 stack.push(.Array(aid))
             }
             .ArrayPush => {
@@ -9021,18 +9093,7 @@ priv fn run_chunk_from(
                 }
             }
             .MakeClosure(fn_cid) => {
-                let fidx = fn_cid.to_u64()
-                let fname = vm.chunks[fidx].name.clone()
-                let is_async = vm.chunks[fidx].is_async
-                let is_generator = vm.chunks[fidx].is_generator
-                let is_arrow = vm.chunks[fidx].is_arrow
-                let is_method = vm.chunks[fidx].is_method
-                let fid = heap_alloc_closure_full(mut vm.heap, [], fn_cid, .Some(cur_env), fname, is_async, is_generator)
-                let fi = fid.raw.to_u64()
-                vm.heap.functions[fi].is_arrow = is_arrow
-                vm.heap.functions[fi].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
-                vm.heap.functions[fi].arity = .Some(vm.chunks[fidx].arity ?? vm.chunks[fidx].params.len().to_u32())
-                stack.push(.Function(fid))
+                stack.push(.Function(make_bytecode_closure(mut vm, fn_cid, cur_env)))
             }
             .YieldStarNext(target) => {
                 let w_val = stack.try_pop() ?? .Undefined
@@ -9243,6 +9304,9 @@ priv fn run_chunk_from(
                         && !vm.heap.functions[tidx].is_generator
                     {
                         let new_cid = vm.heap.functions[tidx].chunk_id.to_u64()
+                        if !vm.realm_by_env.is_empty() {
+                            vm.current_realm_global = fn_realm_global(vm, tfid)
+                        }
                         if vm.chunks[new_cid].is_fast_frame {
                             let fn_parent_env = vm.heap.functions[tidx].env ?? vm.global_env
                             stack.truncate(bp)
@@ -10593,6 +10657,10 @@ pub fn get_member(
                                 vm.heap.set_proto(proto_oid, .Some(rp))
                             }
                         }
+                    } else if fn_realm_global(vm, fid) is .Some(rg)
+                        && vm.heap.get_own_prop(rg, "\0ObjectProto") is .Some(.Object(proto))
+                    {
+                        vm.heap.set_proto(proto_oid, .Some(proto))
                     }
                     return .Object(proto_oid)
                 }
@@ -15419,11 +15487,9 @@ priv fn exec_update_var(
     }
     let eff_realm_opt = realm_global_of_env(vm, cur_env)
     let eff_global_obj = eff_realm_opt ?? vm.global_obj
-    let from_global_obj = false
     if found_env.is_none() {
-        if vm.heap.get_own_prop(eff_global_obj, name) is .Some(gv) {
+        if get_global_object_binding(mut vm, eff_global_obj, name)? is .Some(gv) {
             raw_val = gv
-            from_global_obj = true
         } else {
             fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "ReferenceError", "$name is not defined"))
         }
@@ -15476,7 +15542,7 @@ priv fn exec_update_var(
                 vm.heap.envs[idx].bindings.insert(name.clone(), new_val.to_nan())
             }
         }
-    } else if from_global_obj {
+    } else {
         let ok = set_object_prop_with_accessors(mut vm, eff_global_obj, .Object(eff_global_obj), name, new_val)?
         if !ok && vm.chunks[cid].is_strict {
             fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Cannot assign to read only property '$name'"))
