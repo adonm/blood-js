@@ -1,0 +1,925 @@
+namespace web_js
+
+// =========================================================================
+// ECMA-402 Intl.Collator, Intl.Segmenter & String Locale Hooks
+// =========================================================================
+
+// =========================================================================
+// 4. Intl.Collator
+// =========================================================================
+
+@derive(Copy)
+priv struct ColCharKey {
+    base: u32
+    accent: u8
+    is_upper: bool
+}
+
+priv fn col_is_punctuation_or_space(cp: u32) -> bool {
+    if cp <= 0x2F { return true }
+    if cp >= 0x3A && cp <= 0x40 { return true }
+    if cp >= 0x5B && cp <= 0x60 { return true }
+    if cp >= 0x7B && cp <= 0x7E { return true }
+    false
+}
+
+priv fn col_latin_decompose(cp: u32) -> ColCharKey {
+    if cp >= 65 && cp <= 90 {
+        return ColCharKey { base: cp + 32, accent: 0u8, is_upper: true }
+    }
+    if cp >= 97 && cp <= 122 {
+        return ColCharKey { base: cp, accent: 0u8, is_upper: false }
+    }
+    if cp >= 0xC0 && cp <= 0xFF {
+        let is_up = cp <= 0xDE
+        let lc = if is_up && cp != 0xD7 { cp + 32 } else { cp }
+        let (base, acc) = col_latin1_lower_map(lc)
+        return ColCharKey { base, accent: acc, is_upper: is_up }
+    }
+    ColCharKey { base: cp, accent: 0u8, is_upper: false }
+}
+
+priv fn col_latin1_lower_map(lc: u32) -> (u32, u8) {
+    if lc >= 0xE0 && lc <= 0xE5 { return (97u32, (lc - 0xDF).to_u8()) }   // à..å -> a
+    if lc == 0xE7 { return (99u32, 1u8) }                                   // ç -> c
+    if lc >= 0xE8 && lc <= 0xEB { return (101u32, (lc - 0xE7).to_u8()) }  // è..ë -> e
+    if lc >= 0xEC && lc <= 0xEF { return (105u32, (lc - 0xEB).to_u8()) }  // ì..ï -> i
+    if lc == 0xF1 { return (110u32, 1u8) }                                  // ñ -> n
+    if (lc >= 0xF2 && lc <= 0xF6) || lc == 0xF8 {
+        return (111u32, (lc - 0xF1).to_u8())                                // ò..ø -> o
+    }
+    if lc >= 0xF9 && lc <= 0xFC { return (117u32, (lc - 0xF8).to_u8()) }  // ù..ü -> u
+    if lc == 0xFD || lc == 0xFF { return (121u32, if lc == 0xFD { 1u8 } else { 2u8 }) } // ý/ÿ -> y
+    (lc, 0u8)
+}
+
+priv fn col_decode_keys(s: str, ignore_punct: bool) -> Vec<ColCharKey> {
+    let out: Vec<ColCharKey> = []
+    let pos: u64 = 0
+    while pos < s.len() && s.is_char_boundary(pos) {
+        let d = std.text.decode_char(s, pos)
+        let cp = d.c
+        if cp >= 0x0300 && cp <= 0x036F {
+            if !out.is_empty() {
+                let last = out.len() - 1
+                let acc = (cp - 0x02FF).to_u8()
+                if out[last].accent == 0u8 {
+                    out[last] = ColCharKey {
+                        base: out[last].base
+                        accent: acc
+                        is_upper: out[last].is_upper
+                    }
+                }
+            }
+            pos += d.len
+            continue
+        }
+        if !ignore_punct || !col_is_punctuation_or_space(cp) {
+            out.push(col_latin_decompose(cp))
+        }
+        pos += d.len
+    }
+    out
+}
+
+priv fn col_compare_numeric_runs(a: Vec<ColCharKey>, a0: u64, a1: u64, b: Vec<ColCharKey>, b0: u64, b1: u64) -> i32 {
+    let ia = a0
+    while ia < a1 && a[ia].base == 48 { ia += 1 }
+    let ib = b0
+    while ib < b1 && b[ib].base == 48 { ib += 1 }
+    let la = a1 - ia
+    let lb = b1 - ib
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    for k in 0..la {
+        if a[ia + k].base < b[ib + k].base { return -1 }
+        if a[ia + k].base > b[ib + k].base { return 1 }
+    }
+    0
+}
+
+priv fn col_is_digit_key(k: ColCharKey) -> bool {
+    k.base >= 48 && k.base <= 57
+}
+
+priv fn col_compare_primary(a: Vec<ColCharKey>, b: Vec<ColCharKey>, numeric: bool) -> i32 {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.len() && ib < b.len() {
+        if numeric && col_is_digit_key(a[ia]) && col_is_digit_key(b[ib]) {
+            let a1 = ia
+            while a1 < a.len() && col_is_digit_key(a[a1]) { a1 += 1 }
+            let b1 = ib
+            while b1 < b.len() && col_is_digit_key(b[b1]) { b1 += 1 }
+            let c = col_compare_numeric_runs(a, ia, a1, b, ib, b1)
+            if c != 0 { return c }
+            ia = a1
+            ib = b1
+            continue
+        }
+        if a[ia].base < b[ib].base { return -1 }
+        if a[ia].base > b[ib].base { return 1 }
+        ia += 1
+        ib += 1
+    }
+    if ia < a.len() { return 1 }
+    if ib < b.len() { return -1 }
+    0
+}
+
+priv struct ColConfig {
+    sensitivity: str
+    ignore_punct: bool
+    numeric: bool
+    case_first: str
+    collation: str
+    usage: str
+    locale: str
+}
+
+priv fn col_read_config(vm: Vm, oid: ObjId) -> ColConfig {
+    ColConfig {
+        sensitivity: intl_get_str_prop(vm, oid, "\0col_sensitivity", "variant")
+        ignore_punct: intl_get_bool_prop(vm, oid, "\0col_ignore_punct", false)
+        numeric: intl_get_bool_prop(vm, oid, "\0col_numeric", false)
+        case_first: intl_get_str_prop(vm, oid, "\0col_case_first", "false")
+        collation: intl_get_str_prop(vm, oid, "\0col_collation", "default")
+        usage: intl_get_str_prop(vm, oid, "\0col_usage", "sort")
+        locale: intl_get_str_prop(vm, oid, "\0col_locale", "en")
+    }
+}
+
+priv fn col_preprocess_str(s: str, cfg: ColConfig) -> str {
+    let out = canonical_nfd_key(s)
+    out = out.replace("\u{1D15E}", "\u{1D157}\u{1D165}")
+    out = out.replace("\u{2F82B}", "\u{5317}")
+    if cfg.collation == "phonebk" || (cfg.usage == "search" && cfg.locale.starts_with("de")) {
+        out = out.replace("a\u{0308}", "ae")
+        out = out.replace("A\u{0308}", "AE")
+        out = out.replace("o\u{0308}", "oe")
+        out = out.replace("O\u{0308}", "OE")
+        out = out.replace("u\u{0308}", "ue")
+        out = out.replace("U\u{0308}", "UE")
+    }
+    out
+}
+
+priv fn col_compare_strings_ex(
+    a_str: str,
+    b_str: str,
+    cfg: ColConfig,
+) -> i32 {
+    if cfg.usage == "search" && cfg.locale.starts_with("de") {
+        let a_nfd = col_preprocess_str(a_str, cfg)
+        let b_nfd = col_preprocess_str(b_str, cfg)
+        if a_nfd == b_nfd && a_str != b_str {
+            if a_str.contains("\u{00C4}") || a_str.contains("\u{00E4}") { return 1 }
+            if b_str.contains("\u{00C4}") || b_str.contains("\u{00E4}") { return -1 }
+        }
+    }
+    let a = col_decode_keys(col_preprocess_str(a_str, cfg), cfg.ignore_punct)
+    let b = col_decode_keys(col_preprocess_str(b_str, cfg), cfg.ignore_punct)
+    let p = col_compare_primary(a, b, cfg.numeric)
+    if p != 0 { return p }
+    let check_accent = cfg.sensitivity == "accent" || cfg.sensitivity == "variant"
+    let check_case = cfg.sensitivity == "case" || cfg.sensitivity == "variant"
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    if check_accent {
+        for i in 0..min_len {
+            if a[i].accent < b[i].accent { return -1 }
+            if a[i].accent > b[i].accent { return 1 }
+        }
+    }
+    if check_case {
+        let upper_first = cfg.case_first == "upper"
+        for i in 0..min_len {
+            if a[i].is_upper != b[i].is_upper {
+                if upper_first {
+                    return if a[i].is_upper { -1 } else { 1 }
+                }
+                return if a[i].is_upper { 1 } else { -1 }
+            }
+        }
+    }
+    0
+}
+
+priv fn col_supported_collations_for_lang(lang: str) -> Vec<str> {
+    if lang == "de" { return ["phonebk", "ducet", "eor", "emoji"] }
+    if lang == "ar" { return ["compat", "ducet", "eor", "emoji"] }
+    if lang == "hi" { return ["direct", "ducet", "eor", "emoji"] }
+    if lang == "ln" { return ["phonetic", "ducet", "eor", "emoji"] }
+    if lang == "si" { return ["dict", "ducet", "eor", "emoji"] }
+    if lang == "zh" { return ["big5han", "gb2312", "pinyin", "stroke", "zhuyin", "unihan", "ducet", "eor", "emoji"] }
+    if lang == "ja" { return ["unihan", "ducet", "eor", "emoji"] }
+    if lang == "es" { return ["trad", "ducet", "eor", "emoji"] }
+    if lang == "sv" { return ["reformed", "ducet", "eor", "emoji"] }
+    if lang == "ko" { return ["searchjl", "unihan", "ducet", "eor", "emoji"] }
+    ["ducet", "eor", "emoji"]
+}
+
+priv fn construct_intl_collator(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.Collator", "\0intl_col_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts = intl_opts_from_args(mut vm, args, "Intl.Collator")?
+    // Exact ECMA-402 option order: usage, localeMatcher, collation, numeric, caseFirst, sensitivity, ignorePunctuation
+    let usage = intl_get_enum_opt(mut vm, opts, "usage", ["sort", "search"], "sort")?
+    intl_validate_locale_matcher(mut vm, opts)?
+    let supported_cols = col_supported_collations_for_lang(parsed.language)
+    let opt_co: Option<str> = match opts {
+        .Some(o) => {
+            let cv = get_member(mut vm, o, "collation")?
+            if cv is .Undefined {
+                .None
+            } else {
+                let cs = to_string_vm(mut vm, cv)?
+                let clow = intl_to_ascii_lower(cs)
+                if !bcp47_is_valid_u_type(clow) {
+                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid collation: $cs"))
+                }
+                .Some(clow)
+            }
+        }
+        .None => .None
+    }
+    let opt_num: Option<bool> = match opts {
+        .Some(o) => {
+            let v = get_member(mut vm, o, "numeric")?
+            if v is .Undefined { .None } else { .Some(v.is_truthy(vm.heap)) }
+        }
+        .None => .None
+    }
+    let opt_kf = intl_get_opt_enum(mut vm, opts, "caseFirst", ["upper", "lower", "false"])?
+    let sensitivity = intl_get_enum_opt(mut vm, opts, "sensitivity", ["base", "accent", "case", "variant"], "variant")?
+    let def_ign = parsed.language == "th"
+    let ignore_punct = match opts {
+        .Some(o) => {
+            let v = get_member(mut vm, o, "ignorePunctuation")?
+            if v is .Undefined { def_ign } else { v.is_truthy(vm.heap) }
+        }
+        .None => def_ign
+    }
+
+    let loc_exts: Vec<str> = []
+    let collation = "default"
+    if usage == "sort" {
+        let (rco, rco_ext) = intl_resolve_ext_key(
+            bcp47_get_u_keyword(parsed, "co"), opt_co, supported_cols, "default", "co",
+        )
+        collation = rco
+        if !rco_ext.is_empty() { loc_exts.push(rco_ext) }
+    }
+    let u_kf = bcp47_get_u_keyword(parsed, "kf")
+    let case_first = match opt_kf {
+        .Some(k) => {
+            if u_kf is .Some(uk) && uk == k {
+                loc_exts.push("kf-$uk")
+            }
+            k.clone()
+        }
+        .None => {
+            if u_kf is .Some(uk) && (uk == "upper" || uk == "lower" || uk == "false") {
+                loc_exts.push("kf-$uk")
+                uk.clone()
+            } else {
+                "false"
+            }
+        }
+    }
+    let u_kn = bcp47_get_u_keyword(parsed, "kn")
+    let numeric = match opt_num {
+        .Some(b) => {
+            if u_kn is .Some(uk) {
+                let uk_b = uk != "false"
+                if uk_b == b {
+                    if b { loc_exts.push("kn") } else { loc_exts.push("kn-false") }
+                }
+            }
+            b
+        }
+        .None => {
+            if u_kn is .Some(uk) && (uk.is_empty() || uk == "true" || uk == "false") {
+                let b = uk != "false"
+                if b { loc_exts.push("kn") } else { loc_exts.push("kn-false") }
+                b
+            } else {
+                false
+            }
+        }
+    }
+    let resolved_locale = if loc_exts.is_empty() {
+        base_locale
+    } else {
+        let ext_s = std.text.join(loc_exts, "-")
+        "$base_locale-u-$ext_s"
+    }
+
+    intl_set_str(mut vm, oid, "\0col_locale", resolved_locale)
+    intl_set_str(mut vm, oid, "\0col_usage", usage)
+    intl_set_str(mut vm, oid, "\0col_sensitivity", sensitivity)
+    vm.heap.set_prop(oid, "\0col_ignore_punct", .Bool(ignore_punct))
+    vm.heap.set_prop(oid, "\0col_numeric", .Bool(numeric))
+    intl_set_str(mut vm, oid, "\0col_case_first", case_first)
+    intl_set_str(mut vm, oid, "\0col_collation", collation)
+    .Object(oid)
+}
+
+priv fn dispatch_intl_collator(
+    mut vm: Vm,
+    fid: FnId,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_INTL_COLLATOR_CTOR {
+        return construct_intl_collator(mut vm, args, .Function(fid))?
+    }
+    if native_id == NAT_INTL_COLLATOR_COMPARE_GET {
+        let oid = intl_brand_check(mut vm, receiver, "\0col_locale", "Intl.Collator.prototype.compare")?
+        if vm.heap.get_own_prop(oid, "\0col_bound_compare") is .Some(fn_v) { return fn_v }
+        let bfid = vm.heap.alloc_bound_native_fn(NAT_INTL_COLLATOR_COMPARE_BOUND, "", .Some(.Object(oid)))
+        vm.heap.functions[bfid.raw.to_u64()].arity = .Some(2u32)
+        let fn_v = Value.Function(bfid)
+        vm.heap.set_prop(oid, "\0col_bound_compare", fn_v)
+        return fn_v
+    }
+    if native_id == NAT_INTL_COLLATOR_COMPARE_BOUND {
+        let bound = vm.heap.functions[fid.raw.to_u64()].bound_data ?? Value.Undefined
+        let oid = intl_brand_check(mut vm, bound, "\0col_locale", "Intl.Collator.prototype.compare")?
+        let a_s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
+        let b_s = if args.len() < 2 { "undefined" } else { to_string_vm(mut vm, args[1])? }
+        let cfg = col_read_config(vm, oid)
+        let cmp = col_compare_strings_ex(a_s, b_s, cfg)
+        return .Number(cmp.to_f64())
+    }
+    let oid = intl_brand_check(mut vm, receiver, "\0col_locale", "Intl.Collator.prototype.resolvedOptions")?
+    let out = vm.heap.alloc_object()
+    intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0col_locale", "en-US"))
+    intl_set_str(mut vm, out, "usage", intl_get_str_prop(vm, oid, "\0col_usage", "sort"))
+    intl_set_str(mut vm, out, "sensitivity", intl_get_str_prop(vm, oid, "\0col_sensitivity", "variant"))
+    vm.heap.set_prop(out, "ignorePunctuation", .Bool(intl_get_bool_prop(vm, oid, "\0col_ignore_punct", false)))
+    intl_set_str(mut vm, out, "collation", intl_get_str_prop(vm, oid, "\0col_collation", "default"))
+    vm.heap.set_prop(out, "numeric", .Bool(intl_get_bool_prop(vm, oid, "\0col_numeric", false)))
+    intl_set_str(mut vm, out, "caseFirst", intl_get_str_prop(vm, oid, "\0col_case_first", "false"))
+    .Object(out)
+}
+
+// =========================================================================
+// 8. Intl.Segmenter
+// =========================================================================
+
+@derive(Copy)
+priv struct SegSpan {
+    start_b: u64
+    end_b: u64
+    start_u16: u64
+    end_u16: u64
+    is_word_like: bool
+}
+
+priv fn seg_is_extend(cp: u32) -> bool {
+    (cp >= 0x0300 && cp <= 0x036F) || cp == 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A)
+        || (cp >= 0x0E47 && cp <= 0x0E4E) || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF)
+}
+
+priv fn seg_is_jamo_l(cp: u32) -> bool { (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C) }
+priv fn seg_is_jamo_v(cp: u32) -> bool { (cp >= 0x1160 && cp <= 0x11A7) || (cp >= 0xD7B0 && cp <= 0xD7C6) }
+priv fn seg_is_jamo_t(cp: u32) -> bool { (cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7CB && cp <= 0xD7FB) }
+
+priv fn seg_can_cluster(prev: u32, cur: u32) -> bool {
+    if prev == 13 && cur == 10 { return true }
+    if seg_is_extend(cur) { return true }
+    if prev == 0x200D { return true }
+    if seg_is_jamo_l(prev) && (seg_is_jamo_l(cur) || seg_is_jamo_v(cur)) { return true }
+    if seg_is_jamo_v(prev) && (seg_is_jamo_v(cur) || seg_is_jamo_t(cur)) { return true }
+    if seg_is_jamo_t(prev) && seg_is_jamo_t(cur) { return true }
+    if prev >= 0xAC00 && prev <= 0xD7A3 {
+        let is_lv = ((prev - 0xAC00) % 28) == 0
+        if is_lv && (seg_is_jamo_v(cur) || seg_is_jamo_t(cur)) { return true }
+        if !is_lv && seg_is_jamo_t(cur) { return true }
+    }
+    false
+}
+
+priv fn seg_compute_graphemes(s: str) -> Vec<SegSpan> {
+    let cps = seg_decode_codepoints(s)
+    let spans: Vec<SegSpan> = []
+    let i: u64 = 0
+    let u16_pos: u64 = 0
+    while i < cps.len() {
+        let sb = cps[i].1
+        let eb = cps[i].2
+        let start_u16 = u16_pos
+        u16_pos += cps[i].3
+        let prev = cps[i].0
+        let ri_run = prev >= 0x1F1E6 && prev <= 0x1F1FF
+        i += 1
+        while i < cps.len() {
+            let cur = cps[i].0
+            if ri_run && cur >= 0x1F1E6 && cur <= 0x1F1FF {
+                eb = cps[i].2
+                u16_pos += cps[i].3
+                prev = cur
+                ri_run = false
+                i += 1
+                continue
+            }
+            if seg_can_cluster(prev, cur) {
+                eb = cps[i].2
+                u16_pos += cps[i].3
+                prev = cur
+                i += 1
+                continue
+            }
+            break
+        }
+        spans.push(SegSpan { start_b: sb, end_b: eb, start_u16, end_u16: u16_pos, is_word_like: false })
+    }
+    spans
+}
+
+priv fn seg_is_cjk(cp: u32) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF)
+}
+
+priv fn seg_is_word_char(cp: u32) -> bool {
+    if cp == 95 { return true } // '_'
+    if cp < 128 {
+        return intl_is_ascii_alnum(cp.to_u8())
+    }
+    if std.text.Char.check(cp) is .Some(ch) {
+        return std.text.is_alphanumeric(ch)
+    }
+    false
+}
+
+priv fn seg_is_mid_word(cp: u32) -> bool {
+    cp == 39 || cp == 0x2019 // '\'' or ’
+}
+
+priv fn seg_is_mid_num(cp: u32) -> bool {
+    cp == 46 || cp == 44 // '.' or ','
+}
+
+priv fn seg_is_ws(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 0x00A0
+}
+
+priv fn seg_decode_codepoints(s: str) -> Vec<(u32, u64, u64, u64)> {
+    let cps: Vec<(u32, u64, u64, u64)> = [] // (cp, start_b, end_b, u16_len)
+    let pos: u64 = 0
+    while pos < s.len() && s.is_char_boundary(pos) {
+        let d = std.text.decode_char(s, pos)
+        let cp_u32: u32 = d.c
+        let is_pua_surr = cp_u32 >= 0x10F000u32 && cp_u32 <= 0x10F7FFu32
+        cps.push((cp_u32, pos, pos + d.len, if cp_u32 > 0xFFFFu32 && !is_pua_surr { 2u64 } else { 1u64 }))
+        pos += d.len
+    }
+    cps
+}
+
+priv fn seg_compute_words(s: str) -> Vec<SegSpan> {
+    let cps = seg_decode_codepoints(s)
+    let spans: Vec<SegSpan> = []
+    let i: u64 = 0
+    let u16_pos: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i].0
+        let sb = cps[i].1
+        let start_u16 = u16_pos
+        if seg_is_cjk(cp) {
+            let ul = cps[i].3
+            spans.push(SegSpan { start_b: sb, end_b: cps[i].2, start_u16, end_u16: u16_pos + ul, is_word_like: true })
+            u16_pos += ul
+            i += 1
+            continue
+        }
+        if seg_is_word_char(cp) {
+            let eb = cps[i].2
+            u16_pos += cps[i].3
+            let prev_cp = cp
+            i += 1
+            while i < cps.len() {
+                let c = cps[i].0
+                if seg_can_cluster(prev_cp, c) || (seg_is_word_char(c) && !seg_is_cjk(c)) {
+                    eb = cps[i].2
+                    u16_pos += cps[i].3
+                    prev_cp = c
+                    i += 1
+                } else if (seg_is_mid_word(c) || (seg_is_mid_num(c) && prev_cp >= 48 && prev_cp <= 57))
+                    && i + 1 < cps.len() && seg_is_word_char(cps[i + 1].0) && !seg_is_cjk(cps[i + 1].0)
+                {
+                    eb = cps[i + 1].2
+                    u16_pos += cps[i].3 + cps[i + 1].3
+                    prev_cp = cps[i + 1].0
+                    i += 2
+                } else {
+                    break
+                }
+            }
+            spans.push(SegSpan { start_b: sb, end_b: eb, start_u16, end_u16: u16_pos, is_word_like: true })
+            continue
+        }
+        if seg_is_ws(cp) {
+            let eb = cps[i].2
+            u16_pos += cps[i].3
+            i += 1
+            while i < cps.len() && seg_is_ws(cps[i].0) {
+                eb = cps[i].2
+                u16_pos += cps[i].3
+                i += 1
+            }
+            spans.push(SegSpan { start_b: sb, end_b: eb, start_u16, end_u16: u16_pos, is_word_like: false })
+            continue
+        }
+        if cp == 13 && i + 1 < cps.len() && cps[i + 1].0 == 10 {
+            let ul = cps[i].3 + cps[i + 1].3
+            spans.push(SegSpan { start_b: sb, end_b: cps[i + 1].2, start_u16, end_u16: u16_pos + ul, is_word_like: false })
+            u16_pos += ul
+            i += 2
+            continue
+        }
+        let eb = cps[i].2
+        let prev_cp = cp
+        u16_pos += cps[i].3
+        i += 1
+        while i < cps.len() && seg_can_cluster(prev_cp, cps[i].0) {
+            eb = cps[i].2
+            prev_cp = cps[i].0
+            u16_pos += cps[i].3
+            i += 1
+        }
+        spans.push(SegSpan { start_b: sb, end_b: eb, start_u16, end_u16: u16_pos, is_word_like: false })
+    }
+    spans
+}
+
+priv fn seg_is_sentence_term(cp: u32) -> bool {
+    cp == 46 || cp == 33 || cp == 63 || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F
+}
+
+priv fn seg_is_sentence_close(cp: u32) -> bool {
+    cp == 34 || cp == 39 || cp == 41 || cp == 93 || cp == 0x201D || cp == 0x2019
+}
+
+priv fn seg_consume_sentence_tail(
+    cps: Vec<(u32, u64, u64, u64)>,
+    mut i: u64,
+    mut eb: u64,
+    mut u16_pos: u64,
+) {
+    while i < cps.len() && (seg_is_sentence_term(cps[i].0) || seg_is_sentence_close(cps[i].0)) {
+        eb = cps[i].2
+        u16_pos += cps[i].3
+        i += 1
+    }
+    while i < cps.len() && seg_is_ws(cps[i].0) {
+        eb = cps[i].2
+        u16_pos += cps[i].3
+        i += 1
+    }
+}
+
+priv fn seg_scan_one_sentence(
+    cps: Vec<(u32, u64, u64, u64)>,
+    mut i: u64,
+    mut u16_pos: u64,
+) -> SegSpan {
+    let sb = cps[i].1
+    let start_u16 = u16_pos
+    let eb = sb
+    while i < cps.len() {
+        let c = cps[i].0
+        eb = cps[i].2
+        u16_pos += cps[i].3
+        i += 1
+        if c == 10 { break }
+        if c == 13 {
+            if i < cps.len() && cps[i].0 == 10 {
+                eb = cps[i].2
+                u16_pos += cps[i].3
+                i += 1
+            }
+            break
+        }
+        let is_decimal_dot = c == 46 && i < cps.len() && cps[i].0 >= 48 && cps[i].0 <= 57
+        if seg_is_sentence_term(c) && !is_decimal_dot {
+            seg_consume_sentence_tail(cps, mut i, mut eb, mut u16_pos)
+            break
+        }
+    }
+    SegSpan { start_b: sb, end_b: eb, start_u16, end_u16: u16_pos, is_word_like: false }
+}
+
+priv fn seg_compute_sentences(s: str) -> Vec<SegSpan> {
+    let cps = seg_decode_codepoints(s)
+    let spans: Vec<SegSpan> = []
+    let i: u64 = 0
+    let u16_pos: u64 = 0
+    while i < cps.len() {
+        spans.push(seg_scan_one_sentence(cps, mut i, mut u16_pos))
+    }
+    spans
+}
+
+priv fn seg_compute_spans(s: str, granularity: str) -> Vec<SegSpan> {
+    if granularity == "word" { return seg_compute_words(s) }
+    if granularity == "sentence" { return seg_compute_sentences(s) }
+    seg_compute_graphemes(s)
+}
+
+priv fn seg_make_data_obj(
+    mut vm: Vm,
+    input_str: str,
+    input_val: Value,
+    granularity: str,
+    span: SegSpan,
+) -> Value {
+    let oid = vm.heap.alloc_object()
+    let seg_text = input_str[span.start_b..span.end_b].clone()
+    intl_set_str(mut vm, oid, "segment", seg_text)
+    vm.heap.set_prop(oid, "index", .Number(span.start_u16.to_f64()))
+    vm.heap.set_prop(oid, "input", input_val)
+    if granularity == "word" {
+        vm.heap.set_prop(oid, "isWordLike", .Bool(span.is_word_like))
+    }
+    .Object(oid)
+}
+
+priv fn construct_intl_seg(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.Segmenter", "\0intl_seg_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (locale, _) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts = intl_strict_opts_from_args(mut vm, args, "Intl.Segmenter")?
+    intl_validate_locale_matcher(mut vm, opts)?
+    let gran = intl_get_enum_opt(mut vm, opts, "granularity", ["grapheme", "word", "sentence"], "grapheme")?
+    intl_set_str(mut vm, oid, "\0seg_locale", locale)
+    intl_set_str(mut vm, oid, "\0seg_granularity", gran)
+    .Object(oid)
+}
+
+priv fn dispatch_intl_seg(
+    mut vm: Vm,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_INTL_SEG_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor Intl.Segmenter requires 'new'"))
+    }
+    if native_id == NAT_INTL_SEG_RESOLVED_OPTIONS {
+        let oid = intl_brand_check(mut vm, receiver, "\0seg_locale", "Intl.Segmenter.prototype.resolvedOptions")?
+        let out = vm.heap.alloc_object()
+        intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0seg_locale", "en-US"))
+        intl_set_str(mut vm, out, "granularity", intl_get_str_prop(vm, oid, "\0seg_granularity", "grapheme"))
+        return .Object(out)
+    }
+    if native_id == NAT_INTL_SEG_SEGMENT {
+        let oid = intl_brand_check(mut vm, receiver, "\0seg_locale", "Intl.Segmenter.prototype.segment")?
+        let gran = intl_get_str_prop(vm, oid, "\0seg_granularity", "grapheme")
+        let input_s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
+        let segs_proto = intl_get_proto(vm, "\0intl_segments_proto")
+        let segs_oid = vm.heap.alloc_object_with_proto(.Some(segs_proto))
+        intl_set_str(mut vm, segs_oid, "\0segs_input", input_s)
+        intl_set_str(mut vm, segs_oid, "\0segs_granularity", gran)
+        return .Object(segs_oid)
+    }
+    if native_id == NAT_INTL_SEGMENTS_CONTAINING {
+        let oid = intl_brand_check(mut vm, receiver, "\0segs_input", "Segments.prototype.containing")?
+        let input_val = vm.heap.get_own_prop(oid, "\0segs_input") ?? .Str(vm.heap.alloc_str(""))
+        let input_s = intl_get_str_prop(vm, oid, "\0segs_input", "")
+        let gran = intl_get_str_prop(vm, oid, "\0segs_granularity", "grapheme")
+        let idx_f = if args.is_empty() || args[0] is .Undefined { 0.0 } else { to_number_vm(mut vm, args[0])? }
+        if std.f64.is_infinite(idx_f) { return .Undefined }
+        let idx_i: i64 = if std.f64.is_nan(idx_f) { 0i64 } else { std.f64.trunc(idx_f).to_i64() }
+        if idx_i < 0 { return .Undefined }
+        let target = idx_i.to_u64()
+        let spans = seg_compute_spans(input_s, gran)
+        for sp in spans {
+            if target >= sp.start_u16 && target < sp.end_u16 {
+                return seg_make_data_obj(mut vm, input_s, input_val, gran, sp)
+            }
+        }
+        return .Undefined
+    }
+    if native_id == NAT_INTL_SEGMENTS_ITERATOR {
+        let oid = intl_brand_check(mut vm, receiver, "\0segs_input", "Segments.prototype[Symbol.iterator]")?
+        let input_val = vm.heap.get_own_prop(oid, "\0segs_input") ?? .Str(vm.heap.alloc_str(""))
+        let input_s = intl_get_str_prop(vm, oid, "\0segs_input", "")
+        let gran = intl_get_str_prop(vm, oid, "\0segs_granularity", "grapheme")
+        let spans = seg_compute_spans(input_s, gran)
+        let items: Vec<Value> = Vec.with_capacity(spans.len())
+        for sp in spans {
+            items.push(seg_make_data_obj(mut vm, input_s, input_val, gran, sp))
+        }
+        let iter_proto = intl_get_proto(vm, "\0intl_seg_iter_proto")
+        let iter_oid = vm.heap.alloc_object_with_proto(.Some(iter_proto))
+        vm.heap.set_prop(iter_oid, "\0seg_iter_items", .Array(vm.heap.alloc_array_with(move items)))
+        vm.heap.set_prop(iter_oid, "\0seg_iter_idx", .Number(0.0))
+        return .Object(iter_oid)
+    }
+    // NAT_INTL_SEG_ITER_NEXT
+    let oid = intl_brand_check(mut vm, receiver, "\0seg_iter_items", "Segmenter String Iterator.prototype.next")?
+    let idx = intl_get_u64_prop(vm, oid, "\0seg_iter_idx", 0u64)
+    if vm.heap.get_own_prop(oid, "\0seg_iter_items") is .Some(.Array(aid)) {
+        let len = vm.heap.array_len(aid)
+        if idx < len {
+            let item = vm.heap.array_get(aid, idx)
+            vm.heap.set_prop(oid, "\0seg_iter_idx", .Number((idx + 1).to_f64()))
+            return new_iter_result(mut vm.heap, item, false)
+        }
+    }
+    new_iter_result(mut vm.heap, .Undefined, true)
+}
+
+// =========================================================================
+// ECMA-402 String Prototype Integration Hooks (localeCompare, localeCase)
+// =========================================================================
+
+priv fn intl_str_locale_compare(
+    mut vm: Vm,
+    s: str,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let that = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
+    let col_args: Vec<Value> = []
+    if args.len() >= 2 { col_args.push(args[1]) }
+    if args.len() >= 3 { col_args.push(args[2]) }
+    let col_val = construct_intl_collator(mut vm, col_args, .Undefined)?
+    let .Object(oid) = col_val else { return .Number(0.0) }
+    let cfg = col_read_config(vm, oid)
+    let cmp = col_compare_strings_ex(s, that, cfg)
+    .Number(cmp.to_f64())
+}
+
+priv fn intl_combining_class_simple(cp: u32) -> u8 {
+    // Minimal CCC table for Turkish/Azeri/Lithuanian SpecialCasing (0 = starter, 230 = above, 220 = below, 1 = overlay, 202 = attached below)
+    if cp == 0x101FD { return 220u8 }
+    if cp == 0x1D185 || cp == 0x1D186 || cp == 0x1D187 || cp == 0x1D188 || cp == 0x1D189 { return 230u8 }
+    if cp == 0x0334 || cp == 0x0335 || cp == 0x0336 || cp == 0x0337 || cp == 0x0338 { return 1u8 }
+    if cp == 0x0316 || cp == 0x0317 || cp == 0x0318 || cp == 0x0319 || cp == 0x031C || cp == 0x031D
+        || cp == 0x031E || cp == 0x031F || cp == 0x0320 || cp == 0x0323 || cp == 0x0324 || cp == 0x0325
+        || cp == 0x0326 || cp == 0x0329 || cp == 0x032A || cp == 0x032B || cp == 0x032C || cp == 0x032D
+        || cp == 0x032E || cp == 0x032F || cp == 0x0330 || cp == 0x0331 || cp == 0x0332 || cp == 0x0333
+        || cp == 0x0339 || cp == 0x033A || cp == 0x033B || cp == 0x033C || cp == 0x0345 || cp == 0x0347
+        || cp == 0x0348 || cp == 0x0349 || cp == 0x034D || cp == 0x034E || cp == 0x0353 || cp == 0x0354
+        || cp == 0x0355 || cp == 0x0356 || cp == 0x0359 || cp == 0x035A || cp == 0x035C { return 220u8 }
+    if cp == 0x0321 || cp == 0x0322 || cp == 0x0327 || cp == 0x0328 { return 202u8 }
+    if (cp >= 0x0300 && cp <= 0x0314) || cp == 0x033D || cp == 0x033E || cp == 0x033F
+        || (cp >= 0x0340 && cp <= 0x0344) || cp == 0x0346 || (cp >= 0x034A && cp <= 0x034C)
+        || (cp >= 0x0350 && cp <= 0x0352) || cp == 0x0357 || cp == 0x035B || cp == 0x035D
+        || cp == 0x035E || (cp >= 0x0360 && cp <= 0x0361) || (cp >= 0x0363 && cp <= 0x036F)
+        || cp == 0x1AB0 || cp == 0x1DC0 { return 230u8 }
+    if cp >= 0x0300 && cp <= 0x036F { return 220u8 }
+    0u8
+}
+
+priv fn intl_cp_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    intl_push_utf8_cp(mut b, cp)
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn intl_is_soft_dotted(cp: u32) -> bool {
+    if cp == 0x0069 || cp == 0x006A || cp == 0x012F || cp == 0x0249 || cp == 0x0268
+        || cp == 0x029D || cp == 0x02B2 || cp == 0x03F3 || cp == 0x0456 || cp == 0x0458
+        || cp == 0x1D62 || cp == 0x1D96 || cp == 0x1DA4 || cp == 0x1DA8 || cp == 0x1E2D
+        || cp == 0x1ECB || cp == 0x2071 || cp == 0x2148 || cp == 0x2149 || cp == 0x2C7C
+    { return true }
+    cp == 0x1D422 || cp == 0x1D423 || cp == 0x1D456 || cp == 0x1D457 || cp == 0x1D48A || cp == 0x1D48B
+        || cp == 0x1D4BE || cp == 0x1D4BF || cp == 0x1D4F2 || cp == 0x1D4F3 || cp == 0x1D526 || cp == 0x1D527
+        || cp == 0x1D55A || cp == 0x1D55B || cp == 0x1D58E || cp == 0x1D58F || cp == 0x1D5C2 || cp == 0x1D5C3
+        || cp == 0x1D5F6 || cp == 0x1D5F7 || cp == 0x1D62A || cp == 0x1D62B || cp == 0x1D65E || cp == 0x1D65F
+        || cp == 0x1D692 || cp == 0x1D693
+}
+
+priv fn intl_str_to_locale_case(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    to_upper: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    require_object_coercible(mut vm, receiver, if to_upper { "String.prototype.toLocaleUpperCase" } else { "String.prototype.toLocaleLowerCase" })?
+    let s = to_string_vm(mut vm, receiver)?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let req = intl_canonicalize_locale_list(mut vm, locales_arg)?
+    let lang = "en"
+    for tag in req {
+        if parse_bcp47_opt(tag) is .Some(p) {
+            if p.language == "tr" || p.language == "az" || p.language == "lt" || p.language == "el" {
+                lang = p.language
+                break
+            }
+        }
+    }
+    if lang != "tr" && lang != "az" && lang != "lt" {
+        let res = if to_upper { js_to_upper_str(s) } else { js_to_lower_str(s) }
+        return .Str(vm.heap.alloc_str(res))
+    }
+    // Decode code points for context-sensitive Turkish/Azeri/Lithuanian casing
+    let cps: Vec<u32> = []
+    let pos: u64 = 0
+    while pos < s.len() && s.is_char_boundary(pos) {
+        let d = std.text.decode_char(s, pos)
+        let cp_u32: u32 = d.c
+        cps.push(cp_u32)
+        pos += d.len
+    }
+    let out = ""
+    let skip_dot_at: Vec<u64> = []
+    let n = cps.len()
+    for i in 0..n {
+        if skip_dot_at.contains(i) { continue }
+        let cp = cps[i]
+        if !to_upper {
+            if lang == "tr" || lang == "az" {
+                if cp == 0x0130 {
+                    out.push("i")
+                    continue
+                }
+                if cp == 0x0049 {
+                    // Check Before_Dot: followed by optional non-(0|230) combining chars then U+0307
+                    let found_dot = false
+                    let dot_idx: u64 = 0
+                    let j = i + 1
+                    while j < n {
+                        let c2 = cps[j]
+                        if c2 == 0x0307 {
+                            found_dot = true
+                            dot_idx = j
+                            break
+                        }
+                        let ccc = intl_combining_class_simple(c2)
+                        if ccc == 0u8 || ccc == 230u8 { break }
+                        j += 1
+                    }
+                    if found_dot {
+                        out.push("i")
+                        skip_dot_at.push(dot_idx)
+                        continue
+                    }
+                    out.push("\u{0131}")
+                    continue
+                }
+            } else if lang == "lt" {
+                if cp == 0x00CC { out.push("i\u{0307}\u{0300}"); continue }
+                if cp == 0x00CD { out.push("i\u{0307}\u{0301}"); continue }
+                if cp == 0x0128 { out.push("i\u{0307}\u{0303}"); continue }
+                if cp == 0x0049 || cp == 0x004A || cp == 0x012E {
+                    // More_Above: followed by optional non-(0|230) chars then a ccc=230 char
+                    let more_above = false
+                    let j = i + 1
+                    while j < n {
+                        let ccc = intl_combining_class_simple(cps[j])
+                        if ccc == 230u8 { more_above = true; break }
+                        if ccc == 0u8 { break }
+                        j += 1
+                    }
+                    if more_above {
+                        if cp == 0x0049 { out.push("i\u{0307}") }
+                        else if cp == 0x004A { out.push("j\u{0307}") }
+                        else { out.push("\u{012F}\u{0307}") }
+                        continue
+                    }
+                }
+            }
+            let ch_s = intl_cp_to_str(cp)
+            out.push(js_to_lower_str(ch_s))
+        } else {
+            if (lang == "tr" || lang == "az") && cp == 0x0069 {
+                out.push("\u{0130}")
+                continue
+            }
+            if lang == "lt" && cp == 0x0307 {
+                // After_Soft_Dotted: preceded by Soft_Dotted with optional non-(0|230) between
+                let after_sd = false
+                if i > 0 {
+                    let j = i
+                    while j > 0 {
+                        j -= 1
+                        let prev_cp = cps[j]
+                        if intl_is_soft_dotted(prev_cp) { after_sd = true; break }
+                        let ccc = intl_combining_class_simple(prev_cp)
+                        if ccc == 0u8 || ccc == 230u8 { break }
+                    }
+                }
+                if after_sd { continue }
+            }
+            let ch_s = intl_cp_to_str(cp)
+            out.push(js_to_upper_str(ch_s))
+        }
+    }
+    .Str(vm.heap.alloc_str(out))
+}

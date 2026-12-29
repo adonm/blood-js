@@ -1,0 +1,1249 @@
+namespace web_js
+
+// =========================================================================
+// ECMA-402 Intl.ListFormat, RelativeTimeFormat, DisplayNames, DurationFormat
+// =========================================================================
+
+// =========================================================================
+// 6. Intl.ListFormat
+// =========================================================================
+
+priv fn intl_string_list_from_iterable(
+    mut vm: Vm,
+    iterable: Value,
+) -> Vec<str> needs { HostBridge } fails { ExecError } {
+    if iterable is .Undefined { return [] }
+    let method = get_member(mut vm, iterable, "\0sym:${vm.sym_iterator.raw}")?
+    if !is_callable_value(vm, method) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "List argument is not iterable"))
+    }
+    let iter = invoke_value(mut vm, method, iterable, [])?
+    if !is_js_object_like(iter) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator is not an object"))
+    }
+    let next_fn = get_member(mut vm, iter, "next")?
+    let out: Vec<str> = []
+    let guard: u64 = 0
+    while guard < 100_000 {
+        let step = iterator_step_value_direct(mut vm, iter, next_fn)?
+        let .Some(val) = step else { break }
+        let .Str(sid) = val else {
+            iterator_close_on_error(mut vm, iter)
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterable yielded non-string element"))
+        }
+        out.push(vm.heap.get_str(sid))
+        guard += 1
+    }
+    out
+}
+
+priv fn lf_separators(lang: str, lf_type: str, style: str) -> (str, str, str) {
+    if lf_type == "unit" {
+        if style == "narrow" { return (" ", " ", " ") }
+        if lang == "es" {
+            if style == "long" { return (" y ", ", ", " y ") }
+            if style == "short" { return (" y ", ", ", ", ") }
+        }
+        return (", ", ", ", ", ")
+    }
+    if lf_type == "disjunction" {
+        if lang == "de" { return (" oder ", ", ", " oder ") }
+        if lang == "fr" { return (" ou ", ", ", " ou ") }
+        if lang == "es" { return (" o ", ", ", " o ") }
+        return (" or ", ", ", ", or ")
+    }
+    // conjunction
+    if style == "narrow" { return (", ", ", ", ", ") }
+    if lang == "de" { return (" und ", ", ", " und ") }
+    if lang == "fr" { return (" et ", ", ", " et ") }
+    if lang == "es" { return (" y ", ", ", " y ") }
+    if lang == "ja" || lang == "zh" { return ("、", "、", "、") }
+    if style == "short" { return (" & ", ", ", ", & ") }
+    (" and ", ", ", ", and ")
+}
+
+priv fn lf_format_parts(lang: str, lf_type: str, style: str, items: Vec<str>) -> Vec<(str, str)> {
+    let n = items.len()
+    if n == 0 { return [] }
+    if n == 1 { return [("element", items[0].clone())] }
+    let (two_sep, mid_sep, end_sep) = lf_separators(lang, lf_type, style)
+    if n == 2 {
+        return [("element", items[0].clone()), ("literal", two_sep), ("element", items[1].clone())]
+    }
+    let parts: Vec<(str, str)> = []
+    for i in 0..n {
+        if i > 0 {
+            let sep = if i == n - 1 { end_sep.clone() } else { mid_sep.clone() }
+            parts.push(("literal", sep))
+        }
+        parts.push(("element", items[i].clone()))
+    }
+    parts
+}
+
+priv fn construct_intl_lf(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.ListFormat", "\0intl_lf_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts = intl_strict_opts_from_args(mut vm, args, "Intl.ListFormat")?
+    intl_validate_locale_matcher(mut vm, opts)?
+    let lf_type = intl_get_enum_opt(mut vm, opts, "type", ["conjunction", "disjunction", "unit"], "conjunction")?
+    let style = intl_get_enum_opt(mut vm, opts, "style", ["long", "short", "narrow"], "long")?
+    intl_set_str(mut vm, oid, "\0lf_locale", locale)
+    intl_set_str(mut vm, oid, "\0lf_lang", parsed.language)
+    intl_set_str(mut vm, oid, "\0lf_type", lf_type)
+    intl_set_str(mut vm, oid, "\0lf_style", style)
+    .Object(oid)
+}
+
+priv fn dispatch_intl_lf(
+    mut vm: Vm,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_INTL_LF_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor Intl.ListFormat requires 'new'"))
+    }
+    let oid = intl_brand_check(mut vm, receiver, "\0lf_locale", "Intl.ListFormat.prototype")?
+    let lang = intl_get_str_prop(vm, oid, "\0lf_lang", "en")
+    let lf_type = intl_get_str_prop(vm, oid, "\0lf_type", "conjunction")
+    let style = intl_get_str_prop(vm, oid, "\0lf_style", "long")
+    if native_id == NAT_INTL_LF_FORMAT || native_id == NAT_INTL_LF_FORMAT_TO_PARTS {
+        let list_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        let items = intl_string_list_from_iterable(mut vm, list_arg)?
+        let parts = lf_format_parts(lang, lf_type, style, items)
+        if native_id == NAT_INTL_LF_FORMAT {
+            return .Str(vm.heap.alloc_str(intl_join_parts(parts)))
+        }
+        return intl_make_parts_array(mut vm, parts)
+    }
+    let out = vm.heap.alloc_object()
+    intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0lf_locale", "en-US"))
+    intl_set_str(mut vm, out, "type", lf_type)
+    intl_set_str(mut vm, out, "style", style)
+    .Object(out)
+}
+
+// =========================================================================
+// 7. Intl.RelativeTimeFormat
+// =========================================================================
+
+priv fn rtf_canonical_unit(raw: str) -> Option<str> {
+    let table: Vec<(str, str)> = [
+        ("year", "year"), ("years", "year"),
+        ("quarter", "quarter"), ("quarters", "quarter"),
+        ("month", "month"), ("months", "month"),
+        ("week", "week"), ("weeks", "week"),
+        ("day", "day"), ("days", "day"),
+        ("hour", "hour"), ("hours", "hour"),
+        ("minute", "minute"), ("minutes", "minute"),
+        ("second", "second"), ("seconds", "second"),
+    ]
+    intl_lookup_pair(table, raw)
+}
+
+priv fn rtf_auto_phrase(unit: str, val: f64, style: str) -> Option<str> {
+    if val != -1.0 && val != 0.0 && val != 1.0 { return .None }
+    let key = "$unit:${val.to_i64()}"
+    if style == "short" || style == "narrow" {
+        let short_tbl: Vec<(str, str)> = [
+            ("second:0", "now"),
+            ("day:-1", "yesterday"), ("day:0", "today"), ("day:1", "tomorrow"),
+            ("week:-1", "last wk."), ("week:0", "this wk."), ("week:1", "next wk."),
+            ("month:-1", "last mo."), ("month:0", "this mo."), ("month:1", "next mo."),
+            ("quarter:-1", "last qtr."), ("quarter:0", "this qtr."), ("quarter:1", "next qtr."),
+            ("year:-1", "last yr."), ("year:0", "this yr."), ("year:1", "next yr."),
+            ("hour:0", "this hour"), ("minute:0", "this minute"),
+        ]
+        return intl_lookup_pair(short_tbl, key)
+    }
+    let long_tbl: Vec<(str, str)> = [
+        ("second:0", "now"),
+        ("day:-1", "yesterday"), ("day:0", "today"), ("day:1", "tomorrow"),
+        ("week:-1", "last week"), ("week:0", "this week"), ("week:1", "next week"),
+        ("month:-1", "last month"), ("month:0", "this month"), ("month:1", "next month"),
+        ("quarter:-1", "last quarter"), ("quarter:0", "this quarter"), ("quarter:1", "next quarter"),
+        ("year:-1", "last year"), ("year:0", "this year"), ("year:1", "next year"),
+        ("hour:0", "this hour"), ("minute:0", "this minute"),
+    ]
+    intl_lookup_pair(long_tbl, key)
+}
+
+priv fn rtf_unit_label(lang: str, unit: str, style: str, is_one: bool, pl_cat: str) -> (str, bool) {
+    if lang == "pl" {
+        let is_few = pl_cat == "few"
+        let is_other = pl_cat == "other"
+        if style == "narrow" {
+            let tbl: Vec<(str, str)> = [
+                ("year", if is_one { "rok" } else if is_few { "lata" } else if is_other { "roku" } else { "lat" }),
+                ("quarter", "kw."), ("month", "mies."),
+                ("week", if is_one { "tydz." } else { "tyg." }),
+                ("day", if is_one { "dzień" } else if is_other { "dnia" } else { "dni" }),
+                ("hour", "g."), ("minute", "min"), ("second", "s"),
+            ]
+            return (intl_lookup_pair(tbl, unit) ?? unit.clone(), true)
+        }
+        if style == "short" {
+            let tbl: Vec<(str, str)> = [
+                ("year", if is_one { "rok" } else if is_few { "lata" } else if is_other { "roku" } else { "lat" }),
+                ("quarter", "kw."), ("month", "mies."),
+                ("week", if is_one { "tydz." } else { "tyg." }),
+                ("day", if is_one { "dzień" } else if is_other { "dnia" } else { "dni" }),
+                ("hour", "godz."), ("minute", "min"), ("second", "sek."),
+            ]
+            return (intl_lookup_pair(tbl, unit) ?? unit.clone(), true)
+        }
+        let tbl: Vec<(str, str)> = [
+            ("year", if is_one { "rok" } else if is_few { "lata" } else if is_other { "roku" } else { "lat" }),
+            ("quarter", if is_one { "kwartał" } else if is_few { "kwartały" } else if is_other { "kwartału" } else { "kwartałów" }),
+            ("month", if is_one { "miesiąc" } else if is_few { "miesiące" } else if is_other { "miesiąca" } else { "miesięcy" }),
+            ("week", if is_one { "tydzień" } else if is_few { "tygodnie" } else if is_other { "tygodnia" } else { "tygodni" }),
+            ("day", if is_one { "dzień" } else if is_other { "dnia" } else { "dni" }),
+            ("hour", if is_one { "godzinę" } else if is_few || is_other { "godziny" } else { "godzin" }),
+            ("minute", if is_one { "minutę" } else if is_few || is_other { "minuty" } else { "minut" }),
+            ("second", if is_one { "sekundę" } else if is_few || is_other { "sekundy" } else { "sekund" }),
+        ]
+        return (intl_lookup_pair(tbl, unit) ?? unit.clone(), true)
+    }
+    if style == "narrow" {
+        let tbl: Vec<(str, str)> = [
+            ("year", "y"), ("quarter", "q"), ("month", "mo"), ("week", "w"),
+            ("day", "d"), ("hour", "h"), ("minute", "m"), ("second", "s"),
+        ]
+        return (intl_lookup_pair(tbl, unit) ?? unit.clone(), unit == "month")
+    }
+    if style == "short" {
+        let tbl: Vec<(str, str)> = [
+            ("year", if is_one { "yr." } else { "yr." }),
+            ("quarter", if is_one { "qtr." } else { "qtrs." }),
+            ("month", "mo."), ("week", "wk."),
+            ("day", if is_one { "day" } else { "days" }),
+            ("hour", "hr."), ("minute", "min."), ("second", "sec."),
+        ]
+        return (intl_lookup_pair(tbl, unit) ?? unit.clone(), true)
+    }
+    (if is_one { unit.clone() } else { "${unit}s" }, true)
+}
+
+priv struct RtfConfig {
+    lang: str
+    ns: str
+    style: str
+    numeric: str
+}
+
+priv fn rtf_format_parts(
+    cfg: RtfConfig,
+    val: f64,
+    unit: str,
+) -> Vec<(str, str, Option<str>)> {
+    if cfg.numeric == "auto" {
+        if rtf_auto_phrase(unit, val, cfg.style) is .Some(phrase) {
+            return [("literal", phrase, .None)]
+        }
+    }
+    let is_neg = val < 0.0 || (val == 0.0 && (1.0 / val) < 0.0)
+    let abs_v = std.f64.abs(val)
+    let (group_sep, dec_sep, _) = nf_locale_seps(cfg.lang)
+    let use_grp = if cfg.lang == "pl" { "min2" } else { "auto" }
+    let (ri, rf) = nf_round_decimal_digits_ex(abs_v, is_neg, 3u64, "halfExpand", 1u64)
+    let tf = nf_trim_frac(rf, 0u64)
+    let num_parts: Vec<(str, str)> = []
+    nf_emit_core_rounded(ri, tf, 1u64, group_sep, dec_sep, use_grp, mut num_parts)
+    let pl_i = std.text.parse_u64(ri) catch { std.Malformed | std.Overflow => 0u64 }
+    let pl_cat = pr_select_slavic(pl_i, tf.len(), true)
+    let (u_lbl, u_space) = rtf_unit_label(cfg.lang, unit, cfg.style, abs_v == 1.0, pl_cat)
+    let gap = if u_space { " " } else { "" }
+    let out: Vec<(str, str, Option<str>)> = []
+    if !is_neg {
+        let prefix = if cfg.lang == "pl" { "za " } else { "in " }
+        out.push(("literal", prefix, .None))
+        for np in num_parts {
+            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, cfg.ns) } else { np.1.clone() }
+            out.push((np.0.clone(), v, .Some(unit.clone())))
+        }
+        out.push(("literal", "$gap$u_lbl", .None))
+    } else {
+        for np in num_parts {
+            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, cfg.ns) } else { np.1.clone() }
+            out.push((np.0.clone(), v, .Some(unit.clone())))
+        }
+        let suffix = if cfg.lang == "pl" { "$gap$u_lbl temu" } else { "$gap$u_lbl ago" }
+        out.push(("literal", suffix, .None))
+    }
+    out
+}
+
+priv fn construct_intl_rtf(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.RelativeTimeFormat", "\0intl_rtf_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts = intl_opts_from_args(mut vm, args, "Intl.RelativeTimeFormat")?
+    // Exact ECMA-402 option order: localeMatcher, numberingSystem, style, numeric
+    let (locale, ns) = intl_resolve_locale_numsys(mut vm, opts, base_locale, parsed)?
+    let style = intl_get_enum_opt(mut vm, opts, "style", ["long", "short", "narrow"], "long")?
+    let numeric = intl_get_enum_opt(mut vm, opts, "numeric", ["always", "auto"], "always")?
+    intl_set_str(mut vm, oid, "\0rtf_locale", locale)
+    intl_set_str(mut vm, oid, "\0rtf_lang", parsed.language)
+    intl_set_str(mut vm, oid, "\0rtf_ns", ns)
+    intl_set_str(mut vm, oid, "\0rtf_numeric", numeric)
+    intl_set_str(mut vm, oid, "\0rtf_style", style)
+    .Object(oid)
+}
+
+priv fn dispatch_intl_rtf(
+    mut vm: Vm,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_INTL_RTF_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor Intl.RelativeTimeFormat requires 'new'"))
+    }
+    let oid = intl_brand_check(mut vm, receiver, "\0rtf_locale", "Intl.RelativeTimeFormat.prototype")?
+    let lang = intl_get_str_prop(vm, oid, "\0rtf_lang", "en")
+    let ns = intl_get_str_prop(vm, oid, "\0rtf_ns", "latn")
+    let numeric = intl_get_str_prop(vm, oid, "\0rtf_numeric", "always")
+    let style = intl_get_str_prop(vm, oid, "\0rtf_style", "long")
+    if native_id == NAT_INTL_RTF_FORMAT || native_id == NAT_INTL_RTF_FORMAT_TO_PARTS {
+        let num = if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0])? }
+        if !std.f64.is_finite(num) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()"))
+        }
+        let unit_raw = if args.len() < 2 { "undefined" } else { to_string_vm(mut vm, args[1])? }
+        let .Some(unit) = rtf_canonical_unit(unit_raw) else {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid unit argument for format(): $unit_raw"))
+        }
+        let cfg = RtfConfig { lang: lang, ns: ns, style: style, numeric: numeric }
+        let parts = rtf_format_parts(cfg, num, unit)
+        if native_id == NAT_INTL_RTF_FORMAT {
+            let text = ""
+            for p in parts { text.push(p.1) }
+            return .Str(vm.heap.alloc_str(text))
+        }
+        let arr: Vec<Value> = Vec.with_capacity(parts.len())
+        for p in parts {
+            let poid = vm.heap.alloc_object()
+            intl_set_str(mut vm, poid, "type", p.0)
+            intl_set_str(mut vm, poid, "value", p.1)
+            if p.2 is .Some(u) { intl_set_str(mut vm, poid, "unit", u) }
+            arr.push(.Object(poid))
+        }
+        return .Array(vm.heap.alloc_array_with(move arr))
+    }
+    let out = vm.heap.alloc_object()
+    intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0rtf_locale", "en-US"))
+    intl_set_str(mut vm, out, "style", style)
+    intl_set_str(mut vm, out, "numeric", numeric)
+    intl_set_str(mut vm, out, "numberingSystem", ns)
+    .Object(out)
+}
+
+// =========================================================================
+// 9. Intl.DisplayNames
+// =========================================================================
+
+priv fn dn_lookup_date_time_field(code: str, style: str) -> Option<str> {
+    if style == "narrow" {
+        let tbl: Vec<(str, str)> = [
+            ("era", "era"), ("year", "yr"), ("quarter", "qtr"), ("month", "mo"),
+            ("weekOfYear", "wk"), ("weekday", "day of the week"), ("day", "day"),
+            ("dayPeriod", "AM/PM"), ("hour", "hr"), ("minute", "min"),
+            ("second", "sec"), ("timeZoneName", "zone"),
+        ]
+        return intl_lookup_pair(tbl, code)
+    }
+    if style == "short" {
+        let tbl: Vec<(str, str)> = [
+            ("era", "era"), ("year", "yr."), ("quarter", "qtr."), ("month", "mo."),
+            ("weekOfYear", "wk."), ("weekday", "day of the week"), ("day", "day"),
+            ("dayPeriod", "AM/PM"), ("hour", "hr."), ("minute", "min."),
+            ("second", "sec."), ("timeZoneName", "zone"),
+        ]
+        return intl_lookup_pair(tbl, code)
+    }
+    let tbl: Vec<(str, str)> = [
+        ("era", "era"), ("year", "year"), ("quarter", "quarter"), ("month", "month"),
+        ("weekOfYear", "week"), ("weekday", "day of the week"), ("day", "day"),
+        ("dayPeriod", "AM/PM"), ("hour", "hour"), ("minute", "minute"),
+        ("second", "second"), ("timeZoneName", "time zone"),
+    ]
+    intl_lookup_pair(tbl, code)
+}
+
+priv fn dn_lookup_calendar(code: str) -> Option<str> {
+    let tbl: Vec<(str, str)> = [
+        ("buddhist", "Buddhist Calendar"), ("chinese", "Chinese Calendar"),
+        ("coptic", "Coptic Calendar"), ("dangi", "Dangi Calendar"),
+        ("ethioaa", "Ethiopic Amete Alem Calendar"), ("ethiopic", "Ethiopic Calendar"),
+        ("gregory", "Gregorian Calendar"), ("hebrew", "Hebrew Calendar"),
+        ("indian", "Indian National Calendar"), ("islamic-civil", "Islamic Calendar (tabular, civil epoch)"),
+        ("islamic-tbla", "Islamic Calendar (tabular, astronomical epoch)"),
+        ("islamic-umalqura", "Islamic Calendar (Umm al-Qura)"),
+        ("iso8601", "ISO-8601 Calendar"), ("japanese", "Japanese Calendar"),
+        ("persian", "Persian Calendar"), ("roc", "Minguo Calendar"),
+    ]
+    intl_lookup_pair(tbl, code)
+}
+
+priv fn dn_lookup_region(code: str) -> Option<str> {
+    let tbl: Vec<(str, str)> = [
+        ("US", "United States"), ("GB", "United Kingdom"), ("DE", "Germany"),
+        ("FR", "France"), ("JP", "Japan"), ("CN", "China"), ("CA", "Canada"),
+        ("AU", "Australia"), ("BR", "Brazil"), ("RU", "Russia"), ("IN", "India"),
+        ("MX", "Mexico"), ("ES", "Spain"), ("IT", "Italy"), ("KR", "South Korea"),
+        ("NL", "Netherlands"), ("SE", "Sweden"), ("CH", "Switzerland"), ("PL", "Poland"),
+        ("TR", "Turkey"), ("ZA", "South Africa"), ("NZ", "New Zealand"),
+        ("SG", "Singapore"), ("HK", "Hong Kong SAR China"), ("TW", "Taiwan"),
+        ("IL", "Israel"), ("SA", "Saudi Arabia"), ("AE", "United Arab Emirates"),
+        ("EG", "Egypt"), ("AR", "Argentina"), ("CL", "Chile"), ("CO", "Colombia"),
+        ("IE", "Ireland"), ("PT", "Portugal"), ("AT", "Austria"), ("BE", "Belgium"),
+        ("DK", "Denmark"), ("FI", "Finland"), ("NO", "Norway"), ("GR", "Greece"),
+        ("CZ", "Czechia"), ("HU", "Hungary"), ("RO", "Romania"), ("UA", "Ukraine"),
+        ("TH", "Thailand"), ("VN", "Vietnam"), ("ID", "Indonesia"), ("MY", "Malaysia"),
+        ("PH", "Philippines"), ("419", "Latin America"), ("001", "world"),
+        ("150", "Europe"), ("142", "Asia"), ("002", "Africa"), ("019", "Americas"),
+    ]
+    intl_lookup_pair(tbl, code)
+}
+
+priv fn dn_lookup_script(code: str) -> Option<str> {
+    let tbl: Vec<(str, str)> = [
+        ("Latn", "Latin"), ("Cyrl", "Cyrillic"), ("Arab", "Arabic"),
+        ("Hans", "Simplified"), ("Hant", "Traditional"), ("Jpan", "Japanese"),
+        ("Kore", "Korean"), ("Grek", "Greek"), ("Hebr", "Hebrew"),
+        ("Deva", "Devanagari"), ("Thai", "Thai"), ("Beng", "Bangla"),
+        ("Taml", "Tamil"), ("Telu", "Telugu"), ("Armn", "Armenian"),
+        ("Geor", "Georgian"), ("Khmr", "Khmer"), ("Mymr", "Myanmar"),
+        ("Hira", "Hiragana"), ("Kana", "Katakana"), ("Hang", "Hangul"),
+        ("Hani", "Han"), ("Zyyy", "Common"), ("Zxxx", "Unwritten"),
+    ]
+    intl_lookup_pair(tbl, code)
+}
+
+priv fn dn_lookup_currency(code: str, style: str) -> Option<str> {
+    if style == "short" || style == "narrow" {
+        let sym = nf_currency_symbol(code, if style == "narrow" { "narrowSymbol" } else { "symbol" })
+        if sym != code { return .Some(sym) }
+    }
+    let tbl: Vec<(str, str)> = [
+        ("USD", "US Dollar"), ("EUR", "Euro"), ("GBP", "British Pound"),
+        ("JPY", "Japanese Yen"), ("CNY", "Chinese Yuan"), ("CAD", "Canadian Dollar"),
+        ("AUD", "Australian Dollar"), ("CHF", "Swiss Franc"), ("INR", "Indian Rupee"),
+        ("KRW", "South Korean Won"), ("BRL", "Brazilian Real"), ("MXN", "Mexican Peso"),
+        ("RUB", "Russian Ruble"), ("SEK", "Swedish Krona"), ("NOK", "Norwegian Krone"),
+        ("DKK", "Danish Krone"), ("PLN", "Polish Zloty"), ("TRY", "Turkish Lira"),
+        ("ZAR", "South African Rand"), ("HKD", "Hong Kong Dollar"), ("SGD", "Singapore Dollar"),
+        ("NZD", "New Zealand Dollar"), ("TWD", "New Taiwan Dollar"), ("THB", "Thai Baht"),
+        ("IDR", "Indonesian Rupiah"), ("MYR", "Malaysian Ringgit"), ("PHP", "Philippine Peso"),
+        ("VND", "Vietnamese Dong"), ("ILS", "Israeli New Shekel"), ("SAR", "Saudi Riyal"),
+        ("AED", "United Arab Emirates Dirham"), ("ARS", "Argentine Peso"),
+        ("CLP", "Chilean Peso"), ("CZK", "Czech Koruna"), ("HUF", "Hungarian Forint"),
+        ("BHD", "Bahraini Dinar"), ("KWD", "Kuwaiti Dinar"), ("OMR", "Omani Rial"),
+    ]
+    intl_lookup_pair(tbl, code)
+}
+
+priv fn dn_lookup_language(p: ParsedBcp47, lang_display: str) -> Option<str> {
+    let base_tbl: Vec<(str, str)> = [
+        ("en", "English"), ("fr", "French"), ("de", "German"), ("es", "Spanish"),
+        ("it", "Italian"), ("pt", "Portuguese"), ("ru", "Russian"), ("zh", "Chinese"),
+        ("ja", "Japanese"), ("ko", "Korean"), ("ar", "Arabic"), ("hi", "Hindi"),
+        ("nl", "Dutch"), ("sv", "Swedish"), ("pl", "Polish"), ("tr", "Turkish"),
+        ("vi", "Vietnamese"), ("th", "Thai"), ("he", "Hebrew"), ("id", "Indonesian"),
+        ("cs", "Czech"), ("da", "Danish"), ("fi", "Finnish"), ("el", "Greek"),
+        ("hu", "Hungarian"), ("no", "Norwegian"), ("nb", "Norwegian Bokmål"),
+        ("ro", "Romanian"), ("sk", "Slovak"), ("uk", "Ukrainian"), ("ca", "Catalan"),
+        ("hr", "Croatian"), ("sr", "Serbian"), ("bg", "Bulgarian"), ("fa", "Persian"),
+        ("bn", "Bangla"), ("ta", "Tamil"), ("te", "Telugu"), ("ur", "Urdu"),
+        ("fil", "Filipino"), ("ms", "Malay"), ("sw", "Swahili"), ("af", "Afrikaans"),
+        ("zh-Hans", "Simplified Chinese"), ("zh-Hant", "Traditional Chinese"),
+        ("en-US", "American English"), ("en-GB", "British English"),
+        ("en-AU", "Australian English"), ("en-CA", "Canadian English"),
+        ("fr-CA", "Canadian French"), ("fr-CH", "Swiss French"),
+        ("de-AT", "Austrian German"), ("de-CH", "Swiss High German"),
+        ("es-MX", "Mexican Spanish"), ("es-ES", "European Spanish"),
+        ("es-419", "Latin American Spanish"), ("pt-BR", "Brazilian Portuguese"),
+        ("pt-PT", "European Portuguese"), ("nl-BE", "Flemish"),
+        ("ro-MD", "Moldavian"), ("ar-001", "Modern Standard Arabic"),
+    ]
+    let full = bcp47_base_name(p)
+    if lang_display == "dialect" {
+        if intl_lookup_pair(base_tbl, full) is .Some(name) { return .Some(name) }
+    }
+    let .Some(lang_name) = intl_lookup_pair(base_tbl, p.language) else { return .None }
+    let extras: Vec<str> = []
+    if p.script is .Some(sc) {
+        extras.push(dn_lookup_script(sc) ?? sc.clone())
+    }
+    if p.reg is .Some(rg) {
+        extras.push(dn_lookup_region(rg) ?? rg.clone())
+    }
+    for v in p.variants { extras.push(v.clone()) }
+    if extras.is_empty() { return .Some(lang_name) }
+    let joined = std.text.join(extras, ", ")
+    .Some("$lang_name ($joined)")
+}
+
+priv fn dn_of_impl(
+    mut vm: Vm,
+    oid: ObjId,
+    raw_code: str,
+) -> Value fails { ExecError } {
+    let dn_type = intl_get_str_prop(vm, oid, "\0dn_type", "language")
+    let style = intl_get_str_prop(vm, oid, "\0dn_style", "long")
+    let fallback = intl_get_str_prop(vm, oid, "\0dn_fallback", "code")
+    let lang_display = intl_get_str_prop(vm, oid, "\0dn_lang_display", "dialect")
+    if dn_type == "dateTimeField" {
+        let valid: Vec<str> = [
+            "era", "year", "quarter", "month", "weekOfYear", "weekday",
+            "day", "dayPeriod", "hour", "minute", "second", "timeZoneName",
+        ]
+        if !valid.contains(raw_code) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid dateTimeField code: $raw_code"))
+        }
+        let name = dn_lookup_date_time_field(raw_code, style) ?? raw_code
+        return .Str(vm.heap.alloc_str(name))
+    }
+    if dn_type == "region" {
+        if !bcp47_is_valid_region(raw_code) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid region code: $raw_code"))
+        }
+        let canon = bcp47_canonical_region("und", .None, intl_to_ascii_upper(raw_code))
+        if dn_lookup_region(canon) is .Some(name) { return .Str(vm.heap.alloc_str(name)) }
+        if fallback == "none" { return .Undefined }
+        return .Str(vm.heap.alloc_str(canon))
+    }
+    if dn_type == "script" {
+        if !bcp47_is_valid_script(raw_code) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid script code: $raw_code"))
+        }
+        let canon = intl_to_ascii_title(raw_code)
+        if dn_lookup_script(canon) is .Some(name) { return .Str(vm.heap.alloc_str(name)) }
+        if fallback == "none" { return .Undefined }
+        return .Str(vm.heap.alloc_str(canon))
+    }
+    if dn_type == "currency" {
+        if raw_code.len() != 3 || !intl_all_alpha(raw_code) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid currency code: $raw_code"))
+        }
+        let canon = intl_to_ascii_upper(raw_code)
+        if dn_lookup_currency(canon, style) is .Some(name) { return .Str(vm.heap.alloc_str(name)) }
+        if fallback == "none" { return .Undefined }
+        return .Str(vm.heap.alloc_str(canon))
+    }
+    if dn_type == "calendar" {
+        let low = intl_to_ascii_lower(raw_code)
+        if !bcp47_is_valid_u_type(low) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid calendar code: $raw_code"))
+        }
+        let canon = bcp47_canonical_u_val("ca", low)
+        if dn_lookup_calendar(canon) is .Some(name) { return .Str(vm.heap.alloc_str(name)) }
+        if fallback == "none" { return .Undefined }
+        return .Str(vm.heap.alloc_str(canon))
+    }
+    // type == "language": must be unicode_language_id (no extensions)
+    let .Some(p) = parse_bcp47_opt(raw_code) else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid language code: $raw_code"))
+    }
+    if !p.u_attrs.is_empty() || !p.u_keywords.is_empty() || !p.other_exts.is_empty() || !p.privateuse.is_empty() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid language code with extensions: $raw_code"))
+    }
+    if dn_lookup_language(p, lang_display) is .Some(name) {
+        return .Str(vm.heap.alloc_str(name))
+    }
+    if fallback == "none" { return .Undefined }
+    .Str(vm.heap.alloc_str(bcp47_base_name(p)))
+}
+
+priv fn construct_intl_dn(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.DisplayNames", "\0intl_dn_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (locale, _) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
+    let opts = intl_require_options_obj(mut vm, opts_arg, "Intl.DisplayNames")?
+    intl_validate_locale_matcher(mut vm, .Some(opts))?
+    let style = intl_get_enum_opt(mut vm, .Some(opts), "style", ["narrow", "short", "long"], "long")?
+    let type_opt = intl_get_opt_enum(
+        mut vm, .Some(opts), "type",
+        ["language", "region", "script", "currency", "calendar", "dateTimeField"],
+    )?
+    let .Some(dn_type) = type_opt else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Intl.DisplayNames requires a 'type' option"))
+    }
+    let fallback = intl_get_enum_opt(mut vm, .Some(opts), "fallback", ["code", "none"], "code")?
+    let lang_display = if dn_type == "language" {
+        intl_get_enum_opt(mut vm, .Some(opts), "languageDisplay", ["dialect", "standard"], "dialect")?
+    } else {
+        ""
+    }
+    intl_set_str(mut vm, oid, "\0dn_locale", locale)
+    intl_set_str(mut vm, oid, "\0dn_style", style)
+    intl_set_str(mut vm, oid, "\0dn_type", dn_type)
+    intl_set_str(mut vm, oid, "\0dn_fallback", fallback)
+    if dn_type == "language" {
+        intl_set_str(mut vm, oid, "\0dn_lang_display", lang_display)
+    }
+    .Object(oid)
+}
+
+priv fn dispatch_intl_dn(
+    mut vm: Vm,
+    op: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if op == INTL_OP_DN_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor Intl.DisplayNames requires 'new'"))
+    }
+    if op == INTL_OP_DN_OF {
+        let oid = intl_brand_check(mut vm, receiver, "\0dn_type", "Intl.DisplayNames.prototype.of")?
+        let code_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        let raw_code = to_string_vm(mut vm, code_arg)?
+        return dn_of_impl(mut vm, oid, raw_code)?
+    }
+    // INTL_OP_DN_RESOLVED_OPTIONS
+    let oid = intl_brand_check(mut vm, receiver, "\0dn_type", "Intl.DisplayNames.prototype.resolvedOptions")?
+    let dn_type = intl_get_str_prop(vm, oid, "\0dn_type", "language")
+    let out = vm.heap.alloc_object()
+    intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0dn_locale", "en-US"))
+    intl_set_str(mut vm, out, "style", intl_get_str_prop(vm, oid, "\0dn_style", "long"))
+    intl_set_str(mut vm, out, "type", dn_type)
+    intl_set_str(mut vm, out, "fallback", intl_get_str_prop(vm, oid, "\0dn_fallback", "code"))
+    if dn_type == "language" {
+        intl_set_str(mut vm, out, "languageDisplay", intl_get_str_prop(vm, oid, "\0dn_lang_display", "dialect"))
+    }
+    .Object(out)
+}
+
+// =========================================================================
+// 10. Intl.DurationFormat
+// =========================================================================
+
+priv fn df_unit_names() -> Vec<str> {
+    [
+        "years", "months", "weeks", "days", "hours",
+        "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds",
+    ]
+}
+
+priv fn df_unit_singular(u: str) -> str {
+    u[0..(u.len() - 1)].clone()
+}
+
+priv fn df_get_unit_options(
+    mut vm: Vm,
+    unit: str,
+    opts: Option<Value>,
+    base_style: str,
+    styles_list: Vec<str>,
+    digital_base: str,
+    prev_style: str,
+    two_digit_hours: bool,
+) -> (str, str) needs { HostBridge } fails { ExecError } {
+    let style_opt = intl_get_opt_enum(mut vm, opts, unit, styles_list)?
+    let display_default = "always"
+    let style: str = match style_opt {
+        .Some(s) => s.clone()
+        .None => {
+            if base_style == "digital" {
+                if unit != "hours" && unit != "minutes" && unit != "seconds" {
+                    display_default = "auto"
+                }
+                if unit == "hours" { display_default = "auto" }
+                digital_base.clone()
+            } else if prev_style == "fractional" || prev_style == "numeric" || prev_style == "2-digit" {
+                display_default = "auto"
+                if unit == "minutes" || unit == "seconds" {
+                    "2-digit"
+                } else {
+                    "numeric"
+                }
+            } else {
+                display_default = "auto"
+                base_style.clone()
+            }
+        }
+    }
+    let eff_style = if style == "numeric" && unit == "hours" && two_digit_hours {
+        "numeric"
+    } else {
+        style
+    }
+    let is_sub_sec = unit == "milliseconds" || unit == "microseconds" || unit == "nanoseconds"
+    if eff_style == "numeric" && is_sub_sec {
+        // Sub-second numeric style is "fractional" internally for cascade checking
+        display_default = "auto"
+    }
+    let display_key = "${unit}Display"
+    let display_opt = intl_get_opt_enum(mut vm, opts, display_key, ["auto", "always"])?
+    if display_opt is .Some(d) {
+        if d == "always" && eff_style == "numeric" && is_sub_sec {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Cannot set ${display_key} to 'always' with numeric style"))
+        }
+    }
+    if prev_style == "fractional" || prev_style == "numeric" || prev_style == "2-digit" {
+        if eff_style != "numeric" && eff_style != "2-digit" {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid style '$eff_style' for '$unit' after '$prev_style'"))
+        }
+        if unit == "minutes" || unit == "seconds" {
+            if style_opt is .None {
+                // Already set to 2-digit above
+            }
+        }
+    }
+    let display = match display_opt {
+        .Some(d) => d.clone()
+        .None => display_default.clone()
+    }
+    (eff_style, display)
+}
+
+priv fn df_f64_abs_to_bigint(n_in: f64) -> std.bigint.BigInt {
+    let n = std.f64.abs(n_in)
+    if !std.f64.is_finite(n) || n == 0.0 { return std.bigint.BigInt.zero() }
+    let bits = std.f64.to_bits(n)
+    let exp = ((bits >> 52u64) & 0x7FFu64).to_i64() - 1023
+    let sig: u64 = (1u64 << 52u64) | (bits & 0xFFFFFFFFFFFFFu64)
+    if exp >= 52 {
+        std.bigint.BigInt.from_u64(sig).shl((exp - 52).to_u64())
+    } else if exp >= 0 {
+        std.bigint.BigInt.from_u64(sig >> (52 - exp).to_u64())
+    } else {
+        std.bigint.BigInt.zero()
+    }
+}
+
+priv fn df_is_valid_duration(vals: Vec<f64>) -> bool {
+    let sign: i32 = 0
+    for v in vals {
+        if v < 0.0 {
+            if sign > 0 { return false }
+            sign = -1
+        } else if v > 0.0 {
+            if sign < 0 { return false }
+            sign = 1
+        }
+    }
+    let max32 = 4294967296.0
+    if std.f64.abs(vals[0]) >= max32 || std.f64.abs(vals[1]) >= max32 || std.f64.abs(vals[2]) >= max32 {
+        return false
+    }
+    // Exact normalized nanoseconds check: |total_ns| < 2^53 * 10^9
+    let total_ns = df_f64_abs_to_bigint(vals[3]).mul(std.bigint.BigInt.from_u64(86_400_000_000_000u64))
+        .add(df_f64_abs_to_bigint(vals[4]).mul(std.bigint.BigInt.from_u64(3_600_000_000_000u64)))
+        .add(df_f64_abs_to_bigint(vals[5]).mul(std.bigint.BigInt.from_u64(60_000_000_000u64)))
+        .add(df_f64_abs_to_bigint(vals[6]).mul(std.bigint.BigInt.from_u64(1_000_000_000u64)))
+        .add(df_f64_abs_to_bigint(vals[7]).mul(std.bigint.BigInt.from_u64(1_000_000u64)))
+        .add(df_f64_abs_to_bigint(vals[8]).mul(std.bigint.BigInt.from_u64(1_000u64)))
+        .add(df_f64_abs_to_bigint(vals[9]))
+    let limit_ns = std.bigint.BigInt.from_u64(9007199254740992u64).mul(std.bigint.BigInt.from_u64(1_000_000_000u64))
+    total_ns < limit_ns
+}
+
+priv fn df_parse_iso_uint(s: str, mut pos: u64) -> Option<(f64, u64)> {
+    let start = pos
+    let acc: f64 = 0.0
+    while pos < s.len() && intl_is_ascii_digit(s.byte(pos)) {
+        acc = acc * 10.0 + (s.byte(pos) - 48u8).to_f64()
+        pos += 1
+    }
+    if pos == start { return .None }
+    .Some((acc, pos - start))
+}
+
+priv fn df_parse_iso_duration(mut vm: Vm, raw: str) -> Vec<f64> fails { ExecError } {
+    if raw.is_empty() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string"))
+    }
+    let pos: u64 = 0
+    let sign: f64 = 1.0
+    if raw.byte(pos) == 43u8 {
+        pos += 1
+    } else if raw.byte(pos) == 45u8 {
+        sign = -1.0
+        pos += 1
+    }
+    if pos >= raw.len() || (raw.byte(pos) != 80u8 && raw.byte(pos) != 112u8) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+    }
+    pos += 1
+    let vals: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let in_time = false
+    let any = false
+    let last_slot: i32 = -1
+    let frac_seen = false
+    while pos < raw.len() {
+        let ch = raw.byte(pos)
+        if ch == 84u8 || ch == 116u8 {
+            if in_time {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+            }
+            in_time = true
+            pos += 1
+            if pos >= raw.len() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+            }
+            continue
+        }
+        if frac_seen {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+        }
+        let .Some(num_res) = df_parse_iso_uint(raw, mut pos) else {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+        }
+        let num = num_res.0
+        let frac = 0.0
+        if pos < raw.len() && (raw.byte(pos) == 46u8 || raw.byte(pos) == 44u8) {
+            if !in_time {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Fractional date unit in duration string"))
+            }
+            pos += 1
+            let .Some(f_res) = df_parse_iso_uint(raw, mut pos) else {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid fractional duration"))
+            }
+            if f_res.1 > 9 {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Too many fractional digits in duration"))
+            }
+            frac = f_res.0 / nf_pow10(f_res.1)
+            frac_seen = true
+        }
+        if pos >= raw.len() {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Missing designator in duration"))
+        }
+        let des = raw.byte(pos)
+        pos += 1
+        let d_up = if des >= 97u8 && des <= 122u8 { des - 32u8 } else { des }
+        let slot: i32 = if !in_time {
+            if d_up == 89u8 { 0 } else if d_up == 77u8 { 1 } else if d_up == 87u8 { 2 } else if d_up == 68u8 { 3 } else { -1 }
+        } else {
+            if d_up == 72u8 { 4 } else if d_up == 77u8 { 5 } else if d_up == 83u8 { 6 } else { -1 }
+        }
+        if slot < 0 || slot <= last_slot {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid unit order in duration"))
+        }
+        last_slot = slot
+        any = true
+        vals[slot.to_u64()] = sign * num
+        if frac > 0.0 {
+            if slot == 4 {
+                let total_ns = std.f64.round(frac * 3600000000000.0)
+                let rem_min = std.f64.floor(total_ns / 60000000000.0)
+                let rem_s = std.f64.floor((total_ns - rem_min * 60000000000.0) / 1000000000.0)
+                let sub = total_ns - rem_min * 60000000000.0 - rem_s * 1000000000.0
+                vals[5] = sign * rem_min
+                vals[6] = sign * rem_s
+                vals[7] = sign * std.f64.floor(sub / 1000000.0)
+                vals[8] = sign * std.f64.floor((sub - std.f64.abs(vals[7]) * 1000000.0) / 1000.0)
+                vals[9] = sign * (sub - std.f64.abs(vals[7]) * 1000000.0 - std.f64.abs(vals[8]) * 1000.0)
+            } else if slot == 5 {
+                let total_ns = std.f64.round(frac * 60000000000.0)
+                let rem_s = std.f64.floor(total_ns / 1000000000.0)
+                let sub = total_ns - rem_s * 1000000000.0
+                vals[6] = sign * rem_s
+                vals[7] = sign * std.f64.floor(sub / 1000000.0)
+                vals[8] = sign * std.f64.floor((sub - std.f64.abs(vals[7]) * 1000000.0) / 1000.0)
+                vals[9] = sign * (sub - std.f64.abs(vals[7]) * 1000000.0 - std.f64.abs(vals[8]) * 1000.0)
+            } else {
+                let total_ns = std.f64.round(frac * 1000000000.0)
+                let ms = std.f64.floor(total_ns / 1000000.0)
+                let us = std.f64.floor((total_ns - ms * 1000000.0) / 1000.0)
+                let ns = total_ns - ms * 1000000.0 - us * 1000.0
+                vals[7] = sign * ms
+                vals[8] = sign * us
+                vals[9] = sign * ns
+            }
+        }
+    }
+    if !any || !df_is_valid_duration(vals) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration string: $raw"))
+    }
+    vals
+}
+
+priv fn df_to_duration_record(mut vm: Vm, input: Value) -> Vec<f64> needs { HostBridge } fails { ExecError } {
+    if input is .Str(sid) {
+        return df_parse_iso_duration(mut vm, vm.heap.get_str(sid))?
+    }
+    if !is_js_object_like(input) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Duration must be an object or string"))
+    }
+    if t_obj_kind(vm, input) == "Duration" {
+        let td = t_read_duration(mut vm, input)?
+        return [
+            td.years, td.months, td.weeks, td.days,
+            td.hours, td.minutes, td.seconds,
+            td.milliseconds, td.microseconds, td.nanoseconds,
+        ]
+    }
+    // ECMA-402 reads duration properties in alphabetical order!
+    let alpha_keys: Vec<(str, u64)> = [
+        ("days", 3u64), ("hours", 4u64), ("microseconds", 8u64), ("milliseconds", 7u64),
+        ("minutes", 5u64), ("months", 1u64), ("nanoseconds", 9u64), ("seconds", 6u64),
+        ("weeks", 2u64), ("years", 0u64),
+    ]
+    let vals: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let any_defined = false
+    for kv in alpha_keys {
+        let v = get_member(mut vm, input, kv.0)?
+        if !(v is .Undefined) {
+            any_defined = true
+            let n = to_number_vm(mut vm, v)?
+            if !std.f64.is_finite(n) || std.f64.trunc(n) != n {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Duration field '${kv.0}' must be a finite integer"))
+            }
+            vals[kv.1] = if n == 0.0 { 0.0 } else { n }
+        }
+    }
+    if !any_defined {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Duration object must have at least one defined unit"))
+    }
+    if !df_is_valid_duration(vals) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid duration record"))
+    }
+    vals
+}
+
+priv fn df_format_subsec_decimal(vals: Vec<f64>, idx: u64, frac_digits: Option<u64>, is_neg_sign: bool, show_sign: bool, min_int: u64, ns: str) -> Vec<(str, str)> {
+    // Combine vals[idx..=9] into integer + fractional string using exact BigInt arithmetic
+    let exp_digits: u64 = if idx == 6 { 9u64 } else if idx == 7 { 6u64 } else { 3u64 }
+    let s_bi = df_f64_abs_to_bigint(vals[6])
+    let ms_bi = df_f64_abs_to_bigint(vals[7])
+    let us_bi = df_f64_abs_to_bigint(vals[8])
+    let ns_bi = df_f64_abs_to_bigint(vals[9])
+    let total_sub = if idx == 6 {
+        s_bi.mul(std.bigint.BigInt.from_u64(1_000_000_000u64))
+            .add(ms_bi.mul(std.bigint.BigInt.from_u64(1_000_000u64)))
+            .add(us_bi.mul(std.bigint.BigInt.from_u64(1_000u64)))
+            .add(ns_bi)
+    } else if idx == 7 {
+        ms_bi.mul(std.bigint.BigInt.from_u64(1_000_000u64))
+            .add(us_bi.mul(std.bigint.BigInt.from_u64(1_000u64)))
+            .add(ns_bi)
+    } else {
+        us_bi.mul(std.bigint.BigInt.from_u64(1_000u64)).add(ns_bi)
+    }
+    let scale_bi = std.bigint.BigInt.from_u64(if idx == 6 { 1_000_000_000u64 } else if idx == 7 { 1_000_000u64 } else { 1_000u64 })
+    let total_int_bi = total_sub.div(scale_bi) catch { std.DivByZero => std.bigint.BigInt.zero() }
+    let rem_bi = total_sub.rem(scale_bi) catch { std.DivByZero => std.bigint.BigInt.zero() }
+    let raw_frac = "$rem_bi"
+    while raw_frac.len() < exp_digits {
+        let z = "0"
+        z.push(raw_frac)
+        raw_frac = z
+    }
+    // Truncate to max_frac = frac_digits ?? 9
+    let max_f = frac_digits ?? 9u64
+    let min_f = frac_digits ?? 0u64
+    let eff_frac = if max_f < raw_frac.len() {
+        raw_frac[0..max_f].clone()
+    } else {
+        let padded = raw_frac.clone()
+        while padded.len() < min_f { padded.push("0") }
+        padded
+    }
+    // Trim trailing zeros down to min_f
+    let trimmed = nf_trim_frac(eff_frac, min_f)
+    let int_s = "$total_int_bi"
+    while int_s.len() < min_int {
+        let z = "0"
+        z.push(int_s)
+        int_s = z
+    }
+    let parts: Vec<(str, str)> = []
+    if show_sign && is_neg_sign {
+        parts.push(("minusSign", "-"))
+    }
+    parts.push(("integer", intl_transliterate_digits(int_s, ns)))
+    if !trimmed.is_empty() {
+        parts.push(("decimal", "."))
+        parts.push(("fraction", intl_transliterate_digits(trimmed, ns)))
+    }
+    parts
+}
+
+priv struct DfUnitFmt {
+    lang: str
+    ns: str
+    unit: str
+    u_style: str
+}
+
+priv fn df_format_unit_parts(
+    fmt: DfUnitFmt,
+    val: f64,
+    show_sign: bool,
+    force_neg_zero: bool,
+) -> Vec<(str, str)> {
+    let eff_val = if force_neg_zero && val == 0.0 { -0.0 } else { val }
+    let sign_disp = if show_sign { "auto" } else { "never" }
+    let cfg = NfConfig {
+        locale: fmt.lang.clone()
+        lang: fmt.lang.clone()
+        ns: fmt.ns.clone()
+        style: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "decimal" } else { "unit" }
+        currency: ""
+        currency_display: "symbol"
+        currency_sign: "standard"
+        unit: df_unit_singular(fmt.unit)
+        unit_display: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "short" } else { fmt.u_style.clone() }
+        use_grouping: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "false" } else { "auto" }
+        min_int: if fmt.u_style == "2-digit" { 2u64 } else { 1u64 }
+        min_frac: 0u64
+        max_frac: 0u64
+        has_frac: true
+        min_sig: 1u64
+        max_sig: 21u64
+        has_sig: false
+        explicit_frac: false
+        sign_display: sign_disp
+        notation: "standard"
+        compact_display: "short"
+        rounding_increment: 1u64
+        rounding_mode: "halfExpand"
+        rounding_priority: "auto"
+        trailing_zero_display: "auto"
+    }
+    let raw_parts = nf_format_parts(cfg, eff_val)
+    let out: Vec<(str, str)> = Vec.with_capacity(raw_parts.len())
+    for p in raw_parts {
+        let v = if p.0 == "integer" || p.0 == "fraction" {
+            intl_transliterate_digits(p.1, fmt.ns)
+        } else {
+            p.1
+        }
+        out.push((p.0.clone(), v))
+    }
+    out
+}
+
+priv fn df_partition_pattern(
+    vm: Vm,
+    oid: ObjId,
+    vals: Vec<f64>,
+) -> Vec<(str, str, Option<str>)> {
+    let lang = intl_get_str_prop(vm, oid, "\0df_lang", "en")
+    let ns = intl_get_str_prop(vm, oid, "\0df_ns", "latn")
+    let df_style = intl_get_str_prop(vm, oid, "\0df_style", "short")
+    let frac_opt: Option<u64> = match vm.heap.get_own_prop(oid, "\0df_frac_digits") {
+        .Some(.Number(n)) => .Some(n.to_u64())
+        _ => .None
+    }
+    let units = df_unit_names()
+    let u_styles: Vec<str> = []
+    let u_displays: Vec<str> = []
+    for u in units {
+        u_styles.push(intl_get_str_prop(vm, oid, "\0df_u_$u", "short"))
+        u_displays.push(intl_get_str_prop(vm, oid, "\0df_d_$u", "auto"))
+    }
+    let any_neg = false
+    for v in vals {
+        if v < 0.0 { any_neg = true }
+    }
+    let groups: Vec<Vec<(str, str, Option<str>)>> = []
+    let need_sep = false
+    let display_neg = true
+    for i in 0..10u64 {
+        let u = units[i]
+        let u_style = u_styles[i]
+        let u_disp = u_displays[i]
+        let u_sing = df_unit_singular(u)
+        let val = vals[i]
+        let done = false
+        let is_combined_frac = false
+        if (i == 6 || i == 7 || i == 8) && u_styles[i + 1] == "numeric" {
+            is_combined_frac = true
+            done = true
+        }
+        let has_nonzero_val = if is_combined_frac {
+            let nz = false
+            for j in i..10u64 {
+                if vals[j] != 0.0 { nz = true }
+            }
+            nz
+        } else {
+            val != 0.0
+        }
+        let display_req = false
+        if i == 5 && need_sep {
+            if u_displays[6] == "always" || vals[6] != 0.0 || vals[7] != 0.0 || vals[8] != 0.0 || vals[9] != 0.0 {
+                display_req = true
+            }
+        }
+        if has_nonzero_val || u_disp != "auto" || display_req {
+            let show_sign = display_neg
+            let force_neg_zero = display_neg && !has_nonzero_val && any_neg
+            display_neg = false
+            let eff_u_style = if need_sep && u_style == "numeric" { "2-digit" } else { u_style.clone() }
+            let unit_parts: Vec<(str, str)> = if is_combined_frac {
+                let min_i: u64 = if eff_u_style == "2-digit" { 2u64 } else { 1u64 }
+                if eff_u_style == "numeric" || eff_u_style == "2-digit" {
+                    df_format_subsec_decimal(vals, i, frac_opt, any_neg, show_sign, min_i, ns)
+                } else {
+                    let dec_p = df_format_subsec_decimal(vals, i, frac_opt, any_neg, show_sign, 1u64, ns)
+                    let is_one = std.f64.abs(val) == 1.0 && (i == 8 && vals[9] == 0.0 || i == 7 && vals[8] == 0.0 && vals[9] == 0.0 || i == 6 && vals[7] == 0.0 && vals[8] == 0.0 && vals[9] == 0.0)
+                    let (ulab, add_sp) = nf_unit_label(u_sing, eff_u_style, is_one)
+                    if add_sp { dec_p.push(("literal", " ")) }
+                    dec_p.push(("unit", ulab))
+                    dec_p
+                }
+            } else {
+                df_format_unit_parts(
+                    DfUnitFmt { lang: lang.clone(), ns: ns.clone(), unit: u.clone(), u_style: eff_u_style },
+                    val, show_sign, force_neg_zero,
+                )
+            }
+            if !need_sep {
+                let grp: Vec<(str, str, Option<str>)> = []
+                for p in unit_parts { grp.push((p.0.clone(), p.1.clone(), .Some(u_sing.clone()))) }
+                groups.push(grp)
+                if u_style == "numeric" || u_style == "2-digit" { need_sep = true }
+            } else {
+                let last_idx = groups.len() - 1
+                groups[last_idx].push(("literal", ":", .None))
+                for p in unit_parts { groups[last_idx].push((p.0.clone(), p.1.clone(), .Some(u_sing.clone()))) }
+            }
+        }
+        if done { break }
+    }
+    let list_style = if df_style == "digital" { "short" } else { df_style }
+    let strs: Vec<str> = Vec.with_capacity(groups.len())
+    for g in groups {
+        let s = ""
+        for p in g { s.push(p.1) }
+        strs.push(s)
+    }
+    let lf_parts = lf_format_parts(lang, "unit", list_style, strs)
+    let out: Vec<(str, str, Option<str>)> = []
+    let g_idx: u64 = 0
+    for lp in lf_parts {
+        if lp.0 == "element" && g_idx < groups.len() {
+            for p in groups[g_idx] { out.push((p.0.clone(), p.1.clone(), p.2.clone())) }
+            g_idx += 1
+        } else {
+            out.push((lp.0.clone(), lp.1.clone(), .None))
+        }
+    }
+    out
+}
+
+priv fn df_make_parts_array(mut vm: Vm, parts: Vec<(str, str, Option<str>)>) -> Value {
+    let arr: Vec<Value> = Vec.with_capacity(parts.len())
+    for p in parts {
+        let oid = vm.heap.alloc_object()
+        intl_set_str(mut vm, oid, "type", p.0)
+        intl_set_str(mut vm, oid, "value", p.1)
+        if p.2 is .Some(u) { intl_set_str(mut vm, oid, "unit", u) }
+        arr.push(.Object(oid))
+    }
+    .Array(vm.heap.alloc_array_with(move arr))
+}
+
+priv fn construct_intl_df(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let oid = intl_ordinary_create(mut vm, new_target, "Intl.DurationFormat", "\0intl_df_proto")?
+    let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+    let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
+    let opts = intl_strict_opts_from_args(mut vm, args, "Intl.DurationFormat")?
+    let (loc_str, ns) = intl_resolve_locale_numsys(mut vm, opts, base_locale, parsed)?
+    let style = intl_get_enum_opt(mut vm, opts, "style", ["long", "short", "narrow", "digital"], "short")?
+    intl_set_str(mut vm, oid, "\0df_locale", loc_str)
+    intl_set_str(mut vm, oid, "\0df_lang", parsed.language)
+    intl_set_str(mut vm, oid, "\0df_ns", ns)
+    intl_set_str(mut vm, oid, "\0df_style", style)
+    let prev = ""
+    let date_styles: Vec<str> = ["long", "short", "narrow"]
+    let time_styles: Vec<str> = ["long", "short", "narrow", "numeric", "2-digit"]
+    let sub_styles: Vec<str> = ["long", "short", "narrow", "numeric"]
+    let units = df_unit_names()
+    for i in 0..10u64 {
+        let u = units[i]
+        let dig_def = if i < 4 { "short" } else if i == 4 { "numeric" } else if i < 7 { "2-digit" } else { "numeric" }
+        let (us, ud) = if i < 4 {
+            df_get_unit_options(mut vm, u, opts, style, date_styles, dig_def, prev, false)?
+        } else if i < 7 {
+            df_get_unit_options(mut vm, u, opts, style, time_styles, dig_def, prev, false)?
+        } else {
+            df_get_unit_options(mut vm, u, opts, style, sub_styles, dig_def, prev, false)?
+        }
+        intl_set_str(mut vm, oid, "\0df_u_$u", us)
+        intl_set_str(mut vm, oid, "\0df_d_$u", ud)
+        prev = if i >= 7 && us == "numeric" { "fractional" } else { us }
+    }
+    if intl_get_opt_int(mut vm, opts, "fractionalDigits", 0, 9)? is .Some(fd) {
+        vm.heap.set_prop(oid, "\0df_frac_digits", .Number(fd.to_f64()))
+    }
+    .Object(oid)
+}
+
+priv fn dispatch_intl_df(
+    mut vm: Vm,
+    op: u32,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    if op == INTL_OP_DF_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor Intl.DurationFormat requires 'new'"))
+    }
+    let oid = intl_brand_check(mut vm, receiver, "\0df_locale", "Intl.DurationFormat.prototype")?
+    if op == INTL_OP_DF_FORMAT || op == INTL_OP_DF_FORMAT_TO_PARTS {
+        let dur_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        let vals = df_to_duration_record(mut vm, dur_arg)?
+        let parts = df_partition_pattern(vm, oid, vals)
+        if op == INTL_OP_DF_FORMAT {
+            let out = ""
+            for p in parts { out.push(p.1) }
+            return .Str(vm.heap.alloc_str(out))
+        }
+        return df_make_parts_array(mut vm, parts)
+    }
+    // INTL_OP_DF_RESOLVED_OPTIONS
+    let out = vm.heap.alloc_object()
+    intl_set_str(mut vm, out, "locale", intl_get_str_prop(vm, oid, "\0df_locale", "en-US"))
+    intl_set_str(mut vm, out, "numberingSystem", intl_get_str_prop(vm, oid, "\0df_ns", "latn"))
+    intl_set_str(mut vm, out, "style", intl_get_str_prop(vm, oid, "\0df_style", "short"))
+    for u in df_unit_names() {
+        intl_set_str(mut vm, out, u, intl_get_str_prop(vm, oid, "\0df_u_$u", "short"))
+        intl_set_str(mut vm, out, "${u}Display", intl_get_str_prop(vm, oid, "\0df_d_$u", "auto"))
+    }
+    if vm.heap.get_own_prop(oid, "\0df_frac_digits") is .Some(fd_v) {
+        vm.heap.set_prop(out, "fractionalDigits", fd_v)
+    }
+    .Object(out)
+}
+
+priv fn intl_duration_to_locale_string(
+    mut vm: Vm,
+    d: TDuration,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let df_val = construct_intl_df(mut vm, args, .Undefined)?
+    let .Object(df_oid) = df_val else {
+        return .Str(vm.heap.alloc_str(t_format_duration(d, -1)))
+    }
+    let vals: Vec<f64> = [
+        d.years, d.months, d.weeks, d.days,
+        d.hours, d.minutes, d.seconds,
+        d.milliseconds, d.microseconds, d.nanoseconds,
+    ]
+    let parts = df_partition_pattern(vm, df_oid, vals)
+    let out = ""
+    for p in parts { out.push(p.1) }
+    .Str(vm.heap.alloc_str(out))
+}
