@@ -631,6 +631,157 @@ pub fn compute_t2_graph(blocks: [T2Block], entry: u32) -> T2Graph {
 // Strict SSA Verifier (`verify_t2fn`)
 // ============================================================================
 
+priv fn verify_t2_block_defs(
+    f: T2Fn,
+    n_vals: u32,
+    deopt_len: u32,
+    seen_b: Set<u32>,
+    mut def_block: Vec<Option<u32>>,
+    mut def_pos: Vec<u32>,
+) fails { T2VerifyError } {
+    for b in f.blocks {
+        let pos = 0u32
+        for pid in b.phis {
+            if pid >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: pid, value_count: n_vals }
+            }
+            if !(f.values[pid.to_u64()].op is .Phi { .. }) {
+                fail .PhiNotPhiOp { block: b.id, val_id: pid }
+            }
+            def_block[pid.to_u64()] = .Some(b.id)
+            def_pos[pid.to_u64()] = pos
+            pos += 1u32
+        }
+        for oid in b.ops {
+            if oid >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: oid, value_count: n_vals }
+            }
+            def_block[oid.to_u64()] = .Some(b.id)
+            def_pos[oid.to_u64()] = pos
+            pos += 1u32
+        }
+        verify_t2_term(b, n_vals, deopt_len, seen_b)?
+    }
+}
+
+priv fn verify_t2_term(
+    b: T2Block,
+    n_vals: u32,
+    deopt_len: u32,
+    seen_b: Set<u32>,
+) fails { T2VerifyError } {
+    match b.term {
+        .Jump { target } => {
+            if !seen_b.contains(target) {
+                fail .InvalidTarget { from_block: b.id, target }
+            }
+        }
+        .Branch { cond, then_bb, else_bb } => {
+            if cond >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: cond, value_count: n_vals }
+            }
+            if !seen_b.contains(then_bb) {
+                fail .InvalidTarget { from_block: b.id, target: then_bb }
+            }
+            if !seen_b.contains(else_bb) {
+                fail .InvalidTarget { from_block: b.id, target: else_bb }
+            }
+        }
+        .Return { val, .. } => {
+            if val >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: val, value_count: n_vals }
+            }
+        }
+        .Deopt { deopt_id } => {
+            if deopt_id >= deopt_len {
+                fail .InvalidDeoptId { block: b.id, deopt_id, table_len: deopt_len }
+            }
+        }
+    }
+}
+
+priv fn verify_t2_block_phis(
+    f: T2Fn,
+    b: T2Block,
+    cfg: T2Graph,
+    n_blocks: u32,
+    n_vals: u32,
+) fails { T2VerifyError } {
+    let pred_set: Set<u32> = Set.new()
+    let reach_preds = 0u32
+    for p in cfg.preds[b.id.to_u64()] {
+        pred_set.insert(p)
+        if cfg.reachable[p.to_u64()] {
+            reach_preds += 1u32
+        }
+    }
+    for pid in b.phis {
+        let v = f.values[pid.to_u64()]
+        if v.dead { continue }
+        let .Phi { inputs } = v.op else { continue }
+        let seen_in: Set<u32> = Set.new()
+        let live_in = 0u32
+        for (pb, iv) in inputs {
+            if iv >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: iv, value_count: n_vals }
+            }
+            if !pred_set.contains(pb) || seen_in.contains(pb) {
+                fail .PhiPredMismatch {
+                    block: b.id
+                    val_id: pid
+                    expected_preds: reach_preds
+                    got_inputs: live_in
+                }
+            }
+            seen_in.insert(pb)
+            if pb < n_blocks && cfg.reachable[pb.to_u64()] {
+                live_in += 1u32
+            }
+        }
+        if live_in != reach_preds && inputs.len().to_u32() != cfg.preds[b.id.to_u64()].len().to_u32() {
+            fail .PhiPredMismatch {
+                block: b.id
+                val_id: pid
+                expected_preds: reach_preds
+                got_inputs: live_in
+            }
+        }
+    }
+}
+
+priv fn verify_t2_block_ops_dom(
+    f: T2Fn,
+    b: T2Block,
+    cfg: T2Graph,
+    n_vals: u32,
+    deopt_len: u32,
+    def_block: [Option<u32>],
+    def_pos: [u32],
+) fails { T2VerifyError } {
+    for oid in b.ops {
+        let v = f.values[oid.to_u64()]
+        if v.dead { continue }
+        if t2_op_deopt_id(v.op) is .Some(did) && did >= deopt_len {
+            fail .InvalidDeoptId { block: b.id, deopt_id: did, table_len: deopt_len }
+        }
+        let upos = def_pos[oid.to_u64()]
+        for opnd in t2_op_operands(v.op) {
+            if opnd >= n_vals {
+                fail .InvalidValueId { block: b.id, val_id: opnd, value_count: n_vals }
+            }
+            let .Some(db) = def_block[opnd.to_u64()] else { continue }
+            let ok = if db == b.id {
+                def_pos[opnd.to_u64()] < upos
+            } else {
+                cfg.dom[b.id.to_u64()][db.to_u64()]
+            }
+            if !ok {
+                fail .UseNotDominated { block: b.id, user_val: oid, used_val: opnd }
+            }
+        }
+    }
+}
+
 /// Verify CFG density, SSA dominance, phi predecessor edges, `deopt_id` table validity,
 /// and `VecPlan` invariants on `f`.
 pub fn verify_t2fn(f: T2Fn) fails { T2VerifyError } {
@@ -667,130 +818,21 @@ pub fn verify_t2fn(f: T2Fn) fails { T2VerifyError } {
         }
     }
 
-    // Record defining block and position for each SSA value.
     let def_block: Vec<Option<u32>> = []
     let def_pos: Vec<u32> = []
     for _ in 0u64..f.values.len() {
         def_block.push(.None)
         def_pos.push(0u32)
     }
-
-    // Validate block targets & record value definitions.
-    for b in f.blocks {
-        let pos = 0u32
-        for pid in b.phis {
-            if pid >= n_vals {
-                fail .InvalidValueId { block: b.id, val_id: pid, value_count: n_vals }
-            }
-            if !(f.values[pid.to_u64()].op is .Phi { .. }) {
-                fail .PhiNotPhiOp { block: b.id, val_id: pid }
-            }
-            def_block[pid.to_u64()] = .Some(b.id)
-            def_pos[pid.to_u64()] = pos
-            pos += 1u32
-        }
-        for oid in b.ops {
-            if oid >= n_vals {
-                fail .InvalidValueId { block: b.id, val_id: oid, value_count: n_vals }
-            }
-            def_block[oid.to_u64()] = .Some(b.id)
-            def_pos[oid.to_u64()] = pos
-            pos += 1u32
-        }
-        match b.term {
-            .Jump { target } => {
-                if !seen_b.contains(target) {
-                    fail .InvalidTarget { from_block: b.id, target }
-                }
-            }
-            .Branch { cond, then_bb, else_bb } => {
-                if cond >= n_vals {
-                    fail .InvalidValueId { block: b.id, val_id: cond, value_count: n_vals }
-                }
-                if !seen_b.contains(then_bb) {
-                    fail .InvalidTarget { from_block: b.id, target: then_bb }
-                }
-                if !seen_b.contains(else_bb) {
-                    fail .InvalidTarget { from_block: b.id, target: else_bb }
-                }
-            }
-            .Return { val, .. } => {
-                if val >= n_vals {
-                    fail .InvalidValueId { block: b.id, val_id: val, value_count: n_vals }
-                }
-            }
-            .Deopt { deopt_id } => {
-                if deopt_id >= deopt_len {
-                    fail .InvalidDeoptId { block: b.id, deopt_id, table_len: deopt_len }
-                }
-            }
-        }
-    }
+    verify_t2_block_defs(f, n_vals, deopt_len, seen_b, mut def_block, mut def_pos)?
 
     let cfg = compute_t2_graph(f.blocks, f.entry)
-
-    // Verify dominance, phi predecessor correspondence, and deopt_id validity.
     for b in f.blocks {
         if !cfg.reachable[b.id.to_u64()] {
             continue
         }
-        let reach_preds = 0u32
-        for p in cfg.preds[b.id.to_u64()] {
-            if cfg.reachable[p.to_u64()] {
-                reach_preds += 1u32
-            }
-        }
-        for pid in b.phis {
-            let v = f.values[pid.to_u64()]
-            if v.dead {
-                continue
-            }
-            if v.op is .Phi { inputs } {
-                let live_in = 0u32
-                for (pb, iv) in inputs {
-                    if iv >= n_vals {
-                        fail .InvalidValueId { block: b.id, val_id: iv, value_count: n_vals }
-                    }
-                    if pb < n_blocks && cfg.reachable[pb.to_u64()] {
-                        live_in += 1u32
-                    }
-                }
-                if live_in != reach_preds && inputs.len().to_u32() != cfg.preds[b.id.to_u64()].len().to_u32() {
-                    fail .PhiPredMismatch {
-                        block: b.id
-                        val_id: pid
-                        expected_preds: reach_preds
-                        got_inputs: live_in
-                    }
-                }
-            }
-        }
-        for oid in b.ops {
-            let v = f.values[oid.to_u64()]
-            if v.dead {
-                continue
-            }
-            if t2_op_deopt_id(v.op) is .Some(did) {
-                if did >= deopt_len {
-                    fail .InvalidDeoptId { block: b.id, deopt_id: did, table_len: deopt_len }
-                }
-            }
-            let upos = def_pos[oid.to_u64()]
-            for opnd in t2_op_operands(v.op) {
-                if opnd >= n_vals {
-                    fail .InvalidValueId { block: b.id, val_id: opnd, value_count: n_vals }
-                }
-                if def_block[opnd.to_u64()] is .Some(db) {
-                    if db == b.id {
-                        if def_pos[opnd.to_u64()] >= upos {
-                            fail .UseNotDominated { block: b.id, user_val: oid, used_val: opnd }
-                        }
-                    } else if !cfg.dom[b.id.to_u64()][db.to_u64()] {
-                        fail .UseNotDominated { block: b.id, user_val: oid, used_val: opnd }
-                    }
-                }
-            }
-        }
+        verify_t2_block_phis(f, b, cfg, n_blocks, n_vals)?
+        verify_t2_block_ops_dom(f, b, cfg, n_vals, deopt_len, def_block, def_pos)?
     }
 
     // Verify VecPlans reference valid loop headers and exit blocks.
@@ -800,7 +842,6 @@ pub fn verify_t2fn(f: T2Fn) fails { T2VerifyError } {
         }
     }
 }
-
 // ============================================================================
 // RegIR (`FnSpec`) -> SSA `T2Fn` Lifter (with Explicit Loop/Merge Phis)
 // ============================================================================
