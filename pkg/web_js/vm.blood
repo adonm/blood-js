@@ -87,6 +87,65 @@ priv enum RunOutcome {
     }
 }
 
+@derive(Copy, Eq)
+priv enum ModuleKind {
+    SourceText
+    Json
+    Bytes
+    Text
+}
+
+@derive(Copy, Eq)
+priv enum ModuleStatus {
+    Unlinked
+    Linking
+    Linked
+    Evaluating
+    EvaluatingAsync
+    Evaluated
+}
+
+priv enum ResolvedExport {
+    Binding { mod_id: u32, local_name: str }
+    Namespace(u32)
+    Ambiguous
+}
+
+priv struct IndirectBindingTarget {
+    env: EnvId
+    name: str
+}
+
+priv struct ModuleRecord {
+    id: u32
+    specifier: str
+    cache_key: str
+    kind: ModuleKind = .SourceText
+    status: ModuleStatus = .Unlinked
+    chunk_id: u32 = 0
+    meta: ModuleMeta = ModuleMeta {}
+    mod_env: EnvId = EnvId { raw: 0 }
+    has_env: bool = false
+    ns_oid: ObjId = ObjId { raw: 0 }
+    has_ns_oid: bool = false
+    ns_proxy: Option<ProxyId> = .None
+    defer_ns_proxy: Option<ProxyId> = .None
+    import_meta_oid: Option<ObjId> = .None
+    has_tla: bool = false
+    async_eval: bool = false
+    async_eval_order: u64 = 0
+    dfs_index: u32 = 0
+    dfs_ancestor_index: u32 = 0
+    cycle_root: u32 = 0
+    pending_async_deps: u32 = 0
+    async_parent_modules: Vec<u32> = []
+    eval_error: Option<Value> = .None
+    top_level_capability: Option<PromiseId> = .None
+    synthetic_default: Value = .Undefined
+    exported_names_sorted: Vec<str> = []
+    has_exported_names: bool = false
+}
+
 /// Self-contained handle-based bytecode JS VM instance.
 pub struct Vm {
     pub heap: Heap
@@ -108,6 +167,11 @@ pub struct Vm {
     pub has_lazy_globals: bool = false
     pub has_exotic_arrays: bool = false
     priv module_sources: Map<str, str> = Map.new()
+    priv module_raw_bytes: Map<str, Vec<u8>> = Map.new()
+    priv module_records: Vec<ModuleRecord> = []
+    priv module_by_key: Map<str, u32> = Map.new()
+    priv module_indirect_bindings: Map<u32, Map<str, IndirectBindingTarget>> = Map.new()
+    priv module_async_eval_seq: u64 = 0
     pub realm_envs: Map<u32, EnvId> = Map.new()
     priv realm_lex_envs: Map<u32, EnvId> = Map.new()
     priv realm_var_names: Map<u32, Set<str>> = Map.new()
@@ -1496,9 +1560,21 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         .Object(vm.intl_dtf_proto),
     ]
     vm.modules.for_each { _, moid => roots.push(.Object(moid)) }
+    for mr in vm.module_records {
+        if mr.has_ns_oid { roots.push(.Object(mr.ns_oid)) }
+        if mr.ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.defer_ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
+        if mr.eval_error is .Some(ev) { roots.push(ev) }
+        if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
+        roots.push(mr.synthetic_default)
+    }
     vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
     vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
     let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    for mr in vm.module_records {
+        if mr.has_env { env_roots.push(mr.mod_env) }
+    }
     vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
     vm.realm_lex_envs.for_each { _, renv => env_roots.push(renv) }
     vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
@@ -1603,6 +1679,16 @@ priv fn run_safepoint_gc(
             for h in f.handlers { env_roots.push(h.env) }
         }
     }
+    for mr in vm.module_records {
+        if mr.has_env { env_roots.push(mr.mod_env) }
+        if mr.has_ns_oid { roots.push(.Object(mr.ns_oid)) }
+        if mr.ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.defer_ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
+        if mr.eval_error is .Some(ev) { roots.push(ev) }
+        if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
+        roots.push(mr.synthetic_default)
+    }
     if vm.has_host {
         HostBridge.host_collect_gc_roots(vm, mut roots)
     }
@@ -1630,7 +1716,14 @@ pub fn format_uncaught(heap: Heap, thrown: Value) -> str {
 /// Register an ES module's source code under `specifier` for `import`/`export` resolution.
 pub fn Vm.register_module(mut vm: Vm, specifier: str, source: str) {
     let _ = vm.modules.remove(specifier)
+    let _ = vm.module_by_key.remove(specifier)
+    let _ = vm.module_raw_bytes.remove(specifier)
     vm.module_sources.insert(specifier.clone(), source.clone())
+}
+
+/// Register raw bytes for a module specifier (used for binary `with { type: "bytes" }` modules).
+pub fn Vm.register_module_bytes(mut vm: Vm, specifier: str, bytes: Vec<u8>) {
+    vm.module_raw_bytes.insert(specifier.clone(), bytes.clone())
 }
 
 /// Create an isolated JS Realm global object with distinct intrinsic constructors & prototypes.
@@ -2092,7 +2185,17 @@ priv fn set_prop_init_define_slow(
     key: str,
     val: Value,
 ) -> () needs { HostBridge } fails { ExecError } {
-    if key == "__proto__" {
+    set_prop_init_define_slow_impl(mut vm, obj, key, val, false)?
+}
+
+priv fn set_prop_init_define_slow_impl(
+    mut vm: Vm,
+    obj: Value,
+    key: str,
+    val: Value,
+    is_computed: bool,
+) -> () needs { HostBridge } fails { ExecError } {
+    if !is_computed && key == "__proto__" {
         match obj {
             .Object(oid) => {
                 let oidx = oid.raw.to_u64()
@@ -2127,6 +2230,9 @@ priv fn set_prop_init_define_slow(
             .Proxy(pid) => {
                 let pidx = pid.raw.to_u64()
                 if pidx < vm.heap.proxies.len() && vm.heap.proxies[pidx].alive {
+                    if vm.heap.proxies[pidx].is_module_ns {
+                        fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
+                    }
                     let poid = match vm.heap.proxies[pidx].priv_obj {
                         .Some(existing) => existing
                         .None => {
@@ -2168,7 +2274,8 @@ priv fn set_prop_init_define_slow(
             vm.heap.set_prop(desc_oid, "writable", .Bool(true))
             vm.heap.set_prop(desc_oid, "enumerable", .Bool(true))
             vm.heap.set_prop(desc_oid, "configurable", .Bool(true))
-            let ok = proxy_define_property(mut vm, pid, .Str(vm.heap.alloc_str(key)), .Object(desc_oid))?
+            let pkey = prop_key_to_value(mut vm.heap, key)
+            let ok = proxy_define_property(mut vm, pid, pkey, .Object(desc_oid))?
             if !ok {
                 fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot define property '$key' on proxy"))
             }
@@ -4200,6 +4307,19 @@ priv fn env_resolve_for_read_strict(
                 }
             }
         }
+        if !vm.module_indirect_bindings.is_empty() {
+            if vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap) {
+                if imap.get_view(name) is .Some(target) {
+                    let tidx = target.env.raw.to_u64()
+                    if tidx < vm.heap.envs.len() && vm.heap.envs[tidx].alive {
+                        if vm.heap.envs[tidx].bindings.index_of_str_opt(target.name) is .Some(tbi) {
+                            return .Some((vm.heap.envs[tidx].bindings.values_view()[tbi].to_value(), .None))
+                        }
+                    }
+                    return .Some((.Uninitialized, .None))
+                }
+            }
+        }
         if vm.heap.envs[idx].bindings.index_of_str_opt(name) is .Some(bi) {
             return .Some((vm.heap.envs[idx].bindings.values_view()[bi].to_value(), .None))
         }
@@ -4261,6 +4381,11 @@ priv fn put_resolved_with_ref(
             let eid = EnvId { raw: vm.heap.get_prop(roid, "\0env").to_number(vm.heap).to_u32() }
             let idx = eid.raw.to_u64()
             if idx < vm.heap.envs.len() && vm.heap.envs[idx].alive {
+                if !vm.module_indirect_bindings.is_empty() {
+                    if vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap) && imap.contains(name) {
+                        fail ExecError.JsThrow(new_realm_js_error(mut vm, realm_global_of_env(vm, env), "TypeError", "Assignment to constant variable '$name'"))
+                    }
+                }
                 if vm.heap.envs[idx].bindings.get_view_str(name) is .Some(ev) && ev.is_uninit() {
                     fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$name' before initialization"))
                 }
@@ -4425,6 +4550,11 @@ priv fn exec_fallible_op(
                         }
                     }
                 }
+                if !vm.module_indirect_bindings.is_empty() {
+                    if vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap) && imap.contains(name) {
+                        fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "TypeError", "Assignment to constant variable '$name'"))
+                    }
+                }
                 if vm.heap.envs[idx].bindings.get_view_str(name) is .Some(existing) {
                     if existing.is_uninit() {
                         fail ExecError.JsThrow(new_realm_js_error(mut vm, eff_realm_opt, "ReferenceError", "Cannot access '$name' before initialization"))
@@ -4533,6 +4663,27 @@ priv fn exec_fallible_op(
             let spec = vm.chunks[cid].names[ni.to_u64()].clone()
             let ns_oid = load_or_eval_module(mut vm, spec)?
             .Some(.Object(ns_oid))
+        }
+        .ImportMeta => {
+            let mid_opt: Option<u32> = match vm.heap.env_get(cur_env, "\0module_id") {
+                .Some(.Number(n)) => .Some(n.to_u32())
+                _ => .None
+            }
+            let im_oid = get_import_meta_vm(mut vm, mid_opt)
+            .Some(.Object(im_oid))
+        }
+        .DynamicImport(flags) => {
+            let has_opts = (flags & 1u8) != 0u8
+            let is_defer = (flags & 2u8) != 0u8
+            let is_source = (flags & 4u8) != 0u8
+            let opts_val: Value = if has_opts { stack.try_pop() ?? Value.Undefined } else { Value.Undefined }
+            let spec_val = stack.try_pop() ?? .Undefined
+            let mid_opt: Option<u32> = match vm.heap.env_get(cur_env, "\0module_id") {
+                .Some(.Number(n)) => .Some(n.to_u32())
+                _ => .None
+            }
+            let pid = dynamic_import_vm(mut vm, spec_val, opts_val, is_defer, is_source, mid_opt)?
+            .Some(.Promise(pid))
         }
         .ExportBinding(ni) => {
             let exp_name = vm.chunks[cid].names[ni.to_u64()].clone()
@@ -4732,7 +4883,10 @@ priv fn exec_fallible_op(
                         }
                     }
                 }
-                if vm.heap.envs[idx].bindings.contains(name) {
+                let has_indirect = !vm.module_indirect_bindings.is_empty()
+                    && vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap)
+                    && imap.contains(name)
+                if has_indirect || vm.heap.envs[idx].bindings.contains(name) {
                     vm.heap.set_prop(roid, "\0kind", .Number(2.0))
                     vm.heap.set_prop(roid, "\0env", .Number(eid.raw.to_f64()))
                     found = true
@@ -4772,6 +4926,23 @@ priv fn exec_fallible_op(
                     let eid = EnvId { raw: vm.heap.get_prop(roid, "\0env").to_number(vm.heap).to_u32() }
                     let idx = eid.raw.to_u64()
                     if idx < vm.heap.envs.len() && vm.heap.envs[idx].alive {
+                        if !vm.module_indirect_bindings.is_empty() {
+                            if vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap) {
+                                if imap.get_view(name) is .Some(target) {
+                                    let tidx = target.env.raw.to_u64()
+                                    if tidx < vm.heap.envs.len() && vm.heap.envs[tidx].alive {
+                                        if vm.heap.envs[tidx].bindings.index_of_str_opt(target.name) is .Some(tbi) {
+                                            let tv = vm.heap.envs[tidx].bindings.values_view()[tbi]
+                                            if tv.is_uninit() {
+                                                fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$name' before initialization"))
+                                            }
+                                            return .Some(tv.to_value())
+                                        }
+                                    }
+                                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$name' before initialization"))
+                                }
+                            }
+                        }
                         if vm.heap.envs[idx].bindings.index_of_str_opt(name) is .Some(bi) {
                             let v = vm.heap.envs[idx].bindings.values_view()[bi]
                             if v.is_uninit() {
@@ -5456,13 +5627,20 @@ priv fn exec_fallible_op(
                 }
             }
             if obj is .Object(oid) {
-                if val is .Function(mfid) {
-                    let mfidx = mfid.raw.to_u64()
-                    if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
+                let oidx = oid.raw.to_u64()
+                if oidx < vm.heap.objects.len() && (!vm.heap.objects[oidx].extensible || vm.heap.objects[oidx].has_meta) {
+                    set_prop_init_define_slow_impl(mut vm, obj, key, val, true)?
+                } else {
+                    if val is .Function(mfid) {
+                        let mfidx = mfid.raw.to_u64()
+                        if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
+                            vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        }
                     }
+                    vm.heap.set_prop(oid, key, val)
                 }
-                vm.heap.set_prop(oid, key, val)
+            } else if obj is .Proxy(_) || obj is .Function(_) {
+                set_prop_init_define_slow_impl(mut vm, obj, key, val, true)?
             }
             .None
         }
@@ -8771,6 +8949,11 @@ priv fn run_chunk_from(
                         .Proxy(pid) => {
                             let pidx = pid.raw.to_u64()
                             if pidx < vm.heap.proxies.len() && vm.heap.proxies[pidx].alive {
+                                if vm.heap.proxies[pidx].is_module_ns {
+                                    let thrown = new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object")
+                                    handle_js_throw(mut vm, thrown, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                                    continue
+                                }
                                 let poid = match vm.heap.proxies[pidx].priv_obj {
                                     .Some(existing) => existing
                                     .None => {
@@ -9574,6 +9757,8 @@ priv fn run_chunk_from(
             | .LoadModule(_)
             | .ExportBinding(_)
             | .ExportStar
+            | .ImportMeta
+            | .DynamicImport(_)
             | .ToNumeric
             | .DeleteProp(_)
             | .DeleteIndex
@@ -12736,6 +12921,9 @@ priv fn call_native(
         let rg = fn_realm_global(vm, fid)
         return box_primitive_object_in_realm(mut vm, args[0], rg)
     }
+    if native_id >= NAT_MOD_INTERNAL_BASE && native_id <= NAT_MOD_INTERNAL_END {
+        return call_module_internal_native(mut vm, fid, native_id, args)?
+    }
     if native_id >= HOST_NATIVE_BASE {
         return HostBridge.call_host_native(mut vm, fid, native_id, receiver, args, false, .Undefined)?
     }
@@ -15502,6 +15690,11 @@ priv fn exec_update_var(
     while cur is .Some(eid) {
         let idx = eid.raw.to_u64()
         if idx >= vm.heap.envs.len() || !vm.heap.envs[idx].alive { break }
+        if !vm.module_indirect_bindings.is_empty() {
+            if vm.module_indirect_bindings.get_view(eid.raw) is .Some(imap) && imap.contains(name) {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Assignment to constant variable."))
+            }
+        }
         if vm.heap.envs[idx].bindings.index_of_str_opt(name) is .Some(bi) {
             let v = vm.heap.envs[idx].bindings.values_view()[bi]
             if v.is_uninit() {
