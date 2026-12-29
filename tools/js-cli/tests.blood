@@ -5,7 +5,7 @@ priv fn run_captured(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { 
         assert false
         return (2u8, "", "parse_args failed")
     }
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         if !stdin_text.is_empty() {
             std.sys.Stdio.Capture.feed_text(stdin_text)
         }
@@ -246,5 +246,99 @@ test "run reports missing module imports and strict-mode module errors cleanly" 
         let (rc3, _, err3) = run_captured([std.path.join(dir, "nonexistent.js")], "")
         assert rc3 == 1u8
         assert err3.contains("cannot read")
+    }
+}
+
+test "parse_args handles --time and format_elapsed_ns formats units" {
+    let .Ok(o) = parse_args(["--time", "-e", "1 + 1"]) else {
+        assert false
+        return
+    }
+    assert o.show_time
+    assert usage_text().contains("--time")
+
+    assert format_elapsed_ns(500u64) == "500ns"
+    assert format_elapsed_ns(12_340u64) == "12.34us"
+    assert format_elapsed_ns(45_670_000u64) == "45.67ms"
+    assert format_elapsed_ns(2_005_000_000u64) == "2.005s"
+}
+
+test "run supports WebAssembly in scripts, async instantiate, and ES modules with --time" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Ok(temp) = try std.r#test.TempDir.with_prefix("js-cli-wasm") else {
+            assert false
+            return
+        }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+
+        // Minimal Wasm module exporting add(i32, i32) -> i32
+        let wasm_src = """
+        const bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
+        ]);
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod);
+        console.log("sync=" + inst.exports.add(19, 23));
+        WebAssembly.instantiate(bytes).then(({ instance }) => {
+            console.log("async=" + instance.exports.add(100, 23));
+        });
+        inst.exports.add(20, 22);
+        """
+        let (rc1, out1, err1) = run_captured(
+            ["--console", "--print-result", "--time", "-e", wasm_src],
+            "",
+        )
+        assert rc1 == 0u8
+        assert out1 == "sync=42\nasync=123\n42\n"
+        assert err1.contains("js_cli: elapsed ")
+
+        // ES module using WebAssembly
+        let mod_path = std.path.join(dir, "calc.mjs")
+        write_file(
+            mod_path,
+            """
+            const bytes = new Uint8Array([
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+                0x03, 0x02, 0x01, 0x00,
+                0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+                0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
+            ]);
+            const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+            export const sum = inst.exports.add(7, 35);
+            """,
+        )
+        let (rc2, out2, err2) = run_captured(["--print-result", mod_path], "")
+        assert rc2 == 0u8
+        assert err2.is_empty()
+        assert out2 == "[Module { sum: 42 }]\n"
+    }
+}
+
+test "run formats thrown errors, syntax errors, budget exhaustion, and uncaught microtask errors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let (rc1, _, err1) = run_captured(["-e", "throw new TypeError('bad input')"], "")
+        assert rc1 == 1u8
+        assert err1.contains("TypeError: bad input")
+
+        let (rc2, _, err2) = run_captured(["-e", "const = ;"], "")
+        assert rc2 == 1u8
+        assert err2.contains("SyntaxError:")
+
+        let (rc3, _, err3) = run_captured(["--max-instructions", "50", "-e", "while (true) {}"], "")
+        assert rc3 == 1u8
+        assert err3.contains("RangeError: script exceeded instruction budget")
+
+        let (rc4, _, err4) = run_captured(
+            ["-e", "queueMicrotask(() => { throw new RangeError('async boom'); });"],
+            "",
+        )
+        assert rc4 == 1u8
+        assert err4.contains("RangeError: async boom")
     }
 }
