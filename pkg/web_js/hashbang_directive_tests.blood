@@ -1,0 +1,278 @@
+namespace web_js
+
+priv fn assert_syntax_err(src: str) {
+    let res = try eval(src)
+    match move res {
+        .Err(.Syntax(_)) => {}
+        .Ok(_) => { assert false }
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn assert_eval_eq(src: str, expected: str) {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone(src)
+    match move res {
+        .Ok(val) => {
+            let got = val.to_display(vm.heap)
+            assert got == expected
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "Hashbang: valid Script positions, all LineTerminators, no-newline, and directive interactions" {
+    // Empty and no-line-separator hashbangs
+    assert_eval_eq("#!", "undefined")
+    assert_eval_eq("#!env node", "undefined")
+    assert_eval_eq("#!\n", "undefined")
+    assert_eval_eq("#!\n1 + 2", "3")
+
+    // All four ECMAScript LineTerminators: LF, CR, LS (U+2028), PS (U+2029), plus CRLF
+    assert_eval_eq("#! comment\n42", "42")
+    assert_eval_eq("#! comment\r42", "42")
+    assert_eval_eq("#! comment\r\n42", "42")
+    assert_eval_eq("#! comment\u{2028}42", "42")
+    assert_eval_eq("#! comment\u{2029}42", "42")
+
+    // Hashbang must not be interpreted as a Directive Prologue
+    assert_eval_eq("#!\"use strict\"\nwith ({ a: 7 }) { a }", "7")
+
+    // Directive Prologue immediately after a hashbang activates strict mode
+    assert_eval_eq("#!env node\n\"use strict\"; (function() { return this === undefined; })()", "true")
+    assert_eval_eq("#!env node\r\"use strict\"; (function() { return this === undefined; })()", "true")
+    assert_eval_eq("#!env node\u{2028}\"use strict\"; (function() { return this === undefined; })()", "true")
+    assert_eval_eq("#!env node\u{2029}\"use strict\"; (function() { return this === undefined; })()", "true")
+
+    // Direct and indirect eval accept hashbang comments
+    assert_eval_eq(
+        """
+        [
+            eval('#!') === undefined,
+            eval('#!\\n') === undefined,
+            eval('#!\\n1') === 1,
+            eval('#!2\\n') === undefined,
+            (0, eval)('#!') === undefined,
+            (0, eval)('#!\\n') === undefined,
+            (0, eval)('#!\\n1') === 1,
+            (0, eval)('#!2\\n') === undefined,
+            eval('#!foo\\n"use strict"; (function(){ return this === undefined; })()') === true,
+            (0, eval)('#!foo\\n"use strict"; (function(){ return this === undefined; })()') === true,
+        ].join("|")
+        """,
+        "true|true|true|true|true|true|true|true|true|true",
+    )
+}
+
+test "Hashbang: rejected in non-initial, escaped, nested, template, and Function constructor contexts" {
+    // Preceded by whitespace, BOM, comments, empty stmt, directive prologue, or another hashbang
+    assert_syntax_err(" #!\n")
+    assert_syntax_err("\n#!\n")
+    assert_syntax_err("\u{FEFF}#!\n")
+    assert_syntax_err("//\n#!\n")
+    assert_syntax_err("/*\n*/#!\n")
+    assert_syntax_err(";#!\n")
+    assert_syntax_err("\"use strict\"\n#!\n")
+    assert_syntax_err("\"use strict\";\n#!\n")
+    assert_syntax_err("#!\n#!\n")
+    assert_syntax_err("#! /*\n*/")
+
+    // Escaped '#' or '!'
+    assert_syntax_err("#\\041\n")
+    assert_syntax_err("#\\u0021\n")
+    assert_syntax_err("#\\u{21}\n")
+    assert_syntax_err("#\\x21\n")
+    assert_syntax_err("\\043!\n")
+    assert_syntax_err("\\u0023!\n")
+    assert_syntax_err("\\u{23}!\n")
+    assert_syntax_err("\\x23!\n")
+    assert_syntax_err("\\u0023\\u0021\n")
+
+    // Nested blocks, functions, classes, and template literal interpolations
+    assert_syntax_err("{\n  #!\n}")
+    assert_syntax_err("function fn() {#!\n}")
+    assert_syntax_err("class C { #!\n }")
+    assert_syntax_err("`$${#!\n1}`")
+    assert_syntax_err("`$${#!foo\n1}`")
+
+    // Function / AsyncFunction / GeneratorFunction / AsyncGeneratorFunction constructors reject hashbangs
+    assert_eval_eq(
+        """
+        const AsyncFunction = (async function () {}).constructor;
+        const GeneratorFunction = (function* () {}).constructor;
+        const AsyncGeneratorFunction = (async function* () {}).constructor;
+        const ctors = [Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction];
+        let ok = true;
+        for (const ctor of ctors) {
+            for (const fn of [
+                () => ctor('#!\\n_', ''),
+                () => ctor('#!\\n_'),
+                () => new ctor('#!\\n_', ''),
+                () => new ctor('#!\\n_'),
+            ]) {
+                let threw = false;
+                try { fn(); } catch (e) { threw = e instanceof SyntaxError; }
+                if (!threw) ok = false;
+            }
+        }
+        ok
+        """,
+        "true",
+    )
+}
+
+test "Hashbang: ES modules allow leading hashbang and reject non-leading hashbang" {
+    let vm = Vm.new()
+    vm.register_module("./hb_ok.js", "#!env node\nexport const answer = 42;\n")
+    vm.register_module("./hb_bad.js", " #!env node\nexport const answer = 1;\n")
+    provide { HostBridge.None } {
+        let ns = (try vm.eval_module_with_host("./hb_ok.js")).ok()
+        assert ns.is_some()
+        if ns is .Some(ns_oid) {
+            let v = vm.heap.get_prop(ns_oid, "answer")
+            assert v.to_display(vm.heap) == "42"
+        }
+
+        let bad = try vm.eval_module_with_host("./hb_bad.js")
+        assert bad.is_err()
+    }
+}
+
+test "Directive prologue: raw strict early errors, escapes, parens, templates, and ASI continuations" {
+    // Raw strict early errors (mirrors Test262 10.1.1-2gs/5gs/8gs and 14.1-4gs/5gs)
+    assert_syntax_err("\"use strict\"\nvar public = 1;")
+    assert_syntax_err("\"use strict\";\nvar public = 1;")
+    assert_syntax_err("\"use strict\";\n\"use strict\";\nvar public = 1;")
+    assert_syntax_err("\"use strict\";\neval = 42;")
+    assert_syntax_err("\"a\";\n\"use strict\";\n\"c\";\neval = 42;")
+
+    // Legacy octal / non-octal decimal escape inside directive prologue is a SyntaxError
+    assert_syntax_err("\"a\\01\";\n\"use strict\";")
+    assert_syntax_err("\"a\\8\";\n\"use strict\";")
+    assert_syntax_err("function f() { \"a\\01\"; \"use strict\"; }")
+    assert_syntax_err("function f() { \"a\\8\"; \"use strict\"; }")
+
+    // Parenthesized strings, template literals, and escaped strings must NOT activate strict mode on their own;
+    // escaped strings keep the Directive Prologue open, while parens/templates/empty-stmts end it.
+    assert_eval_eq(
+        """
+        [
+            (function() { ("use strict"); return this === undefined; })(),
+            (function() { ("a"); "use strict"; return this === undefined; })(),
+            (function() { `use strict`; return this === undefined; })(),
+            (function() { `a`; "use strict"; return this === undefined; })(),
+            (function() { "use\\x20strict"; return this === undefined; })(),
+            (function() { "use\\u0020strict"; return this === undefined; })(),
+            (function() { "use \\\nstrict"; return this === undefined; })(),
+            (function() { ; "use strict"; return this === undefined; })(),
+            (function() { "a";; "use strict"; return this === undefined; })(),
+            // Escaped directive keeps prologue open for a subsequent real "use strict"
+            (function() { "use\\x20strict"; "use strict"; return this === undefined; })(),
+            (function() { "a"
+                "use strict"; return this === undefined; })(),
+            // Arrow function & object method directive prologues
+            (() => { ("use strict"); return eval("var __a = 1; __a"); })() === 1,
+            (() => { "use\\x20strict"; "use strict"; return (function() { return this === undefined; })(); })(),
+            ({ m() { ("use strict"); return this === undefined; } }).m.call(undefined),
+            ({ m() { "use\\x20strict"; "use strict"; return this === undefined; } }).m.call(undefined),
+        ].join("|")
+        """,
+        "false|false|false|false|false|false|false|false|false|true|true|true|true|false|true",
+    )
+
+    // Expression continuations across a LineTerminator prevent ASI, so "use strict" is NOT a directive
+    assert_eval_eq(
+        """
+        var __post = 0;
+        var results = [
+            (function() { "use strict"
+                ? 1 : 2; return this === undefined; })(),
+            (function() { "use strict"
+                || 1; return this === undefined; })(),
+            (function() { "use strict"
+                && 1; return this === undefined; })(),
+            (function() { "use strict"
+                ?? 1; return this === undefined; })(),
+            (function() { "use strict"
+                , 1; return this === undefined; })(),
+            (function() { "use strict"
+                - 1; return this === undefined; })(),
+            (function() { "use strict"
+                == "x"; return this === undefined; })(),
+            (function() { "use strict"
+                in {}; return this === undefined; })(),
+            (function() { "use strict"
+                instanceof Object; return this === undefined; })(),
+            (function() { "use strict"
+                ?.length; return this === undefined; })(),
+            (function() { "use strict"
+                / 2; return this === undefined; })(),
+            // Non-simple parameter lists must NOT reject non-directive continuations
+            (function(a = 1) { "use strict"
+                ? 1 : 2; return a; })() === 1,
+            (function(a = 1) { "use strict"
+                || 1; return a; })() === 1,
+            (function(a = 1) { "use strict"
+                , 1; return a; })() === 1,
+            // Prefix ++ after newline triggers ASI on "use strict", so strict mode activates
+            (function() { "use strict"
+                ++__post; return this === undefined && __post === 1; })(),
+            // Unparenthesized "use strict" in top-level script with continuation must remain sloppy
+            eval('"use strict"\\n? 1 : 2; var public = 9; public') === 9,
+            // Parenthesized ("use strict") in eval must remain sloppy
+            eval('("use strict"); var public = 11; public') === 11,
+            // Completion value of directive prologue is still the string literal value
+            eval('"use strict"') === "use strict",
+        ];
+        results.join("|")
+        """,
+        "false|false|false|false|false|false|false|false|false|false|false|true|true|true|true|true|true|true",
+    )
+}
+
+test "Eval import/export declarations throw SyntaxError in both Script and Module contexts" {
+    // Direct and indirect eval in sloppy and strict Script contexts
+    assert_eval_eq(
+        """
+        function checkThrowsSyntax(fn) {
+            try { fn(); return false; } catch (e) { return e instanceof SyntaxError; }
+        }
+        [
+            checkThrowsSyntax(() => eval('export default null;')),
+            checkThrowsSyntax(() => eval('import v from "./import.js";')),
+            checkThrowsSyntax(() => (0, eval)('export default null;')),
+            checkThrowsSyntax(() => (0, eval)('import v from "./import.js";')),
+            checkThrowsSyntax(() => { "use strict"; eval('export default null;'); }),
+            checkThrowsSyntax(() => { "use strict"; eval('import v from "./import.js";'); }),
+            checkThrowsSyntax(() => { "use strict"; (0, eval)('export default null;'); }),
+            checkThrowsSyntax(() => { "use strict"; (0, eval)('import v from "./import.js";'); }),
+        ].join("|")
+        """,
+        "true|true|true|true|true|true|true|true",
+    )
+
+    // Direct and indirect eval inside an ES Module (mirrors Test262 eval-code/{direct,indirect}/{import,export}.js)
+    let vm = Vm.new()
+    vm.register_module(
+        "./eval_in_mod.js",
+        """
+        function check(fn) {
+            try { fn(); return false; } catch (e) { return e instanceof SyntaxError; }
+        }
+        export const directExport = check(() => eval('export default null;'));
+        export const directImport = check(() => eval('import v from "./import.js";'));
+        export const indirectExport = check(() => (0, eval)('export default null;'));
+        export const indirectImport = check(() => (0, eval)('import v from "./import.js";'));
+        """,
+    )
+    provide { HostBridge.None } {
+        let ns = (try vm.eval_module_with_host("./eval_in_mod.js")).ok()
+        assert ns.is_some()
+        if ns is .Some(ns_oid) {
+            assert vm.heap.get_prop(ns_oid, "directExport").to_display(vm.heap) == "true"
+            assert vm.heap.get_prop(ns_oid, "directImport").to_display(vm.heap) == "true"
+            assert vm.heap.get_prop(ns_oid, "indirectExport").to_display(vm.heap) == "true"
+            assert vm.heap.get_prop(ns_oid, "indirectImport").to_display(vm.heap) == "true"
+        }
+    }
+}
