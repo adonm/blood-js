@@ -1,0 +1,278 @@
+namespace web_js
+
+// =========================================================================
+// Linear RAII Guard & RegSession Recovery Tests
+// =========================================================================
+
+test "linear guards: call_depth, trace_frames, spread_buf, and pools recover on throw, stack overflow, and fuel exhaustion" {
+    // 1. Uncaught throw inside RegVM and StackVM (generator/eval) restores all VM state and recycles pools.
+    let vm = Vm.new()
+    let r1 = try vm.eval_standalone(
+        """
+        function inner() { throw new Error("boom"); }
+        function outer() { return inner(); }
+        outer();
+        """
+    )
+    assert r1.is_err()
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert vm.spread_buf.is_empty()
+    assert vm.current_priv_env.is_none()
+    assert vm.current_realm_global.is_none()
+    assert !vm.reg_pool.is_empty()
+    assert !vm.reg_frame_pool.is_empty()
+
+    // 2. StackVM throw inside generator recycles stack_pool and frame_pool cleanly.
+    let r2 = try vm.eval_standalone(
+        """
+        function* g() { yield 1; throw new Error("gen boom"); }
+        const it = g();
+        it.next();
+        it.next();
+        """
+    )
+    assert r2.is_err()
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert vm.spread_buf.is_empty()
+    assert !vm.stack_pool.is_empty()
+    assert !vm.frame_pool.is_empty()
+
+    // 3. Native function throwing (JSON.parse) restores trace_frames cleanly via TraceFramesGuard.
+    let r_nat = try vm.eval_standalone("JSON.parse('{bad');")
+    assert r_nat.is_err()
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+
+    // 4. Stack overflow restores call_depth and trace_frames so subsequent evaluation succeeds.
+    let r3 = try vm.eval_standalone("function rec(n) { return rec(n + 1); } rec(0);")
+    assert r3.is_err()
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert vm.spread_buf.is_empty()
+    let ok_after_overflow = vm.eval_standalone("20 + 22")?
+    assert ok_after_overflow.to_display(vm.heap) == "42"
+
+    // 5. Fuel exhaustion in RegVM loop and StackVM loop unwinds cleanly and recycles pools.
+    let vm_fuel = Vm.new()
+    vm_fuel.max_instructions = 2000u64
+    let rf1 = try vm_fuel.eval_standalone("function spin() { let i = 0; while (true) { i++; } } spin();")
+    assert rf1 is .Err(.FuelExhausted)
+    assert vm_fuel.call_depth == 0u32
+    assert vm_fuel.trace_frames.is_empty()
+    assert vm_fuel.spread_buf.is_empty()
+    assert !vm_fuel.reg_pool.is_empty()
+
+    vm_fuel.instructions = 0u64
+    vm_fuel.max_instructions = 2000u64
+    let rf2 = try vm_fuel.eval_standalone("function* spin() { while (true) {} } spin().next();")
+    assert rf2 is .Err(.FuelExhausted)
+    assert vm_fuel.call_depth == 0u32
+    assert vm_fuel.trace_frames.is_empty()
+    assert vm_fuel.spread_buf.is_empty()
+    assert !vm_fuel.stack_pool.is_empty()
+}
+
+test "linear guards: PrivEnvGuard restores current_priv_env on throwing private getter, setter, method, and brand check" {
+    let vm = Vm.new()
+    // Uncaught throw from private getter/setter/method/in-check must leave current_priv_env = None.
+    let r_get = try vm.eval_standalone(
+        """
+        class A {
+            get #x() { throw new Error("get boom"); }
+            read() { return this.#x; }
+        }
+        new A().read();
+        """
+    )
+    assert r_get.is_err()
+    assert vm.current_priv_env.is_none()
+
+    let r_set = try vm.eval_standalone(
+        """
+        class B {
+            set #x(v) { throw new Error("set boom"); }
+            write() { this.#x = 1; }
+        }
+        new B().write();
+        """
+    )
+    assert r_set.is_err()
+    assert vm.current_priv_env.is_none()
+
+    let r_meth = try vm.eval_standalone(
+        """
+        class C {
+            #m() { throw new Error("meth boom"); }
+            run() { return this.#m(); }
+        }
+        new C().run();
+        """
+    )
+    assert r_meth.is_err()
+    assert vm.current_priv_env.is_none()
+
+    // Nested cross-class access where inner getter throws and outer catches must restore outer priv_env cleanly.
+    let nested_ok = vm.eval_standalone(
+        """
+        class Inner {
+            #secret = 99;
+            get #boom() { throw new Error("inner"); }
+            trigger() { return this.#boom; }
+            read() { return this.#secret; }
+        }
+        class Outer {
+            #val = 7;
+            test(inn) {
+                let caught = false;
+                try { inn.trigger(); } catch (e) { caught = e.message === "inner"; }
+                return (caught ? 100 : 0) + this.#val + inn.read();
+            }
+        }
+        new Outer().test(new Inner());
+        """
+    )?
+    assert nested_ok.to_display(vm.heap) == "206"
+    assert vm.current_priv_env.is_none()
+}
+
+test "linear guards: SpreadBufGuard and TryHandler.spread_depth prevent stale spread arguments on throw and preserve yield" {
+    let vm = Vm.new()
+    // Caught throw mid-spread must truncate spread_buf to handler.spread_depth so subsequent spread calls aren't corrupted.
+    let caught_spread = vm.eval_standalone(
+        """
+        function collect(...xs) { return xs.join(","); }
+        const badIter = {
+            [Symbol.iterator]() {
+                let n = 0;
+                return {
+                    next() {
+                        if (n++ === 0) return { value: 99, done: false };
+                        throw new Error("iter boom");
+                    }
+                };
+            }
+        };
+        let threw = false;
+        try {
+            collect(...[1, 2], ...badIter);
+        } catch (e) {
+            threw = e.message === "iter boom";
+        }
+        threw + "|" + collect(...[10, 20]);
+        """
+    )?
+    assert caught_spread.to_display(vm.heap) == "true|10,20"
+    assert vm.spread_buf.is_empty()
+
+    // Uncaught throw mid-spread must also truncate spread_buf via SpreadBufGuard.
+    let uncaught_spread = try vm.eval_standalone("collect(...[3, 4], ...badIter);")
+    assert uncaught_spread.is_err()
+    assert vm.spread_buf.is_empty()
+    let clean_after = vm.eval_standalone("collect(...[5, 6]);")?
+    assert clean_after.to_display(vm.heap) == "5,6"
+    assert vm.spread_buf.is_empty()
+
+    // Yielding inside a spread call disarms SpreadBufGuard so the suspended spread frame survives across yield/resume.
+    let gen_spread = vm.eval_standalone(
+        """
+        function* g() {
+            return collect(...[1, 2], yield "pause", 4);
+        }
+        const it = g();
+        const first = it.next();
+        const second = it.next(3);
+        first.value + "|" + second.value;
+        """
+    )?
+    assert gen_spread.to_display(vm.heap) == "pause|1,2,3,4"
+    assert vm.spread_buf.is_empty()
+}
+
+test "linear guards: MicrotaskCheckpointGuard, GcRootScope, and RealmGlobalGuard recover on fuel exhaustion and throws" {
+    // 1. Fuel exhaustion inside a microtask releases performing_microtask_checkpoint and truncates gc_active_roots.
+    let vm = Vm.new()
+    vm.max_instructions = 3000u64
+    let drain_res = try vm.eval_standalone(
+        """
+        globalThis.doneAfter = 0;
+        Promise.resolve(1).then(() => { while (true) {} });
+        """
+    )
+    assert drain_res is .Err(.FuelExhausted)
+    assert !vm.performing_microtask_checkpoint
+    assert vm.gc_active_roots.is_empty()
+    assert vm.call_depth == 0u32
+    assert vm.current_realm_global.is_none()
+
+    // Raising fuel allows subsequent microtasks to drain normally (lock was NOT left wedged).
+    vm.max_instructions = vm.instructions + 500_000u64
+    let _ = vm.eval_standalone("Promise.resolve(7).then(v => { globalThis.doneAfter = v * 6; });")?
+    let after_v = vm.eval_standalone("globalThis.doneAfter")?
+    assert after_v.to_display(vm.heap) == "42"
+    assert !vm.performing_microtask_checkpoint
+    assert vm.gc_active_roots.is_empty()
+
+    // 2. ShadowRealm wrapped function throwing restores current_realm_global cleanly across nested realms.
+    let sr_res = vm.eval_standalone(
+        """
+        const r1 = new ShadowRealm();
+        const r2 = new ShadowRealm();
+        const boom2 = r2.evaluate("() => { throw new RangeError('r2 boom'); }");
+        const wrap1 = r1.evaluate("(fn) => () => fn()");
+        const callNested = wrap1(boom2);
+        let sawTypeErr = false;
+        try { callNested(); } catch (e) { sawTypeErr = e instanceof TypeError; }
+        sawTypeErr + "|" + (r1.evaluate("() => 123")());
+        """
+    )?
+    assert sr_res.to_display(vm.heap) == "true|123"
+    assert vm.current_realm_global.is_none()
+    assert vm.call_depth == 0u32
+}
+
+test "linear RegSession: normal finish, throw, fuel exhaustion, and mid-call abandonment restore VM state and pools" {
+    // 1. Normal completion via RegSession.
+    let vm = Vm.new()
+    let cid = vm.compile_script_for_tier2("function add(a, b) { return a + b; } add(19, 23);")?
+    let .Some(sess) = vm.start_reg_session(cid, [], vm.global_lex_env_id(), vm.global_env_id(), 0u32, 0u32) else {
+        assert false
+        return
+    }
+    let ev_res = try vm.step_reg_session(mut sess)
+    vm.finish_reg_session(move sess)
+    assert ev_res is .Ok(.Done(v)) && v.to_display(vm.heap) == "42"
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert !vm.reg_pool.is_empty()
+    assert !vm.reg_frame_pool.is_empty()
+
+    // 2. Throw inside RegSession + finish_reg_session.
+    let cid_err = vm.compile_script_for_tier2("function f() { throw new Error('sess boom'); } f();")?
+    let .Some(sess_err) = vm.start_reg_session(cid_err, [], vm.global_lex_env_id(), vm.global_env_id(), 0u32, 0u32) else {
+        assert false
+        return
+    }
+    let err_res = try vm.step_reg_session(mut sess_err)
+    vm.finish_reg_session(move sess_err)
+    assert err_res.is_err()
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert vm.current_realm_global.is_none()
+
+    // 3. Mid-call abandonment after NeedTier2Call still unwinds call_depth and recycles buffers.
+    let cid_hot = vm.compile_script_for_tier2("function sq(x) { return x * x; } let s = 0; for (let i = 0; i < 5; i++) s += sq(i); s;")?
+    let .Some(sess_hot) = vm.start_reg_session(cid_hot, [], vm.global_lex_env_id(), vm.global_env_id(), 1u32, 0u32) else {
+        assert false
+        return
+    }
+    let hot_ev_res = try vm.step_reg_session(mut sess_hot)
+    // Abandon session immediately without completing the Tier-2 call.
+    vm.finish_reg_session(move sess_hot)
+    assert hot_ev_res is .Ok(.NeedTier2Call { .. })
+    assert vm.call_depth == 0u32
+    assert vm.trace_frames.is_empty()
+    assert vm.current_realm_global.is_none()
+    assert !vm.reg_pool.is_empty()
+}

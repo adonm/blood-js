@@ -444,6 +444,75 @@ priv fn lend_js_memories_to_store(
     }
 }
 
+/// Linear RAII token proving that every JS `ArrayBuffer` lent to `wasm.Store`
+/// via `WasmMemLendGuard.lend` is returned via `WasmMemLendGuard.restore` on
+/// every exit path (normal return, Wasm trap, JS throw, or early `?` error).
+priv linear struct WasmMemLendGuard {}
+
+@inline(always)
+priv fn WasmMemLendGuard.lend(
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) -> WasmMemLendGuard {
+    lend_js_memories_to_store(mut vm, mut store, runtime)
+    WasmMemLendGuard {}
+}
+
+@inline(always)
+priv fn WasmMemLendGuard.restore(
+    move g: WasmMemLendGuard,
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) {
+    let WasmMemLendGuard {} = move g
+    return_lent_memories_to_js(mut vm, mut store, runtime)
+}
+
+/// Linear RAII guard for pausing an active Wasm invocation while dispatching a
+/// Wasm -> JS host callback: returns lent memories to JS and parks `store`
+/// into `runtime` on entry, then restores `store`/stacks and re-lends memories
+/// on every exit path via `defer`.
+priv linear struct WasmHostPauseGuard {
+    saved_stack: Vec<u64>
+    saved_vstack: Vec<wasm.V128>
+}
+
+priv fn WasmHostPauseGuard.enter(
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) -> WasmHostPauseGuard {
+    return_lent_memories_to_js(mut vm, mut store, runtime)
+    let saved_stack = std.mem.replace(mut store.stack, [])
+    let saved_vstack = std.mem.replace(mut store.vstack, [])
+    let ps_out = drain_wasm_store(mut store)
+    runtime.with { mut rt =>
+        rt.store = move ps_out
+    }
+    WasmHostPauseGuard {
+        saved_stack: move saved_stack
+        saved_vstack: move saved_vstack
+    }
+}
+
+priv fn WasmHostPauseGuard.resume(
+    move g: WasmHostPauseGuard,
+    mut vm: web_js.Vm,
+    mut store: wasm.Store,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+) {
+    let WasmHostPauseGuard { saved_stack, saved_vstack } = move g
+    let restored = runtime.with { mut rt =>
+        take_wasm_store(mut rt.store)
+    }
+    store = move restored
+    store.stack = move saved_stack
+    store.vstack = move saved_vstack
+    lend_js_memories_to_store(mut vm, mut store, runtime)
+}
+
 /// Returns every lent `store.memories[i].data` `Vec<u8>` back to its JS `ArrayBuffer`
 /// in O(1) via `std.mem.replace` on Wasm exit, trap/exception, or before invoking a
 /// Wasm -> JS host callback. If Wasm grew a memory (`cur_len != orig_len`), detaches
@@ -644,23 +713,13 @@ priv fn dispatch_host_js_callback(
             }
         }
         .Js(js_fn) => {
-            return_lent_memories_to_js(mut vm, mut store, runtime)
+            let pause_guard = WasmHostPauseGuard.enter(mut vm, mut store, runtime)
+            defer { WasmHostPauseGuard.resume(move pause_guard, mut vm, mut store, runtime) }
             let js_args: Vec<web_js.Value> = []
             for av in args {
                 js_args.push(web_js.wasm_val_to_js(mut vm, from_wasm_val(av)))
             }
-            // Preserve the outer Wasm call's operand/local stacks so re-entrant
-            // Wasm calls invoked from this JS callback cannot clobber them.
-            let saved_stack = std.mem.replace(mut store.stack, [])
-            let saved_vstack = std.mem.replace(mut store.vstack, [])
-            // Return `store` into `runtime` while JS executes so host callbacks
-            // can re-entrantly access `mem.buffer`, `mem.grow`, globals, tables,
-            // or other Wasm instances without Mutex re-entry.
-            let ps_out = drain_wasm_store(mut store)
-            runtime.with { mut rt =>
-                rt.store = move ps_out
-            }
-            let ret_res: Result<Vec<wasm.Val>, wasm.Error> = provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
+            provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
                 provide { web_js.WasmHostBridge } {
                     match try web_js.invoke_value(mut vm, js_fn, .Undefined, js_args) {
                         .Err(.JsThrow(thrown)) => {
@@ -672,14 +731,6 @@ priv fn dispatch_host_js_callback(
                     }
                 }
             }
-            let restored = runtime.with { mut rt =>
-                take_wasm_store(mut rt.store)
-            }
-            store = move restored
-            store.stack = move saved_stack
-            store.vstack = move saved_vstack
-            lend_js_memories_to_store(mut vm, mut store, runtime)
-            ret_res
         }
     }
 }
@@ -881,12 +932,14 @@ priv fn do_instantiate(
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    lend_js_memories_to_store(mut vm, mut store, runtime)
     let thrown_js: Option<web_js.Value> = .None
-    let inst_res = try wasm.instantiate_with_host(mut store, move cm, move js_imps.entries) { mut s, host_id, h_args =>
-        dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+    let inst_res = {
+        let mem_guard = WasmMemLendGuard.lend(mut vm, mut store, runtime)
+        defer { WasmMemLendGuard.restore(move mem_guard, mut vm, mut store, runtime) }
+        try wasm.instantiate_with_host(mut store, move cm, move js_imps.entries) { mut s, host_id, h_args =>
+            dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+        }
     }
-    return_lent_memories_to_js(mut vm, mut store, runtime)
     match move inst_res {
         .Ok(inst) => {
             let exports = build_export_bindings(inst, store)
@@ -956,12 +1009,14 @@ priv fn do_call_export(
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    lend_js_memories_to_store(mut vm, mut store, runtime)
     let thrown_js: Option<web_js.Value> = .None
-    let call_res = try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, host_id, h_args =>
-        dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+    let call_res = {
+        let mem_guard = WasmMemLendGuard.lend(mut vm, mut store, runtime)
+        defer { WasmMemLendGuard.restore(move mem_guard, mut vm, mut store, runtime) }
+        try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, host_id, h_args =>
+            dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+        }
     }
-    return_lent_memories_to_js(mut vm, mut store, runtime)
     runtime.with { mut rt =>
         if rt.call_depth > 0u32 {
             rt.call_depth -= 1u32

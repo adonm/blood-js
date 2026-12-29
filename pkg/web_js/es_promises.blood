@@ -823,15 +823,8 @@ pub fn Vm.drain_microtasks_standalone(mut vm: Vm) -> () fails { Error } {
 
 /// Pure ES microtask checkpoint loop; delegates `.Host` microtasks and post-checkpoint hooks via `HostBridge`.
 pub fn drain_microtasks_es(mut vm: Vm) -> () needs { HostBridge } fails { Error } {
-    if vm.performing_microtask_checkpoint { return }
-    vm.performing_microtask_checkpoint = true
-    defer {
-        vm.performing_microtask_checkpoint = false
-        if vm.microtask_head >= vm.microtasks.len() {
-            vm.microtasks.clear()
-            vm.microtask_head = 0
-        }
-    }
+    let .Some(mt_guard) = microtask_checkpoint_try_enter(mut vm) else { return }
+    defer { microtask_checkpoint_leave(move mt_guard, mut vm) }
     while vm.microtask_head < vm.microtasks.len() {
         vm.instructions += 1
         if vm.instructions > vm.max_instructions {
@@ -850,8 +843,8 @@ pub fn drain_microtasks_es(mut vm: Vm) -> () needs { HostBridge } fails { Error 
             vm.microtasks.truncate(rem)
             vm.microtask_head = 0
         }
-        let saved_gc_roots = vm.gc_active_roots.len()
-        defer { vm.gc_active_roots.truncate(saved_gc_roots) }
+        let gc_scope = gc_root_scope_enter(vm)
+        defer { gc_root_scope_leave(move gc_scope, mut vm) }
         match move task {
             .Callback(cb) => {
                 vm.gc_active_roots.push(cb)
@@ -877,46 +870,45 @@ pub fn drain_microtasks_es(mut vm: Vm) -> () needs { HostBridge } fails { Error 
                 if handler is .Some(cb_r) { vm.gc_active_roots.push(cb_r) }
                 match handler {
                     .Some(cb) => {
-                        let prev_pr_rg = vm.current_realm_global
-                        let cb_pr_rg = value_realm_global(vm, cb)
-                        if cb_pr_rg != vm.global_obj { vm.current_realm_global = .Some(cb_pr_rg) }
-                        let res: Result<Value, ExecError> = if cb is .Function(cfid) && vm.realm_by_env.is_empty() && vm.call_depth < MAX_CALL_DEPTH {
-                            let fidx = cfid.raw.to_u64()
-                            if fidx < vm.heap.functions.len()
-                                && vm.heap.functions[fidx].alive
-                                && vm.heap.functions[fidx].native_id == 0u32
-                                && !vm.heap.functions[fidx].is_class_ctor
-                                && !vm.heap.functions[fidx].is_async
-                                && !vm.heap.functions[fidx].is_generator
-                            {
-                                let fn_cid = vm.heap.functions[fidx].chunk_id
-                                if ensure_reg_chunk(mut vm, fn_cid.to_u64())
-                                    && vm.reg_chunks[fn_cid.to_u64()].is_fast_frame
-                                    && vm.reg_chunks[fn_cid.to_u64()].this_slot.is_none()
+                        let res: Result<Value, ExecError> = {
+                            let realm_guard = realm_global_enter_for_callback(mut vm, cb)
+                            defer { realm_global_leave(move realm_guard, mut vm) }
+                            if cb is .Function(cfid) && vm.realm_by_env.is_empty() && vm.call_depth < MAX_CALL_DEPTH {
+                                let fidx = cfid.raw.to_u64()
+                                if fidx < vm.heap.functions.len()
+                                    && vm.heap.functions[fidx].alive
+                                    && vm.heap.functions[fidx].native_id == 0u32
+                                    && !vm.heap.functions[fidx].is_class_ctor
+                                    && !vm.heap.functions[fidx].is_async
+                                    && !vm.heap.functions[fidx].is_generator
                                 {
-                                    let entry_cd = vm.call_depth
-                                    vm.call_depth += 1u32
-                                    let penv = vm.heap.functions[fidx].env ?? vm.global_env
-                                    let p_recv: Value = if vm.chunks[fn_cid.to_u64()].is_strict { .Undefined } else { .Object(vm.current_realm_global ?? vm.global_obj) }
-                                    vm.next_frame_meta = NextFrameMeta {
-                                        valid: true
-                                        func: .Some(FnId { raw: fidx.to_u32() })
-                                        receiver: p_recv
-                                        is_constructor: false
+                                    let fn_cid = vm.heap.functions[fidx].chunk_id
+                                    if ensure_reg_chunk(mut vm, fn_cid.to_u64())
+                                        && vm.reg_chunks[fn_cid.to_u64()].is_fast_frame
+                                        && vm.reg_chunks[fn_cid.to_u64()].this_slot.is_none()
+                                    {
+                                        let cd_guard = call_depth_enter_unchecked(mut vm)
+                                        let entry_cd = call_depth_saved(cd_guard)
+                                        defer { call_depth_leave(move cd_guard, mut vm) }
+                                        let penv = vm.heap.functions[fidx].env ?? vm.global_env
+                                        let p_recv: Value = if vm.chunks[fn_cid.to_u64()].is_strict { .Undefined } else { .Object(vm.current_realm_global ?? vm.global_obj) }
+                                        vm.next_frame_meta = NextFrameMeta {
+                                            valid: true
+                                            func: .Some(FnId { raw: fidx.to_u32() })
+                                            receiver: p_recv
+                                            is_constructor: false
+                                        }
+                                        try exec_reg_chunk_1arg(mut vm, fn_cid, settled_val.to_nan(), penv, entry_cd)
+                                    } else {
+                                        try invoke_value(mut vm, cb, .Undefined, [settled_val])
                                     }
-                                    let r = try exec_reg_chunk_1arg(mut vm, fn_cid, settled_val.to_nan(), penv, entry_cd)
-                                    vm.call_depth = entry_cd
-                                    r
                                 } else {
                                     try invoke_value(mut vm, cb, .Undefined, [settled_val])
                                 }
                             } else {
                                 try invoke_value(mut vm, cb, .Undefined, [settled_val])
                             }
-                        } else {
-                            try invoke_value(mut vm, cb, .Undefined, [settled_val])
                         }
-                        vm.current_realm_global = prev_pr_rg
                         match move res {
                             .Ok(v) => {
                                 let rres = try resolve_promise_vm(mut vm, child, v)

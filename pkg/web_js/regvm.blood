@@ -5802,22 +5802,19 @@ pub fn exec_reg_chunk(
         vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
         vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
     }
-    let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
-    regs.clear()
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
     let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
-    ensure_reg_window(mut regs, pre_regs)
+    let bufs = reg_buf_lease_acquire(mut vm, pre_regs)
+    defer { reg_buf_lease_recycle(move bufs, mut vm) }
     let init_was_empty = init_stack.is_empty()
     if !init_was_empty {
         let copy_n = if init_stack.len() < init_regs { init_stack.len() } else { init_regs }
         for i in 0..copy_n {
-            regs[i] = init_stack[i].to_nan()
+            bufs.regs[i] = init_stack[i].to_nan()
         }
     } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
-        regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
+        bufs.regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
     }
-    let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
-    frames.clear()
 
     let pc: u64 = 0u64
     let bp: u64 = 0u64
@@ -5834,8 +5831,8 @@ pub fn exec_reg_chunk(
             vm.reg_chunks,
             vm.chunks,
             mut vm.heap,
-            mut regs,
-            mut frames,
+            mut bufs.regs,
+            mut bufs.frames,
             mut vm.chunk_hot_calls,
             vm.chunk_tier2_ids,
             mut vm.call_depth,
@@ -5866,14 +5863,12 @@ pub fn exec_reg_chunk(
             .Returned(rv, fin_ins, hits) => {
                 vm.instructions = fin_ins
                 vm.ic_hits += hits
-                recycle_reg_buffers(mut vm, move regs, move frames)
                 return rv.to_value()
             }
             .FuelExhausted(fin_ins, hits) => {
                 vm.instructions = fin_ins
                 vm.ic_hits += hits
-                reg_unwind_on_throw(mut vm, mut frames)
-                recycle_reg_buffers(mut vm, move regs, move frames)
+                reg_unwind_on_throw(mut vm, mut bufs.frames)
                 fail ExecError.VmError(.FuelExhausted)
             }
             .GrowRegs { need, cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
@@ -5886,9 +5881,9 @@ pub fn exec_reg_chunk(
                 fn_env = sfenv
                 result_slot = sres
                 loop_hits = lh
-                let doubled = regs.len() * 2u64
+                let doubled = bufs.regs.len() * 2u64
                 let target = if need > doubled { need } else { doubled }
-                ensure_reg_window(mut regs, target)
+                ensure_reg_window(mut bufs.regs, target)
             }
             .Tier2Call { caller_cid, resume_pc, caller_bp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh, .. } => {
                 vm.instructions = sins
@@ -5925,15 +5920,14 @@ pub fn exec_reg_chunk(
                 let op_pc = pc
                 let op = vm.reg_chunks[cid].ops[op_pc]
                 pc += 1u64
-                let saved_trace_len = vm.trace_frames.len()
-                push_reg_trace_frames(mut vm, frames, regs, cid, op_pc, bp, entry_tf)
-                if frames.is_empty() && op is .AddReturnR(ra, rb) {
-                    let sres = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
+                let tf_guard = trace_frames_enter(vm)
+                defer { trace_frames_leave(move tf_guard, mut vm) }
+                push_reg_trace_frames(mut vm, bufs.frames, bufs.regs, cid, op_pc, bp, entry_tf)
+                if bufs.frames.is_empty() && op is .AddReturnR(ra, rb) {
+                    let sres = try eval_binary_op_vm(mut vm, .Add, bufs.regs[bp + ra.to_u64()].to_value(), bufs.regs[bp + rb.to_u64()].to_value())
                     if sres is .Err(.JsThrow(thrown)) {
                         ensure_error_stack_captured(mut vm, thrown)
                     }
-                    vm.trace_frames.truncate(saved_trace_len)
-                    recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres {
                         .Ok(v) => return v
                         .Err(err) => fail err
@@ -5943,8 +5937,8 @@ pub fn exec_reg_chunk(
                     exec_reg_slow_op(
                         mut vm,
                         op,
-                        mut regs,
-                        mut frames,
+                        mut bufs.regs,
+                        mut bufs.frames,
                         mut cid,
                         mut pc,
                         mut bp,
@@ -5959,12 +5953,9 @@ pub fn exec_reg_chunk(
                     if err is .JsThrow(thrown) {
                         ensure_error_stack_captured(mut vm, thrown)
                     }
-                    vm.trace_frames.truncate(saved_trace_len)
-                    reg_unwind_on_throw(mut vm, mut frames)
-                    recycle_reg_buffers(mut vm, move regs, move frames)
+                    reg_unwind_on_throw(mut vm, mut bufs.frames)
                     fail err
                 }
-                vm.trace_frames.truncate(saved_trace_len)
             }
         }
     }
@@ -6000,16 +5991,13 @@ pub fn exec_reg_chunk_1arg(
             }
         }
     }
-    let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
-    regs.clear()
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
     let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
-    ensure_reg_window(mut regs, pre_regs)
+    let bufs = reg_buf_lease_acquire(mut vm, pre_regs)
+    defer { reg_buf_lease_recycle(move bufs, mut vm) }
     if vm.reg_chunks[cid].num_params >= 1u16 {
-        regs[0] = arg0
+        bufs.regs[0] = arg0
     }
-    let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
-    frames.clear()
 
     let pc: u64 = 0u64
     let bp: u64 = 0u64
@@ -6026,8 +6014,8 @@ pub fn exec_reg_chunk_1arg(
             vm.reg_chunks,
             vm.chunks,
             mut vm.heap,
-            mut regs,
-            mut frames,
+            mut bufs.regs,
+            mut bufs.frames,
             mut vm.chunk_hot_calls,
             vm.chunk_tier2_ids,
             mut vm.call_depth,
@@ -6058,14 +6046,12 @@ pub fn exec_reg_chunk_1arg(
             .Returned(rv, fin_ins, hits) => {
                 vm.instructions = fin_ins
                 vm.ic_hits += hits
-                recycle_reg_buffers(mut vm, move regs, move frames)
                 return rv.to_value()
             }
             .FuelExhausted(fin_ins, hits) => {
                 vm.instructions = fin_ins
                 vm.ic_hits += hits
-                reg_unwind_on_throw(mut vm, mut frames)
-                recycle_reg_buffers(mut vm, move regs, move frames)
+                reg_unwind_on_throw(mut vm, mut bufs.frames)
                 fail ExecError.VmError(.FuelExhausted)
             }
             .GrowRegs { need, cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
@@ -6078,9 +6064,9 @@ pub fn exec_reg_chunk_1arg(
                 fn_env = sfenv
                 result_slot = sres
                 loop_hits = lh
-                let doubled = regs.len() * 2u64
+                let doubled = bufs.regs.len() * 2u64
                 let target = if need > doubled { need } else { doubled }
-                ensure_reg_window(mut regs, target)
+                ensure_reg_window(mut bufs.regs, target)
             }
             .Tier2Call { caller_cid, resume_pc, caller_bp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh, .. } => {
                 vm.instructions = sins
@@ -6117,15 +6103,14 @@ pub fn exec_reg_chunk_1arg(
                 let op_pc = pc
                 let op = vm.reg_chunks[cid].ops[op_pc]
                 pc += 1u64
-                let saved_trace_len = vm.trace_frames.len()
-                push_reg_trace_frames(mut vm, frames, regs, cid, op_pc, bp, entry_tf)
-                if frames.is_empty() && op is .AddReturnR(ra, rb) {
-                    let sres2 = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
+                let tf_guard = trace_frames_enter(vm)
+                defer { trace_frames_leave(move tf_guard, mut vm) }
+                push_reg_trace_frames(mut vm, bufs.frames, bufs.regs, cid, op_pc, bp, entry_tf)
+                if bufs.frames.is_empty() && op is .AddReturnR(ra, rb) {
+                    let sres2 = try eval_binary_op_vm(mut vm, .Add, bufs.regs[bp + ra.to_u64()].to_value(), bufs.regs[bp + rb.to_u64()].to_value())
                     if sres2 is .Err(.JsThrow(thrown)) {
                         ensure_error_stack_captured(mut vm, thrown)
                     }
-                    vm.trace_frames.truncate(saved_trace_len)
-                    recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres2 {
                         .Ok(v) => return v
                         .Err(err) => fail err
@@ -6135,8 +6120,8 @@ pub fn exec_reg_chunk_1arg(
                     exec_reg_slow_op(
                         mut vm,
                         op,
-                        mut regs,
-                        mut frames,
+                        mut bufs.regs,
+                        mut bufs.frames,
                         mut cid,
                         mut pc,
                         mut bp,
@@ -6151,12 +6136,9 @@ pub fn exec_reg_chunk_1arg(
                     if err is .JsThrow(thrown) {
                         ensure_error_stack_captured(mut vm, thrown)
                     }
-                    vm.trace_frames.truncate(saved_trace_len)
-                    reg_unwind_on_throw(mut vm, mut frames)
-                    recycle_reg_buffers(mut vm, move regs, move frames)
+                    reg_unwind_on_throw(mut vm, mut bufs.frames)
                     fail err
                 }
-                vm.trace_frames.truncate(saved_trace_len)
             }
         }
     }
@@ -6735,8 +6717,11 @@ priv fn exec_reg_slow_op(
                 }
             }
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let v = get_member(mut vm, obj.to_value(), prop)?
+            let v = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                get_member(mut vm, obj.to_value(), prop)?
+            }
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .SetPropR(obj_r, ni, val_r, ic_i) => {
@@ -6779,8 +6764,11 @@ priv fn exec_reg_slow_op(
                 }
             }
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
-            if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let ok = set_member(mut vm, obj.to_value(), prop, nval.to_value())?
+            let ok = {
+                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                set_member(mut vm, obj.to_value(), prop, nval.to_value())?
+            }
             if !ok && vm.reg_chunks[cid].is_strict {
                 fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot assign to read only property '$prop'"))
             }
@@ -6790,7 +6778,8 @@ priv fn exec_reg_slow_op(
             let nval = regs[bp + val_r.to_u64()]
             let raw_key = vm.chunks[cid].names[ni.to_u64()].clone()
             let key = resolve_runtime_priv_key(vm, .Some(cur_env), raw_key)
-            if key.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
+            let pg = priv_env_enter_if_priv(mut vm, key, cur_env)
+            defer { priv_env_leave(move pg, mut vm) }
             if obj.is_obj() && !key.starts_with("\0priv:") && !key.starts_with("\0priv_brand:") && key != "__proto__" {
                 let oid = obj.as_obj()
                 let oidx = oid.raw.to_u64()
@@ -7284,9 +7273,12 @@ priv fn exec_reg_slow_op(
                     }
                 }
             }
-            if mname.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
             let recv_v = recv.to_value()
-            let callee = get_member(mut vm, recv_v, mname)?
+            let callee = {
+                let pg = priv_env_enter_if_priv(mut vm, mname, cur_env)
+                defer { priv_env_leave(move pg, mut vm) }
+                get_member(mut vm, recv_v, mname)?
+            }
             if recv.is_obj() && try_push_reg_call_frame(mut vm, callee, .Some(recv), dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
@@ -7443,33 +7435,64 @@ pub enum RegStepEvent {
     }
 }
 
-/// Live Register-VM execution session driven by an external Tier-2 engine.
+/// Linear Register-VM execution session driven by an external Tier-2 engine.
 /// Supports seamless Tier-0 execution, hot-call/loop promotion, and `DEOPT_AT(pc)` resume.
-pub struct RegSession {
-    pub regs: Vec<NanVal> = []
-    pub frames: Vec<RegFrame> = []
-    pub cid: u64 = 0u64
-    pub pc: u64 = 0u64
-    pub bp: u64 = 0u64
-    pub cur_env: EnvId = EnvId { raw: 0u32 }
-    pub fn_env: EnvId = EnvId { raw: 0u32 }
-    pub result_slot: NanVal = NAN_UNDEF
-    pub entry_call_depth: u32 = 0u32
-    pub tier2_call_threshold: u32 = 16u32
-    pub tier2_loop_threshold: u32 = 32u32
-    pub loop_backedge_hits: u32 = 0u32
-    pub skip_osr_key: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-    pub entry_tf: ActiveTraceFrame = ActiveTraceFrame {
-        cid: 0u32
-        pc: 0u32
-        is_reg: true
-        is_native: false
-        is_constructor: false
-        is_toplevel: true
-        func: .None
-        receiver: .Undefined
-    }
-    pub finished: bool = false
+/// Linear ownership statically enforces that every `Vm.start_reg_session` is closed with
+/// `Vm.finish_reg_session(move sess)`, restoring `call_depth` and recycling pooled buffers.
+pub linear struct RegSession {
+    priv regs: Vec<NanVal>
+    priv frames: Vec<RegFrame>
+    priv cid: u64
+    priv pc: u64
+    priv bp: u64
+    priv cur_env: EnvId
+    priv fn_env: EnvId
+    priv result_slot: NanVal
+    priv cd_guard: CallDepthGuard
+    priv tier2_call_threshold: u32
+    priv tier2_loop_threshold: u32
+    priv loop_backedge_hits: u32
+    priv skip_osr_key: u64
+    priv entry_tf: ActiveTraceFrame
+    priv finished: bool
+}
+
+/// Active lexical environment of the session's current frame.
+@inline(always)
+pub fn RegSession.cur_env(sess: RegSession) -> EnvId {
+    sess.cur_env
+}
+
+/// Read frame-relative register `idx` (caller guarantees `bp + idx < regs.len()`).
+@inline(always)
+pub fn RegSession.reg_at(sess: RegSession, idx: u64) -> NanVal {
+    sess.regs[sess.bp + idx]
+}
+
+/// Read frame-relative register `idx` if within the allocated register window.
+@inline(always)
+pub fn RegSession.reg_opt(sess: RegSession, idx: u64) -> Option<NanVal> {
+    let slot = sess.bp + idx
+    if slot < sess.regs.len() { .Some(sess.regs[slot]) } else { .None }
+}
+
+/// Read frame-relative register `idx`, defaulting to `NAN_UNDEF` if out of bounds.
+@inline(always)
+pub fn RegSession.reg_or_undef(sess: RegSession, idx: u64) -> NanVal {
+    let slot = sess.bp + idx
+    if slot < sess.regs.len() { sess.regs[slot] } else { NAN_UNDEF }
+}
+
+/// Record a loop OSR key to skip re-triggering Tier-2 promotion on `(cid, header_pc)`.
+@inline(always)
+pub fn RegSession.set_skip_osr_key(mut sess: RegSession, key: u64) {
+    sess.skip_osr_key = key
+}
+
+/// Update the loop backedge counter used for Tier-2 OSR promotion thresholds.
+@inline(always)
+pub fn RegSession.set_loop_backedge_hits(mut sess: RegSession, hits: u32) {
+    sess.loop_backedge_hits = hits
 }
 
 pub fn Vm.compile_script_for_tier2(mut vm: Vm, source: str) -> u32 fails { Error } {
@@ -7723,16 +7746,15 @@ pub fn Vm.start_reg_session(
     if vm.call_depth >= MAX_CALL_DEPTH {
         return .None
     }
-    let entry_call_depth = vm.call_depth
-    vm.call_depth += 1u32
+    let cd_guard = call_depth_enter_unchecked(mut vm)
     if cid < vm.chunk_hot_calls.len() {
         vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
         vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
     }
-    let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
-    regs.clear()
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
     let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
+    let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
+    regs.clear()
     ensure_reg_window(mut regs, pre_regs)
     if !init_args.is_empty() {
         let copy_n = if init_args.len() < init_regs { init_args.len() } else { init_regs }
@@ -7754,7 +7776,7 @@ pub fn Vm.start_reg_session(
         cur_env: start_env
         fn_env
         result_slot: NAN_UNDEF
-        entry_call_depth
+        cd_guard: move cd_guard
         tier2_call_threshold
         tier2_loop_threshold
         loop_backedge_hits: 0u32
@@ -7894,14 +7916,14 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                     let op_pc = sess.pc
                     let op = vm.reg_chunks[sess.cid].ops[op_pc]
                     sess.pc += 1u64
-                    let saved_trace_len = vm.trace_frames.len()
+                    let tf_guard = trace_frames_enter(vm)
+                    defer { trace_frames_leave(move tf_guard, mut vm) }
                     push_reg_trace_frames(mut vm, sess.frames, sess.regs, sess.cid, op_pc, sess.bp, sess.entry_tf)
                     if sess.frames.is_empty() && op is .AddReturnR(ra, rb) {
                         let sres_add = try eval_binary_op_vm(mut vm, .Add, sess.regs[sess.bp + ra.to_u64()].to_value(), sess.regs[sess.bp + rb.to_u64()].to_value())
                         if sres_add is .Err(.JsThrow(thrown)) {
                             ensure_error_stack_captured(mut vm, thrown)
                         }
-                        vm.trace_frames.truncate(saved_trace_len)
                         sess.finished = true
                         match move sres_add {
                             .Ok(v) => return .Done(v)
@@ -7921,7 +7943,7 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                             mut sess.cur_env,
                             mut sess.fn_env,
                             mut sess.result_slot,
-                            sess.entry_call_depth,
+                            call_depth_saved(sess.cd_guard),
                             sess.tier2_call_threshold == 0u32,
                         )?
                     }
@@ -7929,7 +7951,6 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                         if err is .JsThrow(thrown) {
                             ensure_error_stack_captured(mut vm, thrown)
                         }
-                        vm.trace_frames.truncate(saved_trace_len)
                         reg_unwind_on_throw(mut vm, mut sess.frames)
                         sess.finished = true
                         match move err {
@@ -7937,7 +7958,6 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                             .JsThrow(thrown) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                         }
                     }
-                    vm.trace_frames.truncate(saved_trace_len)
                 }
             }
     }
@@ -8080,8 +8100,11 @@ pub fn Vm.resume_reg_frame_at_pc(
 
 /// Recycle `RegSession` register/frame buffers back to `Vm` pools and restore `call_depth`.
 pub fn Vm.finish_reg_session(mut vm: Vm, move sess: RegSession) {
-    let RegSession { regs, frames, entry_call_depth, .. } = move sess
-    vm.call_depth = entry_call_depth
+    let RegSession { regs, frames, cd_guard, .. } = move sess
+    if !frames.is_empty() {
+        reg_unwind_on_throw(mut vm, mut frames)
+    }
+    call_depth_leave(move cd_guard, mut vm)
     recycle_reg_buffers(mut vm, move regs, move frames)
 }
 
