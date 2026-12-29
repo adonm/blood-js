@@ -1,0 +1,654 @@
+namespace js_aot_core
+
+// ============================================================================
+// Pre-Emission IR Optimizer (Redundant Guard + Box/Unbox Elimination)
+// ============================================================================
+
+priv struct BlockOptState {
+    known_i32: Set<u32>
+    known_f64: Set<u32>
+    known_shape: Map<u32, u64>
+    boxed_from_i32: Map<u32, u32>
+    boxed_from_f64: Map<u32, u32>
+    unboxed_i32_of: Map<u32, u32>
+    unboxed_f64_of: Map<u32, u32>
+    eliminated_guards: u32
+    eliminated_unboxes: u32
+}
+
+@derive(Copy)
+priv enum OpDstLane {
+    None
+    I32 { dst: u32 }
+    F64 { dst: u32 }
+    Tagged { dst: u32 }
+}
+
+priv fn clear_map_vals(mut m: Map<u32, u32>, target_val: u32) {
+    let drop_keys: Vec<u32> = []
+    for k in m.keys_view() {
+        if m.get_cloned(k) is .Some(v) && v == target_val {
+            drop_keys.push(k)
+        }
+    }
+    for k in drop_keys {
+        let _ = m.remove(k)
+    }
+}
+
+priv fn clear_i32_reg(mut st: BlockOptState, dst: u32) {
+    clear_map_vals(mut st.boxed_from_i32, dst)
+    clear_map_vals(mut st.unboxed_i32_of, dst)
+}
+
+priv fn clear_f64_reg(mut st: BlockOptState, dst: u32) {
+    clear_map_vals(mut st.boxed_from_f64, dst)
+    clear_map_vals(mut st.unboxed_f64_of, dst)
+}
+
+priv fn invalidate_tagged_reg(mut st: BlockOptState, reg: u32) {
+    let _ = st.known_i32.remove(reg)
+    let _ = st.known_f64.remove(reg)
+    let _ = st.known_shape.remove(reg)
+    let _ = st.boxed_from_i32.remove(reg)
+    let _ = st.boxed_from_f64.remove(reg)
+    let _ = st.unboxed_i32_of.remove(reg)
+    let _ = st.unboxed_f64_of.remove(reg)
+}
+
+priv fn dedup_entry_guards(
+    guards: [IcGuard],
+) -> (Vec<IcGuard>, Set<u32>, Set<u32>, Map<u32, u64>, u32) {
+    let entry_i32: Set<u32> = Set.new()
+    let entry_f64: Set<u32> = Set.new()
+    let entry_shape: Map<u32, u64> = Map.new()
+    let dedup_guards: Vec<IcGuard> = []
+    let eliminated = 0u32
+    for g in guards {
+        match g.kind {
+            .Int32 => {
+                if entry_i32.contains(g.reg) {
+                    eliminated += 1u32
+                } else {
+                    entry_i32.insert(g.reg)
+                    dedup_guards.push(g)
+                }
+            }
+            .Float64 => {
+                if entry_f64.contains(g.reg) {
+                    eliminated += 1u32
+                } else {
+                    entry_f64.insert(g.reg)
+                    dedup_guards.push(g)
+                }
+            }
+            .Shape { expected_shape } => {
+                if entry_shape.get_cloned(g.reg) == .Some(expected_shape) {
+                    eliminated += 1u32
+                } else {
+                    entry_shape.insert(g.reg, expected_shape)
+                    dedup_guards.push(g)
+                }
+            }
+            .HostBrand { .. } => {
+                dedup_guards.push(g)
+            }
+        }
+    }
+    (dedup_guards, entry_i32, entry_f64, entry_shape, eliminated)
+}
+
+priv fn opt_unbox_i32(mut st: BlockOptState, dst: u32, src: u32, deopt_pc: u32, mut new_ops: Vec<Op>) {
+    if st.boxed_from_i32.get_cloned(src) is .Some(orig_i) {
+        st.eliminated_unboxes += 1u32
+        if dst != orig_i {
+            clear_i32_reg(mut st, dst)
+            new_ops.push(.MoveI32 { dst, src: orig_i })
+        }
+    } else if st.unboxed_i32_of.get_cloned(src) is .Some(prev_i) {
+        st.eliminated_unboxes += 1u32
+        if dst != prev_i {
+            clear_i32_reg(mut st, dst)
+            new_ops.push(.MoveI32 { dst, src: prev_i })
+        }
+    } else {
+        clear_i32_reg(mut st, dst)
+        st.known_i32.insert(src)
+        st.unboxed_i32_of.insert(src, dst)
+        new_ops.push(.UnboxInt32 { dst, src, deopt_pc })
+    }
+}
+
+priv fn opt_unbox_f64(mut st: BlockOptState, dst: u32, src: u32, deopt_pc: u32, mut new_ops: Vec<Op>) {
+    if st.boxed_from_f64.get_cloned(src) is .Some(orig_f) {
+        st.eliminated_unboxes += 1u32
+        if dst != orig_f {
+            clear_f64_reg(mut st, dst)
+            new_ops.push(.MoveF64 { dst, src: orig_f })
+        }
+    } else if st.unboxed_f64_of.get_cloned(src) is .Some(prev_f) {
+        st.eliminated_unboxes += 1u32
+        if dst != prev_f {
+            clear_f64_reg(mut st, dst)
+            new_ops.push(.MoveF64 { dst, src: prev_f })
+        }
+    } else {
+        clear_f64_reg(mut st, dst)
+        st.known_f64.insert(src)
+        st.unboxed_f64_of.insert(src, dst)
+        new_ops.push(.UnboxFloat64 { dst, src, deopt_pc })
+    }
+}
+
+priv fn op_regular_dst_lane(op: Op) -> OpDstLane {
+    match op {
+        .ConstI32 { dst, .. }
+        | .MoveI32 { dst, .. }
+        | .AddI32Ovf { dst, .. }
+        | .SubI32Ovf { dst, .. }
+        | .MulI32Ovf { dst, .. }
+        | .AddI32Wrap { dst, .. }
+        | .SubI32Wrap { dst, .. }
+        | .MulI32Wrap { dst, .. }
+        | .BitAnd { dst, .. }
+        | .BitOr { dst, .. }
+        | .BitXor { dst, .. }
+        | .Shl { dst, .. }
+        | .Shr { dst, .. }
+        | .Ushr { dst, .. }
+        | .LtI32 { dst, .. }
+        | .LeI32 { dst, .. }
+        | .EqI32 { dst, .. }
+        | .NeI32 { dst, .. }
+        | .NotI32 { dst, .. }
+        | .BitNotI32 { dst, .. }
+        | .LtF64 { dst, .. }
+        | .LeF64 { dst, .. }
+        | .EqF64 { dst, .. }
+        | .NeF64 { dst, .. }
+        | .NotF64 { dst, .. }
+        | .CheckShape { dst, .. }
+        | .VecF64Saxpy { dst, .. }
+        | .VecI32Sum { dst, .. }
+        | .FloorF64ToI32 { dst, .. }
+        | .NegI32Ovf { dst, .. }
+        | .VecI32Push { dst, .. }
+        | .VecI32Len { dst, .. }
+        | .VecI32Get { dst, .. }
+        | .BytesLen { dst }
+        | .LoadByteAt { dst, .. }
+        | .MapGetI32 { dst, .. }
+        | .MapHasI32 { dst, .. }
+        | .MapDeleteI32 { dst, .. }
+        | .MapSizeI32 { dst, .. }
+        | .SetHasI32 { dst, .. }
+        | .SetDeleteI32 { dst, .. }
+        | .SetSizeI32 { dst, .. }
+        | .StrBufLen { dst, .. }
+        | .StrBufByteAt { dst, .. }
+        | .RemI32Ovf { dst, .. }
+        | .RemI32Unchecked { dst, .. }
+        | .AbsI32Ovf { dst, .. }
+        | .MinI32 { dst, .. }
+        | .MaxI32 { dst, .. }
+        | .Clz32 { dst, .. }
+        | .F64ToI32Wrap { dst, .. }
+        | .LoadCharAtByte { dst, .. } => .I32 { dst }
+
+        .ConstF64 { dst, .. }
+        | .MoveF64 { dst, .. }
+        | .Int32ToF64 { dst, .. }
+        | .AddF64 { dst, .. }
+        | .SubF64 { dst, .. }
+        | .MulF64 { dst, .. }
+        | .DivF64 { dst, .. }
+        | .LoadTypedF64 { dst, .. }
+        | .LoadTypedF64Unchecked { dst, .. }
+        | .VecF64Dot { dst, .. }
+        | .VecF64DotAdd { dst, .. }
+        | .VecF64StridedDot { dst, .. }
+        | .RemF64 { dst, .. }
+        | .NegF64 { dst, .. }
+        | .AbsF64 { dst, .. }
+        | .FloorF64 { dst, .. }
+        | .CeilF64 { dst, .. }
+        | .TruncF64 { dst, .. }
+        | .SqrtF64 { dst, .. }
+        | .MinF64 { dst, .. }
+        | .MaxF64 { dst, .. } => .F64 { dst }
+
+        .ConstTagged { dst, .. }
+        | .Move { dst, .. }
+        | .LoadSlot { dst, .. }
+        | .CallHostDirect { dst, .. }
+        | .LoadSlotIndexed { dst, .. } => .Tagged { dst }
+
+        .GuardInt32 { .. }
+        | .GuardFloat64 { .. }
+        | .GuardShape { .. }
+        | .BoxInt32 { .. }
+        | .UnboxInt32 { .. }
+        | .BoxFloat64 { .. }
+        | .UnboxFloat64 { .. }
+        | .CallSelf { .. }
+        | .CallFn { .. }
+        | .AllocObjSlots { .. }
+        | .StoreTypedF64 { .. }
+        | .StoreTypedF64Unchecked { .. }
+        | .StoreSlot { .. }
+        | .StoreSlotIndexed { .. }
+        | .WriteBackReg { .. }
+        | .VecU8AddMask { .. }
+        | .VecI32Reset { .. }
+        | .VecI32Set { .. }
+        | .VecI32LoadFromSlots { .. }
+        | .VecI32WriteToSlots { .. }
+        | .GuardAscii { .. }
+        | .MapLoadFromSlots { .. }
+        | .MapWriteToSlots { .. }
+        | .MapSetI32 { .. }
+        | .SetLoadFromSlots { .. }
+        | .SetWriteToSlots { .. }
+        | .SetAddI32 { .. }
+        | .StrBufClear { .. }
+        | .StrBufPushLit { .. }
+        | .StrBufPushI32 { .. }
+        | .StrBufSlice { .. }
+        | .GuardTypedF64Range { .. }
+        | .VecPlanLoop { .. }
+        | .VecSlpF64x4 { .. }
+        | .StrBufPushByte { .. }
+        | .StrBufWriteBytesToSlots { .. } => .None
+    }
+}
+
+priv fn opt_single_op(mut st: BlockOptState, op: Op, mut new_ops: Vec<Op>) {
+    match op {
+        .GuardInt32 { reg, deopt_pc } => {
+            if st.known_i32.contains(reg) {
+                st.eliminated_guards += 1u32
+            } else {
+                st.known_i32.insert(reg)
+                new_ops.push(.GuardInt32 { reg, deopt_pc })
+            }
+        }
+        .GuardFloat64 { reg, deopt_pc } => {
+            if st.known_f64.contains(reg) {
+                st.eliminated_guards += 1u32
+            } else {
+                st.known_f64.insert(reg)
+                new_ops.push(.GuardFloat64 { reg, deopt_pc })
+            }
+        }
+        .GuardShape { obj_reg, expected_shape, deopt_pc } => {
+            if st.known_shape.get_cloned(obj_reg) == .Some(expected_shape) {
+                st.eliminated_guards += 1u32
+            } else {
+                st.known_shape.insert(obj_reg, expected_shape)
+                new_ops.push(.GuardShape { obj_reg, expected_shape, deopt_pc })
+            }
+        }
+        .BoxInt32 { dst, src } => {
+            invalidate_tagged_reg(mut st, dst)
+            st.known_i32.insert(dst)
+            st.boxed_from_i32.insert(dst, src)
+            st.unboxed_i32_of.insert(dst, src)
+            new_ops.push(.BoxInt32 { dst, src })
+        }
+        .UnboxInt32 { dst, src, deopt_pc } => {
+            opt_unbox_i32(mut st, dst, src, deopt_pc, mut new_ops)
+        }
+        .BoxFloat64 { dst, src } => {
+            invalidate_tagged_reg(mut st, dst)
+            st.known_f64.insert(dst)
+            st.boxed_from_f64.insert(dst, src)
+            st.unboxed_f64_of.insert(dst, src)
+            new_ops.push(.BoxFloat64 { dst, src })
+        }
+        .UnboxFloat64 { dst, src, deopt_pc } => {
+            opt_unbox_f64(mut st, dst, src, deopt_pc, mut new_ops)
+        }
+        .CallSelf { dst, i32_fast, .. } | .CallFn { dst, i32_fast, .. } => {
+            if i32_fast {
+                clear_i32_reg(mut st, dst)
+            } else {
+                invalidate_tagged_reg(mut st, dst)
+            }
+            new_ops.push(op.clone())
+        }
+        .AllocObjSlots { dst, shape, .. } => {
+            invalidate_tagged_reg(mut st, dst)
+            st.known_shape.insert(dst, shape)
+            new_ops.push(op.clone())
+        }
+        _ => {
+            match op_regular_dst_lane(op) {
+                .I32 { dst } => clear_i32_reg(mut st, dst)
+                .F64 { dst } => clear_f64_reg(mut st, dst)
+                .Tagged { dst } => invalidate_tagged_reg(mut st, dst)
+                .None => {}
+            }
+            new_ops.push(op.clone())
+        }
+    }
+}
+
+priv fn opt_block(
+    b: Block,
+    entry_i32: Set<u32>,
+    entry_f64: Set<u32>,
+    entry_shape: Map<u32, u64>,
+) -> (Block, u32, u32) {
+    let st = BlockOptState {
+        known_i32: if b.id == 0u32 { entry_i32.clone() } else { Set.new() }
+        known_f64: if b.id == 0u32 { entry_f64.clone() } else { Set.new() }
+        known_shape: if b.id == 0u32 { entry_shape.clone() } else { Map.new() }
+        boxed_from_i32: Map.new()
+        boxed_from_f64: Map.new()
+        unboxed_i32_of: Map.new()
+        unboxed_f64_of: Map.new()
+        eliminated_guards: 0u32
+        eliminated_unboxes: 0u32
+    }
+    let new_ops: Vec<Op> = []
+    for op in b.ops {
+        opt_single_op(mut st, op, mut new_ops)
+    }
+    (Block { id: b.id, ops: new_ops, term: b.term }, st.eliminated_guards, st.eliminated_unboxes)
+}
+
+@derive(Copy)
+priv struct T2OptDelta {
+    extra_guards: u32 = 0u32
+    ovf_checks: u32 = 0u32
+    bounds_checks: u32 = 0u32
+    pea_allocs: u32 = 0u32
+    vec_loops: u32 = 0u32
+    slp_groups: u32 = 0u32
+}
+
+priv fn run_t2_ssa_pipeline(mut cur_spec: FnSpec) -> T2OptDelta {
+    let delta = T2OptDelta {}
+    if !cur_spec.deopt_maps.is_empty() {
+        return delta
+    }
+    let .Some(t2) = lift_fn_spec_to_t2fn(cur_spec) else {
+        return delta
+    }
+    let av = analyze_av(t2)
+    let av_stats = apply_av_rewrites(mut t2, av)
+    let pea_stats = run_pea(mut t2)
+    let vec_stats = plan_vectorize_t2fn(mut t2, av)
+    let structural_change = pea_stats.virtualized_allocs > 0u32
+        || pea_stats.scalarized_loads > 0u32
+        || vec_stats.vectorized_loops > 0u32
+        || vec_stats.slp_groups > 0u32
+        || av_stats.eliminated_bounds_checks > 0u32
+        || av_stats.folded_branches > 0u32
+    let improved = structural_change
+        || av_stats.eliminated_ovf_checks > 0u32
+        || av_stats.eliminated_av_guards > 0u32
+    if !improved || !(try verify_t2fn(t2)).is_ok() {
+        return delta
+    }
+    if !structural_change {
+        // Preserve exact register indices, reg_count, deopt register state, and structured-loop naming!
+        let in_place = apply_av_proofs_in_place(mut cur_spec, t2)
+        if in_place > 0u32 {
+            delta.ovf_checks = in_place
+        }
+        return delta
+    }
+    if lower_t2fn_to_fn_spec(t2, cur_spec.ic_guards) is .Some(opt_spec) {
+        if (try verify_fn(opt_spec)).is_ok() {
+            cur_spec = opt_spec
+            delta.extra_guards = av_stats.eliminated_av_guards
+            delta.ovf_checks = av_stats.eliminated_ovf_checks
+            delta.bounds_checks = av_stats.eliminated_bounds_checks
+            delta.pea_allocs = pea_stats.virtualized_allocs
+            delta.vec_loops = vec_stats.vectorized_loops
+            delta.slp_groups = vec_stats.slp_groups
+        }
+    }
+    delta
+}
+
+/// Eliminate redundant type/shape guards and redundant box->unbox / repeated unbox
+/// sequences prior to Blood source emission.
+pub fn optimize_fn(spec: FnSpec) -> OptResult {
+    let (dedup_guards, entry_i32, entry_f64, entry_shape, eliminated_guards) =
+        dedup_entry_guards(spec.ic_guards)
+    let eliminated_unboxes = 0u32
+    let new_blocks: Vec<Block> = []
+    for b in spec.blocks {
+        let (nb, eg, eu) = opt_block(b, entry_i32, entry_f64, entry_shape)
+        eliminated_guards += eg
+        eliminated_unboxes += eu
+        new_blocks.push(nb)
+    }
+
+    // Legacy canonical strided Float64Array dot/SAXPY fast-path (runs first for exact parity on legacy 5/6-op specs).
+    let vec_res = try_vectorize_f64_loops(move new_blocks)
+    let cur_spec = FnSpec {
+        name: spec.name.clone()
+        reg_count: spec.reg_count
+        arg_count: spec.arg_count
+        blocks: vec_res.0
+        ic_guards: dedup_guards
+        source_hash: spec.source_hash
+        ic_profile_hash: spec.ic_profile_hash
+        deopt_maps: spec.deopt_maps.clone()
+    }
+    // General P04 CFG-SSA pipeline: AV fixed-point (widen + 2 narrow) -> guard/ovf/bounds
+    // elimination -> PEA scalar replacement -> general std.simd.{f64x4,i32x4} loop & SLP vectorizer.
+    let delta = run_t2_ssa_pipeline(mut cur_spec)
+
+    OptResult {
+        spec: cur_spec
+        stats: OptStats {
+            eliminated_guards: eliminated_guards + delta.extra_guards
+            eliminated_unboxes
+            structured_loops: 0u32
+            vectorized_loops: vec_res.1 + delta.vec_loops
+            used_structured_cfg: false
+            eliminated_ovf_checks: delta.ovf_checks
+            eliminated_bounds_checks: delta.bounds_checks
+            pea_virtualized_allocs: delta.pea_allocs
+            slp_vectorized_groups: delta.slp_groups
+        }
+        entry_known_i32: entry_i32
+        entry_known_f64: entry_f64
+        entry_known_shape: entry_shape
+    }
+}
+
+priv fn try_rewrite_av_op_in_block(mut spec: FnSpec, si: u64, dst_r: u32, tv_op: T2Op) -> bool {
+    for oi in 0u64..spec.blocks[si].ops.len() {
+        match spec.blocks[si].ops[oi] {
+            .AddI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv_op is .AddI32Wrap { .. } => {
+                spec.blocks[si].ops[oi] = .AddI32Wrap { dst, lhs, rhs }
+                return true
+            }
+            .SubI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv_op is .SubI32Wrap { .. } => {
+                spec.blocks[si].ops[oi] = .SubI32Wrap { dst, lhs, rhs }
+                return true
+            }
+            .MulI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv_op is .MulI32Wrap { .. } => {
+                spec.blocks[si].ops[oi] = .MulI32Wrap { dst, lhs, rhs }
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn apply_av_proofs_in_place(mut spec: FnSpec, t2: T2Fn) -> u32 {
+    let applied = 0u32
+    let b_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..spec.blocks.len() {
+        b_idx.insert(spec.blocks[i].id, i)
+    }
+    for tb in t2.blocks {
+        let .Some(si) = b_idx.get_cloned(tb.id) else { continue }
+        for oid in tb.ops {
+            let tv = t2.values[oid.to_u64()]
+            if tv.proof != .AvI32Range {
+                continue
+            }
+            let .Some(dst_r) = tv.reg_hint else { continue }
+            if try_rewrite_av_op_in_block(mut spec, si, dst_r, tv.op) {
+                applied += 1u32
+            }
+        }
+    }
+    applied
+}
+
+priv fn find_block_idx(blocks: [Block], id: u32) -> Option<u64> {
+    for idx in 0u64..blocks.len {
+        if blocks[idx].id == id {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn preheader_init_consts(
+    blocks: [Block],
+    hdr_id: u32,
+) -> (Map<u32, i32>, Map<u32, u64>) {
+    let i_consts: Map<u32, i32> = Map.new()
+    let f_consts: Map<u32, u64> = Map.new()
+    for b in blocks {
+        if b.term == (.Jump { target: hdr_id }) && b.id != hdr_id {
+            for op in b.ops {
+                match op {
+                    .ConstI32 { dst, val } => { i_consts.insert(dst, val) }
+                    .ConstF64 { dst, bits } => { f_consts.insert(dst, bits) }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (i_consts, f_consts)
+}
+
+priv fn try_match_f64_dot_loop(
+    bops: [Op],
+    hdr_id: u32,
+    exit_id: u32,
+    idx_r: u32,
+    len_r: u32,
+    init_i: Map<u32, i32>,
+    init_f: Map<u32, u64>,
+) -> Option<Block> {
+    if bops.len != 5u64 {
+        return .None
+    }
+    let .LoadTypedF64 { dst: rx, idx_reg: ix0, base_offset: bx, deopt_pc: dpc } = bops[0] else { return .None }
+    let .LoadTypedF64 { dst: ry, idx_reg: ix1, base_offset: by, .. } = bops[1] else { return .None }
+    let .MulF64 { dst: rmul, lhs: ml, rhs: mr } = bops[2] else { return .None }
+    let .AddF64 { dst: racc, lhs: al, rhs: ar } = bops[3] else { return .None }
+    let .AddI32Ovf { dst: idst, lhs: il, rhs: ir, .. } = bops[4] else { return .None }
+    let idx_ok = ix0 == idx_r && ix1 == idx_r && idst == idx_r && il == idx_r
+        && init_i.get_cloned(ir) == .Some(1i32)
+    let mul_ok = (ml == rx && mr == ry) || (ml == ry && mr == rx)
+    let add_ok = (al == racc && ar == rmul) || (al == rmul && ar == racc)
+    let acc_zero = init_f.get_cloned(racc) == .Some(0u64)
+    if !(idx_ok && mul_ok && add_ok && acc_zero) {
+        return .None
+    }
+    .Some(Block {
+        id: hdr_id
+        ops: [
+            .VecF64Dot { dst: racc, len_reg: len_r, x_base: bx, y_base: by, deopt_pc: dpc }
+            .MoveI32 { dst: idx_r, src: len_r }
+        ]
+        term: .Jump { target: exit_id }
+    })
+}
+
+priv fn try_match_f64_saxpy_loop(
+    bops: [Op],
+    hdr_id: u32,
+    exit_id: u32,
+    idx_r: u32,
+    len_r: u32,
+    init_i: Map<u32, i32>,
+) -> Option<Block> {
+    if bops.len != 6u64 {
+        return .None
+    }
+    let .LoadTypedF64 { dst: rx, idx_reg: ix0, base_offset: bx, deopt_pc: dpc } = bops[0] else { return .None }
+    let .LoadTypedF64 { dst: ry, idx_reg: ix1, base_offset: by, .. } = bops[1] else { return .None }
+    let .MulF64 { dst: rmul, lhs: ml, rhs: mr } = bops[2] else { return .None }
+    let .AddF64 { dst: rsum, lhs: al, rhs: ar } = bops[3] else { return .None }
+    let .StoreTypedF64 { idx_reg: ix2, base_offset: bstore, src: rstore, .. } = bops[4] else { return .None }
+    let .AddI32Ovf { dst: idst, lhs: il, rhs: ir, .. } = bops[5] else { return .None }
+    let idx_ok = ix0 == idx_r && ix1 == idx_r && ix2 == idx_r
+        && idst == idx_r && il == idx_r
+        && init_i.get_cloned(ir) == .Some(1i32)
+    let alpha_opt: Option<u32> = if ml == rx && mr != rx && mr != ry {
+        .Some(mr)
+    } else if mr == rx && ml != rx && ml != ry {
+        .Some(ml)
+    } else {
+        .None
+    }
+    let add_ok = (al == rmul && ar == ry) || (al == ry && ar == rmul)
+    let store_ok = bstore == by && rstore == rsum
+    if !(idx_ok && add_ok && store_ok) {
+        return .None
+    }
+    let .Some(alpha_r) = alpha_opt else { return .None }
+    .Some(Block {
+        id: hdr_id
+        ops: [
+            .VecF64Saxpy {
+                dst: idx_r
+                len_reg: len_r
+                alpha_reg: alpha_r
+                x_base: bx
+                y_base: by
+                deopt_pc: dpc
+            }
+        ]
+        term: .Jump { target: exit_id }
+    })
+}
+
+/// Detect canonical strided `Float64Array` dot-product and SAXPY loops and lower them
+/// directly into explicit `std.simd.f64x4` ops (`VecF64Dot` / `VecF64Saxpy`).
+priv fn try_vectorize_f64_loops(move blocks: Vec<Block>) -> (Vec<Block>, u32) {
+    let vectorized = 0u32
+    let n = blocks.len()
+    for hi in 0u64..n {
+        let hdr_id = blocks[hi].id
+        if blocks[hi].ops.len() != 1u64 {
+            continue
+        }
+        let .LtI32 { dst: cond_r, lhs: idx_r, rhs: len_r } = blocks[hi].ops[0] else { continue }
+        let .Branch { cond_reg, cond_is_i32, then_bb: body_id, else_bb: exit_id } = blocks[hi].term else { continue }
+        if !cond_is_i32 || cond_reg != cond_r || body_id == hdr_id || exit_id == hdr_id {
+            continue
+        }
+        let .Some(bi) = find_block_idx(blocks, body_id) else { continue }
+        if blocks[bi].term != (.Jump { target: hdr_id }) {
+            continue
+        }
+        let init = preheader_init_consts(blocks, hdr_id)
+        if init.0.get_cloned(idx_r) != .Some(0i32) {
+            continue
+        }
+        let bops = blocks[bi].ops
+        if try_match_f64_dot_loop(bops, hdr_id, exit_id, idx_r, len_r, init.0, init.1) is .Some(nb) {
+            blocks[hi] = nb
+            vectorized += 1u32
+        } else if try_match_f64_saxpy_loop(bops, hdr_id, exit_id, idx_r, len_r, init.0) is .Some(nb) {
+            blocks[hi] = nb
+            vectorized += 1u32
+        }
+    }
+    (blocks, vectorized)
+}
