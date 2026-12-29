@@ -83,26 +83,68 @@ priv fn is_parse_negative(meta: Metadata) -> bool {
     if meta.negative is .Some(negative) { negative.phase == "parse" || negative.phase == "early" } else { false }
 }
 
+priv fn run_harness(mut vm: web_js.Vm, harness: Vec<(str, str)>) -> Option<(str, str)> needs { web_js.HostBridge } {
+    for entry in harness {
+        let (name, script) = entry
+        let chunk = try { web_js.compile_source(script, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
+            e => return .Some(("blocked", "harness $name: ${e.message()}"))
+        }
+        let lexical = vm.global_lex_env
+        let vars = vm.global_env
+        try { let _ = web_js.run_chunk(mut vm, chunk, lexical, vars)? } catch {
+            e => return .Some(("blocked", "harness $name: ${exec_detail(vm, e)}"))
+        }
+    }
+    try { web_js.drain_microtasks_es(mut vm)? } catch {
+        e => return .Some(("blocked", "harness checkpoint: ${e.message()}"))
+    }
+    .None
+}
+
+priv fn drain_test_microtasks(mut vm: web_js.Vm) -> (str, str) needs { web_js.HostBridge } {
+    try { web_js.drain_microtasks_es(mut vm)? } catch {
+        e => {
+            if e is .FuelExhausted { return ("blocked", "instruction budget exhausted in test checkpoint") }
+            return ("fail", "test checkpoint: ${e.message()}")
+        }
+    }
+    ("pass", "")
+}
+
+priv fn matches_error_ctor(vm: web_js.Vm, thrown: web_js.Value, expected: web_js.Value) -> bool {
+    if thrown is .Object(obj) && expected is .Function(_) {
+        let actual = vm.heap.get_prop(obj, "constructor")
+        return actual.strict_eq(expected, vm.heap)
+    }
+    false
+}
+
+priv fn check_negative_err(
+    vm: web_js.Vm,
+    error: Option<web_js.ExecError>,
+    negative: Negative,
+    expected: web_js.Value,
+    unit: str,
+) -> (str, str) {
+    let phase = negative.phase
+    let wanted = negative.kind
+    match error {
+        .None => ("fail", "expected $phase $wanted; $unit completed")
+        .Some(.JsThrow(thrown)) => {
+            if matches_error_ctor(vm, thrown, expected) { return ("pass", "") }
+            ("fail", "expected $phase $wanted; got ${thrown_detail(vm, thrown)}")
+        }
+        .Some(err) => ("fail", "expected $phase $wanted; got ${exec_detail(vm, err)}")
+    }
+}
+
 priv fn execute(
     mut vm: web_js.Vm,
     source: str,
     harness: Vec<(str, str)>,
     meta: Metadata,
 ) -> (str, str) needs { web_js.HostBridge } {
-    for entry in harness {
-        let (name, script) = entry
-        let chunk = try { web_js.compile_source(script, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
-            e => return ("blocked", "harness $name: ${e.message()}")
-        }
-        let lexical = vm.global_lex_env
-        let vars = vm.global_env
-        try { let _ = web_js.run_chunk(mut vm, chunk, lexical, vars)? } catch {
-            e => return ("blocked", "harness $name: ${exec_detail(vm, e)}")
-        }
-    }
-    try { web_js.drain_microtasks_es(mut vm)? } catch {
-        e => return ("blocked", "harness checkpoint: ${e.message()}")
-    }
+    if run_harness(mut vm, harness) is .Some(err) { return err }
 
     let parse_negative = is_parse_negative(meta)
     let compiled = try web_js.compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)
@@ -124,35 +166,66 @@ priv fn execute(
     if result is .Err(.VmError(.FuelExhausted)) {
         return ("blocked", "instruction budget exhausted")
     }
+    let err: Option<web_js.ExecError> = match move result {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
     if meta.negative is .Some(negative) {
-        let wanted = negative.kind
-        if result is .Err(.JsThrow(.Object(obj))) && expected is .Function(_) {
-            let actual = vm.heap.get_prop(obj, "constructor")
-            if actual.strict_eq(expected, vm.heap) { return ("pass", "") }
-        }
-        return match move result {
-            .Ok(_) => ("fail", "expected runtime $wanted; Script completed")
-            .Err(error) => ("fail", "expected runtime $wanted; got ${exec_detail(vm, error)}")
+        return check_negative_err(vm, err, negative, expected, "Script")
+    }
+    if err is .Some(error) { return ("fail", exec_detail(vm, error)) }
+    drain_test_microtasks(mut vm)
+}
+
+priv fn execute_module(
+    mut vm: web_js.Vm,
+    path: str,
+    source: str,
+    harness: Vec<(str, str)>,
+    meta: Metadata,
+) -> (str, str) needs { web_js.HostBridge } {
+    if run_harness(mut vm, harness) is .Some(err) { return err }
+
+    let parse_negative = is_parse_negative(meta)
+    let expected: web_js.Value = if meta.negative is .Some(negative) { vm.get_global(negative.kind) } else { .Undefined }
+    let specifier = entry_specifier(path)
+    vm.register_module(specifier, source)
+
+    let start_instructions = vm.instructions
+    let result = try web_js.load_or_eval_module(mut vm, specifier)
+    if result is .Err(.VmError(.FuelExhausted)) {
+        return ("blocked", "instruction budget exhausted")
+    }
+    let err: Option<web_js.ExecError> = match move result {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    if parse_negative {
+        if vm.instructions > start_instructions || err.is_none() {
+            return ("fail", "expected a compile error; source compiled")
         }
     }
-    if result is .Err(error) { return ("fail", exec_detail(vm, error)) }
-    try { web_js.drain_microtasks_es(mut vm)? } catch {
-        e => {
-            if e is .FuelExhausted { return ("blocked", "instruction budget exhausted in test checkpoint") }
-            return ("fail", "test checkpoint: ${e.message()}")
-        }
+    if meta.negative is .Some(negative) {
+        return check_negative_err(vm, err, negative, expected, "Module")
     }
-    ("pass", "")
+    if err is .Some(error) { return ("fail", exec_detail(vm, error)) }
+    drain_test_microtasks(mut vm)
+}
+
+priv struct TestFile {
+    pub corpus: str
+    pub path: str
+    pub source: str
 }
 
 priv fn run_scenario(
     mode: str,
-    source: str,
+    file: TestFile,
     harness: Vec<(str, str)>,
     meta: Metadata,
     budget: u64,
-) -> ScenarioResult {
-    let input = if mode == "strict" { "\"use strict\";\n$source" } else { source.clone() }
+) -> ScenarioResult needs { std.sys.Fs } {
+    let input = if mode == "strict" { "\"use strict\";\n${file.source}" } else { file.source.clone() }
     let vm = web_js.Vm.new()
     vm.max_instructions = budget
     vm.has_host = true
@@ -161,8 +234,13 @@ priv fn run_scenario(
     let _ = install_host(mut vm, global)
 
     let output = std.sync.Mutex.new(HostOutput {})
-    let (status, detail) = provide { TestHost(output) } {
-        execute(mut vm, input, harness, meta)
+    let module_ctx = ModuleContext { corpus: file.corpus.clone(), base_dir: parent_dir(file.path) }
+    let (status, detail) = provide { TestHost(output, module_ctx) } {
+        if mode == "module" {
+            execute_module(mut vm, file.path, file.source, harness, meta)
+        } else {
+            execute(mut vm, input, harness, meta)
+        }
     }
     let captured = std.sync.Mutex.into_inner(move output)
     if !captured.unsupported.is_empty() {
@@ -184,12 +262,6 @@ priv fn run_test(corpus: str, path: str, budget: u64) -> TestResult needs { std.
         .Ok(m) => m
         .Err(reason) => return TestResult { path: path.clone(), status: "blocked", detail: reason }
     }
-    if meta.flags.contains("module") {
-        return TestResult { path: path.clone(), status: "blocked", detail: "module loading is outside the Script runner", features: meta.features.clone() }
-    }
-    if meta.negative is .Some(negative) && negative.phase == "resolution" {
-        return TestResult { path: path.clone(), status: "blocked", detail: "resolution negatives require the module loader", features: meta.features.clone() }
-    }
     let harness = if is_parse_negative(meta) {
         []
     } else {
@@ -198,12 +270,15 @@ priv fn run_test(corpus: str, path: str, budget: u64) -> TestResult needs { std.
             .Err(reason) => return TestResult { path: path.clone(), status: "blocked", detail: reason, features: meta.features.clone() }
         }
     }
-    let scenarios: Vec<ScenarioResult> = if meta.flags.contains("raw") {
-        [run_scenario("raw", source, harness, meta, budget)]
+    let file = TestFile { corpus: corpus.clone(), path: path.clone(), source }
+    let scenarios: Vec<ScenarioResult> = if meta.flags.contains("module") {
+        [run_scenario("module", file, harness, meta, budget)]
+    } else if meta.flags.contains("raw") {
+        [run_scenario("raw", file, harness, meta, budget)]
     } else {
         let runs: Vec<ScenarioResult> = []
-        if !meta.flags.contains("onlyStrict") { runs.push(run_scenario("sloppy", source, harness, meta, budget)) }
-        if !meta.flags.contains("noStrict") { runs.push(run_scenario("strict", source, harness, meta, budget)) }
+        if !meta.flags.contains("onlyStrict") { runs.push(run_scenario("sloppy", file, harness, meta, budget)) }
+        if !meta.flags.contains("noStrict") { runs.push(run_scenario("strict", file, harness, meta, budget)) }
         runs
     }
     if scenarios.is_empty() {
