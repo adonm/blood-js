@@ -649,29 +649,6 @@ priv fn t_regulate_iso_time(
     })
 }
 
-priv fn t_balance_year_month(y: i64, m: i64) -> (i64, i64) {
-    let total = y * 12 + (m - 1)
-    let ny = t_floor_div_i64(total, 12)
-    let nm = total - ny * 12 + 1
-    (ny, nm)
-}
-
-priv fn t_add_iso_date(d: TDate, years: i64, months: i64, weeks: i64, days: i64, overflow: str) -> Option<TDate> {
-    if years > 1_000_000 || years < -1_000_000
-        || months > 12_000_000 || months < -12_000_000
-        || weeks > 50_000_000 || weeks < -50_000_000
-        || days > 300_000_000 || days < -300_000_000
-    {
-        return .None
-    }
-    let (ny, nm) = t_balance_year_month(d.year + years, d.month + months)
-    let .Some(inter) = t_regulate_iso_date(ny, nm, d.day, overflow) else { return .None }
-    let total_days = t_iso_date_to_days(inter.year, inter.month, inter.day) + weeks * 7 + days
-    let res = t_days_to_iso_date(total_days)
-    if !t_iso_date_within_limits(res) { return .None }
-    .Some(res)
-}
-
 priv fn t_compare_date(a: TDate, b: TDate) -> i64 {
     if a.year != b.year { return if a.year < b.year { -1 } else { 1 } }
     if a.month != b.month { return if a.month < b.month { -1 } else { 1 } }
@@ -689,37 +666,6 @@ priv fn t_compare_dt(a: TDateTime, b: TDateTime) -> i64 {
     let dc = t_compare_date(a.date, b.date)
     if dc != 0 { return dc }
     t_compare_time(a.time, b.time)
-}
-
-priv fn t_diff_iso_date(a: TDate, b: TDate, largest_unit: str) -> (i64, i64, i64, i64) {
-    let cmp = t_compare_date(a, b)
-    if cmp == 0 { return (0, 0, 0, 0) }
-    if largest_unit == "day" || largest_unit == "hour" || largest_unit == "minute"
-        || largest_unit == "second" || largest_unit == "millisecond"
-        || largest_unit == "microsecond" || largest_unit == "nanosecond"
-    {
-        let diff_days = t_iso_date_to_days(b.year, b.month, b.day) - t_iso_date_to_days(a.year, a.month, a.day)
-        return (0, 0, 0, diff_days)
-    }
-    if largest_unit == "week" {
-        let diff_days = t_iso_date_to_days(b.year, b.month, b.day) - t_iso_date_to_days(a.year, a.month, a.day)
-        return (0, 0, diff_days / 7, diff_days % 7)
-    }
-    let sign: i64 = if cmp < 0 { 1 } else { -1 }
-    let months = (b.year - a.year) * 12 + (b.month - a.month)
-    let (cy, cm) = t_balance_year_month(a.year, a.month + months)
-    let clamped = t_regulate_iso_date(cy, cm, a.day, "constrain") ?? a
-    let overshot = if sign > 0 { t_compare_date(clamped, b) > 0 } else { t_compare_date(clamped, b) < 0 }
-    if overshot {
-        months -= sign
-    }
-    let (fy, fm) = t_balance_year_month(a.year, a.month + months)
-    let inter = t_regulate_iso_date(fy, fm, a.day, "constrain") ?? a
-    let rem_days = t_iso_date_to_days(b.year, b.month, b.day) - t_iso_date_to_days(inter.year, inter.month, inter.day)
-    if largest_unit == "month" {
-        return (0, months, 0, rem_days)
-    }
-    (months / 12, months % 12, 0, rem_days)
 }
 
 priv fn t_normalize_unit(raw: str) -> str {
@@ -1057,10 +1003,7 @@ priv fn t_format_offset_ns(offset_ns: i64, round_to_min: bool) -> str {
 }
 
 priv fn t_canonicalize_calendar(raw: str) -> Option<str> {
-    let low = t_ascii_lower(raw)
-    if low == "iso8601" { return .Some("iso8601") }
-    if low == "gregory" { return .Some("gregory") }
-    .None
+    cal_canonicalize(raw)
 }
 
 priv fn t_canonicalize_calendar_string(raw: str) -> Option<str> {
@@ -1080,103 +1023,84 @@ priv fn t_canonicalize_calendar_string(raw: str) -> Option<str> {
     .None
 }
 
-priv fn t_iana_etc_gmt(low: str) -> Option<(str, i64)> {
-    if !low.starts_with("etc/gmt+") && !low.starts_with("etc/gmt-") { return .None }
-    let sign_b = low.byte(7)
-    let rest_v: view str = low[8..low.len()]
-    let .Some(h) = (try std.num.parse_u64(rest_v.to_owned())).ok() else { return .None }
-    let max_h: u64 = if sign_b == '-' { 14 } else { 12 }
-    if h > max_h { return .None }
-    let sign_str = if sign_b == '+' { "+" } else { "-" }
-    let off_min = if sign_b == '+' { 0 - (h.to_i64() * 60) } else { h.to_i64() * 60 }
-    .Some(("Etc/GMT$sign_str$h", off_min))
-}
-
-priv fn t_iana_zone_entry(low: str) -> Option<(str, i64)> {
-    match low {
-        "utc" => .Some(("UTC", 0))
-        "etc/utc" => .Some(("Etc/UTC", 0))
-        "etc/gmt" => .Some(("Etc/GMT", 0))
-        "etc/uct" => .Some(("Etc/UCT", 0))
-        "etc/universal" => .Some(("Etc/Universal", 0))
-        "etc/zulu" => .Some(("Etc/Zulu", 0))
-        "gmt" => .Some(("GMT", 0))
-        "gmt0" => .Some(("GMT0", 0))
-        "gmt+0" => .Some(("GMT+0", 0))
-        "gmt-0" => .Some(("GMT-0", 0))
-        "zulu" => .Some(("Zulu", 0))
-        "universal" => .Some(("Universal", 0))
-        "america/new_york" => .Some(("America/New_York", -300))
-        "america/chicago" => .Some(("America/Chicago", -360))
-        "america/denver" => .Some(("America/Denver", -420))
-        "america/los_angeles" => .Some(("America/Los_Angeles", -480))
-        "america/vancouver" => .Some(("America/Vancouver", -480))
-        "america/phoenix" => .Some(("America/Phoenix", -420))
-        "america/anchorage" => .Some(("America/Anchorage", -540))
-        "america/sao_paulo" => .Some(("America/Sao_Paulo", -180))
-        "america/toronto" => .Some(("America/Toronto", -300))
-        "america/mexico_city" => .Some(("America/Mexico_City", -360))
-        "america/argentina/buenos_aires" => .Some(("America/Argentina/Buenos_Aires", -180))
-        "europe/london" => .Some(("Europe/London", 0))
-        "europe/paris" => .Some(("Europe/Paris", 60))
-        "europe/berlin" => .Some(("Europe/Berlin", 60))
-        "europe/vienna" => .Some(("Europe/Vienna", 60))
-        "europe/amsterdam" => .Some(("Europe/Amsterdam", 60))
-        "europe/zurich" => .Some(("Europe/Zurich", 60))
-        "europe/moscow" => .Some(("Europe/Moscow", 180))
-        "europe/dublin" => .Some(("Europe/Dublin", 0))
-        "asia/tokyo" => .Some(("Asia/Tokyo", 540))
-        "asia/shanghai" => .Some(("Asia/Shanghai", 480))
-        "asia/singapore" => .Some(("Asia/Singapore", 480))
-        "asia/seoul" => .Some(("Asia/Seoul", 540))
-        "asia/kolkata" => .Some(("Asia/Kolkata", 330))
-        "asia/calcutta" => .Some(("Asia/Calcutta", 330))
-        "asia/dubai" => .Some(("Asia/Dubai", 240))
-        "asia/hong_kong" => .Some(("Asia/Hong_Kong", 480))
-        "australia/sydney" => .Some(("Australia/Sydney", 600))
-        "australia/melbourne" => .Some(("Australia/Melbourne", 600))
-        "pacific/auckland" => .Some(("Pacific/Auckland", 720))
-        "pacific/honolulu" => .Some(("Pacific/Honolulu", -600))
-        "pacific/apia" => .Some(("Pacific/Apia", 780))
-        "pacific/chatham" => .Some(("Pacific/Chatham", 765))
-        "africa/cairo" => .Some(("Africa/Cairo", 120))
-        "africa/johannesburg" => .Some(("Africa/Johannesburg", 120))
-        "africa/monrovia" => .Some(("Africa/Monrovia", 0))
-        "atlantic/reykjavik" => .Some(("Atlantic/Reykjavik", 0))
-        _ => t_iana_etc_gmt(low)
-    }
-}
-
 priv fn t_canonicalize_tz(raw: str) -> Option<str> {
     if t_parse_offset_ns(raw) is .Some((off_ns, has_submin)) {
         if has_submin { return .None }
         let norm = if off_ns == 0 { 0 } else { off_ns }
         return .Some(t_format_offset_ns(norm, false))
     }
-    let low = t_ascii_lower(raw)
-    if t_iana_zone_entry(low) is .Some((canon, _)) {
-        return .Some(canon)
+    if tzdb_lookup_id(raw) is .Some((cased, _)) {
+        return .Some(cased)
     }
     .None
 }
 
-priv fn t_tz_offset_ns_at(tz: str, _epoch_ns: std.bigint.BigInt) -> i64 {
+priv fn t_tz_primary_id(tz: str) -> str {
+    if t_parse_offset_ns(tz) is .Some((off_ns, _)) {
+        let norm = if off_ns == 0 { 0 } else { off_ns }
+        return t_format_offset_ns(norm, false)
+    }
+    if tzdb_lookup_id(tz) is .Some((_, prim)) {
+        return prim
+    }
+    tz.clone()
+}
+
+priv fn t_tz_equals(tz1: str, tz2: str) -> bool {
+    if tz1 == tz2 { return true }
+    t_tz_primary_id(tz1) == t_tz_primary_id(tz2)
+}
+
+priv fn t_tz_offset_ns_at(tz: str, epoch_ns: std.bigint.BigInt) -> i64 {
     if t_parse_offset_ns(tz) is .Some((off_ns, _)) {
         return off_ns
     }
-    let low = t_ascii_lower(tz)
-    if t_iana_zone_entry(low) is .Some((_, off_min)) {
-        return off_min * T_NS_PER_MIN
-    }
-    0
+    let (sec_bi, _) = t_bi_floor_div_rem(epoch_ns, std.bigint.BigInt.from_i64(1_000_000_000))
+    let sec = (try sec_bi.to_i64_checked()).ok() ?? 0
+    tzdb_offset_sec_at(tz, sec) * 1_000_000_000
+}
+
+priv fn t_tz_get_epoch_ns_disamb(tz: str, dt: TDateTime, disamb: str) -> Option<std.bigint.BigInt> {
+    tzdb_disambiguate_epoch_ns(tz, dt, disamb)
 }
 
 priv fn t_tz_get_epoch_ns_for(tz: str, dt: TDateTime) -> Option<std.bigint.BigInt> {
-    let local_ns = t_dt_to_epoch_ns(dt)
-    let off_ns = t_tz_offset_ns_at(tz, local_ns)
-    let epoch = local_ns.sub(std.bigint.BigInt.from_i64(off_ns))
-    if !t_instant_in_range(epoch) { return .None }
-    .Some(epoch)
+    tzdb_disambiguate_epoch_ns(tz, dt, "compatible")
+}
+
+priv fn t_interpret_iso_dt_offset(
+    tz: str,
+    dt: TDateTime,
+    off_behav: str,
+    offset_ns: i64,
+    has_offset: bool,
+    is_z: bool,
+    offset_has_submin: bool,
+    disamb: str,
+) -> Option<std.bigint.BigInt> {
+    if is_z {
+        let ep = t_dt_to_epoch_ns(dt)
+        return if t_instant_in_range(ep) { .Some(ep) } else { .None }
+    }
+    if !has_offset || off_behav == "ignore" {
+        return tzdb_disambiguate_epoch_ns(tz, dt, disamb)
+    }
+    if off_behav == "use" {
+        let ep = t_dt_to_epoch_ns(dt).sub(std.bigint.BigInt.from_i64(offset_ns))
+        return if t_instant_in_range(ep) { .Some(ep) } else { .None }
+    }
+    let is_offset_tz = !tz.is_empty() && (tz.byte(0) == '+' || tz.byte(0) == '-')
+    let exact_match = offset_has_submin || is_offset_tz
+    let poss = tzdb_possible_instants_ns(tz, dt)
+    for cand in poss {
+        if t_zdt_offset_matches(offset_ns, t_tz_offset_ns_at(tz, cand), exact_match) {
+            return if t_instant_in_range(cand) { .Some(cand.clone()) } else { .None }
+        }
+    }
+    if off_behav == "reject" {
+        return .None
+    }
+    tzdb_disambiguate_epoch_ns(tz, dt, disamb)
 }
 
 // =========================================================================
@@ -2223,42 +2147,49 @@ priv fn t_date_getter_val(mut vm: Vm, d: TDate, cal: str, which: u8) -> Value {
     // 0=cal, 1=year, 2=month, 3=monthCode, 4=day, 5=dow, 6=doy, 7=woy, 8=yow,
     // 9=daysInWeek, 10=daysInMonth, 11=daysInYear, 12=monthsInYear, 13=inLeapYear, 14=era, 15=eraYear
     if which == 0u8 { return .Str(vm.heap.alloc_str(cal)) }
-    if which == 1u8 { return .Number(d.year.to_f64()) }
-    if which == 2u8 { return .Number(d.month.to_f64()) }
-    if which == 3u8 {
-        let mc = "M"
-        push_zero_padded(mut mc, d.month.to_u64(), 2)
-        return .Str(vm.heap.alloc_str(mc))
-    }
-    if which == 4u8 { return .Number(d.day.to_f64()) }
     if which == 5u8 { return .Number(t_day_of_week(d).to_f64()) }
-    if which == 6u8 { return .Number(t_day_of_year(d).to_f64()) }
-    if which == 7u8 {
-        if cal != "iso8601" { return .Undefined }
-        let (w, _) = t_iso_week_of_year(d)
-        return .Number(w.to_f64())
-    }
-    if which == 8u8 {
-        if cal != "iso8601" { return .Undefined }
-        let (_, yw) = t_iso_week_of_year(d)
-        return .Number(yw.to_f64())
-    }
     if which == 9u8 { return .Number(7.0) }
-    if which == 10u8 { return .Number(t_days_in_month(d.year, d.month).to_f64()) }
-    if which == 11u8 { return .Number(t_days_in_year(d.year).to_f64()) }
-    if which == 12u8 { return .Number(12.0) }
-    if which == 13u8 { return .Bool(t_is_leap_year(d.year)) }
-    if which == 14u8 {
-        if cal == "gregory" {
-            return .Str(vm.heap.alloc_str(if d.year >= 1 { "ce" } else { "bce" }))
+    if cal == "iso8601" {
+        if which == 1u8 { return .Number(d.year.to_f64()) }
+        if which == 2u8 { return .Number(d.month.to_f64()) }
+        if which == 3u8 {
+            let mc = "M"
+            push_zero_padded(mut mc, d.month.to_u64(), 2)
+            return .Str(vm.heap.alloc_str(mc))
         }
+        if which == 4u8 { return .Number(d.day.to_f64()) }
+        if which == 6u8 { return .Number(t_day_of_year(d).to_f64()) }
+        if which == 7u8 {
+            let (w, _) = t_iso_week_of_year(d)
+            return .Number(w.to_f64())
+        }
+        if which == 8u8 {
+            let (_, yw) = t_iso_week_of_year(d)
+            return .Number(yw.to_f64())
+        }
+        if which == 10u8 { return .Number(t_days_in_month(d.year, d.month).to_f64()) }
+        if which == 11u8 { return .Number(t_days_in_year(d.year).to_f64()) }
+        if which == 12u8 { return .Number(12.0) }
+        if which == 13u8 { return .Bool(t_is_leap_year(d.year)) }
+        return .Undefined
+    }
+    if which == 7u8 || which == 8u8 { return .Undefined }
+    let cd = cal_iso_to_fields(cal, d)
+    if which == 1u8 { return .Number(cd.year.to_f64()) }
+    if which == 2u8 { return .Number(cd.month.to_f64()) }
+    if which == 3u8 { return .Str(vm.heap.alloc_str(cd.month_code)) }
+    if which == 4u8 { return .Number(cd.day.to_f64()) }
+    if which == 6u8 { return .Number(cd.day_of_year.to_f64()) }
+    if which == 10u8 { return .Number(cd.days_in_month.to_f64()) }
+    if which == 11u8 { return .Number(cd.days_in_year.to_f64()) }
+    if which == 12u8 { return .Number(cd.months_in_year.to_f64()) }
+    if which == 13u8 { return .Bool(cd.in_leap_year) }
+    if which == 14u8 {
+        if cd.era is .Some(e) { return .Str(vm.heap.alloc_str(e)) }
         return .Undefined
     }
     if which == 15u8 {
-        if cal == "gregory" {
-            let ey = if d.year >= 1 { d.year } else { 1 - d.year }
-            return .Number(ey.to_f64())
-        }
+        if cd.era_year is .Some(ey) { return .Number(ey.to_f64()) }
         return .Undefined
     }
     .Undefined
@@ -2462,6 +2393,7 @@ priv struct TBagFields {
     pub ns: i64 = 0
     pub has_offset: bool = false
     pub offset_ns: i64 = 0
+    pub offset_has_submin: bool = false
     pub has_second: bool = false
     pub second: i64 = 0
     pub has_tz: bool = false
@@ -2510,12 +2442,12 @@ priv fn t_read_bag_fields(
             f.day = t_to_pos_int_trunc(mut vm, v)?
         }
     }
-    if cal == "gregory" {
+    if cal_has_eras(cal) {
         let ev = get_member(mut vm, obj, "era")?
         if !(ev is .Undefined) {
             f.has_era = true
             f.any = true
-            f.era = t_ascii_lower(to_string_vm(mut vm, ev)?)
+            f.era = t_require_string(mut vm, ev, "era must be a string")?
         }
         let eyv = get_member(mut vm, obj, "eraYear")?
         if !(eyv is .Undefined) {
@@ -2559,12 +2491,13 @@ priv fn t_read_bag_fields(
         let ov = get_member(mut vm, obj, "offset")?
         if !(ov is .Undefined) {
             let os = t_require_string(mut vm, ov, "offset must be a string")?
-            let .Some((ons, _)) = t_parse_offset_ns(os) else {
+            let .Some((ons, submin)) = t_parse_offset_ns(os) else {
                 fail t_throw_range(mut vm, "Invalid offset string: $os")
             }
             f.has_offset = true
             f.any = true
             f.offset_ns = ons
+            f.offset_has_submin = submin
         }
     }
     if inc_time {
@@ -2588,61 +2521,12 @@ priv fn t_read_bag_fields(
     f
 }
 
-priv fn t_check_bag_required(
-    mut vm: Vm,
-    f: TBagFields,
-    cal: str,
-    req_day: bool,
-    req_month: bool,
-    req_year: bool,
-    req_tz: bool,
-) -> () fails { ExecError } {
-    if req_day && !f.has_day { fail t_throw_type(mut vm, "Missing day property") }
-    if req_month && !f.has_month && !f.has_mc { fail t_throw_type(mut vm, "Missing month or monthCode") }
-    if req_year && !f.has_year && !(cal == "gregory" && f.has_era && f.has_era_year) {
-        fail t_throw_type(mut vm, "Missing year property")
+priv fn t_unwrap_cal_resolve(mut vm: Vm, res: CalResolveResult) -> TDate fails { ExecError } {
+    match res {
+        .Ok(d) => d
+        .TypeErr(msg) => fail t_throw_type(mut vm, msg)
+        .RangeErr(msg) => fail t_throw_range(mut vm, msg)
     }
-    if !req_year && cal == "gregory" && (f.has_era != f.has_era_year) && !f.has_year {
-        fail t_throw_type(mut vm, "era and eraYear must both be provided")
-    }
-    if req_tz && !f.has_tz { fail t_throw_type(mut vm, "Missing timeZone property") }
-}
-
-priv fn t_finalize_bag_month(mut vm: Vm, f: TBagFields, def: Option<i64>) -> i64 fails { ExecError } {
-    if f.has_mc {
-        if f.mc_leap || f.mc_num < 1 || f.mc_num > 12 {
-            fail t_throw_range(mut vm, "Invalid monthCode for ISO calendar")
-        }
-        if f.has_month && f.month != f.mc_num {
-            fail t_throw_range(mut vm, "Conflicting month and monthCode")
-        }
-        return f.mc_num
-    }
-    if f.has_month { return f.month }
-    if def is .Some(dm) { return dm }
-    fail t_throw_type(mut vm, "Missing month or monthCode")
-}
-
-priv fn t_finalize_bag_year(mut vm: Vm, f: TBagFields, cal: str, def: Option<i64>) -> i64 fails { ExecError } {
-    if cal == "gregory" && (f.has_era || f.has_era_year) {
-        if !f.has_era || !f.has_era_year {
-            fail t_throw_type(mut vm, "era and eraYear must both be provided")
-        }
-        let ey_yr: i64 = if f.era == "ce" || f.era == "ad" {
-            f.era_year
-        } else if f.era == "bce" || f.era == "bc" {
-            1 - f.era_year
-        } else {
-            fail t_throw_range(mut vm, "Unknown era")
-        }
-        if f.has_year && f.year != ey_yr {
-            fail t_throw_range(mut vm, "Conflicting year and era/eraYear")
-        }
-        return ey_yr
-    }
-    if f.has_year { return f.year }
-    if def is .Some(dy) { return dy }
-    fail t_throw_type(mut vm, "Missing year property")
 }
 
 priv fn t_read_time_fields_from_bag(
@@ -2695,15 +2579,9 @@ priv fn t_to_plain_date(mut vm: Vm, item: Value, opts_val: Value) -> (TDate, str
         let cal_v = get_member(mut vm, item, "calendar")?
         let cal = t_to_calendar_id(mut vm, cal_v)?
         let f = t_read_bag_fields(mut vm, item, cal, true, false, false, false, TTime {})?
-        t_check_bag_required(mut vm, f, cal, true, true, true, false)?
         let opts = t_get_options_obj(mut vm, opts_val)?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let month = t_finalize_bag_month(mut vm, f, .None)?
-        let year = t_finalize_bag_year(mut vm, f, cal, .None)?
-        let .Some(d) = t_regulate_iso_date(year, month, f.day, overflow) else {
-            fail t_throw_range(mut vm, "PlainDate out of range")
-        }
-        if !t_iso_date_within_limits(d) { fail t_throw_range(mut vm, "PlainDate out of valid ISO range") }
+        let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_date(cal, f, overflow))?
         return (d, cal)
     }
     if !(item is .Str(_)) {
@@ -2799,14 +2677,9 @@ priv fn t_to_plain_dt(mut vm: Vm, item: Value, opts_val: Value) -> (TDateTime, s
         let cal_v = get_member(mut vm, item, "calendar")?
         let cal = t_to_calendar_id(mut vm, cal_v)?
         let f = t_read_bag_fields(mut vm, item, cal, true, true, false, false, TTime {})?
-        t_check_bag_required(mut vm, f, cal, true, true, true, false)?
         let opts = t_get_options_obj(mut vm, opts_val)?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let month = t_finalize_bag_month(mut vm, f, .None)?
-        let year = t_finalize_bag_year(mut vm, f, cal, .None)?
-        let .Some(d) = t_regulate_iso_date(year, month, f.day, overflow) else {
-            fail t_throw_range(mut vm, "PlainDateTime date out of range")
-        }
+        let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_date(cal, f, overflow))?
         let .Some(tm) = t_regulate_iso_time(f.hour, f.minute, f.second, f.ms, f.us, f.ns, overflow) else {
             fail t_throw_range(mut vm, "PlainDateTime time out of range")
         }
@@ -2849,15 +2722,9 @@ priv fn t_to_plain_ym(mut vm: Vm, item: Value, opts_val: Value) -> (TDate, str) 
         let cal_v = get_member(mut vm, item, "calendar")?
         let cal = t_to_calendar_id(mut vm, cal_v)?
         let f = t_read_bag_fields(mut vm, item, cal, false, false, false, false, TTime {})?
-        t_check_bag_required(mut vm, f, cal, false, true, true, false)?
         let opts = t_get_options_obj(mut vm, opts_val)?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let month = t_finalize_bag_month(mut vm, f, .None)?
-        let year = t_finalize_bag_year(mut vm, f, cal, .None)?
-        let .Some(d) = t_regulate_iso_date(year, month, 1, overflow) else {
-            fail t_throw_range(mut vm, "PlainYearMonth out of range")
-        }
-        if !t_iso_ym_within_limits(d.year, d.month) { fail t_throw_range(mut vm, "PlainYearMonth out of range") }
+        let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_ym(cal, f, overflow))?
         return (d, cal)
     }
     if !(item is .Str(_)) {
@@ -2883,7 +2750,12 @@ priv fn t_to_plain_ym(mut vm: Vm, item: Value, opts_val: Value) -> (TDate, str) 
     }
     let opts = t_get_options_obj(mut vm, opts_val)?
     let _ = t_get_opt_overflow(mut vm, opts)?
-    let d = TDate { year: parsed.date.year, month: parsed.date.month, day: 1 }
+    let d = if cal == "iso8601" {
+        TDate { year: parsed.date.year, month: parsed.date.month, day: 1 }
+    } else {
+        if !t_iso_date_within_limits(parsed.date) { fail t_throw_range(mut vm, "PlainYearMonth date out of range") }
+        cal_iso_to_ym_ref(cal, parsed.date)
+    }
     if !t_iso_ym_within_limits(d.year, d.month) { fail t_throw_range(mut vm, "PlainYearMonth out of range") }
     (d, cal)
 }
@@ -2898,18 +2770,10 @@ priv fn t_to_plain_md(mut vm: Vm, item: Value, opts_val: Value) -> (TDate, str) 
         let cal_v = get_member(mut vm, item, "calendar")?
         let cal = t_to_calendar_id(mut vm, cal_v)?
         let f = t_read_bag_fields(mut vm, item, cal, true, false, false, false, TTime {})?
-        t_check_bag_required(mut vm, f, cal, true, true, false, false)?
-        if f.has_month && !f.has_mc && !f.has_year && cal != "iso8601" {
-            fail t_throw_type(mut vm, "Non-ISO PlainMonthDay requires monthCode or year")
-        }
         let opts = t_get_options_obj(mut vm, opts_val)?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let month = t_finalize_bag_month(mut vm, f, .None)?
-        let ref_y = t_finalize_bag_year(mut vm, f, cal, .Some(1972))?
-        let .Some(reg) = t_regulate_iso_date(ref_y, month, f.day, overflow) else {
-            fail t_throw_range(mut vm, "PlainMonthDay out of range")
-        }
-        return (TDate { year: 1972, month: reg.month, day: reg.day }, cal)
+        let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_md(cal, f, overflow))?
+        return (d, cal)
     }
     if !(item is .Str(_)) {
         fail t_throw_type(mut vm, "PlainMonthDay must be a string or object")
@@ -2937,7 +2801,12 @@ priv fn t_to_plain_md(mut vm: Vm, item: Value, opts_val: Value) -> (TDate, str) 
     if !parsed.is_month_day && cal != "iso8601" && !t_iso_date_within_limits(parsed.date) {
         fail t_throw_range(mut vm, "PlainMonthDay date out of range")
     }
-    (TDate { year: 1972, month: parsed.date.month, day: parsed.date.day }, cal)
+    let d = if cal == "iso8601" {
+        TDate { year: 1972, month: parsed.date.month, day: parsed.date.day }
+    } else {
+        cal_iso_to_md_ref(cal, parsed.date)
+    }
+    (d, cal)
 }
 
 priv fn t_zdt_offset_matches(given_off: i64, actual_off: i64, has_submin: bool) -> bool {
@@ -2961,30 +2830,20 @@ priv fn t_to_zdt_from_obj(mut vm: Vm, item: Value, opts_val: Value) -> (std.bigi
     let cal_v = get_member(mut vm, item, "calendar")?
     let cal = t_to_calendar_id(mut vm, cal_v)?
     let f = t_read_bag_fields(mut vm, item, cal, true, true, true, true, TTime {})?
-    t_check_bag_required(mut vm, f, cal, true, true, true, true)?
+    if !f.has_tz { fail t_throw_type(mut vm, "Missing timeZone property") }
     let opts = t_get_options_obj(mut vm, opts_val)?
-    let _ = t_get_opt_disambig(mut vm, opts)?
+    let disamb = t_get_opt_disambig(mut vm, opts)?
     let off_behav = t_get_opt_offset_behav(mut vm, opts, "reject")?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let month = t_finalize_bag_month(mut vm, f, .None)?
-    let year = t_finalize_bag_year(mut vm, f, cal, .None)?
-    let .Some(d) = t_regulate_iso_date(year, month, f.day, overflow) else {
-        fail t_throw_range(mut vm, "ZonedDateTime date out of range")
-    }
+    let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_date(cal, f, overflow))?
     let .Some(tm) = t_regulate_iso_time(f.hour, f.minute, f.second, f.ms, f.us, f.ns, overflow) else {
         fail t_throw_range(mut vm, "ZonedDateTime time out of range")
     }
     let dt = TDateTime { date: d, time: tm }
-    if f.has_offset && off_behav == "use" {
-        let ep = t_dt_to_epoch_ns(dt).sub(std.bigint.BigInt.from_i64(f.offset_ns))
-        if !t_instant_in_range(ep) { fail t_throw_range(mut vm, "ZonedDateTime out of range") }
-        return (ep, f.tz.clone(), cal)
-    }
-    let .Some(ep) = t_tz_get_epoch_ns_for(f.tz, dt) else {
-        fail t_throw_range(mut vm, "ZonedDateTime out of range")
-    }
-    if f.has_offset && off_behav == "reject" && f.offset_ns != t_tz_offset_ns_at(f.tz, ep) {
-        fail t_throw_range(mut vm, "ZonedDateTime offset mismatch")
+    let .Some(ep) = t_interpret_iso_dt_offset(
+        f.tz, dt, off_behav, f.offset_ns, f.has_offset, false, true, disamb,
+    ) else {
+        fail t_throw_range(mut vm, "ZonedDateTime offset mismatch or out of range")
     }
     (ep, f.tz.clone(), cal)
 }
@@ -3012,33 +2871,25 @@ priv fn t_to_zdt_from_str(mut vm: Vm, item: Value, opts_val: Value) -> (std.bigi
         "iso8601"
     }
     let opts = t_get_options_obj(mut vm, opts_val)?
-    let _ = t_get_opt_disambig(mut vm, opts)?
+    let disamb = t_get_opt_disambig(mut vm, opts)?
     let off_behav = t_get_opt_offset_behav(mut vm, opts, "reject")?
     let _ = t_get_opt_overflow(mut vm, opts)?
     let dt = TDateTime { date: parsed.date, time: parsed.time }
-    if parsed.has_z {
-        let ep = t_dt_to_epoch_ns(dt)
-        if !t_instant_in_range(ep) { fail t_throw_range(mut vm, "ZonedDateTime out of range") }
-        return (ep, tz, cal)
-    }
-    if parsed.has_offset && off_behav == "use" {
-        let ep = t_dt_to_epoch_ns(dt).sub(std.bigint.BigInt.from_i64(parsed.offset_ns))
-        if !t_instant_in_range(ep) { fail t_throw_range(mut vm, "ZonedDateTime out of range") }
-        return (ep, tz, cal)
-    }
-    if parsed.has_offset && off_behav != "ignore" {
+    if parsed.has_offset && !parsed.has_z && (off_behav == "prefer" || off_behav == "reject") {
         let wall_days = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
         if wall_days < -100_000_000 || wall_days > 100_000_000 {
             fail t_throw_range(mut vm, "ZonedDateTime wall-clock date out of range")
         }
     }
-    let .Some(ep) = t_tz_get_epoch_ns_for(tz, dt) else {
-        fail t_throw_range(mut vm, "ZonedDateTime out of range")
+    let ep_opt = if !parsed.has_time && !parsed.has_z && !parsed.has_offset {
+        tzdb_start_of_day_ns(tz, dt.date)
+    } else {
+        t_interpret_iso_dt_offset(
+            tz, dt, off_behav, parsed.offset_ns, parsed.has_offset, parsed.has_z, parsed.offset_has_submin, disamb,
+        )
     }
-    if parsed.has_offset && off_behav == "reject" {
-        if !t_zdt_offset_matches(parsed.offset_ns, t_tz_offset_ns_at(tz, ep), parsed.offset_has_submin) {
-            fail t_throw_range(mut vm, "ZonedDateTime offset mismatch")
-        }
+    let .Some(ep) = ep_opt else {
+        fail t_throw_range(mut vm, "ZonedDateTime offset mismatch or out of range")
     }
     (ep, tz, cal)
 }
@@ -3237,8 +3088,11 @@ priv fn t_dispatch_instant(mut vm: Vm, op: u32, receiver: Value, args: Vec<Value
         let other = t_to_instant(mut vm, t_arg(args, 0))?
         return .Bool(ns == other)
     }
-    if op == T_OP_INST_TO_STR || op == T_OP_INST_TO_LOCALE {
-        return t_inst_to_string(mut vm, ns, if op == T_OP_INST_TO_STR { t_arg(args, 0) } else { Value.Undefined })?
+    if op == T_OP_INST_TO_STR {
+        return t_inst_to_string(mut vm, ns, t_arg(args, 0))?
+    }
+    if op == T_OP_INST_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "Instant", receiver, args)?
     }
     if op == T_OP_INST_TO_JSON {
         return t_inst_to_string(mut vm, ns, Value.Undefined)?
@@ -3308,9 +3162,9 @@ priv fn t_dur_abs(d: TDuration) -> TDuration {
 
 priv enum TRelativeTo {
     None
-    Plain(TDate)
-    PlainDT(TDateTime)
-    Zoned(std.bigint.BigInt, TDateTime, str)
+    Plain(TDate, str)
+    PlainDT(TDateTime, str)
+    Zoned(std.bigint.BigInt, TDateTime, str, str)
 }
 
 priv struct TIntDur {
@@ -3352,14 +3206,15 @@ priv fn t_dur_fields_in_date_bounds(d: TDuration) -> bool {
         && std.f64.abs(d.days) <= 300_000_000.0
 }
 
-priv fn t_dur_add_to_plain_dt(base_date: TDate, d: TDuration) -> Option<TDateTime> {
+priv fn t_dur_add_to_plain_dt(base_date: TDate, cal: str, d: TDuration) -> Option<TDateTime> {
     if !t_dur_fields_in_date_bounds(d) { return .None }
     let (extra_days_bi, rem_ns_bi) = t_bi_floor_div_rem(t_dur_time_only_ns(d), t_bi_day_ns())
     let lim_bi = std.bigint.BigInt.from_i64(300_000_000)
     if extra_days_bi > lim_bi || extra_days_bi < lim_bi.neg() { return .None }
     let extra_days = (try extra_days_bi.to_i64_checked()).ok() ?? 0
     let rem_ns = (try rem_ns_bi.to_i64_checked()).ok() ?? 0
-    let .Some(nd) = t_add_iso_date(
+    let .Some(nd) = cal_add_date(
+        cal,
         base_date,
         d.years.to_i64(),
         d.months.to_i64(),
@@ -3372,12 +3227,13 @@ priv fn t_dur_add_to_plain_dt(base_date: TDate, d: TDuration) -> Option<TDateTim
     .Some(TDateTime { date: nd, time: t_ns_to_time(rem_ns) })
 }
 
-priv fn t_dur_add_to_zdt(base_ep: std.bigint.BigInt, base_dt: TDateTime, tz: str, d: TDuration) -> Option<std.bigint.BigInt> {
+priv fn t_dur_add_to_zdt(base_ep: std.bigint.BigInt, base_dt: TDateTime, tz: str, cal: str, d: TDuration) -> Option<std.bigint.BigInt> {
     let mid_ep = if d.years == 0.0 && d.months == 0.0 && d.weeks == 0.0 && d.days == 0.0 {
         base_ep.clone()
     } else {
         if !t_dur_fields_in_date_bounds(d) { return .None }
-        let .Some(nd) = t_add_iso_date(
+        let .Some(nd) = cal_add_date(
+            cal,
             base_dt.date,
             d.years.to_i64(),
             d.months.to_i64(),
@@ -3404,22 +3260,80 @@ priv fn t_rel_add_date_to_ep(
     weeks: i64,
     days: i64,
 ) -> Option<std.bigint.BigInt> {
-    if rel is .Plain(d) {
-        let .Some(nd) = t_add_iso_date(d, years, months, weeks, days, "constrain") else { return .None }
+    if rel is .Plain(d, cal) {
+        let .Some(nd) = cal_add_date(cal, d, years, months, weeks, days, "constrain") else { return .None }
         return .Some(t_dt_to_epoch_ns(TDateTime { date: nd, time: TTime {} }))
     }
-    if rel is .PlainDT(dt) {
-        let .Some(nd) = t_add_iso_date(dt.date, years, months, weeks, days, "constrain") else { return .None }
+    if rel is .PlainDT(dt, cal) {
+        let .Some(nd) = cal_add_date(cal, dt.date, years, months, weeks, days, "constrain") else { return .None }
         return .Some(t_dt_to_epoch_ns(TDateTime { date: nd, time: dt.time }))
     }
-    if rel is .Zoned(_, dt, tz) {
-        let .Some(nd) = t_add_iso_date(dt.date, years, months, weeks, days, "constrain") else { return .None }
+    if rel is .Zoned(base_ep, dt, tz, cal) {
+        if years == 0 && months == 0 && weeks == 0 && days == 0 {
+            return .Some(base_ep.clone())
+        }
+        let .Some(nd) = cal_add_date(cal, dt.date, years, months, weeks, days, "constrain") else { return .None }
         return t_tz_get_epoch_ns_for(tz, TDateTime { date: nd, time: dt.time })
     }
     .None
 }
 
-priv fn t_diff_dt_to_int_dur(dt1: TDateTime, dt2: TDateTime, largest_unit: str) -> TIntDur {
+priv fn t_diff_zdt_to_int_dur(
+    ns1: std.bigint.BigInt,
+    dt1: TDateTime,
+    ns2: std.bigint.BigInt,
+    dt2: TDateTime,
+    tz: str,
+    cal: str,
+    largest_unit: str,
+) -> TIntDur {
+    if ns1 == ns2 { return TIntDur {} }
+    let sign: i64 = if ns1 < ns2 { 1 } else { -1 }
+    let d1_days = t_iso_date_to_days(dt1.date.year, dt1.date.month, dt1.date.day)
+    let d2_days = t_iso_date_to_days(dt2.date.year, dt2.date.month, dt2.date.day)
+    if d1_days == d2_days || (sign > 0 && d2_days < d1_days) || (sign < 0 && d2_days > d1_days) {
+        return TIntDur { time_ns: ns2.sub(ns1) }
+    }
+    let cand_days = d2_days
+    let t1_ns = t_time_to_ns(dt1.time)
+    let t2_ns = t_time_to_ns(dt2.time)
+    if sign > 0 && t2_ns < t1_ns {
+        cand_days -= 1
+    } else if sign < 0 && t2_ns > t1_ns {
+        cand_days += 1
+    }
+    let mid_ep = ns1.clone()
+    let guard: u64 = 0
+    while guard < 8 {
+        guard += 1
+        if cand_days == d1_days || (sign > 0 && cand_days < d1_days) || (sign < 0 && cand_days > d1_days) {
+            cand_days = d1_days
+            mid_ep = ns1.clone()
+            break
+        }
+        let cd = t_days_to_iso_date(cand_days)
+        let mep = t_tz_get_epoch_ns_for(tz, TDateTime { date: cd, time: dt1.time }) ?? ns1.clone()
+        if sign > 0 {
+            if mep <= ns2 {
+                mid_ep = mep
+                break
+            }
+            cand_days -= 1
+        } else {
+            if mep >= ns2 {
+                mid_ep = mep
+                break
+            }
+            cand_days += 1
+        }
+    }
+    let target_d = t_days_to_iso_date(cand_days)
+    let (yy, mm, ww, dd) = cal_diff_date(cal, dt1.date, target_d, largest_unit)
+    let rem_ns = ns2.sub(mid_ep)
+    TIntDur { years: yy, months: mm, weeks: ww, days: dd, time_ns: rem_ns }
+}
+
+priv fn t_diff_dt_to_int_dur(dt1: TDateTime, dt2: TDateTime, cal: str, largest_unit: str) -> TIntDur {
     let cmp = t_compare_dt(dt1, dt2)
     if cmp == 0 {
         return TIntDur {}
@@ -3435,7 +3349,7 @@ priv fn t_diff_dt_to_int_dur(dt1: TDateTime, dt2: TDateTime, largest_unit: str) 
         adj_days = 1
     }
     let b_date_adj = t_days_to_iso_date(t_iso_date_to_days(dt2.date.year, dt2.date.month, dt2.date.day) + adj_days)
-    let (yy, mm, ww, dd) = t_diff_iso_date(dt1.date, b_date_adj, largest_unit)
+    let (yy, mm, ww, dd) = cal_diff_date(cal, dt1.date, b_date_adj, largest_unit)
     TIntDur { years: yy, months: mm, weeks: ww, days: dd, time_ns: std.bigint.BigInt.from_i64(time_diff) }
 }
 
@@ -3495,6 +3409,24 @@ priv fn t_nudge_to_calendar_unit(
     let .Some(end_ep) = t_rel_add_date_to_ep(rel, ey, em, ew, ed) else {
         fail t_throw_range(mut vm, "Rounded end date out of ISO range")
     }
+    let guard: u64 = 0
+    while guard < 4 {
+        let rem_check = if sign < 0 { end_ep.sub(dest_ep) } else { dest_ep.sub(end_ep) }
+        if rem_check < std.bigint.BigInt.zero() { break }
+        guard += 1
+        q += sign
+        r1 = r2
+        r2 = r1 + inc * sign
+        if unit == "year" { sy = r1; ey = r2 }
+        else if unit == "month" { sm = r1; em = r2 }
+        else if unit == "week" { sw = r1; ew = r2 }
+        else { sd = r1; ed = r2 }
+        start_ep = end_ep
+        let .Some(ne) = t_rel_add_date_to_ep(rel, ey, em, ew, ed) else {
+            fail t_throw_range(mut vm, "Rounded end date out of ISO range")
+        }
+        end_ep = ne
+    }
     let num = dest_ep.sub(start_ep)
     let den = end_ep.sub(start_ep)
     let p_num = if sign < 0 { num.neg() } else { num }
@@ -3510,7 +3442,7 @@ priv fn t_nudge_to_calendar_unit(
         (
             TIntDur { years: sy, months: sm, weeks: sw, days: sd, time_ns: std.bigint.BigInt.zero() },
             start_ep,
-            false,
+            guard > 0u64,
         )
     }
 }
@@ -3578,7 +3510,7 @@ priv fn t_round_relative_duration(
     rmode: str,
 ) -> TDuration fails { ExecError } {
     let raw_sign = t_int_dur_sign(dur)
-    let is_zoned = rel is .Zoned(_, _, _)
+    let is_zoned = rel is .Zoned(_, _, _, _)
     let lu_r = t_unit_rank(largest_unit)
     let su_r = t_unit_rank(smallest_unit)
     if su_r == 0 && inc == 1 {
@@ -3614,25 +3546,35 @@ priv fn t_round_relative_duration(
         let .Some(end_ep) = t_rel_add_date_to_ep(rel, dur.years, dur.months, dur.weeks, dur.days + sign) else {
             fail t_throw_range(mut vm, "ZonedDateTime next day out of range")
         }
-        let day_span = end_ep.sub(start_ep).abs()
         let inc_bi = std.bigint.BigInt.from_i64(t_unit_ns(smallest_unit)).mul(std.bigint.BigInt.from_i64(inc))
         let rounded_t = t_bi_round_to_inc(dur.time_ns, inc_bi, rmode)
-        if rounded_t.abs() >= day_span {
+        let cur_days = dur.days
+        let expanded = rounded_t.abs() > dur.time_ns.abs()
+        let day_span = end_ep.sub(start_ep).abs()
+        let adj_guard: u64 = 0
+        while rounded_t.abs() >= day_span && adj_guard < 4 {
+            adj_guard += 1
             let signed_span = if sign < 0 { day_span.neg() } else { day_span }
-            let rem_t = rounded_t.sub(signed_span)
-            (
-                TIntDur { years: dur.years, months: dur.months, weeks: dur.weeks, days: dur.days + sign, time_ns: rem_t.clone() },
-                end_ep.add(rem_t),
-                true,
-            )
-        } else {
-            let exp = rounded_t.abs() > dur.time_ns.abs()
-            (
-                TIntDur { years: dur.years, months: dur.months, weeks: dur.weeks, days: dur.days, time_ns: rounded_t.clone() },
-                start_ep.add(rounded_t),
-                exp,
-            )
+            let rem_raw = rounded_t.sub(signed_span)
+            cur_days += sign
+            expanded = true
+            start_ep = end_ep
+            if rem_raw.is_zero() {
+                rounded_t = std.bigint.BigInt.zero()
+                break
+            }
+            rounded_t = t_bi_round_to_inc(rem_raw, inc_bi, rmode)
+            let .Some(next_end) = t_rel_add_date_to_ep(rel, dur.years, dur.months, dur.weeks, cur_days + sign) else {
+                fail t_throw_range(mut vm, "ZonedDateTime next day out of range")
+            }
+            end_ep = next_end
+            day_span = end_ep.sub(start_ep).abs()
         }
+        (
+            TIntDur { years: dur.years, months: dur.months, weeks: dur.weeks, days: cur_days, time_ns: rounded_t.clone() },
+            start_ep.add(rounded_t),
+            expanded,
+        )
     } else {
         let time_total = std.bigint.BigInt.from_i64(dur.days).mul(t_bi_day_ns()).add(dur.time_ns)
         let inc_bi = std.bigint.BigInt.from_i64(t_unit_ns(smallest_unit)).mul(std.bigint.BigInt.from_i64(inc))
@@ -3662,45 +3604,41 @@ priv fn t_round_relative_duration(
 priv fn t_parse_relative_to_obj(mut vm: Vm, val: Value) -> TRelativeTo needs { HostBridge } fails { ExecError } {
     let kind = t_obj_kind(vm, val)
     if kind == "PlainDate" {
-        let (d, _) = t_read_plain_date(mut vm, val)?
-        return .Plain(d)
+        let (d, cal) = t_read_plain_date(mut vm, val)?
+        return .Plain(d, cal)
     }
     if kind == "PlainDateTime" {
-        let (dt, _) = t_read_plain_dt(mut vm, val)?
-        return .Plain(dt.date)
+        let (dt, cal) = t_read_plain_dt(mut vm, val)?
+        return .Plain(dt.date, cal)
     }
     if kind == "ZonedDateTime" {
-        let (ns, tz, _) = t_read_zdt(mut vm, val)?
+        let (ns, tz, cal) = t_read_zdt(mut vm, val)?
         let off = t_tz_offset_ns_at(tz, ns)
         let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
-        return .Zoned(ns, dt, tz)
+        return .Zoned(ns, dt, tz, cal)
     }
     let cal_v = get_member(mut vm, val, "calendar")?
     let cal = t_to_calendar_id(mut vm, cal_v)?
     let f = t_read_bag_fields(mut vm, val, cal, true, true, true, true, TTime {})?
-    t_check_bag_required(mut vm, f, cal, true, true, true, false)?
-    let month = t_finalize_bag_month(mut vm, f, .None)?
-    let year = t_finalize_bag_year(mut vm, f, cal, .None)?
-    let .Some(d) = t_regulate_iso_date(year, month, f.day, "constrain") else {
-        fail t_throw_range(mut vm, "relativeTo date out of range")
-    }
+    let d = t_unwrap_cal_resolve(mut vm, cal_fields_to_iso_date(cal, f, "constrain"))?
     if f.has_tz {
         let .Some(tm) = t_regulate_iso_time(f.hour, f.minute, f.second, f.ms, f.us, f.ns, "constrain") else {
             fail t_throw_range(mut vm, "relativeTo time out of range")
         }
         let dt = TDateTime { date: d, time: tm }
-        let .Some(ep) = t_tz_get_epoch_ns_for(f.tz, dt) else {
-            fail t_throw_range(mut vm, "relativeTo ZonedDateTime out of range")
+        let .Some(ep) = t_interpret_iso_dt_offset(
+            f.tz, dt, "reject", f.offset_ns, f.has_offset, false, true, "compatible",
+        ) else {
+            fail t_throw_range(mut vm, "relativeTo offset mismatch or out of range")
         }
-        if f.has_offset && f.offset_ns != t_tz_offset_ns_at(f.tz, ep) {
-            fail t_throw_range(mut vm, "relativeTo offset mismatch")
-        }
-        return .Zoned(ep, dt, f.tz.clone())
+        let actual_off = t_tz_offset_ns_at(f.tz, ep)
+        let actual_dt = t_epoch_ns_to_dt(ep.add(std.bigint.BigInt.from_i64(actual_off)))
+        return .Zoned(ep, actual_dt, f.tz.clone(), cal)
     }
     if !t_iso_date_within_limits(d) {
         fail t_throw_range(mut vm, "relativeTo PlainDate out of range")
     }
-    .Plain(d)
+    .Plain(d, cal)
 }
 
 priv fn t_parse_relative_to_str(mut vm: Vm, val: Value) -> TRelativeTo needs { HostBridge } fails { ExecError } {
@@ -3711,37 +3649,41 @@ priv fn t_parse_relative_to_str(mut vm: Vm, val: Value) -> TRelativeTo needs { H
     if !parsed.has_date || parsed.is_year_month || parsed.is_month_day {
         fail t_throw_range(mut vm, "Invalid relativeTo ISO string: $raw")
     }
-    if parsed.cal_annotation is .Some(c) && t_canonicalize_calendar(c).is_none() {
-        fail t_throw_range(mut vm, "Unknown calendar: $c")
+    let cal = if parsed.cal_annotation is .Some(c) {
+        let .Some(canon) = t_canonicalize_calendar(c) else {
+            fail t_throw_range(mut vm, "Unknown calendar: $c")
+        }
+        canon
+    } else {
+        "iso8601"
     }
     let dt = TDateTime { date: parsed.date, time: parsed.time }
     if parsed.tz_annotation is .Some(tza) {
         let .Some(tz) = t_canonicalize_tz(tza) else { fail t_throw_range(mut vm, "Invalid time zone: $tza") }
-        if parsed.has_z {
-            let ep = t_dt_to_epoch_ns(dt)
-            if !t_instant_in_range(ep) { fail t_throw_range(mut vm, "relativeTo ZonedDateTime out of range") }
-            let off = t_tz_offset_ns_at(tz, ep)
-            return .Zoned(ep, t_epoch_ns_to_dt(ep.add(std.bigint.BigInt.from_i64(off))), tz)
-        }
         if parsed.has_offset {
             let wdays = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
             if wdays < -100_000_000 || wdays > 100_000_000 {
                 fail t_throw_range(mut vm, "relativeTo ZonedDateTime wall-clock date out of range")
             }
         }
-        let .Some(ep) = t_tz_get_epoch_ns_for(tz, dt) else {
-            fail t_throw_range(mut vm, "relativeTo ZonedDateTime out of range")
+        let ep_opt = if !parsed.has_time && !parsed.has_z && !parsed.has_offset {
+            tzdb_start_of_day_ns(tz, dt.date)
+        } else {
+            t_interpret_iso_dt_offset(
+                tz, dt, "reject", parsed.offset_ns, parsed.has_offset, parsed.has_z, parsed.offset_has_submin, "compatible",
+            )
         }
-        if parsed.has_offset && !t_zdt_offset_matches(parsed.offset_ns, t_tz_offset_ns_at(tz, ep), parsed.offset_has_submin) {
-            fail t_throw_range(mut vm, "relativeTo offset mismatch")
+        let .Some(ep) = ep_opt else {
+            fail t_throw_range(mut vm, "relativeTo offset mismatch or out of range")
         }
-        return .Zoned(ep, dt, tz)
+        let off = t_tz_offset_ns_at(tz, ep)
+        return .Zoned(ep, t_epoch_ns_to_dt(ep.add(std.bigint.BigInt.from_i64(off))), tz, cal)
     }
     if parsed.has_z { fail t_throw_range(mut vm, "relativeTo PlainDate string cannot have Z designator") }
     if !t_iso_date_within_limits(parsed.date) {
         fail t_throw_range(mut vm, "relativeTo PlainDate out of range")
     }
-    .Plain(parsed.date)
+    .Plain(parsed.date, cal)
 }
 
 priv fn t_parse_relative_to(mut vm: Vm, val: Value) -> TRelativeTo needs { HostBridge } fails { ExecError } {
@@ -3766,13 +3708,14 @@ priv fn t_dur_round_time_ns(mut vm: Vm, total_ns: std.bigint.BigInt, lu: str, su
 priv fn t_dur_round_plain(
     mut vm: Vm,
     base_date: TDate,
+    cal: str,
     d: TDuration,
     lu: str,
     su: str,
     inc: i64,
     rmode: str,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let .Some(target_dt) = t_dur_add_to_plain_dt(base_date, d) else {
+    let .Some(target_dt) = t_dur_add_to_plain_dt(base_date, cal, d) else {
         fail t_throw_range(mut vm, "Duration.round target PlainDateTime out of range")
     }
     let base_dt = TDateTime { date: base_date, time: TTime {} }
@@ -3786,9 +3729,9 @@ priv fn t_dur_round_plain(
         let diff_ns = t_dt_to_epoch_ns(target_dt).sub(t_dt_to_epoch_ns(base_dt))
         return t_dur_round_time_ns(mut vm, diff_ns, lu, su, inc, rmode)?
     }
-    let int_dur = t_diff_dt_to_int_dur(base_dt, target_dt, lu)
+    let int_dur = t_diff_dt_to_int_dur(base_dt, target_dt, cal, lu)
     let res = t_round_relative_duration(
-        mut vm, int_dur, t_dt_to_epoch_ns(target_dt), .Plain(base_date), lu, inc, su, rmode,
+        mut vm, int_dur, t_dt_to_epoch_ns(target_dt), .Plain(base_date, cal.clone()), lu, inc, su, rmode,
     )?
     t_new_duration(mut vm, res, .None)?
 }
@@ -3798,13 +3741,14 @@ priv fn t_dur_round_zoned(
     base_ep: std.bigint.BigInt,
     base_dt: TDateTime,
     tz: str,
+    cal: str,
     d: TDuration,
     lu: str,
     su: str,
     inc: i64,
     rmode: str,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let .Some(dest_ep) = t_dur_add_to_zdt(base_ep, base_dt, tz, d) else {
+    let .Some(dest_ep) = t_dur_add_to_zdt(base_ep, base_dt, tz, cal, d) else {
         fail t_throw_range(mut vm, "Duration.round target ZonedDateTime out of range")
     }
     if t_unit_rank(lu) <= 5 {
@@ -3812,9 +3756,9 @@ priv fn t_dur_round_zoned(
     }
     let off2 = t_tz_offset_ns_at(tz, dest_ep)
     let target_dt = t_epoch_ns_to_dt(dest_ep.add(std.bigint.BigInt.from_i64(off2)))
-    let int_dur = t_diff_dt_to_int_dur(base_dt, target_dt, lu)
+    let int_dur = t_diff_zdt_to_int_dur(base_ep, base_dt, dest_ep, target_dt, tz, cal, lu)
     let res = t_round_relative_duration(
-        mut vm, int_dur, dest_ep, .Zoned(base_ep.clone(), TDateTime { date: base_dt.date, time: base_dt.time }, tz.clone()), lu, inc, su, rmode,
+        mut vm, int_dur, dest_ep, .Zoned(base_ep.clone(), TDateTime { date: base_dt.date, time: base_dt.time }, tz.clone(), cal.clone()), lu, inc, su, rmode,
     )?
     t_new_duration(mut vm, res, .None)?
 }
@@ -3862,11 +3806,11 @@ priv fn t_dur_round(mut vm: Vm, d: TDuration, arg: Value) -> Value needs { HostB
     if rel is .None {
         return t_dur_round_time_ns(mut vm, t_dur_time_total_ns(d), lu, su_raw, inc, rmode)?
     }
-    if rel is .Plain(base_date) {
-        return t_dur_round_plain(mut vm, base_date, d, lu, su_raw, inc, rmode)?
+    if rel is .Plain(base_date, cal) {
+        return t_dur_round_plain(mut vm, base_date, cal, d, lu, su_raw, inc, rmode)?
     }
-    if rel is .Zoned(base_ep, base_dt, tz) {
-        return t_dur_round_zoned(mut vm, base_ep, base_dt, tz, d, lu, su_raw, inc, rmode)?
+    if rel is .Zoned(base_ep, base_dt, tz, cal) {
+        return t_dur_round_zoned(mut vm, base_ep, base_dt, tz, cal, d, lu, su_raw, inc, rmode)?
     }
     t_new_duration(mut vm, d, .None)?
 }
@@ -3881,13 +3825,18 @@ priv fn t_dur_unit_tuple(unit: str, val: i64) -> (i64, i64, i64, i64) {
 priv fn t_dur_total_cal_fraction(
     mut vm: Vm,
     rel: TRelativeTo,
+    cal: str,
     base_dt: TDateTime,
     target_dt: TDateTime,
     dest_ep: std.bigint.BigInt,
     unit: str,
     check_zero_bounds: bool,
 ) -> f64 fails { ExecError } {
-    let int_dur = t_diff_dt_to_int_dur(base_dt, target_dt, unit)
+    let int_dur = if rel is .Zoned(base_ep, _, tz, _) {
+        t_diff_zdt_to_int_dur(base_ep, base_dt, dest_ep, target_dt, tz, cal, unit)
+    } else {
+        t_diff_dt_to_int_dur(base_dt, target_dt, cal, unit)
+    }
     let raw_sign = t_int_dur_sign(int_dur)
     if raw_sign == 0 && !check_zero_bounds { return 0.0 }
     let sign: i64 = if raw_sign == 0 { 1 } else { raw_sign }
@@ -3904,6 +3853,19 @@ priv fn t_dur_total_cal_fraction(
         fail t_throw_range(mut vm, "Duration.total end date out of range")
     }
     if raw_sign == 0 { return 0.0 }
+    let guard: u64 = 0
+    while guard < 4 {
+        let rem_check = if sign < 0 { end_ep.sub(dest_ep) } else { dest_ep.sub(end_ep) }
+        if rem_check < std.bigint.BigInt.zero() { break }
+        guard += 1
+        cur += sign
+        start_ep = end_ep
+        let (ny, nm, nw, nd) = t_dur_unit_tuple(unit, cur + sign)
+        let .Some(ne) = t_rel_add_date_to_ep(rel, ny, nm, nw, nd) else {
+            fail t_throw_range(mut vm, "Duration.total end date out of range")
+        }
+        end_ep = ne
+    }
     let den_raw = end_ep.sub(start_ep)
     let rem_raw = dest_ep.sub(start_ep)
     let den = if sign < 0 { den_raw.neg() } else { den_raw }
@@ -3933,8 +3895,8 @@ priv fn t_dur_total(mut vm: Vm, d: TDuration, arg: Value) -> Value needs { HostB
     if rel is .None {
         return .Number(t_bi_div_to_f64(t_dur_time_total_ns(d), std.bigint.BigInt.from_i64(t_unit_ns(unit))))
     }
-    if rel is .Plain(base_date) {
-        let .Some(target_dt) = t_dur_add_to_plain_dt(base_date, d) else {
+    if rel is .Plain(base_date, cal) {
+        let .Some(target_dt) = t_dur_add_to_plain_dt(base_date, cal, d) else {
             fail t_throw_range(mut vm, "Duration.total target PlainDateTime out of range")
         }
         let base_dt = TDateTime { date: base_date, time: TTime {} }
@@ -3946,11 +3908,11 @@ priv fn t_dur_total(mut vm: Vm, d: TDuration, arg: Value) -> Value needs { HostB
             let diff_ns = t_dt_to_epoch_ns(target_dt).sub(t_dt_to_epoch_ns(base_dt))
             return .Number(t_bi_div_to_f64(diff_ns, std.bigint.BigInt.from_i64(t_unit_ns(unit))))
         }
-        let res = t_dur_total_cal_fraction(mut vm, .Plain(base_date), base_dt, target_dt, t_dt_to_epoch_ns(target_dt), unit, false)?
+        let res = t_dur_total_cal_fraction(mut vm, .Plain(base_date, cal.clone()), cal, base_dt, target_dt, t_dt_to_epoch_ns(target_dt), unit, false)?
         return .Number(res)
     }
-    if rel is .Zoned(base_ep, base_dt, tz) {
-        let .Some(dest_ep) = t_dur_add_to_zdt(base_ep, base_dt, tz, d) else {
+    if rel is .Zoned(base_ep, base_dt, tz, cal) {
+        let .Some(dest_ep) = t_dur_add_to_zdt(base_ep, base_dt, tz, cal, d) else {
             fail t_throw_range(mut vm, "Duration.total target ZonedDateTime out of range")
         }
         if u_r <= 5 {
@@ -3958,8 +3920,8 @@ priv fn t_dur_total(mut vm: Vm, d: TDuration, arg: Value) -> Value needs { HostB
         }
         let off2 = t_tz_offset_ns_at(tz, dest_ep)
         let target_dt = t_epoch_ns_to_dt(dest_ep.add(std.bigint.BigInt.from_i64(off2)))
-        let zrel = TRelativeTo.Zoned(base_ep.clone(), TDateTime { date: base_dt.date, time: base_dt.time }, tz.clone())
-        let res = t_dur_total_cal_fraction(mut vm, zrel, base_dt, target_dt, dest_ep, unit, true)?
+        let zrel = TRelativeTo.Zoned(base_ep.clone(), TDateTime { date: base_dt.date, time: base_dt.time }, tz.clone(), cal.clone())
+        let res = t_dur_total_cal_fraction(mut vm, zrel, cal, base_dt, target_dt, dest_ep, unit, true)?
         return .Number(res)
     }
     .Number(0.0)
@@ -4025,19 +3987,19 @@ priv fn t_dur_compare(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge 
     let has_cal = d1.years != 0.0 || d1.months != 0.0 || d1.weeks != 0.0
         || d2.years != 0.0 || d2.months != 0.0 || d2.weeks != 0.0
     let has_date = has_cal || d1.days != 0.0 || d2.days != 0.0
-    let (n1, n2) = if rel is .Zoned(base_ep, base_dt, tz) && has_date {
-        let .Some(e1) = t_dur_add_to_zdt(base_ep, base_dt, tz, d1) else {
+    let (n1, n2) = if rel is .Zoned(base_ep, base_dt, tz, cal) && has_date {
+        let .Some(e1) = t_dur_add_to_zdt(base_ep, base_dt, tz, cal, d1) else {
             fail t_throw_range(mut vm, "Duration.compare target ZonedDateTime out of range")
         }
-        let .Some(e2) = t_dur_add_to_zdt(base_ep, base_dt, tz, d2) else {
+        let .Some(e2) = t_dur_add_to_zdt(base_ep, base_dt, tz, cal, d2) else {
             fail t_throw_range(mut vm, "Duration.compare target ZonedDateTime out of range")
         }
         (e1, e2)
-    } else if rel is .Plain(base_date) && has_cal {
-        let .Some(dt1) = t_dur_add_to_plain_dt(base_date, d1) else {
+    } else if rel is .Plain(base_date, cal) && has_cal {
+        let .Some(dt1) = t_dur_add_to_plain_dt(base_date, cal, d1) else {
             fail t_throw_range(mut vm, "Duration.compare target PlainDateTime out of range")
         }
-        let .Some(dt2) = t_dur_add_to_plain_dt(base_date, d2) else {
+        let .Some(dt2) = t_dur_add_to_plain_dt(base_date, cal, d2) else {
             fail t_throw_range(mut vm, "Duration.compare target PlainDateTime out of range")
         }
         (t_dt_to_epoch_ns(dt1), t_dt_to_epoch_ns(dt2))
@@ -4086,8 +4048,11 @@ priv fn t_dispatch_duration(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
     if op == T_OP_DUR_ROUND { return t_dur_round(mut vm, d, t_arg(args, 0))? }
     if op == T_OP_DUR_TOTAL { return t_dur_total(mut vm, d, t_arg(args, 0))? }
     if op == T_OP_DUR_TO_STR { return t_dur_to_string(mut vm, d, t_arg(args, 0))? }
-    if op == T_OP_DUR_TO_JSON || op == T_OP_DUR_TO_LOCALE {
+    if op == T_OP_DUR_TO_JSON {
         return .Str(vm.heap.alloc_str(t_format_duration(d, -1)))
+    }
+    if op == T_OP_DUR_TO_LOCALE {
+        return intl_duration_to_locale_string(mut vm, d, args)?
     }
     fail t_throw_type(mut vm, "Temporal.Duration.prototype.valueOf is not supported")
 }
@@ -4108,12 +4073,7 @@ priv fn t_pd_with(mut vm: Vm, d: TDate, cal: str, bag: Value, opts_val: Value) -
     if !f.any { fail t_throw_type(mut vm, "PlainDate.prototype.with requires at least one date field") }
     let opts = t_get_options_obj(mut vm, opts_val)?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let day = if f.has_day { f.day } else { d.day }
-    let month = t_finalize_bag_month(mut vm, f, .Some(d.month))?
-    let year = t_finalize_bag_year(mut vm, f, cal, .Some(d.year))?
-    let .Some(nd) = t_regulate_iso_date(year, month, day, overflow) else {
-        fail t_throw_range(mut vm, "PlainDate.prototype.with date out of range")
-    }
+    let nd = t_unwrap_cal_resolve(mut vm, cal_with_date(cal, d, f, overflow))?
     t_new_plain_date(mut vm, nd, cal, .None)?
 }
 
@@ -4121,6 +4081,7 @@ priv fn t_pd_diff(
     mut vm: Vm,
     d1: TDate,
     d2: TDate,
+    cal: str,
     opts_val: Value,
     is_since: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
@@ -4128,7 +4089,7 @@ priv fn t_pd_diff(
     if t_compare_date(d1, d2) == 0 {
         return t_new_duration(mut vm, TDuration {}, .None)?
     }
-    let (yy, mm, ww, dd) = t_diff_iso_date(d1, d2, ro.largest_unit)
+    let (yy, mm, ww, dd) = cal_diff_date(cal, d1, d2, ro.largest_unit)
     let dur = if ro.smallest_unit == "day" && ro.rounding_increment == 1 {
         TDuration {
             years: t_norm_zero(yy.to_f64()),
@@ -4140,26 +4101,34 @@ priv fn t_pd_diff(
         let rmode = if is_since { t_negate_rounding_mode(ro.rounding_mode) } else { ro.rounding_mode }
         let int_dur = TIntDur { years: yy, months: mm, weeks: ww, days: dd, time_ns: std.bigint.BigInt.zero() }
         let dest_ep = t_dt_to_epoch_ns(TDateTime { date: d2, time: TTime {} })
-        t_round_relative_duration(mut vm, int_dur, dest_ep, .Plain(d1), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode)?
+        t_round_relative_duration(mut vm, int_dur, dest_ep, .Plain(d1, cal.clone()), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode)?
     }
     let out = if is_since { t_dur_negate(dur) } else { dur }
     t_new_duration(mut vm, out, .None)?
 }
 
 priv fn t_pd_to_zdt(mut vm: Vm, d: TDate, cal: str, arg: Value) -> Value needs { HostBridge } fails { ExecError } {
-    let (tz, tm) = if arg is .Str(_) || t_obj_kind(vm, arg) == "ZonedDateTime" {
-        (t_to_timezone_id(mut vm, arg)?, TTime {})
+    let (tz, has_pt, tm) = if arg is .Str(_) || t_obj_kind(vm, arg) == "ZonedDateTime" {
+        (t_to_timezone_id(mut vm, arg)?, false, TTime {})
     } else if is_js_object_like(arg) {
         let tz_v = get_member(mut vm, arg, "timeZone")?
         if tz_v is .Undefined { fail t_throw_type(mut vm, "PlainDate.toZonedDateTime requires timeZone") }
         let tz_id = t_to_timezone_id(mut vm, tz_v)?
         let pt_v = get_member(mut vm, arg, "plainTime")?
-        let t = if pt_v is .Undefined { TTime {} } else { t_to_plain_time(mut vm, pt_v, Value.Undefined)? }
-        (tz_id, t)
+        if pt_v is .Undefined {
+            (tz_id, false, TTime {})
+        } else {
+            (tz_id, true, t_to_plain_time(mut vm, pt_v, Value.Undefined)?)
+        }
     } else {
         fail t_throw_type(mut vm, "PlainDate.toZonedDateTime requires a timeZone or options object")
     }
-    let .Some(ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: d, time: tm }) else {
+    let ep_opt = if has_pt {
+        t_tz_get_epoch_ns_for(tz, TDateTime { date: d, time: tm })
+    } else {
+        tzdb_start_of_day_ns(tz, d)
+    }
+    let .Some(ep) = ep_opt else {
         fail t_throw_range(mut vm, "PlainDate.toZonedDateTime out of range")
     }
     t_new_zdt(mut vm, ep, tz, cal, .None)?
@@ -4191,7 +4160,7 @@ priv fn t_dispatch_plain_date(mut vm: Vm, op: u32, receiver: Value, args: Vec<Va
         let overflow = t_get_opt_overflow(mut vm, opts)?
         let extra_days = t_bi_div_trunc(t_dur_time_only_ns(dur), t_bi_day_ns())
         let total_d = dur.days.to_i64() + ((try extra_days.to_i64_checked()).ok() ?? 0)
-        let .Some(nd) = t_add_iso_date(d, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), total_d, overflow) else {
+        let .Some(nd) = cal_add_date(cal, d, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), total_d, overflow) else {
             fail t_throw_range(mut vm, "PlainDate.add/subtract out of range")
         }
         return t_new_plain_date(mut vm, nd, cal, .None)?
@@ -4199,7 +4168,7 @@ priv fn t_dispatch_plain_date(mut vm: Vm, op: u32, receiver: Value, args: Vec<Va
     if op == T_OP_PD_UNTIL || op == T_OP_PD_SINCE {
         let (other, ocal) = t_to_plain_date(mut vm, t_arg(args, 0), Value.Undefined)?
         if cal != ocal { fail t_throw_range(mut vm, "Calendars must match for PlainDate difference") }
-        return t_pd_diff(mut vm, d, other, t_arg(args, 1), op == T_OP_PD_SINCE)?
+        return t_pd_diff(mut vm, d, other, cal, t_arg(args, 1), op == T_OP_PD_SINCE)?
     }
     if op == T_OP_PD_EQUALS {
         let (other, ocal) = t_to_plain_date(mut vm, t_arg(args, 0), Value.Undefined)?
@@ -4211,10 +4180,10 @@ priv fn t_dispatch_plain_date(mut vm: Vm, op: u32, receiver: Value, args: Vec<Va
         return t_new_plain_dt(mut vm, TDateTime { date: d, time: tm }, cal, .None)?
     }
     if op == T_OP_PD_TO_PYM {
-        return t_new_plain_ym(mut vm, TDate { year: d.year, month: d.month, day: 1 }, cal, .None)?
+        return t_new_plain_ym(mut vm, cal_iso_to_ym_ref(cal, d), cal, .None)?
     }
     if op == T_OP_PD_TO_PMD {
-        return t_new_plain_md(mut vm, TDate { year: 1972, month: d.month, day: d.day }, cal, .None)?
+        return t_new_plain_md(mut vm, cal_iso_to_md_ref(cal, d), cal, .None)?
     }
     if op == T_OP_PD_TO_ZDT { return t_pd_to_zdt(mut vm, d, cal, t_arg(args, 0))? }
     if op == T_OP_PD_TO_STR {
@@ -4223,9 +4192,12 @@ priv fn t_dispatch_plain_date(mut vm: Vm, op: u32, receiver: Value, args: Vec<Va
         let out = "${t_format_iso_date(d)}${t_format_cal_suffix(cal, cname)}"
         return .Str(vm.heap.alloc_str(out))
     }
-    if op == T_OP_PD_TO_JSON || op == T_OP_PD_TO_LOCALE {
+    if op == T_OP_PD_TO_JSON {
         let out = "${t_format_iso_date(d)}${t_format_cal_suffix(cal, "auto")}"
         return .Str(vm.heap.alloc_str(out))
+    }
+    if op == T_OP_PD_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "PlainDate", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.PlainDate.prototype.valueOf is not supported")
 }
@@ -4329,8 +4301,11 @@ priv fn t_dispatch_plain_time(mut vm: Vm, op: u32, receiver: Value, args: Vec<Va
         let rt = t_ns_to_time((try rem.to_i64_checked()).ok() ?? 0)
         return .Str(vm.heap.alloc_str(t_format_iso_time(rt, prec)))
     }
-    if op == T_OP_PT_TO_JSON || op == T_OP_PT_TO_LOCALE {
+    if op == T_OP_PT_TO_JSON {
         return .Str(vm.heap.alloc_str(t_format_iso_time(t, -1)))
+    }
+    if op == T_OP_PT_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "PlainTime", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.PlainTime.prototype.valueOf is not supported")
 }
@@ -4351,25 +4326,20 @@ priv fn t_pdt_with(mut vm: Vm, dt: TDateTime, cal: str, bag: Value, opts_val: Va
     if !f.any { fail t_throw_type(mut vm, "PlainDateTime.with requires at least one field") }
     let opts = t_get_options_obj(mut vm, opts_val)?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let day = if f.has_day { f.day } else { dt.date.day }
-    let month = t_finalize_bag_month(mut vm, f, .Some(dt.date.month))?
-    let year = t_finalize_bag_year(mut vm, f, cal, .Some(dt.date.year))?
-    let .Some(nd) = t_regulate_iso_date(year, month, day, overflow) else {
-        fail t_throw_range(mut vm, "PlainDateTime.with date out of range")
-    }
+    let nd = t_unwrap_cal_resolve(mut vm, cal_with_date(cal, dt.date, f, overflow))?
     let .Some(nt) = t_regulate_iso_time(f.hour, f.minute, f.second, f.ms, f.us, f.ns, overflow) else {
         fail t_throw_range(mut vm, "PlainDateTime.with time out of range")
     }
     t_new_plain_dt(mut vm, TDateTime { date: nd, time: nt }, cal, .None)?
 }
 
-priv fn t_pdt_add_dur(mut vm: Vm, dt: TDateTime, dur: TDuration, overflow: str) -> TDateTime fails { ExecError } {
+priv fn t_pdt_add_dur(mut vm: Vm, dt: TDateTime, cal: str, dur: TDuration, overflow: str) -> TDateTime fails { ExecError } {
     let time_ns = std.bigint.BigInt.from_i64(t_time_to_ns(dt.time)).add(t_dur_time_only_ns(dur))
     let (extra_days_bi, rem_ns_bi) = t_bi_floor_div_rem(time_ns, t_bi_day_ns())
     let extra_days = (try extra_days_bi.to_i64_checked()).ok() ?? 0
     let rem_ns = (try rem_ns_bi.to_i64_checked()).ok() ?? 0
-    let .Some(nd) = t_add_iso_date(
-        dt.date, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), dur.days.to_i64() + extra_days, overflow,
+    let .Some(nd) = cal_add_date(
+        cal, dt.date, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), dur.days.to_i64() + extra_days, overflow,
     ) else {
         fail t_throw_range(mut vm, "PlainDateTime arithmetic out of range")
     }
@@ -4382,6 +4352,7 @@ priv fn t_pdt_diff(
     mut vm: Vm,
     dt1: TDateTime,
     dt2: TDateTime,
+    cal: str,
     opts_val: Value,
     is_since: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
@@ -4397,9 +4368,9 @@ priv fn t_pdt_diff(
         let final_ns = if is_since { rounded.neg() } else { rounded }
         return t_new_duration(mut vm, t_balance_time_dur(final_ns, ro.largest_unit), .None)?
     }
-    let int_dur = t_diff_dt_to_int_dur(dt1, dt2, ro.largest_unit)
+    let int_dur = t_diff_dt_to_int_dur(dt1, dt2, cal, ro.largest_unit)
     let dur = t_round_relative_duration(
-        mut vm, int_dur, t_dt_to_epoch_ns(dt2), .PlainDT(TDateTime { date: dt1.date, time: dt1.time }), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode,
+        mut vm, int_dur, t_dt_to_epoch_ns(dt2), .PlainDT(TDateTime { date: dt1.date, time: dt1.time }, cal.clone()), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode,
     )?
     let out = if is_since { t_dur_negate(dur) } else { dur }
     t_new_duration(mut vm, out, .None)?
@@ -4485,13 +4456,13 @@ priv fn t_dispatch_plain_dt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
         let dur = if op == T_OP_PDT_SUB { t_dur_negate(dur_raw) } else { dur_raw }
         let opts = t_get_options_obj(mut vm, t_arg(args, 1))?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let res = t_pdt_add_dur(mut vm, dt, dur, overflow)?
+        let res = t_pdt_add_dur(mut vm, dt, cal, dur, overflow)?
         return t_new_plain_dt(mut vm, res, cal, .None)?
     }
     if op == T_OP_PDT_UNTIL || op == T_OP_PDT_SINCE {
         let (other, ocal) = t_to_plain_dt(mut vm, t_arg(args, 0), Value.Undefined)?
         if cal != ocal { fail t_throw_range(mut vm, "Calendars must match for PlainDateTime difference") }
-        return t_pdt_diff(mut vm, dt, other, t_arg(args, 1), op == T_OP_PDT_SINCE)?
+        return t_pdt_diff(mut vm, dt, other, cal, t_arg(args, 1), op == T_OP_PDT_SINCE)?
     }
     if op == T_OP_PDT_ROUND { return t_pdt_round(mut vm, dt, cal, t_arg(args, 0))? }
     if op == T_OP_PDT_EQUALS {
@@ -4503,15 +4474,18 @@ priv fn t_dispatch_plain_dt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
     if op == T_OP_PDT_TO_ZDT {
         let tz = t_to_timezone_id(mut vm, t_arg(args, 0))?
         let opts = t_get_options_obj(mut vm, t_arg(args, 1))?
-        let _ = t_get_opt_disambig(mut vm, opts)?
-        let .Some(ep) = t_tz_get_epoch_ns_for(tz, dt) else {
+        let disamb = t_get_opt_disambig(mut vm, opts)?
+        let .Some(ep) = t_tz_get_epoch_ns_disamb(tz, dt, disamb) else {
             fail t_throw_range(mut vm, "PlainDateTime.toZonedDateTime out of range")
         }
         return t_new_zdt(mut vm, ep, tz, cal, .None)?
     }
     if op == T_OP_PDT_TO_STR { return t_pdt_to_string(mut vm, dt, cal, t_arg(args, 0))? }
-    if op == T_OP_PDT_TO_JSON || op == T_OP_PDT_TO_LOCALE {
+    if op == T_OP_PDT_TO_JSON {
         return t_pdt_to_string(mut vm, dt, cal, Value.Undefined)?
+    }
+    if op == T_OP_PDT_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "PlainDateTime", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.PlainDateTime.prototype.valueOf is not supported")
 }
@@ -4524,7 +4498,7 @@ priv fn t_format_plain_ym(d: TDate, cal: str, cname: str) -> str {
     let out = t_format_iso_year(d.year)
     out.push("-")
     push_zero_padded(mut out, d.month.to_u64(), 2)
-    let show_cal = cname == "always" || cname == "critical" || (cname == "auto" && cal != "iso8601")
+    let show_cal = cal != "iso8601" || cname == "always" || cname == "critical"
     if show_cal {
         out.push("-")
         push_zero_padded(mut out, d.day.to_u64(), 2)
@@ -4547,11 +4521,7 @@ priv fn t_pym_with(mut vm: Vm, d: TDate, cal: str, bag: Value, opts_val: Value) 
     if !f.any { fail t_throw_type(mut vm, "PlainYearMonth.with requires at least one field") }
     let opts = t_get_options_obj(mut vm, opts_val)?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let month = t_finalize_bag_month(mut vm, f, .Some(d.month))?
-    let year = t_finalize_bag_year(mut vm, f, cal, .Some(d.year))?
-    let .Some(nd) = t_regulate_iso_date(year, month, 1, overflow) else {
-        fail t_throw_range(mut vm, "PlainYearMonth.with out of range")
-    }
+    let nd = t_unwrap_cal_resolve(mut vm, cal_with_ym(cal, d, f, overflow))?
     t_new_plain_ym(mut vm, nd, cal, .None)?
 }
 
@@ -4559,45 +4529,42 @@ priv fn t_pym_add_sub(mut vm: Vm, d: TDate, cal: str, args: Vec<Value>, is_sub: 
     let dur_raw = t_to_duration(mut vm, t_arg(args, 0))?
     let dur = if is_sub { t_dur_negate(dur_raw) } else { dur_raw }
     let opts = t_get_options_obj(mut vm, t_arg(args, 1))?
-    let _ = t_get_opt_overflow(mut vm, opts)?
+    let overflow = t_get_opt_overflow(mut vm, opts)?
     if dur.weeks != 0.0 || dur.days != 0.0 || dur.hours != 0.0 || dur.minutes != 0.0
         || dur.seconds != 0.0 || dur.milliseconds != 0.0 || dur.microseconds != 0.0 || dur.nanoseconds != 0.0
     {
         fail t_throw_range(mut vm, "PlainYearMonth arithmetic does not support units smaller than months")
     }
-    let start_d = TDate { year: d.year, month: d.month, day: 1 }
+    let start_d = cal_iso_to_ym_ref(cal, d)
     if !t_iso_date_within_limits(start_d) {
         fail t_throw_range(mut vm, "PlainYearMonth start date out of ISO range")
     }
-    let .Some(nd) = t_add_iso_date(start_d, dur.years.to_i64(), dur.months.to_i64(), 0, 0, "constrain") else {
+    let .Some(nd) = cal_add_ym(cal, start_d, dur.years.to_i64(), dur.months.to_i64(), overflow) else {
         fail t_throw_range(mut vm, "PlainYearMonth arithmetic out of range")
     }
-    if !t_iso_ym_within_limits(nd.year, nd.month) {
-        fail t_throw_range(mut vm, "PlainYearMonth arithmetic out of range")
-    }
-    t_new_plain_ym(mut vm, TDate { year: nd.year, month: nd.month, day: 1 }, cal, .None)?
+    t_new_plain_ym(mut vm, nd, cal, .None)?
 }
 
 priv fn t_pym_diff(mut vm: Vm, d: TDate, cal: str, args: Vec<Value>, is_since: bool) -> Value needs { HostBridge } fails { ExecError } {
     let (other, ocal) = t_to_plain_ym(mut vm, t_arg(args, 0), Value.Undefined)?
     if cal != ocal { fail t_throw_range(mut vm, "Calendars must match for PlainYearMonth difference") }
     let ro = t_parse_diff_round_opts(mut vm, t_arg(args, 1), "year", "month", 8, 9)?
-    if d.year == other.year && d.month == other.month {
+    let d1 = cal_iso_to_ym_ref(cal, d)
+    let d2 = cal_iso_to_ym_ref(cal, other)
+    if t_compare_date(d1, d2) == 0 {
         return t_new_duration(mut vm, TDuration {}, .None)?
     }
-    let d1 = TDate { year: d.year, month: d.month, day: 1 }
-    let d2 = TDate { year: other.year, month: other.month, day: 1 }
     if !t_iso_date_within_limits(d1) || !t_iso_date_within_limits(d2) {
         fail t_throw_range(mut vm, "PlainYearMonth difference date out of ISO range")
     }
-    let (yy, mm, ww, dd) = t_diff_iso_date(d1, d2, ro.largest_unit)
+    let (yy, mm, ww, dd) = cal_diff_date(cal, d1, d2, ro.largest_unit)
     let dur = if ro.smallest_unit == "month" && ro.rounding_increment == 1 {
         TDuration { years: t_norm_zero(yy.to_f64()), months: t_norm_zero(mm.to_f64()) }
     } else {
         let rmode = if is_since { t_negate_rounding_mode(ro.rounding_mode) } else { ro.rounding_mode }
         let int_dur = TIntDur { years: yy, months: mm, weeks: ww, days: dd, time_ns: std.bigint.BigInt.zero() }
         let dest_ep = t_dt_to_epoch_ns(TDateTime { date: d2, time: TTime {} })
-        t_round_relative_duration(mut vm, int_dur, dest_ep, .Plain(d1), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode)?
+        t_round_relative_duration(mut vm, int_dur, dest_ep, .Plain(d1, cal.clone()), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode)?
     }
     let out = if is_since { t_dur_negate(dur) } else { dur }
     t_new_duration(mut vm, out, .None)?
@@ -4645,9 +4612,8 @@ priv fn t_dispatch_plain_ym(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
         let day_v = get_member(mut vm, bag, "day")?
         if day_v is .Undefined { fail t_throw_type(mut vm, "PlainYearMonth.toPlainDate requires day") }
         let day = t_to_pos_int_trunc(mut vm, day_v)?
-        let .Some(nd) = t_regulate_iso_date(d.year, d.month, day, "constrain") else {
-            fail t_throw_range(mut vm, "PlainYearMonth.toPlainDate out of range")
-        }
+        let bf = TBagFields { has_day: true, day, any: true }
+        let nd = t_unwrap_cal_resolve(mut vm, cal_with_date(cal, d, bf, "constrain"))?
         return t_new_plain_date(mut vm, nd, cal, .None)?
     }
     if op == T_OP_PYM_TO_STR {
@@ -4655,14 +4621,17 @@ priv fn t_dispatch_plain_ym(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
         let cname = t_get_opt_cal_name(mut vm, opts)?
         return .Str(vm.heap.alloc_str(t_format_plain_ym(d, cal, cname)))
     }
-    if op == T_OP_PYM_TO_JSON || op == T_OP_PYM_TO_LOCALE {
+    if op == T_OP_PYM_TO_JSON {
         return .Str(vm.heap.alloc_str(t_format_plain_ym(d, cal, "auto")))
+    }
+    if op == T_OP_PYM_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "PlainYearMonth", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.PlainYearMonth.prototype.valueOf is not supported")
 }
 
 priv fn t_format_plain_md(d: TDate, cal: str, cname: str) -> str {
-    let show_cal = cname == "always" || cname == "critical" || (cname == "auto" && cal != "iso8601")
+    let show_cal = cal != "iso8601" || cname == "always" || cname == "critical"
     let out = ""
     if show_cal {
         out.push(t_format_iso_year(d.year))
@@ -4699,13 +4668,8 @@ priv fn t_dispatch_plain_md(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
         }
         let opts = t_get_options_obj(mut vm, t_arg(args, 1))?
         let overflow = t_get_opt_overflow(mut vm, opts)?
-        let day = if f.has_day { f.day } else { d.day }
-        let month = t_finalize_bag_month(mut vm, f, .Some(d.month))?
-        let ref_y = t_finalize_bag_year(mut vm, f, cal, .Some(1972))?
-        let .Some(reg) = t_regulate_iso_date(ref_y, month, day, overflow) else {
-            fail t_throw_range(mut vm, "PlainMonthDay.with out of range")
-        }
-        return t_new_plain_md(mut vm, TDate { year: 1972, month: reg.month, day: reg.day }, cal, .None)?
+        let reg = t_unwrap_cal_resolve(mut vm, cal_with_md(cal, d, f, overflow))?
+        return t_new_plain_md(mut vm, reg, cal, .None)?
     }
     if op == T_OP_PMD_EQUALS {
         let (other, ocal) = t_to_plain_md(mut vm, t_arg(args, 0), Value.Undefined)?
@@ -4714,12 +4678,17 @@ priv fn t_dispatch_plain_md(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
     if op == T_OP_PMD_TO_PD {
         let bag = t_arg(args, 0)
         if !is_js_object_like(bag) { fail t_throw_type(mut vm, "PlainMonthDay.toPlainDate requires an object") }
-        let year_v = get_member(mut vm, bag, "year")?
-        if year_v is .Undefined { fail t_throw_type(mut vm, "PlainMonthDay.toPlainDate requires year") }
-        let year = t_to_int_trunc(mut vm, year_v)?
-        let .Some(nd) = t_regulate_iso_date(year, d.month, d.day, "constrain") else {
-            fail t_throw_range(mut vm, "PlainMonthDay.toPlainDate out of range")
+        let bf = TBagFields {}
+        if cal_has_eras(cal) {
+            let ev = get_member(mut vm, bag, "era")?
+            if !(ev is .Undefined) { bf.has_era = true; bf.any = true; bf.era = t_require_string(mut vm, ev, "era must be a string")? }
+            let eyv = get_member(mut vm, bag, "eraYear")?
+            if !(eyv is .Undefined) { bf.has_era_year = true; bf.any = true; bf.era_year = t_to_int_trunc(mut vm, eyv)? }
         }
+        let year_v = get_member(mut vm, bag, "year")?
+        if !(year_v is .Undefined) { bf.has_year = true; bf.any = true; bf.year = t_to_int_trunc(mut vm, year_v)? }
+        if !bf.any { fail t_throw_type(mut vm, "PlainMonthDay.toPlainDate requires year") }
+        let nd = t_unwrap_cal_resolve(mut vm, cal_with_date(cal, d, bf, "constrain"))?
         return t_new_plain_date(mut vm, nd, cal, .None)?
     }
     if op == T_OP_PMD_TO_STR {
@@ -4727,8 +4696,11 @@ priv fn t_dispatch_plain_md(mut vm: Vm, op: u32, receiver: Value, args: Vec<Valu
         let cname = t_get_opt_cal_name(mut vm, opts)?
         return .Str(vm.heap.alloc_str(t_format_plain_md(d, cal, cname)))
     }
-    if op == T_OP_PMD_TO_JSON || op == T_OP_PMD_TO_LOCALE {
+    if op == T_OP_PMD_TO_JSON {
         return .Str(vm.heap.alloc_str(t_format_plain_md(d, cal, "auto")))
+    }
+    if op == T_OP_PMD_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "PlainMonthDay", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.PlainMonthDay.prototype.valueOf is not supported")
 }
@@ -4757,33 +4729,19 @@ priv fn t_zdt_with(
     let f = t_read_bag_fields(mut vm, bag, cal, true, true, true, false, dt.time)?
     if !f.any { fail t_throw_type(mut vm, "ZonedDateTime.with requires at least one field") }
     let opts = t_get_options_obj(mut vm, opts_val)?
-    let _ = t_get_opt_disambig(mut vm, opts)?
+    let disamb = t_get_opt_disambig(mut vm, opts)?
     let off_behav = t_get_opt_offset_behav(mut vm, opts, "prefer")?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let day = if f.has_day { f.day } else { dt.date.day }
-    let month = t_finalize_bag_month(mut vm, f, .Some(dt.date.month))?
-    let year = t_finalize_bag_year(mut vm, f, cal, .Some(dt.date.year))?
-    let .Some(nd) = t_regulate_iso_date(year, month, day, overflow) else {
-        fail t_throw_range(mut vm, "ZonedDateTime.with date out of range")
-    }
+    let nd = t_unwrap_cal_resolve(mut vm, cal_with_date(cal, dt.date, f, overflow))?
     let .Some(nt) = t_regulate_iso_time(f.hour, f.minute, f.second, f.ms, f.us, f.ns, overflow) else {
         fail t_throw_range(mut vm, "ZonedDateTime.with time out of range")
     }
     let ndt = TDateTime { date: nd, time: nt }
-    if f.has_offset {
-        if off_behav == "use" {
-            return t_new_zdt(mut vm, t_dt_to_epoch_ns(ndt).sub(std.bigint.BigInt.from_i64(f.offset_ns)), tz, cal, .None)?
-        }
-        let .Some(ep) = t_tz_get_epoch_ns_for(tz, ndt) else {
-            fail t_throw_range(mut vm, "ZonedDateTime.with out of range")
-        }
-        if off_behav == "reject" && f.offset_ns != t_tz_offset_ns_at(tz, ep) {
-            fail t_throw_range(mut vm, "ZonedDateTime.with offset mismatch")
-        }
-        return t_new_zdt(mut vm, ep, tz, cal, .None)?
-    }
-    let .Some(ep) = t_tz_get_epoch_ns_for(tz, ndt) else {
-        fail t_throw_range(mut vm, "ZonedDateTime.with out of range")
+    let eff_off = if f.has_offset { f.offset_ns } else { cur_off }
+    let .Some(ep) = t_interpret_iso_dt_offset(
+        tz, ndt, off_behav, eff_off, true, false, true, disamb,
+    ) else {
+        fail t_throw_range(mut vm, "ZonedDateTime.with offset mismatch or out of range")
     }
     t_new_zdt(mut vm, ep, tz, cal, .None)?
 }
@@ -4813,18 +4771,31 @@ priv fn t_zdt_round(mut vm: Vm, ns: std.bigint.BigInt, tz: str, cal: str, arg: V
     let off = t_tz_offset_ns_at(tz, ns)
     let local_ns = ns.add(std.bigint.BigInt.from_i64(off))
     let cur_dt = t_epoch_ns_to_dt(local_ns)
-    let .Some(start_ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: cur_dt.date, time: TTime {} }) else {
+    let .Some(start_ep) = tzdb_start_of_day_ns(tz, cur_dt.date) else {
         fail t_throw_range(mut vm, "ZonedDateTime.round startOfDay out of range")
     }
     let next_d = t_days_to_iso_date(t_iso_date_to_days(cur_dt.date.year, cur_dt.date.month, cur_dt.date.day) + 1)
-    let .Some(end_ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: next_d, time: TTime {} }) else {
+    let .Some(end_ep) = tzdb_start_of_day_ns(tz, next_d) else {
         fail t_throw_range(mut vm, "ZonedDateTime.round next day startOfDay out of range")
     }
-    let day_len = end_ep.sub(start_ep)
     let rounded_ep = if su == "day" {
+        let eff_end = if ns >= end_ep {
+            let poss_next = tzdb_possible_instants_ns(tz, TDateTime { date: next_d, time: TTime {} })
+            let chosen = end_ep.clone()
+            for cand in poss_next {
+                if cand > ns {
+                    chosen = cand.clone()
+                    break
+                }
+            }
+            chosen
+        } else {
+            end_ep.clone()
+        }
+        let day_len = eff_end.sub(start_ep)
         let within = ns.sub(start_ep)
         let r = t_bi_round_to_inc_pos(within, day_len, rmode)
-        start_ep.add(r)
+        if r.is_zero() { start_ep } else { end_ep }
     } else {
         let inc_bi = std.bigint.BigInt.from_i64(t_unit_ns(su)).mul(std.bigint.BigInt.from_i64(inc))
         let rounded_local = t_bi_round_to_inc_pos(local_ns, inc_bi, rmode)
@@ -4847,7 +4818,7 @@ priv fn t_zdt_to_string(mut vm: Vm, ns: std.bigint.BigInt, tz: str, cal: str, op
     let dt = t_epoch_ns_to_dt(rounded.add(std.bigint.BigInt.from_i64(off)))
     let out = "${t_format_iso_date(dt.date)}T${t_format_iso_time(dt.time, prec)}"
     if off_opt == "auto" {
-        out.push(t_format_offset_ns(off, false))
+        out.push(t_format_offset_ns(off, true))
     }
     if tz_opt == "auto" {
         out.push("[$tz]")
@@ -4891,11 +4862,11 @@ priv fn t_dispatch_zdt_getters(mut vm: Vm, op: u32, ns: std.bigint.BigInt, tz: s
 priv fn t_zdt_hours_in_day(mut vm: Vm, ns: std.bigint.BigInt, tz: str) -> Value fails { ExecError } {
     let off = t_tz_offset_ns_at(tz, ns)
     let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
-    let .Some(start_ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: dt.date, time: TTime {} }) else {
+    let .Some(start_ep) = tzdb_start_of_day_ns(tz, dt.date) else {
         fail t_throw_range(mut vm, "ZonedDateTime.hoursInDay startOfDay out of range")
     }
     let next_d = t_days_to_iso_date(t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day) + 1)
-    let .Some(end_ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: next_d, time: TTime {} }) else {
+    let .Some(end_ep) = tzdb_start_of_day_ns(tz, next_d) else {
         fail t_throw_range(mut vm, "ZonedDateTime.hoursInDay next day out of range")
     }
     .Number(end_ep.sub(start_ep).to_f64() / T_NS_PER_HOUR.to_f64())
@@ -4906,15 +4877,20 @@ priv fn t_zdt_add_sub(mut vm: Vm, ns: std.bigint.BigInt, tz: str, cal: str, args
     let dur = if is_sub { t_dur_negate(dur_raw) } else { dur_raw }
     let opts = t_get_options_obj(mut vm, t_arg(args, 1))?
     let overflow = t_get_opt_overflow(mut vm, opts)?
-    let off = t_tz_offset_ns_at(tz, ns)
-    let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
-    let .Some(nd) = t_add_iso_date(
-        dt.date, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), dur.days.to_i64(), overflow,
-    ) else {
-        fail t_throw_range(mut vm, "ZonedDateTime arithmetic out of range")
-    }
-    let .Some(mid_ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: nd, time: dt.time }) else {
-        fail t_throw_range(mut vm, "ZonedDateTime arithmetic out of range")
+    let mid_ep = if dur.years == 0.0 && dur.months == 0.0 && dur.weeks == 0.0 && dur.days == 0.0 {
+        ns.clone()
+    } else {
+        let off = t_tz_offset_ns_at(tz, ns)
+        let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
+        let .Some(nd) = cal_add_date(
+            cal, dt.date, dur.years.to_i64(), dur.months.to_i64(), dur.weeks.to_i64(), dur.days.to_i64(), overflow,
+        ) else {
+            fail t_throw_range(mut vm, "ZonedDateTime arithmetic out of range")
+        }
+        let .Some(mep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: nd, time: dt.time }) else {
+            fail t_throw_range(mut vm, "ZonedDateTime arithmetic out of range")
+        }
+        mep
     }
     t_new_zdt(mut vm, mid_ep.add(t_dur_time_only_ns(dur)), tz, cal, .None)?
 }
@@ -4932,22 +4908,22 @@ priv fn t_zdt_diff(mut vm: Vm, ns: std.bigint.BigInt, tz: str, cal: str, args: V
         let final_ns = if is_since { rounded.neg() } else { rounded }
         return t_new_duration(mut vm, t_balance_time_dur(final_ns, ro.largest_unit), .None)?
     }
-    if tz != otz { fail t_throw_range(mut vm, "Time zones must match for ZonedDateTime date-unit difference") }
+    if !t_tz_equals(tz, otz) { fail t_throw_range(mut vm, "Time zones must match for ZonedDateTime date-unit difference") }
     if ns == ons { return t_new_duration(mut vm, TDuration {}, .None)? }
     let off1 = t_tz_offset_ns_at(tz, ns)
     let off2 = t_tz_offset_ns_at(otz, ons)
     let dt1 = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off1)))
     let dt2 = t_epoch_ns_to_dt(ons.add(std.bigint.BigInt.from_i64(off2)))
     let rmode = if is_since { t_negate_rounding_mode(ro.rounding_mode) } else { ro.rounding_mode }
-    let int_dur = t_diff_dt_to_int_dur(dt1, dt2, ro.largest_unit)
+    let int_dur = t_diff_zdt_to_int_dur(ns, dt1, ons, dt2, tz, cal, ro.largest_unit)
     let dur = t_round_relative_duration(
-        mut vm, int_dur, ons, .Zoned(ns.clone(), dt1, tz.clone()), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode,
+        mut vm, int_dur, ons, .Zoned(ns.clone(), dt1, tz.clone(), cal.clone()), ro.largest_unit, ro.rounding_increment, ro.smallest_unit, rmode,
     )?
     let out = if is_since { t_dur_negate(dur) } else { dur }
     t_new_duration(mut vm, out, .None)?
 }
 
-priv fn t_zdt_get_transition(mut vm: Vm, arg: Value) -> Value needs { HostBridge } fails { ExecError } {
+priv fn t_zdt_get_transition(mut vm: Vm, ns: std.bigint.BigInt, tz: str, cal: str, arg: Value) -> Value needs { HostBridge } fails { ExecError } {
     let dir = if arg is .Str(_) {
         to_string_vm(mut vm, arg)?
     } else if is_js_object_like(arg) {
@@ -4960,7 +4936,11 @@ priv fn t_zdt_get_transition(mut vm: Vm, arg: Value) -> Value needs { HostBridge
     if dir != "next" && dir != "previous" {
         fail t_throw_range(mut vm, "Invalid getTimeZoneTransition direction: $dir")
     }
-    .Null
+    let tr_opt = if dir == "next" { tzdb_next_transition_ns(tz, ns) } else { tzdb_prev_transition_ns(tz, ns) }
+    match tr_opt {
+        .Some(tr_ns) => t_new_zdt(mut vm, tr_ns, tz, cal, .None)?
+        .None => .Null
+    }
 }
 
 priv fn t_dispatch_zdt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
@@ -4982,10 +4962,15 @@ priv fn t_dispatch_zdt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Value>) -
     if op == T_OP_ZDT_WITH { return t_zdt_with(mut vm, ns, tz, cal, t_arg(args, 0), t_arg(args, 1))? }
     if op == T_OP_ZDT_WITH_TIME {
         let a0 = t_arg(args, 0)
-        let nt = if a0 is .Undefined { TTime {} } else { t_to_plain_time(mut vm, a0, Value.Undefined)? }
         let off = t_tz_offset_ns_at(tz, ns)
         let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
-        let .Some(ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: dt.date, time: nt }) else {
+        let ep_opt = if a0 is .Undefined {
+            tzdb_start_of_day_ns(tz, dt.date)
+        } else {
+            let nt = t_to_plain_time(mut vm, a0, Value.Undefined)?
+            t_tz_get_epoch_ns_for(tz, TDateTime { date: dt.date, time: nt })
+        }
+        let .Some(ep) = ep_opt else {
             fail t_throw_range(mut vm, "ZonedDateTime.withPlainTime out of range")
         }
         return t_new_zdt(mut vm, ep, tz, cal, .None)?
@@ -5004,15 +4989,15 @@ priv fn t_dispatch_zdt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Value>) -
     if op == T_OP_ZDT_START_OF_DAY {
         let off = t_tz_offset_ns_at(tz, ns)
         let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off)))
-        let .Some(ep) = t_tz_get_epoch_ns_for(tz, TDateTime { date: dt.date, time: TTime {} }) else {
+        let .Some(ep) = tzdb_start_of_day_ns(tz, dt.date) else {
             fail t_throw_range(mut vm, "ZonedDateTime.startOfDay out of range")
         }
         return t_new_zdt(mut vm, ep, tz, cal, .None)?
     }
-    if op == T_OP_ZDT_GET_TRANSITION { return t_zdt_get_transition(mut vm, t_arg(args, 0))? }
+    if op == T_OP_ZDT_GET_TRANSITION { return t_zdt_get_transition(mut vm, ns, tz, cal, t_arg(args, 0))? }
     if op == T_OP_ZDT_EQUALS {
         let (ons, otz, ocal) = t_to_zdt(mut vm, t_arg(args, 0), Value.Undefined)?
-        return .Bool(ns == ons && tz == otz && cal == ocal)
+        return .Bool(ns == ons && t_tz_equals(tz, otz) && cal == ocal)
     }
     if op == T_OP_ZDT_TO_INST { return t_new_instant(mut vm, ns, .None)? }
     if op == T_OP_ZDT_TO_PD || op == T_OP_ZDT_TO_PT || op == T_OP_ZDT_TO_PDT {
@@ -5023,8 +5008,11 @@ priv fn t_dispatch_zdt(mut vm: Vm, op: u32, receiver: Value, args: Vec<Value>) -
         return t_new_plain_dt(mut vm, dt, cal, .None)?
     }
     if op == T_OP_ZDT_TO_STR { return t_zdt_to_string(mut vm, ns, tz, cal, t_arg(args, 0))? }
-    if op == T_OP_ZDT_TO_JSON || op == T_OP_ZDT_TO_LOCALE {
+    if op == T_OP_ZDT_TO_JSON {
         return t_zdt_to_string(mut vm, ns, tz, cal, Value.Undefined)?
+    }
+    if op == T_OP_ZDT_TO_LOCALE {
+        return intl_temporal_to_locale_string(mut vm, "ZonedDateTime", receiver, args)?
     }
     fail t_throw_type(mut vm, "Temporal.ZonedDateTime.prototype.valueOf is not supported")
 }

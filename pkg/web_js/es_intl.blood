@@ -5556,6 +5556,14 @@ priv fn df_to_duration_record(mut vm: Vm, input: Value) -> Vec<f64> needs { Host
     if !is_js_object_like(input) {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Duration must be an object or string"))
     }
+    if t_obj_kind(vm, input) == "Duration" {
+        let td = t_read_duration(mut vm, input)?
+        return [
+            td.years, td.months, td.weeks, td.days,
+            td.hours, td.minutes, td.seconds,
+            td.milliseconds, td.microseconds, td.nanoseconds,
+        ]
+    }
     // ECMA-402 reads duration properties in alphabetical order!
     let alpha_keys: Vec<(str, u64)> = [
         ("days", 3u64), ("hours", 4u64), ("microseconds", 8u64), ("milliseconds", 7u64),
@@ -5908,6 +5916,26 @@ priv fn dispatch_intl_df(
     .Object(out)
 }
 
+priv fn intl_duration_to_locale_string(
+    mut vm: Vm,
+    d: TDuration,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let df_val = construct_intl_df(mut vm, args, .Undefined)?
+    let .Object(df_oid) = df_val else {
+        return .Str(vm.heap.alloc_str(t_format_duration(d, -1)))
+    }
+    let vals: Vec<f64> = [
+        d.years, d.months, d.weeks, d.days,
+        d.hours, d.minutes, d.seconds,
+        d.milliseconds, d.microseconds, d.nanoseconds,
+    ]
+    let parts = df_partition_pattern(vm, df_oid, vals)
+    let out = ""
+    for p in parts { out.push(p.1) }
+    .Str(vm.heap.alloc_str(out))
+}
+
 // =========================================================================
 // 11. Intl.DateTimeFormat (Full ECMA-402 Replacement)
 // =========================================================================
@@ -6068,16 +6096,6 @@ priv fn dtf_parse_signed_i64(s: str, start: u64, end: u64) -> i64 {
     if neg { 0i64 - acc } else { acc }
 }
 
-priv fn dtf_eq_ascii_ci(hay: str, h_start: u64, h_len: u64, needle_low: str) -> bool {
-    if h_len != needle_low.len() { return false }
-    for i in 0..h_len {
-        let b = hay.byte(h_start + i)
-        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        if lb != needle_low.byte(i) { return false }
-    }
-    true
-}
-
 priv fn dtf_known_named_tz(raw: str) -> Option<(str, i64)> {
     let low = intl_to_ascii_lower(raw)
     let chunks: Vec<str> = [
@@ -6100,7 +6118,7 @@ priv fn dtf_known_named_tz(raw: str) -> Option<(str, i64)> {
             while eq_pos < n && chunk.byte(eq_pos) != 61u8 { eq_pos += 1 }
             let bar_pos = eq_pos + 1
             while bar_pos < n && chunk.byte(bar_pos) != 124u8 { bar_pos += 1 }
-            if dtf_eq_ascii_ci(chunk, pos, eq_pos - pos, low) {
+            if tzdb_eq_ci_slice(chunk, pos, eq_pos - pos, low) {
                 let off = dtf_parse_signed_i64(chunk, eq_pos + 1, bar_pos)
                 return .Some((chunk[pos..eq_pos].clone(), off))
             }
@@ -6202,20 +6220,49 @@ priv fn dtf_tz_display_canon(tz: str) -> str {
 }
 
 priv fn dtf_format_tz_name(tz: str, off_min: i64, style: str) -> str {
-    if style == "shortOffset" || style == "longOffset" {
-        if off_min == 0 {
-            return if style == "longOffset" { "GMT" } else { "GMT" }
-        }
+    let is_offset_tz = tz.starts_with("+") || tz.starts_with("-")
+    if style == "shortOffset" || style == "longOffset" || is_offset_tz {
+        if off_min == 0 { return "GMT" }
         let sign = if off_min < 0 { "-" } else { "+" }
         let abs_m = if off_min < 0 { -off_min } else { off_min }
         let hh = abs_m / 60
         let mm = abs_m % 60
-        if style == "shortOffset" && mm == 0 { return "GMT$sign$hh" }
+        if (style == "shortOffset" || style == "short" || style == "shortGeneric") && mm == 0 {
+            return "GMT$sign$hh"
+        }
         return "GMT$sign${dtf_pad2(hh)}:${dtf_pad2(mm)}"
     }
     let canon = dtf_tz_display_canon(tz)
     if canon == "UTC" || canon == "Etc/UTC" || canon == "GMT" || canon == "Etc/GMT" {
         return if style == "long" || style == "longGeneric" { "Coordinated Universal Time" } else { "UTC" }
+    }
+    if style == "long" || style == "longGeneric" {
+        let long_tbl: Vec<(str, str)> = [
+            ("Europe/Vienna", "Central European Standard Time"),
+            ("Europe/Berlin", "Central European Standard Time"),
+            ("Europe/Paris", "Central European Standard Time"),
+            ("Europe/Amsterdam", "Central European Standard Time"),
+            ("Europe/Zurich", "Central European Standard Time"),
+            ("Europe/Madrid", "Central European Standard Time"),
+            ("Europe/Rome", "Central European Standard Time"),
+            ("Europe/Prague", "Central European Standard Time"),
+            ("Europe/Brussels", "Central European Standard Time"),
+            ("Europe/Stockholm", "Central European Standard Time"),
+            ("Europe/London", "Greenwich Mean Time"),
+            ("America/New_York", "Eastern Standard Time"),
+            ("America/Toronto", "Eastern Standard Time"),
+            ("America/Chicago", "Central Standard Time"),
+            ("America/Denver", "Mountain Standard Time"),
+            ("America/Los_Angeles", "Pacific Standard Time"),
+            ("America/Vancouver", "Pacific Standard Time"),
+            ("Asia/Tokyo", "Japan Standard Time"),
+            ("Asia/Kolkata", "India Standard Time"),
+            ("Asia/Shanghai", "China Standard Time"),
+            ("Pacific/Apia", "Apia Standard Time"),
+            ("Pacific/Auckland", "New Zealand Standard Time"),
+            ("Australia/Sydney", "Australian Eastern Standard Time"),
+        ]
+        if intl_lookup_pair(long_tbl, canon) is .Some(name) { return name }
     }
     canon
 }
@@ -6233,109 +6280,44 @@ priv fn dtf_chinese_sexagenary(related_year: i64, lang: str) -> str {
     "${stems[idx % 10]}-${branches[idx % 12]}"
 }
 
-priv fn dtf_chinese_date_from_day(day_num: i64, fallback_y: i64, fallback_m1: i64, fallback_d: i64) -> (i64, i64, bool, i64) {
-    let tbl: Vec<u64> = [
-        538446549u64, 585045714u64, 635307858u64, 681709221u64, 728282698u64, 778438219u64, 824838811u64, 871404886u64,
-        921699690u64, 968100697u64, 1014650706u64, 1064961874u64, 1111415589u64, 1161693989u64, 1208093259u64, 1254536363u64,
-        1304822445u64, 1351222635u64, 1397779305u64, 1448086953u64, 1494678930u64, 1544949394u64, 1591348517u64, 1637800525u64,
-        1688078934u64, 1734476470u64, 1780913589u64, 1831339732u64, 1877741225u64, 1924292242u64, 1974603410u64, 2021051686u64,
-        2071201067u64, 2117601879u64, 2164175542u64, 2214464346u64, 2260993748u64, 2307419849u64, 2357725001u64, 2404185747u64,
-        2454456979u64, 2500855083u64, 2547305051u64, 2597587629u64, 2644116842u64, 2690554709u64, 2740980644u64, 2787380041u64,
-        2833799827u64, 2884110997u64, 2930570541u64, 2980840758u64, 3027241645u64, 3073815978u64, 3124104626u64, 3170635172u64,
-        3217063241u64, 3267366218u64, 3313830549u64, 3363965591u64, 3410494806u64, 3456944821u64, 3507227349u64, 3553756882u64,
-        3600191141u64, 3650490021u64, 3697018442u64, 3743313047u64, 3793619611u64, 3840210266u64, 3890480490u64, 3936881513u64,
-        3983456082u64, 4033743698u64, 4080143141u64, 4126578251u64, 4176874059u64, 4223341739u64, 4273603245u64, 4320003437u64,
-        4366584681u64, 4416867753u64, 4463398290u64, 4509834533u64, 4560129317u64, 4606614093u64, 4656859734u64, 4703257270u64,
-        4749714869u64, 4799989461u64, 4846522025u64, 4893097618u64, 4943384210u64, 4989783334u64, 5036206678u64, 5086382679u64,
-        5132981462u64, 5183243098u64, 5229643477u64, 5276217033u64, 5326505801u64, 5372905107u64, 5419341099u64, 5469635883u64,
-        5516036699u64, 5562586458u64, 5612897642u64, 5659360085u64, 5709761444u64, 5756160841u64, 5802605203u64, 5852891797u64,
-        5899289901u64, 5945723501u64, 5996022453u64, 6042629546u64, 6092883410u64, 6139284901u64, 6185868618u64, 6236147274u64,
-        6282546325u64, 6328980782u64, 6379275606u64, 6425676469u64, 6472226226u64, 6522537682u64, 6568988325u64, 6619270949u64,
-        6665799242u64, 6712110231u64, 6762398891u64, 6808798555u64, 6855355094u64, 6905662313u64, 6952286034u64, 7002524498u64,
-        7048923941u64, 7095376459u64, 7145654859u64, 7192052907u64, 7238493531u64, 7288784301u64, 7335316330u64, 7381867346u64,
-        7432179090u64, 7478639909u64, 7528910117u64, 7575308885u64, 7621751981u64, 7672038582u64, 7718438325u64, 7764995498u64,
-        7815302857u64, 7861902994u64, 7912165010u64, 7958564134u64, 8005012054u64, 8055163479u64, 8101692630u64, 8148125397u64,
-        8198424405u64, 8244954953u64, 8291380883u64, 8341685907u64, 8388146475u64, 8438416683u64, 8484817499u64, 8531391834u64,
-        8581678442u64, 8628079461u64, 8674645834u64, 8724941641u64, 8771410581u64, 8821672597u64, 8868070701u64, 8914520749u64,
-        8964803253u64, 9011332522u64, 9057766309u64, 9108065701u64, 9154596170u64, 9201024149u64, 9251327126u64, 9297787214u64,
-        9348056406u64, 9394457269u64, 9441031602u64, 9491318482u64, 9537719973u64, 9584283210u64, 9634449035u64, 9680915607u64,
-        9731179691u64, 9777579355u64, 9824160470u64, 9874443114u64, 9920972626u64, 9967408933u64, 10017704773u64, 10064104075u64,
-        10110522523u64, 10160833707u64, 10207291755u64,
-    ]
-    let n = tbl.len()
-    let first_ny = (tbl[0] >> 17).to_i64() - 30000
-    if day_num < first_ny {
-        return (fallback_y, fallback_m1, false, fallback_d)
-    }
-    let lo: u64 = 0
-    let hi: u64 = n - 1
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2
-        let ny = (tbl[mid] >> 17).to_i64() - 30000
-        if ny <= day_num { lo = mid } else { hi = mid - 1 }
-    }
-    let v = tbl[lo]
-    let ny = (v >> 17).to_i64() - 30000
-    let leap_mo = ((v >> 13) & 15u64).to_i64()
-    let bits = v & 8191u64
-    let rem = day_num - ny
-    let total_months: u64 = if leap_mo > 0 { 13u64 } else { 12u64 }
-    let cur_mo: i64 = 1
-    let passed_leap = false
-    for i in 0..total_months {
-        let mlen: i64 = if ((bits >> i) & 1u64) != 0u64 { 30 } else { 29 }
-        let is_leap = leap_mo > 0 && !passed_leap && cur_mo == leap_mo + 1
-        let disp_mo = if is_leap { leap_mo } else { cur_mo }
-        if rem < mlen {
-            return (1899i64 + lo.to_i64(), disp_mo, is_leap, rem + 1)
-        }
-        rem -= mlen
-        if is_leap { passed_leap = true } else { cur_mo += 1 }
-    }
-    (fallback_y, fallback_m1, false, fallback_d)
-}
-
-priv fn dtf_era_for_calendar(cal: str, iso_year: i64, style: str) -> Option<str> {
-    if cal == "chinese" || cal == "dangi" {
-        return .None
-    }
-    if cal == "buddhist" { return .Some("BE") }
-    if cal == "coptic" { return .Some("ERA1") }
-    if cal == "ethioaa" { return .Some(if style == "long" { "Amete Alem" } else { "ERA0" }) }
-    if cal == "hebrew" { return .Some("AM") }
-    if cal == "indian" { return .Some("Saka") }
-    if cal == "persian" { return .Some("AP") }
+priv fn dtf_era_label_from_id(cal: str, era_id: str, style: str) -> str {
+    if cal == "buddhist" { return "BE" }
+    if cal == "coptic" { return "ERA1" }
+    if cal == "ethioaa" { return if style == "long" { "Amete Alem" } else { "ERA0" } }
+    if cal == "hebrew" { return "AM" }
+    if cal == "indian" { return "Saka" }
+    if cal == "persian" { return "AP" }
     if cal == "ethiopic" {
-        if iso_year <= 8 {
-            return .Some(if style == "long" { "Amete Alem" } else { "ERA0" })
-        }
-        return .Some(if style == "long" { "Amete Mihret" } else { "ERA1" })
+        if era_id == "aa" { return if style == "long" { "Amete Alem" } else { "ERA0" } }
+        return if style == "long" { "Amete Mihret" } else { "ERA1" }
     }
     if cal == "roc" {
-        if iso_year < 1912 { return .Some("Before R.O.C.") }
-        return .Some("Minguo")
+        if era_id == "broc" { return "Before R.O.C." }
+        return "Minguo"
     }
     if cal.starts_with("islamic") {
-        if iso_year < 622 {
-            return .Some(if style == "long" { "Before Hijra" } else { "BH" })
-        }
-        return .Some(if style == "long" { "Anno Hegirae" } else { "AH" })
+        if era_id == "bh" { return if style == "long" { "Before Hijra" } else { "BH" } }
+        return if style == "long" { "Anno Hegirae" } else { "AH" }
     }
     if cal == "japanese" {
-        if iso_year <= 0 { return .Some(if style == "long" { "Before Christ" } else { "BC" }) }
-        if iso_year < 1868 { return .Some("Kaei") }
-        if iso_year < 1912 { return .Some("Meiji") }
-        if iso_year < 1926 { return .Some("Taisho") }
-        if iso_year < 1989 { return .Some("Showa") }
-        if iso_year < 2019 { return .Some("Heisei") }
-        return .Some("Reiwa")
+        return match era_id {
+            "reiwa" => "Reiwa"
+            "heisei" => "Heisei"
+            "showa" => "Showa"
+            "taisho" => "Taisho"
+            "meiji" => "Meiji"
+            "bce" => if style == "long" { "Before Christ" } else { "BC" }
+            _ => if style == "long" { "Anno Domini" } else { "AD" }
+        }
     }
-    let s = if iso_year <= 0 {
-        if style == "long" { "Before Christ" } else if style == "narrow" { "B" } else { "BC" }
-    } else {
-        if style == "long" { "Anno Domini" } else if style == "narrow" { "A" } else { "AD" }
+    if era_id == "bce" {
+        if style == "long" { return "Before Christ" }
+        if style == "narrow" { return "B" }
+        return "BC"
     }
-    .Some(s)
+    if style == "long" { return "Anno Domini" }
+    if style == "narrow" { return "A" }
+    "AD"
 }
 
 priv struct DtfConfig {
@@ -6346,8 +6328,10 @@ priv struct DtfConfig {
     tz: str
     tz_off: i64
     hour_cycle: str
+    hc_resolved: str
     has_hour_cycle: bool
     hour12: bool
+    has_explicit_dt: bool
     weekday: str
     era: str
     year: str
@@ -6363,6 +6347,21 @@ priv struct DtfConfig {
     time_style: str
 }
 
+priv fn dtf_clone_config(cfg: DtfConfig) -> DtfConfig {
+    DtfConfig {
+        locale: cfg.locale.clone(), lang: cfg.lang.clone(), calendar: cfg.calendar.clone(),
+        ns: cfg.ns.clone(), tz: cfg.tz.clone(), tz_off: cfg.tz_off,
+        hour_cycle: cfg.hour_cycle.clone(), hc_resolved: cfg.hc_resolved.clone(),
+        has_hour_cycle: cfg.has_hour_cycle, hour12: cfg.hour12,
+        has_explicit_dt: cfg.has_explicit_dt,
+        weekday: cfg.weekday.clone(), era: cfg.era.clone(), year: cfg.year.clone(),
+        month: cfg.month.clone(), day: cfg.day.clone(), day_period: cfg.day_period.clone(),
+        hour: cfg.hour.clone(), minute: cfg.minute.clone(), second: cfg.second.clone(),
+        frac_sec_digits: cfg.frac_sec_digits, tz_name: cfg.tz_name.clone(),
+        date_style: cfg.date_style.clone(), time_style: cfg.time_style.clone(),
+    }
+}
+
 priv fn dtf_read_config(vm: Vm, oid: ObjId) -> DtfConfig {
     DtfConfig {
         locale: intl_get_str_prop(vm, oid, "\0dtf_locale", "en-US")
@@ -6375,8 +6374,10 @@ priv fn dtf_read_config(vm: Vm, oid: ObjId) -> DtfConfig {
             _ => 0i64
         }
         hour_cycle: intl_get_str_prop(vm, oid, "\0dtf_hc", "")
+        hc_resolved: intl_get_str_prop(vm, oid, "\0dtf_hc_res", "h12")
         has_hour_cycle: intl_get_bool_prop(vm, oid, "\0dtf_has_hc", false)
         hour12: intl_get_bool_prop(vm, oid, "\0dtf_h12", false)
+        has_explicit_dt: intl_get_bool_prop(vm, oid, "\0dtf_has_explicit_dt", false)
         weekday: intl_get_str_prop(vm, oid, "\0dtf_weekday", "")
         era: intl_get_str_prop(vm, oid, "\0dtf_era", "")
         year: intl_get_str_prop(vm, oid, "\0dtf_year", "")
@@ -6394,16 +6395,7 @@ priv fn dtf_read_config(vm: Vm, oid: ObjId) -> DtfConfig {
 }
 
 priv fn dtf_effective_fields(cfg: DtfConfig) -> DtfConfig {
-    let eff = DtfConfig {
-        locale: cfg.locale.clone(), lang: cfg.lang.clone(), calendar: cfg.calendar.clone(),
-        ns: cfg.ns.clone(), tz: cfg.tz.clone(), tz_off: cfg.tz_off,
-        hour_cycle: cfg.hour_cycle.clone(), has_hour_cycle: cfg.has_hour_cycle, hour12: cfg.hour12,
-        weekday: cfg.weekday.clone(), era: cfg.era.clone(), year: cfg.year.clone(),
-        month: cfg.month.clone(), day: cfg.day.clone(), day_period: cfg.day_period.clone(),
-        hour: cfg.hour.clone(), minute: cfg.minute.clone(), second: cfg.second.clone(),
-        frac_sec_digits: cfg.frac_sec_digits, tz_name: cfg.tz_name.clone(),
-        date_style: cfg.date_style.clone(), time_style: cfg.time_style.clone(),
-    }
+    let eff = dtf_clone_config(cfg)
     if !eff.date_style.is_empty() {
         if eff.date_style == "full" {
             eff.weekday = "long"
@@ -6444,7 +6436,9 @@ priv fn dtf_format_date_parts(eff: DtfConfig, dp: DateParts, day_num: i64, mut p
         }
     }
     if is_lunisolar {
-        let (ry, l_mo, is_leap, l_day) = dtf_chinese_date_from_day(day_num, dp.year, dp.month0 + 1, dp.day)
+        let iso_d = TDate { year: dp.year, month: dp.month0 + 1, day: dp.day }
+        let (ry, ord_m, l_day, _) = cal_iso_to_ymd_doy(eff.calendar, iso_d)
+        let (l_mo, is_leap) = cal_ord_to_mc_parts(eff.calendar, ry, ord_m)
         if !eff.year.is_empty() && eff.month.is_empty() && eff.day.is_empty() {
             parts.push(("relatedYear", intl_transliterate_digits("$ry", ns)))
             let yname = dtf_chinese_sexagenary(ry, eff.lang)
@@ -6492,45 +6486,66 @@ priv fn dtf_format_date_parts(eff: DtfConfig, dp: DateParts, day_num: i64, mut p
         }
         return
     }
+    let is_greg_like = eff.calendar == "gregory" || eff.calendar == "iso8601"
+    let iso_d = TDate { year: dp.year, month: dp.month0 + 1, day: dp.day }
+    let (cal_yr, cal_mo, cal_day, cal_mc, cal_in_leap, cal_era_id): (i64, i64, i64, str, bool, Option<str>) = if is_greg_like {
+        let ey = if dp.year <= 0 { 1 - dp.year } else { dp.year }
+        let eid = if dp.year <= 0 { Option.Some("bce") } else { Option.Some("ce") }
+        (ey, dp.month0 + 1, dp.day, "", false, eid)
+    } else {
+        let cd = cal_iso_to_fields(eff.calendar, iso_d)
+        let disp_y = cd.era_year ?? cd.year
+        (disp_y, cd.month, cd.day, cd.month_code, cd.in_leap_year, cd.era)
+    }
     let has_month_name = eff.month == "long" || eff.month == "short" || eff.month == "narrow"
     if has_month_name {
-        parts.push(("month", dtf_month_name(dp.month0, eff.month)))
+        let m_lbl = if !is_greg_like {
+            cal_format_month_str(eff.calendar, cal_mc, cal_mo, cal_in_leap, eff.month) ?? dtf_month_name(cal_mo - 1, eff.month)
+        } else {
+            dtf_month_name(dp.month0, eff.month)
+        }
+        parts.push(("month", m_lbl))
         if !eff.day.is_empty() {
             parts.push(("literal", " "))
-            let d_s = if eff.day == "2-digit" { dtf_pad2(dp.day) } else { "${dp.day}" }
+            let d_s = if eff.day == "2-digit" { dtf_pad2(cal_day) } else { "$cal_day" }
             parts.push(("day", intl_transliterate_digits(d_s, ns)))
         }
         if !eff.year.is_empty() {
             parts.push(("literal", if !eff.day.is_empty() { ", " } else { " " }))
-            let yr_v = if dp.year <= 0 { 1 - dp.year } else { dp.year }
+            let yr_v = if cal_yr < 0 { 0 - cal_yr } else { cal_yr }
             let y_s = if eff.year == "2-digit" { dtf_pad2(yr_v % 100) } else { "$yr_v" }
             parts.push(("year", intl_transliterate_digits(y_s, ns)))
         }
     } else {
         let wrote_d = false
         if !eff.month.is_empty() {
-            let m_num = dp.month0 + 1
-            let m_s = if eff.month == "2-digit" { dtf_pad2(m_num) } else { "$m_num" }
+            let m_s = if !is_greg_like && eff.calendar == "hebrew" {
+                cal_format_month_str(eff.calendar, cal_mc, cal_mo, cal_in_leap, eff.month) ?? "$cal_mo"
+            } else if eff.month == "2-digit" {
+                dtf_pad2(cal_mo)
+            } else {
+                "$cal_mo"
+            }
             parts.push(("month", intl_transliterate_digits(m_s, ns)))
             wrote_d = true
         }
         if !eff.day.is_empty() {
             if wrote_d { parts.push(("literal", "/")) }
-            let d_s = if eff.day == "2-digit" { dtf_pad2(dp.day) } else { "${dp.day}" }
+            let d_s = if eff.day == "2-digit" { dtf_pad2(cal_day) } else { "$cal_day" }
             parts.push(("day", intl_transliterate_digits(d_s, ns)))
             wrote_d = true
         }
         if !eff.year.is_empty() {
             if wrote_d { parts.push(("literal", "/")) }
-            let yr_v = if dp.year <= 0 { 1 - dp.year } else { dp.year }
+            let yr_v = if cal_yr < 0 { 0 - cal_yr } else { cal_yr }
             let y_s = if eff.year == "2-digit" { dtf_pad2(yr_v % 100) } else { "$yr_v" }
             parts.push(("year", intl_transliterate_digits(y_s, ns)))
         }
     }
     if !eff.era.is_empty() {
-        if dtf_era_for_calendar(eff.calendar, dp.year, eff.era) is .Some(era_s) {
+        if cal_era_id is .Some(eid) {
             if !parts.is_empty() { parts.push(("literal", " ")) }
-            parts.push(("era", era_s))
+            parts.push(("era", dtf_era_label_from_id(eff.calendar, eid, eff.era)))
         }
     }
 }
@@ -6559,7 +6574,8 @@ priv fn dtf_format_time_parts(eff: DtfConfig, dp: DateParts, mut parts: Vec<(str
         } else {
             dp.hour
         }
-        let h_s = if eff.hour == "2-digit" { dtf_pad2(h_val) } else { "$h_val" }
+        let h_pad = eff.hour == "2-digit" || ((hc == "h23" || hc == "h24") && (!eff.minute.is_empty() || !eff.second.is_empty()))
+        let h_s = if h_pad { dtf_pad2(h_val) } else { "$h_val" }
         parts.push(("hour", intl_transliterate_digits(h_s, ns)))
         wrote_t = true
     }
@@ -6609,12 +6625,20 @@ priv fn dtf_clip_time(mut vm: Vm, ms: f64) -> f64 fails { ExecError } {
 
 priv fn dtf_format_parts_for_ms(mut vm: Vm, cfg: DtfConfig, ms: f64) -> Vec<(str, str)> fails { ExecError } {
     let clipped = dtf_clip_time(mut vm, ms)?
-    let shifted = clipped + (cfg.tz_off.to_f64() * 60000.0)
+    let epoch_sec = std.f64.floor(clipped / 1000.0).to_i64()
+    let dyn_off_sec = tzdb_offset_sec_at(cfg.tz, epoch_sec)
+    let off_sec = if tzdb_lookup_id(cfg.tz).is_some() || t_parse_offset_ns(cfg.tz).is_some() {
+        dyn_off_sec
+    } else {
+        cfg.tz_off * 60
+    }
+    let shifted = clipped + (off_sec.to_f64() * 1000.0)
     let .Some(dp) = date_decompose_utc(shifted) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid time value"))
     }
     let day_num = std.f64.floor(shifted / 86400000.0).to_i64()
     let eff = dtf_effective_fields(cfg)
+    eff.tz_off = off_sec / 60
     let parts: Vec<(str, str)> = []
     dtf_format_date_parts(eff, dp, day_num, mut parts)
     dtf_format_time_parts(eff, dp, mut parts)
@@ -6629,20 +6653,16 @@ priv fn dtf_parts_equal(a: Vec<(str, str)>, b: Vec<(str, str)>) -> bool {
     true
 }
 
-priv fn dtf_format_range_parts(
-    mut vm: Vm,
-    cfg: DtfConfig,
-    start_ms: f64,
-    end_ms: f64,
-) -> Vec<(str, str, str)> fails { ExecError } {
-    let sp = dtf_format_parts_for_ms(mut vm, cfg, start_ms)?
-    let ep = dtf_format_parts_for_ms(mut vm, cfg, end_ms)?
+priv fn dtf_combine_range_parts(
+    eff: DtfConfig,
+    sp: Vec<(str, str)>,
+    ep: Vec<(str, str)>,
+) -> Vec<(str, str, str)> {
     let out: Vec<(str, str, str)> = []
     if dtf_parts_equal(sp, ep) {
         for p in sp { out.push((p.0.clone(), p.1.clone(), "shared")) }
         return out
     }
-    let eff = dtf_effective_fields(cfg)
     let has_named_mdy = (eff.month == "short" || eff.month == "long" || eff.month == "narrow")
         && !eff.day.is_empty() && !eff.year.is_empty()
         && eff.weekday.is_empty() && eff.era.is_empty()
@@ -6671,10 +6691,459 @@ priv fn dtf_format_range_parts(
         out.push((sp[4].0.clone(), sp[4].1.clone(), "shared"))
         return out
     }
+    // Collapse identical date prefix when both date and time parts are present (e.g. "8/4/2021, 12:30:45 AM – 11:30:45 PM")
+    let sep_idx: Option<u64> = .None
+    for i in 0..sp.len() {
+        if sp[i].0 == "literal" && sp[i].1 == ", " && i + 1 < sp.len() {
+            let nxt = sp[i + 1].0
+            if nxt == "hour" || nxt == "minute" || nxt == "second" || nxt == "dayPeriod" {
+                sep_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if sep_idx is .Some(si) && si + 1 < ep.len() {
+        let same_prefix = for i in 0..(si + 1) {
+            if sp[i].0 != ep[i].0 || sp[i].1 != ep[i].1 {
+                break false
+            }
+        } else {
+            true
+        }
+        if same_prefix {
+            for i in 0..(si + 1) {
+                out.push((sp[i].0.clone(), sp[i].1.clone(), "shared"))
+            }
+            for i in (si + 1)..sp.len() {
+                out.push((sp[i].0.clone(), sp[i].1.clone(), "startRange"))
+            }
+            out.push(("literal", " – ", "shared"))
+            for i in (si + 1)..ep.len() {
+                out.push((ep[i].0.clone(), ep[i].1.clone(), "endRange"))
+            }
+            return out
+        }
+    }
     for p in sp { out.push((p.0.clone(), p.1.clone(), "startRange")) }
     out.push(("literal", " – ", "shared"))
     for p in ep { out.push((p.0.clone(), p.1.clone(), "endRange")) }
     out
+}
+
+priv fn dtf_format_range_parts(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    start_ms: f64,
+    end_ms: f64,
+) -> Vec<(str, str, str)> fails { ExecError } {
+    let sp = dtf_format_parts_for_ms(mut vm, cfg, start_ms)?
+    let ep = dtf_format_parts_for_ms(mut vm, cfg, end_ms)?
+    dtf_combine_range_parts(dtf_effective_fields(cfg), sp, ep)
+}
+
+priv fn dtf_temporal_weekday_0sun(day_num: i64) -> i64 {
+    // 1970-01-01 (day_num == 0) was Thursday (4)
+    let r = (day_num + 4) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+priv fn dtf_adjust_config_for_temporal(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    kind: str,
+) -> DtfConfig fails { ExecError } {
+    let has_style = !cfg.date_style.is_empty() || !cfg.time_style.is_empty()
+    if has_style {
+        if kind == "PlainDate" {
+            if cfg.date_style.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot format PlainDate with timeStyle only"))
+            }
+            let tmp = dtf_clone_config(cfg)
+            tmp.time_style = ""
+            let eff = dtf_effective_fields(tmp)
+            eff.tz_name = ""
+            eff.date_style = ""
+            eff.time_style = ""
+            return eff
+        }
+        if kind == "PlainTime" {
+            if cfg.time_style.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot format PlainTime with dateStyle only"))
+            }
+            let tmp = dtf_clone_config(cfg)
+            tmp.date_style = ""
+            let eff = dtf_effective_fields(tmp)
+            eff.tz_name = ""
+            eff.date_style = ""
+            eff.time_style = ""
+            if eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+            return eff
+        }
+        if kind == "PlainDateTime" {
+            let eff = dtf_effective_fields(cfg)
+            eff.tz_name = ""
+            eff.date_style = ""
+            eff.time_style = ""
+            if !eff.hour.is_empty() && eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+            return eff
+        }
+        if kind == "PlainYearMonth" {
+            if cfg.date_style.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot format PlainYearMonth with timeStyle only"))
+            }
+            let eff = dtf_clone_config(cfg)
+            eff.weekday = ""
+            eff.day = ""
+            eff.day_period = ""
+            eff.hour = ""
+            eff.minute = ""
+            eff.second = ""
+            eff.frac_sec_digits = 0u64
+            eff.tz_name = ""
+            if cfg.date_style == "full" || cfg.date_style == "long" {
+                eff.month = "long"
+                eff.year = "numeric"
+            } else if cfg.date_style == "medium" {
+                eff.month = "short"
+                eff.year = "numeric"
+            } else {
+                eff.month = "numeric"
+                eff.year = "2-digit"
+            }
+            eff.date_style = ""
+            eff.time_style = ""
+            return eff
+        }
+        if kind == "PlainMonthDay" {
+            if cfg.date_style.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot format PlainMonthDay with timeStyle only"))
+            }
+            let eff = dtf_clone_config(cfg)
+            eff.weekday = ""
+            eff.era = ""
+            eff.year = ""
+            eff.day_period = ""
+            eff.hour = ""
+            eff.minute = ""
+            eff.second = ""
+            eff.frac_sec_digits = 0u64
+            eff.tz_name = ""
+            if cfg.date_style == "full" || cfg.date_style == "long" {
+                eff.month = "long"
+                eff.day = "numeric"
+            } else if cfg.date_style == "medium" {
+                eff.month = "short"
+                eff.day = "numeric"
+            } else {
+                eff.month = "numeric"
+                eff.day = "numeric"
+            }
+            eff.date_style = ""
+            eff.time_style = ""
+            return eff
+        }
+        // Instant or ZonedDateTime
+        let eff = dtf_effective_fields(cfg)
+        if !eff.hour.is_empty() && eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+        return eff
+    }
+
+    if cfg.has_explicit_dt {
+        let eff = dtf_clone_config(cfg)
+        if kind == "PlainDate" {
+            eff.day_period = ""
+            eff.hour = ""
+            eff.minute = ""
+            eff.second = ""
+            eff.frac_sec_digits = 0u64
+            eff.tz_name = ""
+            if eff.weekday.is_empty() && eff.year.is_empty() && eff.month.is_empty() && eff.day.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "No overlapping options for PlainDate"))
+            }
+            return eff
+        }
+        if kind == "PlainTime" {
+            eff.weekday = ""
+            eff.era = ""
+            eff.year = ""
+            eff.month = ""
+            eff.day = ""
+            eff.tz_name = ""
+            if eff.day_period.is_empty() && eff.hour.is_empty() && eff.minute.is_empty() && eff.second.is_empty() && eff.frac_sec_digits == 0u64 {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "No overlapping options for PlainTime"))
+            }
+            if !eff.hour.is_empty() && eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+            return eff
+        }
+        if kind == "PlainDateTime" {
+            eff.tz_name = ""
+            if !eff.hour.is_empty() && eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+            return eff
+        }
+        if kind == "PlainYearMonth" {
+            eff.weekday = ""
+            eff.day = ""
+            eff.day_period = ""
+            eff.hour = ""
+            eff.minute = ""
+            eff.second = ""
+            eff.frac_sec_digits = 0u64
+            eff.tz_name = ""
+            if eff.year.is_empty() && eff.month.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "No overlapping options for PlainYearMonth"))
+            }
+            return eff
+        }
+        if kind == "PlainMonthDay" {
+            eff.weekday = ""
+            eff.era = ""
+            eff.year = ""
+            eff.day_period = ""
+            eff.hour = ""
+            eff.minute = ""
+            eff.second = ""
+            eff.frac_sec_digits = 0u64
+            eff.tz_name = ""
+            if eff.month.is_empty() && eff.day.is_empty() {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "No overlapping options for PlainMonthDay"))
+            }
+            return eff
+        }
+        // Instant or ZonedDateTime
+        if !eff.hour.is_empty() && eff.hour_cycle.is_empty() { eff.hour_cycle = cfg.hc_resolved.clone() }
+        return eff
+    }
+
+    // Default (no explicit style and no explicit date/time fields; era / timeZoneName may still be set)
+    let eff = dtf_clone_config(cfg)
+    eff.weekday = ""
+    eff.year = ""
+    eff.month = ""
+    eff.day = ""
+    eff.day_period = ""
+    eff.hour = ""
+    eff.minute = ""
+    eff.second = ""
+    eff.frac_sec_digits = 0u64
+    if kind == "PlainDate" {
+        eff.year = "numeric"
+        eff.month = "numeric"
+        eff.day = "numeric"
+        eff.tz_name = ""
+    } else if kind == "PlainTime" {
+        eff.era = ""
+        eff.tz_name = ""
+        eff.hour = "numeric"
+        eff.minute = "numeric"
+        eff.second = "numeric"
+        eff.hour_cycle = cfg.hc_resolved.clone()
+    } else if kind == "PlainDateTime" {
+        eff.tz_name = ""
+        eff.year = "numeric"
+        eff.month = "numeric"
+        eff.day = "numeric"
+        eff.hour = "numeric"
+        eff.minute = "numeric"
+        eff.second = "numeric"
+        eff.hour_cycle = cfg.hc_resolved.clone()
+    } else if kind == "PlainYearMonth" {
+        eff.tz_name = ""
+        eff.year = "numeric"
+        eff.month = "numeric"
+    } else if kind == "PlainMonthDay" {
+        eff.era = ""
+        eff.tz_name = ""
+        eff.month = "numeric"
+        eff.day = "numeric"
+    } else if kind == "Instant" {
+        eff.year = "numeric"
+        eff.month = "numeric"
+        eff.day = "numeric"
+        eff.hour = "numeric"
+        eff.minute = "numeric"
+        eff.second = "numeric"
+        eff.hour_cycle = cfg.hc_resolved.clone()
+    } else {
+        // ZonedDateTime
+        eff.year = "numeric"
+        eff.month = "numeric"
+        eff.day = "numeric"
+        eff.hour = "numeric"
+        eff.minute = "numeric"
+        eff.second = "numeric"
+        eff.hour_cycle = cfg.hc_resolved.clone()
+        if eff.tz_name.is_empty() { eff.tz_name = "short" }
+    }
+    eff
+}
+
+priv fn dtf_format_temporal_parts(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    kind: str,
+    val: Value,
+) -> (DtfConfig, Vec<(str, str)>) fails { ExecError } {
+    if kind == "PlainDate" {
+        let (d, tcal) = t_read_plain_date(mut vm, val)?
+        if tcal != "iso8601" && tcal != cfg.calendar {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
+        }
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
+        let dp = DateParts {
+            year: d.year, month0: d.month - 1, day: d.day,
+            hour: 0, min: 0, sec: 0, msec: 0,
+            weekday: dtf_temporal_weekday_0sun(day_num),
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_date_parts(eff, dp, day_num, mut parts)
+        return (eff, parts)
+    }
+    if kind == "PlainTime" {
+        let t = t_read_plain_time(mut vm, val)?
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let dp = DateParts {
+            year: 1970, month0: 0, day: 1,
+            hour: t.hour, min: t.minute, sec: t.second, msec: t.ms,
+            weekday: 4,
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_time_parts(eff, dp, mut parts)
+        return (eff, parts)
+    }
+    if kind == "PlainDateTime" {
+        let (dt, tcal) = t_read_plain_dt(mut vm, val)?
+        if tcal != "iso8601" && tcal != cfg.calendar {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
+        }
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
+        let dp = DateParts {
+            year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
+            hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
+            weekday: dtf_temporal_weekday_0sun(day_num),
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_date_parts(eff, dp, day_num, mut parts)
+        dtf_format_time_parts(eff, dp, mut parts)
+        return (eff, parts)
+    }
+    if kind == "PlainYearMonth" {
+        let (d, tcal) = t_read_plain_ym(mut vm, val)?
+        if tcal != cfg.calendar {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
+        }
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
+        let dp = DateParts {
+            year: d.year, month0: d.month - 1, day: d.day,
+            hour: 0, min: 0, sec: 0, msec: 0,
+            weekday: dtf_temporal_weekday_0sun(day_num),
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_date_parts(eff, dp, day_num, mut parts)
+        return (eff, parts)
+    }
+    if kind == "PlainMonthDay" {
+        let (d, tcal) = t_read_plain_md(mut vm, val)?
+        if tcal != cfg.calendar {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
+        }
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
+        let dp = DateParts {
+            year: d.year, month0: d.month - 1, day: d.day,
+            hour: 0, min: 0, sec: 0, msec: 0,
+            weekday: dtf_temporal_weekday_0sun(day_num),
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_date_parts(eff, dp, day_num, mut parts)
+        return (eff, parts)
+    }
+    if kind == "Instant" {
+        let ns = t_read_instant(mut vm, val)?
+        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+        let off_ns = t_tz_offset_ns_at(eff.tz, ns)
+        eff.tz_off = off_ns / 60_000_000_000
+        let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off_ns)))
+        let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
+        let dp = DateParts {
+            year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
+            hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
+            weekday: dtf_temporal_weekday_0sun(day_num),
+        }
+        let parts: Vec<(str, str)> = []
+        dtf_format_date_parts(eff, dp, day_num, mut parts)
+        dtf_format_time_parts(eff, dp, mut parts)
+        return (eff, parts)
+    }
+    // ZonedDateTime (only reachable via ZonedDateTime.prototype.toLocaleString)
+    let (ns, ztz, tcal) = t_read_zdt(mut vm, val)?
+    if tcal != "iso8601" && tcal != cfg.calendar {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
+    }
+    let eff = dtf_adjust_config_for_temporal(mut vm, cfg, "ZonedDateTime")?
+    let off_ns = t_tz_offset_ns_at(ztz, ns)
+    eff.tz = dtf_tz_display_canon(ztz)
+    eff.tz_off = off_ns / 60_000_000_000
+    let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off_ns)))
+    let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
+    let dp = DateParts {
+        year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
+        hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
+        weekday: dtf_temporal_weekday_0sun(day_num),
+    }
+    let parts: Vec<(str, str)> = []
+    dtf_format_date_parts(eff, dp, day_num, mut parts)
+    dtf_format_time_parts(eff, dp, mut parts)
+    (eff, parts)
+}
+
+priv fn dtf_format_arg_parts(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    args: Vec<Value>,
+) -> Vec<(str, str)> needs { HostBridge } fails { ExecError } {
+    if args.is_empty() || args[0] is .Undefined {
+        return dtf_format_parts_for_ms(mut vm, cfg, vm_date_now_ms(vm))?
+    }
+    let kind = t_obj_kind(vm, args[0])
+    if kind == "ZonedDateTime" {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat"))
+    }
+    if !kind.is_empty() && kind != "Duration" {
+        let (_, parts) = dtf_format_temporal_parts(mut vm, cfg, kind, args[0])?
+        return parts
+    }
+    let ms = to_number_vm(mut vm, args[0])?
+    dtf_format_parts_for_ms(mut vm, cfg, ms)?
+}
+
+priv fn dtf_format_range_values(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    x: Value,
+    y: Value,
+) -> Vec<(str, str, str)> needs { HostBridge } fails { ExecError } {
+    // Spec: ToDateTimeFormattable(x) and ToDateTimeFormattable(y) run BEFORE kind mismatch checks.
+    let xk = t_obj_kind(vm, x)
+    let x_is_t = !xk.is_empty() && xk != "Duration"
+    let x_ms: f64 = if x_is_t { 0.0 } else { to_number_vm(mut vm, x)? }
+    let yk = t_obj_kind(vm, y)
+    let y_is_t = !yk.is_empty() && yk != "Duration"
+    let y_ms: f64 = if y_is_t { 0.0 } else { to_number_vm(mut vm, y)? }
+    if xk == "ZonedDateTime" || yk == "ZonedDateTime" {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat"))
+    }
+    if x_is_t != y_is_t || (x_is_t && xk != yk) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "formatRange arguments must be of the same Temporal type"))
+    }
+    if x_is_t {
+        let (eff, sp) = dtf_format_temporal_parts(mut vm, cfg, xk, x)?
+        let (_, ep) = dtf_format_temporal_parts(mut vm, cfg, yk, y)?
+        return dtf_combine_range_parts(eff, sp, ep)
+    }
+    dtf_format_range_parts(mut vm, cfg, x_ms, y_ms)?
 }
 
 priv fn dtf_make_range_parts_array(mut vm: Vm, parts: Vec<(str, str, str)>) -> Value {
@@ -6696,6 +7165,19 @@ priv fn construct_intl_dtf_v2(
     args: Vec<Value>,
     new_target: Value,
     is_construct: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    construct_intl_dtf_internal(mut vm, fid, receiver, args, new_target, is_construct, .None, "")?
+}
+
+priv fn construct_intl_dtf_internal(
+    mut vm: Vm,
+    fid: FnId,
+    receiver: Value,
+    args: Vec<Value>,
+    new_target: Value,
+    is_construct: bool,
+    forced_tz: Option<str>,
+    req_kind: str,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let eff_nt: Value = if is_construct { new_target } else if fid.raw != 0 { Value.Function(fid) } else { Value.Undefined }
     let oid = intl_ordinary_create(mut vm, eff_nt, "Intl.DateTimeFormat", "\0intl_dtf_proto")?
@@ -6749,11 +7231,18 @@ priv fn construct_intl_dtf_v2(
     if opts is .Some(o) {
         let tzv = get_member(mut vm, o, "timeZone")?
         if !(tzv is .Undefined) {
+            if forced_tz is .Some(_) {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "timeZone option is not allowed for ZonedDateTime.prototype.toLocaleString"))
+            }
             let tzs = to_string_vm(mut vm, tzv)?
             let (rtz, roff) = dtf_resolve_timezone(mut vm, tzs)?
             tz = rtz
             tz_off = roff
         }
+    }
+    if forced_tz is .Some(ftz) {
+        tz = dtf_tz_display_canon(ftz)
+        tz_off = t_tz_offset_ns_at(ftz, std.bigint.BigInt.zero()) / 60_000_000_000
     }
     // 2. Component options in exact ECMA-402 order
     let weekday = intl_get_opt_enum(mut vm, opts, "weekday", ["narrow", "short", "long"])? ?? ""
@@ -6778,10 +7267,20 @@ priv fn construct_intl_dtf_v2(
         || !month.is_empty() || !day.is_empty() || !day_period.is_empty()
         || !hour.is_empty() || !minute.is_empty() || !second.is_empty()
         || frac_sec > 0 || !tz_name.is_empty()
+    let has_explicit_dt = !weekday.is_empty() || !year.is_empty()
+        || !month.is_empty() || !day.is_empty() || !day_period.is_empty()
+        || !hour.is_empty() || !minute.is_empty() || !second.is_empty()
+        || frac_sec > 0
     if (!date_style.is_empty() || !time_style.is_empty()) && has_explicit_comp {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot combine dateStyle/timeStyle with component options"))
     }
-    if date_style.is_empty() && time_style.is_empty() && !has_explicit_comp {
+    if (req_kind == "date" || req_kind == "year-month" || req_kind == "month-day") && !time_style.is_empty() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "timeStyle option conflicts with Temporal type"))
+    }
+    if req_kind == "time" && !date_style.is_empty() {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "dateStyle option conflicts with Temporal.PlainTime"))
+    }
+    if date_style.is_empty() && time_style.is_empty() && !has_explicit_dt {
         year = "numeric"
         month = "numeric"
         day = "numeric"
@@ -6803,8 +7302,20 @@ priv fn construct_intl_dtf_v2(
     let has_hour = !hour.is_empty() || !time_style.is_empty()
     let eff_hc = if has_hour { hc_resolved } else { "" }
     let eff_h12 = eff_hc == "h11" || eff_hc == "h12"
+    let def_reg = parsed.reg ?? ""
+    let def_ns = if parsed.language == "ar" && (def_reg == "SA" || def_reg == "IQ" || def_reg == "SY" || def_reg == "EG" || def_reg == "YE" || def_reg == "JO" || def_reg == "KW" || def_reg == "LB" || def_reg == "OM" || def_reg == "PS" || def_reg == "QA" || def_reg == "SD" || def_reg == "BH" || def_reg == "AE") {
+        "arab"
+    } else if parsed.language == "fa" {
+        "arabext"
+    } else if parsed.language == "bn" {
+        "beng"
+    } else if parsed.language == "mr" || parsed.language == "ne" {
+        "deva"
+    } else {
+        "latn"
+    }
     let (ns, ns_ext) = intl_resolve_ext_key(
-        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), "latn", "nu",
+        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), def_ns, "nu",
     )
     if !ns_ext.is_empty() { loc_exts.push(ns_ext) }
     let resolved_locale = if loc_exts.is_empty() {
@@ -6819,6 +7330,8 @@ priv fn construct_intl_dtf_v2(
     intl_set_str(mut vm, oid, "\0dtf_ns", ns)
     intl_set_str(mut vm, oid, "\0dtf_tz", tz)
     vm.heap.set_prop(oid, "\0dtf_tz_off", .Number(tz_off.to_f64()))
+    intl_set_str(mut vm, oid, "\0dtf_hc_res", hc_resolved)
+    vm.heap.set_prop(oid, "\0dtf_has_explicit_dt", .Bool(has_explicit_dt))
     if has_hour {
         intl_set_str(mut vm, oid, "\0dtf_hc", eff_hc)
         vm.heap.set_prop(oid, "\0dtf_has_hc", .Bool(true))
@@ -6869,12 +7382,6 @@ priv fn dtf_resolved_options_v2(mut vm: Vm, oid: ObjId) -> Value {
     .Object(out)
 }
 
-priv fn dtf_arg_to_ms(mut vm: Vm, args: Vec<Value>) -> f64 needs { HostBridge } fails { ExecError } {
-    if args.is_empty() || args[0] is .Undefined {
-        return vm_date_now_ms(vm)
-    }
-    to_number_vm(mut vm, args[0])?
-}
 
 priv fn dtf_call_bound_format(
     mut vm: Vm,
@@ -6884,8 +7391,7 @@ priv fn dtf_call_bound_format(
     let bound = vm.heap.functions[fid.raw.to_u64()].bound_data ?? Value.Undefined
     let oid = intl_brand_check(mut vm, bound, "\0dtf_locale", "Intl.DateTimeFormat.prototype.format")?
     let cfg = dtf_read_config(vm, oid)
-    let ms = dtf_arg_to_ms(mut vm, args)?
-    let parts = dtf_format_parts_for_ms(mut vm, cfg, ms)?
+    let parts = dtf_format_arg_parts(mut vm, cfg, args)?
     .Str(vm.heap.alloc_str(intl_join_parts(parts)))
 }
 
@@ -6911,8 +7417,7 @@ priv fn dispatch_intl_dtf(
     if op == INTL_OP_DTF_FORMAT_TO_PARTS {
         let oid = intl_brand_check(mut vm, receiver, "\0dtf_locale", "Intl.DateTimeFormat.prototype.formatToParts")?
         let cfg = dtf_read_config(vm, oid)
-        let ms = dtf_arg_to_ms(mut vm, args)?
-        let parts = dtf_format_parts_for_ms(mut vm, cfg, ms)?
+        let parts = dtf_format_arg_parts(mut vm, cfg, args)?
         return intl_make_parts_array(mut vm, parts)
     }
     if op == INTL_OP_DTF_FORMAT_RANGE || op == INTL_OP_DTF_FORMAT_RANGE_TO_PARTS {
@@ -6925,10 +7430,8 @@ priv fn dispatch_intl_dtf(
         if args.len() < 2 || args[0] is .Undefined || args[1] is .Undefined {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$mname requires startDate and endDate"))
         }
-        let x = to_number_vm(mut vm, args[0])?
-        let y = to_number_vm(mut vm, args[1])?
         let cfg = dtf_read_config(vm, oid)
-        let rparts = dtf_format_range_parts(mut vm, cfg, x, y)?
+        let rparts = dtf_format_range_values(mut vm, cfg, args[0], args[1])?
         if op == INTL_OP_DTF_FORMAT_RANGE {
             let out = ""
             for p in rparts { out.push(p.1) }
@@ -6939,6 +7442,40 @@ priv fn dispatch_intl_dtf(
     // INTL_OP_DTF_RESOLVED_OPTIONS
     let oid = intl_unwrap_instance(mut vm, fid, receiver, "\0intl_dtf_proto", "\0dtf_locale", "Intl.DateTimeFormat.prototype.resolvedOptions")?
     dtf_resolved_options_v2(mut vm, oid)
+}
+
+priv fn intl_temporal_to_locale_string(
+    mut vm: Vm,
+    kind: str,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let forced_tz: Option<str> = if kind == "ZonedDateTime" {
+        let (_, ztz, _) = t_read_zdt(mut vm, receiver)?
+        .Some(ztz)
+    } else {
+        .None
+    }
+    let req_kind = if kind == "PlainDate" {
+        "date"
+    } else if kind == "PlainTime" {
+        "time"
+    } else if kind == "PlainYearMonth" {
+        "year-month"
+    } else if kind == "PlainMonthDay" {
+        "month-day"
+    } else {
+        "any"
+    }
+    let dtf_val = construct_intl_dtf_internal(
+        mut vm, FnId { raw: 0 }, .Undefined, args, .Undefined, true, forced_tz, req_kind,
+    )?
+    let .Object(dtf_oid) = dtf_val else {
+        return .Str(vm.heap.alloc_str(""))
+    }
+    let cfg = dtf_read_config(vm, dtf_oid)
+    let (_, parts) = dtf_format_temporal_parts(mut vm, cfg, kind, receiver)?
+    .Str(vm.heap.alloc_str(intl_join_parts(parts)))
 }
 // =========================================================================
 // 12. ECMA-402 Prototype Integration Hooks (Number, BigInt, Date, String)
