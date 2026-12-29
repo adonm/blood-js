@@ -455,14 +455,53 @@ pub fn Vm.eval_with_host_and_wasm(mut vm: Vm, source: str) -> Value needs { Host
 // Initialization of `globalThis.WebAssembly` & Prototypes
 // =========================================================================
 
+@derive(Copy, Eq)
+priv enum WasmProtoKind {
+    CompileError
+    LinkError
+    RuntimeError
+    Module
+    Instance
+    Memory
+    Table
+    Global
+}
+
+priv fn wasm_proto_for(vm: Vm, kind: WasmProtoKind) -> ObjId {
+    let opt = match kind {
+        .CompileError => vm.heap.wasm_protos.compile_err
+        .LinkError => vm.heap.wasm_protos.link_err
+        .RuntimeError => vm.heap.wasm_protos.runtime_err
+        .Module => vm.heap.wasm_protos.module
+        .Instance => vm.heap.wasm_protos.instance
+        .Memory => vm.heap.wasm_protos.memory
+        .Table => vm.heap.wasm_protos.table
+        .Global => vm.heap.wasm_protos.global
+    }
+    opt ?? vm.object_proto
+}
+
+priv fn wasm_set_proto_for(mut heap: Heap, kind: WasmProtoKind, proto: ObjId) {
+    match kind {
+        .CompileError => heap.wasm_protos.compile_err = .Some(proto)
+        .LinkError => heap.wasm_protos.link_err = .Some(proto)
+        .RuntimeError => heap.wasm_protos.runtime_err = .Some(proto)
+        .Module => heap.wasm_protos.module = .Some(proto)
+        .Instance => heap.wasm_protos.instance = .Some(proto)
+        .Memory => heap.wasm_protos.memory = .Some(proto)
+        .Table => heap.wasm_protos.table = .Some(proto)
+        .Global => heap.wasm_protos.global = .Some(proto)
+    }
+    heap.write_barrier_root(.Object(proto))
+}
+
 priv fn init_wasm_error_ctor(
     mut heap: Heap,
     wasm_obj: ObjId,
-    global_obj: ObjId,
     error_proto: ObjId,
     err_ctor: FnId,
     name: str,
-    proto_key: str,
+    proto_kind: WasmProtoKind,
     native_id: u32,
 ) {
     let proto = heap.alloc_object_with_proto(.Some(error_proto))
@@ -476,17 +515,16 @@ priv fn init_wasm_error_ctor(
     heap.bind_builtin_prop(proto, "name", .Str(name_sid), 13u8)
     heap.bind_builtin_prop(proto, "message", .Str(empty_sid), 13u8)
     heap.bind_builtin_prop(wasm_obj, name, .Function(ctor), 13u8)
-    heap.bind_builtin_prop(global_obj, proto_key, .Object(proto), 8u8)
+    wasm_set_proto_for(mut heap, proto_kind, proto)
 }
 
 priv fn init_wasm_class(
     mut heap: Heap,
     wasm_obj: ObjId,
-    global_obj: ObjId,
     sym_to_string_tag: SymId,
     name: str,
     tag: str,
-    proto_key: str,
+    proto_kind: WasmProtoKind,
     native_id: u32,
     arity: u32,
 ) -> (FnId, ObjId) {
@@ -497,14 +535,13 @@ priv fn init_wasm_class(
     heap.bind_builtin_prop(props, "prototype", .Object(proto), 8u8)
     heap.bind_builtin_prop(proto, "constructor", .Function(ctor), 13u8)
     heap.bind_builtin_prop(wasm_obj, name, .Function(ctor), 13u8)
-    heap.bind_builtin_prop(global_obj, proto_key, .Object(proto), 8u8)
+    wasm_set_proto_for(mut heap, proto_kind, proto)
     (ctor, proto)
 }
 
 priv fn init_wasm_builtins(
     mut heap: Heap,
     global_env: EnvId,
-    global_obj: ObjId,
     error_proto: ObjId,
     err_ctor: FnId,
     sym_to_string_tag: SymId,
@@ -516,33 +553,33 @@ priv fn init_wasm_builtins(
     bind_builtin_method(mut heap, wasm_obj, "compile", NAT_WASM_COMPILE, 1)
     bind_builtin_method(mut heap, wasm_obj, "instantiate", NAT_WASM_INSTANTIATE, 1)
 
-    init_wasm_error_ctor(mut heap, wasm_obj, global_obj, error_proto, err_ctor, "CompileError", "\0wasm_compile_err_proto", NAT_WASM_COMPILE_ERROR_CTOR)
-    init_wasm_error_ctor(mut heap, wasm_obj, global_obj, error_proto, err_ctor, "LinkError", "\0wasm_link_err_proto", NAT_WASM_LINK_ERROR_CTOR)
-    init_wasm_error_ctor(mut heap, wasm_obj, global_obj, error_proto, err_ctor, "RuntimeError", "\0wasm_runtime_err_proto", NAT_WASM_RUNTIME_ERROR_CTOR)
+    init_wasm_error_ctor(mut heap, wasm_obj, error_proto, err_ctor, "CompileError", .CompileError, NAT_WASM_COMPILE_ERROR_CTOR)
+    init_wasm_error_ctor(mut heap, wasm_obj, error_proto, err_ctor, "LinkError", .LinkError, NAT_WASM_LINK_ERROR_CTOR)
+    init_wasm_error_ctor(mut heap, wasm_obj, error_proto, err_ctor, "RuntimeError", .RuntimeError, NAT_WASM_RUNTIME_ERROR_CTOR)
 
-    let (mod_ctor, _) = init_wasm_class(mut heap, wasm_obj, global_obj, sym_to_string_tag, "Module", "WebAssembly.Module", "\0wasm_mod_proto", NAT_WASM_MODULE_CTOR, 1)
+    let (mod_ctor, _) = init_wasm_class(mut heap, wasm_obj, sym_to_string_tag, "Module", "WebAssembly.Module", .Module, NAT_WASM_MODULE_CTOR, 1)
     let mod_props = heap.ensure_fn_props(mod_ctor)
     bind_builtin_method(mut heap, mod_props, "exports", NAT_WASM_MODULE_EXPORTS, 1)
     bind_builtin_method(mut heap, mod_props, "imports", NAT_WASM_MODULE_IMPORTS, 1)
     bind_builtin_method(mut heap, mod_props, "customSections", NAT_WASM_MODULE_CUSTOM_SECTIONS, 2)
 
-    let (_, inst_proto) = init_wasm_class(mut heap, wasm_obj, global_obj, sym_to_string_tag, "Instance", "WebAssembly.Instance", "\0wasm_inst_proto", NAT_WASM_INSTANCE_CTOR, 1)
+    let (_, inst_proto) = init_wasm_class(mut heap, wasm_obj, sym_to_string_tag, "Instance", "WebAssembly.Instance", .Instance, NAT_WASM_INSTANCE_CTOR, 1)
     let inst_exp_get = heap.alloc_native_fn_meta(NAT_WASM_INSTANCE_EXPORTS_GET, "get exports", 0, false)
     heap_define_accessor(mut heap, inst_proto, "exports", .Getter, .Function(inst_exp_get), true)
 
-    let (_, mem_proto) = init_wasm_class(mut heap, wasm_obj, global_obj, sym_to_string_tag, "Memory", "WebAssembly.Memory", "\0wasm_mem_proto", NAT_WASM_MEMORY_CTOR, 1)
+    let (_, mem_proto) = init_wasm_class(mut heap, wasm_obj, sym_to_string_tag, "Memory", "WebAssembly.Memory", .Memory, NAT_WASM_MEMORY_CTOR, 1)
     let mem_buf_get = heap.alloc_native_fn_meta(NAT_WASM_MEMORY_BUFFER_GET, "get buffer", 0, false)
     heap_define_accessor(mut heap, mem_proto, "buffer", .Getter, .Function(mem_buf_get), true)
     bind_builtin_method(mut heap, mem_proto, "grow", NAT_WASM_MEMORY_GROW, 1)
 
-    let (_, tbl_proto) = init_wasm_class(mut heap, wasm_obj, global_obj, sym_to_string_tag, "Table", "WebAssembly.Table", "\0wasm_tbl_proto", NAT_WASM_TABLE_CTOR, 1)
+    let (_, tbl_proto) = init_wasm_class(mut heap, wasm_obj, sym_to_string_tag, "Table", "WebAssembly.Table", .Table, NAT_WASM_TABLE_CTOR, 1)
     let tbl_len_get = heap.alloc_native_fn_meta(NAT_WASM_TABLE_LENGTH_GET, "get length", 0, false)
     heap_define_accessor(mut heap, tbl_proto, "length", .Getter, .Function(tbl_len_get), true)
     bind_builtin_method(mut heap, tbl_proto, "get", NAT_WASM_TABLE_GET, 1)
     bind_builtin_method(mut heap, tbl_proto, "set", NAT_WASM_TABLE_SET, 1)
     bind_builtin_method(mut heap, tbl_proto, "grow", NAT_WASM_TABLE_GROW, 1)
 
-    let (_, glob_proto) = init_wasm_class(mut heap, wasm_obj, global_obj, sym_to_string_tag, "Global", "WebAssembly.Global", "\0wasm_glob_proto", NAT_WASM_GLOBAL_CTOR, 1)
+    let (_, glob_proto) = init_wasm_class(mut heap, wasm_obj, sym_to_string_tag, "Global", "WebAssembly.Global", .Global, NAT_WASM_GLOBAL_CTOR, 1)
     let glob_get = heap.alloc_native_fn_meta(NAT_WASM_GLOBAL_VALUE_GET, "get value", 0, false)
     let glob_set = heap.alloc_native_fn_meta(NAT_WASM_GLOBAL_VALUE_SET, "set value", 1, false)
     heap_define_accessor(mut heap, glob_proto, "value", .Getter, .Function(glob_get), true)
@@ -556,15 +593,8 @@ priv fn init_wasm_builtins(
 // Internal Prototype / Error / Value Conversion Helpers
 // =========================================================================
 
-priv fn wasm_get_proto(vm: Vm, key: str) -> ObjId {
-    if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Object(oid)) {
-        return oid
-    }
-    vm.object_proto
-}
-
-priv fn new_wasm_error(mut vm: Vm, proto_key: str, msg: str) -> Value {
-    let proto = wasm_get_proto(vm, proto_key)
+priv fn new_wasm_error(mut vm: Vm, proto_kind: WasmProtoKind, msg: str) -> Value {
+    let proto = wasm_proto_for(vm, proto_kind)
     let oid = vm.heap.alloc_object_with_proto(.Some(proto))
     vm.heap.set_prop(oid, "\0is_error", .Bool(true))
     vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
@@ -578,9 +608,9 @@ priv fn new_wasm_error(mut vm: Vm, proto_key: str, msg: str) -> Value {
 
 priv fn wasm_bridge_err_to_exec(mut vm: Vm, err: WasmBridgeError) -> ExecError {
     match err {
-        .CompileError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_compile_err_proto", msg))
-        .LinkError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", msg))
-        .RuntimeError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_runtime_err_proto", msg))
+        .CompileError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, .CompileError, msg))
+        .LinkError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, msg))
+        .RuntimeError(msg) => ExecError.JsThrow(new_wasm_error(mut vm, .RuntimeError, msg))
         .RangeError(msg) => ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", msg))
         .TypeError(msg) => ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", msg))
         .JsThrow(val) => ExecError.JsThrow(val)
@@ -594,26 +624,6 @@ priv fn wasm_kind_to_str(k: WasmExternKind) -> str {
         .Memory => "memory"
         .Global => "global"
     }
-}
-
-priv fn wasm_valtype_to_tag(t: WasmValType) -> u32 {
-    match t {
-        .I32 => 0u32
-        .I64 => 1u32
-        .F32 => 2u32
-        .F64 => 3u32
-        .FuncRef => 4u32
-        .ExternRef => 5u32
-    }
-}
-
-priv fn wasm_valtype_from_tag(tag: u32) -> WasmValType {
-    if tag == 1u32 { .I64 }
-    else if tag == 2u32 { .F32 }
-    else if tag == 3u32 { .F64 }
-    else if tag == 4u32 { .FuncRef }
-    else if tag == 5u32 { .ExternRef }
-    else { .I32 }
 }
 
 priv fn wasm_parse_valtype(s: str) -> Option<WasmValType> {
@@ -637,33 +647,36 @@ priv fn wasm_default_val(t: WasmValType) -> WasmVal {
     }
 }
 
-priv fn wasm_ensure_global_array(mut vm: Vm, key: str) -> ArrId {
-    if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Array(aid)) {
-        return aid
-    }
-    let aid = vm.heap.alloc_array()
-    vm.heap.bind_builtin_prop(vm.global_obj, key, .Array(aid), 8u8)
-    aid
-}
-
 priv fn wasm_intern_externref(mut vm: Vm, val: Value) -> Option<u32> {
-    if val is .Null || val is .Undefined {
-        return .None
-    }
-    let aid = wasm_ensure_global_array(mut vm, "\0wasm_externrefs")
-    let idx = vm.heap.array_len(aid).to_u32()
-    let _ = vm.heap.array_push(aid, val)
-    .Some(idx)
+    vm.heap.wasm_intern_externref(val)
 }
 
 priv fn wasm_lookup_externref(vm: Vm, idx: u32) -> Value {
-    if vm.heap.get_own_prop(vm.global_obj, "\0wasm_externrefs") is .Some(.Array(aid)) {
-        let u = idx.to_u64()
-        if u < vm.heap.array_len(aid) {
-            return vm.heap.array_get(aid, u)
-        }
+    vm.heap.wasm_lookup_externref(idx)
+}
+
+@inline(always)
+priv fn wasm_obj_widx(heap: Heap, oid: ObjId) -> Option<u64> {
+    let .Some(wid) = heap.obj_wasm(oid) else { return .None }
+    let widx = wid.raw.to_u64()
+    if widx < heap.wasm_objs.len() && heap.wasm_objs[widx].alive {
+        return .Some(widx)
     }
-    .Null
+    .None
+}
+
+@inline(always)
+priv fn wasm_val_widx(heap: Heap, val: Value) -> Option<(ObjId, u64)> {
+    let .Object(oid) = val else { return .None }
+    let .Some(widx) = wasm_obj_widx(heap, oid) else { return .None }
+    .Some((oid, widx))
+}
+
+priv fn wasm_is_module(heap: Heap, val: Value) -> bool {
+    if wasm_val_widx(heap, val) is .Some((_, widx)) {
+        return heap.wasm_objs[widx].data is .Module { .. }
+    }
+    false
 }
 
 priv fn wasm_extract_exported_func_info(vm: Vm, val: Value) -> Option<(WasmInstanceHandle, u32)> {
@@ -676,9 +689,11 @@ priv fn wasm_extract_exported_func_info(vm: Vm, val: Value) -> Option<(WasmInsta
         return .None
     }
     let .Some(.Object(meta_oid)) = vm.heap.functions[idx].bound_data else { return .None }
-    let .Some(.Number(inst_n)) = vm.heap.get_own_prop(meta_oid, "\0inst") else { return .None }
-    let .Some(.Number(fidx_n)) = vm.heap.get_own_prop(meta_oid, "\0idx") else { return .None }
-    .Some((WasmInstanceHandle { raw: inst_n.to_u32() }, fidx_n.to_u32()))
+    let .Some(widx) = wasm_obj_widx(vm.heap, meta_oid) else { return .None }
+    if vm.heap.wasm_objs[widx].data is .ExportFunc { inst, export_idx, .. } {
+        return .Some((inst, export_idx))
+    }
+    .None
 }
 
 /// Convert a JS `Value` to a `WasmVal` per W3C WebAssembly JS API `ToWebAssemblyValue`.
@@ -785,40 +800,15 @@ priv fn wasm_to_u32_limit(mut vm: Vm, val: Value, max_val: u32, label: str) -> u
     u
 }
 
-priv fn wasm_obj_brand(vm: Vm, val: Value, expected: str) -> Option<ObjId> {
-    let .Object(oid) = val else { return .None }
-    if vm.heap.get_own_prop(oid, "\0wasm_kind") is .Some(.Str(sid)) {
-        if vm.heap.get_str(sid) == expected {
-            return .Some(oid)
-        }
-    }
-    .None
-}
-
-priv fn wasm_read_u32_slot(vm: Vm, oid: ObjId, key: str) -> Option<u32> {
-    if vm.heap.get_own_prop(oid, key) is .Some(.Number(n)) {
-        return .Some(n.to_u32())
-    }
-    .None
-}
-
 // =========================================================================
 // Live `WebAssembly.Memory` <-> JS `ArrayBuffer` Synchronization
 // =========================================================================
 
-priv fn wasm_register_memory_obj(mut vm: Vm, mem_oid: ObjId) {
-    let aid = wasm_ensure_global_array(mut vm, "\0wasm_mem_list")
-    let _ = vm.heap.array_push(aid, .Object(mem_oid))
-}
-
 priv fn wasm_find_memory_obj(vm: Vm, handle: WasmMemoryHandle) -> Option<ObjId> {
-    if vm.heap.get_own_prop(vm.global_obj, "\0wasm_mem_list") is .Some(.Array(aid)) {
-        let n = vm.heap.array_len(aid)
-        for i in 0..n {
-            if vm.heap.array_get(aid, i) is .Object(oid) {
-                if wasm_read_u32_slot(vm, oid, "\0wasm_mem_id") is .Some(id) && id == handle.raw {
-                    return .Some(oid)
-                }
+    for oid in vm.heap.wasm_mem_objs {
+        if wasm_obj_widx(vm.heap, oid) is .Some(widx) {
+            if vm.heap.wasm_objs[widx].data is .Memory { handle: h, .. } && h.raw == handle.raw {
+                return .Some(oid)
             }
         }
     }
@@ -833,7 +823,7 @@ pub fn wasm_set_memory_buffer(mut vm: Vm, handle: WasmMemoryHandle, bid: BufferI
         vm.heap.array_buffers[bidx].non_detachable = true
     }
     if wasm_find_memory_obj(vm, handle) is .Some(oid) {
-        vm.heap.set_prop(oid, "\0wasm_mem_buf", .ArrayBuffer(bid))
+        vm.heap.set_wasm_memory_buffer_slot(oid, bid)
     }
 }
 
@@ -844,12 +834,12 @@ pub fn wasm_set_memory_buffer(mut vm: Vm, handle: WasmMemoryHandle, bid: BufferI
 priv fn construct_wasm_error(
     mut vm: Vm,
     fid: FnId,
-    proto_key: str,
+    proto_kind: WasmProtoKind,
     args: Vec<Value>,
     is_construct: bool,
     new_target: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let default_proto = wasm_get_proto(vm, proto_key)
+    let default_proto = wasm_proto_for(vm, proto_kind)
     let proto: ObjId = if is_construct && !new_target.strict_eq(.Function(fid), vm.heap) {
         let p = get_prototype_from_constructor(mut vm, new_target, "Error", .Object(default_proto))?
         match p {
@@ -885,34 +875,16 @@ priv fn construct_wasm_error(
 
 priv fn wasm_build_module_obj(
     mut vm: Vm,
-    compiled: WasmCompiledModule,
+    move compiled: WasmCompiledModule,
     proto: ObjId,
 ) -> Value {
     let oid = vm.heap.alloc_object_with_proto(.Some(proto))
-    let kind_sid = vm.heap.alloc_str("Module")
-    vm.heap.set_prop(oid, "\0wasm_kind", .Str(kind_sid))
-    vm.heap.set_prop(oid, "\0wasm_mod_id", .Number(compiled.handle.raw.to_f64()))
-
-    let exp_arr = vm.heap.alloc_array()
-    for e in compiled.exports {
-        let entry = vm.heap.alloc_object()
-        vm.heap.set_prop(entry, "name", .Str(vm.heap.alloc_str(e.name)))
-        vm.heap.set_prop(entry, "kind", .Str(vm.heap.alloc_str(wasm_kind_to_str(e.kind))))
-        vm.heap.array_push(exp_arr, .Object(entry))
-    }
-    vm.heap.set_prop(oid, "\0wasm_exports", .Array(exp_arr))
-
-    let imp_arr = vm.heap.alloc_array()
-    for imp in compiled.imports {
-        let entry = vm.heap.alloc_object()
-        vm.heap.set_prop(entry, "module", .Str(vm.heap.alloc_str(imp.module)))
-        vm.heap.set_prop(entry, "name", .Str(vm.heap.alloc_str(imp.name)))
-        vm.heap.set_prop(entry, "kind", .Str(vm.heap.alloc_str(wasm_kind_to_str(imp.kind))))
-        vm.heap.set_prop(entry, "\0vtype", .Number(wasm_valtype_to_tag(imp.val_type).to_f64()))
-        vm.heap.set_prop(entry, "\0mut", .Bool(imp.mutable))
-        vm.heap.array_push(imp_arr, .Object(entry))
-    }
-    vm.heap.set_prop(oid, "\0wasm_imports", .Array(imp_arr))
+    let wid = vm.heap.alloc_wasm_obj(.Module {
+        handle: compiled.handle
+        exports: move compiled.exports
+        imports: move compiled.imports
+    })
+    vm.heap.set_obj_slot(oid, .Wasm(wid))
     .Object(oid)
 }
 
@@ -927,61 +899,68 @@ priv fn wasm_compile_module_from_arg(
         .Ok(c) => c
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
-    wasm_build_module_obj(mut vm, cm, proto)
+    wasm_build_module_obj(mut vm, move cm, proto)
 }
 
 priv fn wasm_module_exports_static(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
     let arg = args.get_cloned(0) ?? .Undefined
-    let .Some(oid) = wasm_obj_brand(vm, arg, "Module") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, arg) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.exports: argument must be a WebAssembly.Module"))
     }
-    let out = vm.heap.alloc_array()
-    if vm.heap.get_own_prop(oid, "\0wasm_exports") is .Some(.Array(src_aid)) {
-        let n = vm.heap.array_len(src_aid)
-        for i in 0..n {
-            if vm.heap.array_get(src_aid, i) is .Object(eoid) {
-                let copy = vm.heap.alloc_object()
-                if vm.heap.get_own_prop(eoid, "name") is .Some(nv) { vm.heap.set_prop(copy, "name", nv) }
-                if vm.heap.get_own_prop(eoid, "kind") is .Some(kv) { vm.heap.set_prop(copy, "kind", kv) }
-                vm.heap.array_push(out, .Object(copy))
-            }
+    let exps: Vec<(str, WasmExternKind)> = match vm.heap.wasm_objs[widx].data {
+        .Module { exports, .. } => {
+            let v: Vec<(str, WasmExternKind)> = Vec.with_capacity(exports.len())
+            for e in exports { v.push((e.name.clone(), e.kind)) }
+            v
         }
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.exports: argument must be a WebAssembly.Module"))
+    }
+    let out = vm.heap.alloc_array()
+    for (name, kind) in exps {
+        let entry = vm.heap.alloc_object()
+        vm.heap.set_prop(entry, "name", .Str(vm.heap.alloc_str(name)))
+        vm.heap.set_prop(entry, "kind", .Str(vm.heap.alloc_str(wasm_kind_to_str(kind))))
+        let _ = vm.heap.array_push(out, .Object(entry))
     }
     .Array(out)
 }
 
 priv fn wasm_module_imports_static(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
     let arg = args.get_cloned(0) ?? .Undefined
-    let .Some(oid) = wasm_obj_brand(vm, arg, "Module") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, arg) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.imports: argument must be a WebAssembly.Module"))
     }
-    let out = vm.heap.alloc_array()
-    if vm.heap.get_own_prop(oid, "\0wasm_imports") is .Some(.Array(src_aid)) {
-        let n = vm.heap.array_len(src_aid)
-        for i in 0..n {
-            if vm.heap.array_get(src_aid, i) is .Object(ioid) {
-                let copy = vm.heap.alloc_object()
-                if vm.heap.get_own_prop(ioid, "module") is .Some(mv) { vm.heap.set_prop(copy, "module", mv) }
-                if vm.heap.get_own_prop(ioid, "name") is .Some(nv) { vm.heap.set_prop(copy, "name", nv) }
-                if vm.heap.get_own_prop(ioid, "kind") is .Some(kv) { vm.heap.set_prop(copy, "kind", kv) }
-                vm.heap.array_push(out, .Object(copy))
-            }
+    let imps: Vec<(str, str, WasmExternKind)> = match vm.heap.wasm_objs[widx].data {
+        .Module { imports, .. } => {
+            let v: Vec<(str, str, WasmExternKind)> = Vec.with_capacity(imports.len())
+            for imp in imports { v.push((imp.module.clone(), imp.name.clone(), imp.kind)) }
+            v
         }
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.imports: argument must be a WebAssembly.Module"))
+    }
+    let out = vm.heap.alloc_array()
+    for (mod_name, name, kind) in imps {
+        let entry = vm.heap.alloc_object()
+        vm.heap.set_prop(entry, "module", .Str(vm.heap.alloc_str(mod_name)))
+        vm.heap.set_prop(entry, "name", .Str(vm.heap.alloc_str(name)))
+        vm.heap.set_prop(entry, "kind", .Str(vm.heap.alloc_str(wasm_kind_to_str(kind))))
+        let _ = vm.heap.array_push(out, .Object(entry))
     }
     .Array(out)
 }
 
 priv fn wasm_module_custom_sections_static(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
     let arg = args.get_cloned(0) ?? .Undefined
-    let .Some(oid) = wasm_obj_brand(vm, arg, "Module") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, arg) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.customSections: argument 0 must be a WebAssembly.Module"))
     }
-    let .Some(mod_id) = wasm_read_u32_slot(vm, oid, "\0wasm_mod_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Module"))
+    let mod_handle = match vm.heap.wasm_objs[widx].data {
+        .Module { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Module.customSections: argument 0 must be a WebAssembly.Module"))
     }
     let name_arg = args.get_cloned(1) ?? .Undefined
     let sec_name = to_string_vm(mut vm, name_arg)?
-    let sections = match try WasmBridge.wasm_custom_sections(WasmModuleHandle { raw: mod_id }, sec_name) {
+    let sections = match try WasmBridge.wasm_custom_sections(mod_handle, sec_name) {
         .Ok(s) => s
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
@@ -1002,45 +981,39 @@ priv fn wasm_wrap_memory(mut vm: Vm, handle: WasmMemoryHandle, proto: ObjId) -> 
         return .Object(existing)
     }
     let oid = vm.heap.alloc_object_with_proto(.Some(proto))
-    vm.heap.set_prop(oid, "\0wasm_kind", .Str(vm.heap.alloc_str("Memory")))
-    vm.heap.set_prop(oid, "\0wasm_mem_id", .Number(handle.raw.to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_mem_buf", .Undefined)
-    wasm_register_memory_obj(mut vm, oid)
+    let wid = vm.heap.alloc_wasm_obj(.Memory { handle, buffer: .None })
+    vm.heap.set_obj_slot(oid, .Wasm(wid))
     .Object(oid)
 }
 
 priv fn wasm_wrap_table(mut vm: Vm, handle: WasmTableHandle, elem_type: WasmValType, proto: ObjId) -> Value {
     let oid = vm.heap.alloc_object_with_proto(.Some(proto))
-    vm.heap.set_prop(oid, "\0wasm_kind", .Str(vm.heap.alloc_str("Table")))
-    vm.heap.set_prop(oid, "\0wasm_tbl_id", .Number(handle.raw.to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_tbl_elem", .Number(wasm_valtype_to_tag(elem_type).to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_tbl_funcs", .Array(vm.heap.alloc_array()))
+    let wid = vm.heap.alloc_wasm_obj(.Table { handle, elem_type })
+    vm.heap.set_obj_slot(oid, .Wasm(wid))
     .Object(oid)
 }
 
 priv fn wasm_wrap_global(mut vm: Vm, handle: WasmGlobalHandle, val_type: WasmValType, mutable: bool, proto: ObjId) -> Value {
     let oid = vm.heap.alloc_object_with_proto(.Some(proto))
-    vm.heap.set_prop(oid, "\0wasm_kind", .Str(vm.heap.alloc_str("Global")))
-    vm.heap.set_prop(oid, "\0wasm_glob_id", .Number(handle.raw.to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_glob_vtype", .Number(wasm_valtype_to_tag(val_type).to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_glob_mut", .Bool(mutable))
+    let wid = vm.heap.alloc_wasm_obj(.Global { handle, val_type, mutable })
+    vm.heap.set_obj_slot(oid, .Wasm(wid))
     .Object(oid)
 }
 
-priv fn wasm_wrap_exported_func(mut vm: Vm, inst_handle: WasmInstanceHandle, exp: WasmExportBinding) -> Value {
-    let meta = vm.heap.alloc_object()
-    vm.heap.set_prop(meta, "\0inst", .Number(inst_handle.raw.to_f64()))
-    vm.heap.set_prop(meta, "\0idx", .Number(exp.handle.to_f64()))
-    let params_arr = vm.heap.alloc_array()
-    for pt in exp.param_types {
-        vm.heap.array_push(params_arr, .Number(wasm_valtype_to_tag(pt).to_f64()))
-    }
-    vm.heap.set_prop(meta, "\0params", .Array(params_arr))
-    let results_arr = vm.heap.alloc_array()
-    for rt in exp.result_types {
-        vm.heap.array_push(results_arr, .Number(wasm_valtype_to_tag(rt).to_f64()))
-    }
-    vm.heap.set_prop(meta, "\0results", .Array(results_arr))
+priv fn wasm_wrap_exported_func(
+    mut vm: Vm,
+    inst_handle: WasmInstanceHandle,
+    inst_oid: ObjId,
+    exp: WasmExportBinding,
+) -> Value {
+    let meta = vm.heap.alloc_object_with_proto(.None)
+    let wid = vm.heap.alloc_wasm_obj(.ExportFunc {
+        inst: inst_handle
+        inst_obj: inst_oid
+        export_idx: exp.handle
+        param_types: exp.param_types.clone()
+    })
+    vm.heap.set_obj_slot(meta, .Wasm(wid))
     let fid = vm.heap.alloc_bound_native_fn(NAT_WASM_EXPORTED_FUNC, exp.name, .Some(.Object(meta)))
     vm.heap.functions[fid.raw.to_u64()].arity = .Some(exp.param_types.len().to_u32())
     vm.heap.functions[fid.raw.to_u64()].is_constructor = false
@@ -1049,103 +1022,105 @@ priv fn wasm_wrap_exported_func(mut vm: Vm, inst_handle: WasmInstanceHandle, exp
 
 priv fn wasm_collect_single_import(
     mut vm: Vm,
-    mod_name: str,
-    imp_name: str,
-    kind_str: str,
-    vtype_tag: u32,
-    is_mut: bool,
+    imp: WasmImportDesc,
     val: Value,
 ) -> WasmImportBinding needs { HostBridge, WasmBridge } fails { ExecError } {
-    if kind_str == "function" {
-        if wasm_extract_exported_func_info(vm, val) is .Some((ih, fidx)) {
-            return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .WasmFunc(ih, fidx) }
-        }
-        if is_callable_value(vm, val) {
-            return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .HostFunc(val) }
-        }
-        fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "import $mod_name.$imp_name must be a function"))
-    }
-    if kind_str == "memory" {
-        if wasm_obj_brand(vm, val, "Memory") is .Some(moid) {
-            if wasm_read_u32_slot(vm, moid, "\0wasm_mem_id") is .Some(mid) {
-                return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Memory(WasmMemoryHandle { raw: mid }) }
+    let mod_name = imp.module
+    let imp_name = imp.name
+    match imp.kind {
+        .Function => {
+            if wasm_extract_exported_func_info(vm, val) is .Some((ih, fidx)) {
+                return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .WasmFunc(ih, fidx) }
             }
-        }
-        fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "import $mod_name.$imp_name must be a WebAssembly.Memory"))
-    }
-    if kind_str == "table" {
-        if wasm_obj_brand(vm, val, "Table") is .Some(toid) {
-            if wasm_read_u32_slot(vm, toid, "\0wasm_tbl_id") is .Some(tid) {
-                return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Table(WasmTableHandle { raw: tid }) }
+            if is_callable_value(vm, val) {
+                return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .HostFunc(val) }
             }
+            fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "import $mod_name.$imp_name must be a function"))
         }
-        fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "import $mod_name.$imp_name must be a WebAssembly.Table"))
-    }
-    // kind_str == "global"
-    if wasm_obj_brand(vm, val, "Global") is .Some(goid) {
-        if wasm_read_u32_slot(vm, goid, "\0wasm_glob_id") is .Some(gid) {
-            return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Global(WasmGlobalHandle { raw: gid }) }
+        .Memory => {
+            if wasm_val_widx(vm.heap, val) is .Some((_, widx)) {
+                if vm.heap.wasm_objs[widx].data is .Memory { handle, .. } {
+                    return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Memory(handle) }
+                }
+            }
+            fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "import $mod_name.$imp_name must be a WebAssembly.Memory"))
+        }
+        .Table => {
+            if wasm_val_widx(vm.heap, val) is .Some((_, widx)) {
+                if vm.heap.wasm_objs[widx].data is .Table { handle, .. } {
+                    return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Table(handle) }
+                }
+            }
+            fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "import $mod_name.$imp_name must be a WebAssembly.Table"))
+        }
+        .Global => {
+            if wasm_val_widx(vm.heap, val) is .Some((_, widx)) {
+                if vm.heap.wasm_objs[widx].data is .Global { handle, .. } {
+                    return WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Global(handle) }
+                }
+            }
+            if imp.mutable || val is .Undefined {
+                fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "import $mod_name.$imp_name must be a WebAssembly.Global"))
+            }
+            let wv = wasm_js_to_val(mut vm, val, imp.val_type)?
+            let gh = match try WasmBridge.wasm_global_new(imp.val_type, false, wv) {
+                .Ok(h) => h
+                .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
+            }
+            WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Global(gh) }
         }
     }
-    if is_mut || val is .Undefined {
-        fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "import $mod_name.$imp_name must be a WebAssembly.Global"))
-    }
-    let vt = wasm_valtype_from_tag(vtype_tag)
-    let wv = wasm_js_to_val(mut vm, val, vt)?
-    let gh = match try WasmBridge.wasm_global_new(vt, false, wv) {
-        .Ok(h) => h
-        .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
-    }
-    WasmImportBinding { module: mod_name.clone(), name: imp_name.clone(), val: .Global(gh) }
 }
 
 priv fn wasm_collect_imports(
     mut vm: Vm,
-    mod_oid: ObjId,
+    mod_widx: u64,
     import_obj: Value,
-) -> Vec<WasmImportBinding> needs { HostBridge, WasmBridge } fails { ExecError } {
+) -> (Vec<WasmImportBinding>, Vec<Value>) needs { HostBridge, WasmBridge } fails { ExecError } {
     if !(import_obj is .Undefined) && !is_js_object_like(import_obj) {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "importObject must be an object"))
     }
     let out: Vec<WasmImportBinding> = []
-    let .Some(.Array(imp_aid)) = vm.heap.get_own_prop(mod_oid, "\0wasm_imports") else { return out }
-    let n = vm.heap.array_len(imp_aid)
-    if n == 0 {
-        return out
+    let imported_objs: Vec<Value> = []
+    let imps: Vec<WasmImportDesc> = match vm.heap.wasm_objs[mod_widx].data {
+        .Module { imports, .. } => {
+            let v: Vec<WasmImportDesc> = Vec.with_capacity(imports.len())
+            for imp in imports {
+                v.push(WasmImportDesc {
+                    module: imp.module.clone()
+                    name: imp.name.clone()
+                    kind: imp.kind
+                    val_type: imp.val_type
+                    mutable: imp.mutable
+                })
+            }
+            v
+        }
+        _ => return (move out, move imported_objs)
+    }
+    if imps.is_empty() {
+        return (move out, move imported_objs)
     }
     if import_obj is .Undefined {
-        fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "missing importObject for module with imports"))
+        fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "missing importObject for module with imports"))
     }
-    for i in 0..n {
-        let .Object(ioid) = vm.heap.array_get(imp_aid, i) else { continue }
-        let mod_name = match vm.heap.get_own_prop(ioid, "module") {
-            .Some(.Str(s)) => vm.heap.get_str(s)
-            _ => ""
-        }
-        let imp_name = match vm.heap.get_own_prop(ioid, "name") {
-            .Some(.Str(s)) => vm.heap.get_str(s)
-            _ => ""
-        }
-        let kind_str = match vm.heap.get_own_prop(ioid, "kind") {
-            .Some(.Str(s)) => vm.heap.get_str(s)
-            _ => "function"
-        }
-        let vtype_tag = wasm_read_u32_slot(vm, ioid, "\0vtype") ?? 0u32
-        let is_mut = match vm.heap.get_own_prop(ioid, "\0mut") {
-            .Some(.Bool(b)) => b
-            _ => false
-        }
+    for imp in imps {
+        let mod_name = imp.module.clone()
+        let imp_name = imp.name.clone()
         let ns_val = get_member(mut vm, import_obj, mod_name)?
         if !is_js_object_like(ns_val) {
-            fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "missing import module: $mod_name"))
+            fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "missing import module: $mod_name"))
         }
         let item_val = get_member(mut vm, ns_val, imp_name)?
         if item_val is .Undefined {
-            fail ExecError.JsThrow(new_wasm_error(mut vm, "\0wasm_link_err_proto", "missing import: $mod_name.$imp_name"))
+            fail ExecError.JsThrow(new_wasm_error(mut vm, .LinkError, "missing import: $mod_name.$imp_name"))
         }
-        out.push(wasm_collect_single_import(mut vm, mod_name, imp_name, kind_str, vtype_tag, is_mut, item_val)?)
+        out.push(wasm_collect_single_import(mut vm, imp, item_val)?)
+        if item_val.to_nan().is_gc_ref() {
+            imported_objs.push(item_val)
+        }
     }
-    out
+    (move out, move imported_objs)
 }
 
 priv fn wasm_instantiate_module_obj(
@@ -1154,29 +1129,31 @@ priv fn wasm_instantiate_module_obj(
     import_obj: Value,
     inst_proto: ObjId,
 ) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(mod_oid) = wasm_obj_brand(vm, mod_val, "Module") else {
+    let .Some((_, mod_widx)) = wasm_val_widx(vm.heap, mod_val) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Instance: argument 0 must be a WebAssembly.Module"))
     }
-    let .Some(mod_id) = wasm_read_u32_slot(vm, mod_oid, "\0wasm_mod_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Module"))
+    let mod_handle = match vm.heap.wasm_objs[mod_widx].data {
+        .Module { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Instance: argument 0 must be a WebAssembly.Module"))
     }
-    let imports = wasm_collect_imports(mut vm, mod_oid, import_obj)?
-    let inst_res = try WasmBridge.wasm_instantiate(mut vm, WasmModuleHandle { raw: mod_id }, imports)
+    let (imports, imported_objs) = wasm_collect_imports(mut vm, mod_widx, import_obj)?
+    let inst_res = try WasmBridge.wasm_instantiate(mut vm, mod_handle, imports)
     let inst = match move inst_res {
         .Ok(r) => r
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
 
+    let inst_oid = vm.heap.alloc_object_with_proto(.Some(inst_proto))
     let exports_oid = vm.heap.alloc_object_with_proto(.None)
-    let mem_proto = wasm_get_proto(vm, "\0wasm_mem_proto")
-    let tbl_proto = wasm_get_proto(vm, "\0wasm_tbl_proto")
-    let glob_proto = wasm_get_proto(vm, "\0wasm_glob_proto")
+    let mem_proto = wasm_proto_for(vm, .Memory)
+    let tbl_proto = wasm_proto_for(vm, .Table)
+    let glob_proto = wasm_proto_for(vm, .Global)
     let ro_meta = PropMeta { writable: false, enumerable: true, configurable: false }
 
     for exp in inst.exports {
         let exp_name = exp.name.clone()
         let exp_val: Value = match exp.kind {
-            .Function => wasm_wrap_exported_func(mut vm, inst.handle, exp)
+            .Function => wasm_wrap_exported_func(mut vm, inst.handle, inst_oid, exp)
             .Memory => wasm_wrap_memory(mut vm, WasmMemoryHandle { raw: exp.handle }, mem_proto)
             .Table => wasm_wrap_table(mut vm, WasmTableHandle { raw: exp.handle }, exp.val_type, tbl_proto)
             .Global => wasm_wrap_global(mut vm, WasmGlobalHandle { raw: exp.handle }, exp.val_type, exp.mutable, glob_proto)
@@ -1186,11 +1163,9 @@ priv fn wasm_instantiate_module_obj(
     }
     vm.heap.objects[exports_oid.raw.to_u64()].extensible = false
 
-    let oid = vm.heap.alloc_object_with_proto(.Some(inst_proto))
-    vm.heap.set_prop(oid, "\0wasm_kind", .Str(vm.heap.alloc_str("Instance")))
-    vm.heap.set_prop(oid, "\0wasm_inst_id", .Number(inst.handle.raw.to_f64()))
-    vm.heap.set_prop(oid, "\0wasm_exports_obj", .Object(exports_oid))
-    .Object(oid)
+    let inst_wid = vm.heap.alloc_wasm_instance_obj(exports_oid, move imported_objs)
+    vm.heap.set_obj_slot(inst_oid, .Wasm(inst_wid))
+    .Object(inst_oid)
 }
 
 priv fn wasm_call_exported_func(
@@ -1201,25 +1176,19 @@ priv fn wasm_call_exported_func(
     let .Some(.Object(meta_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly exported function"))
     }
-    let .Some(inst_id) = wasm_read_u32_slot(vm, meta_oid, "\0inst") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly instance handle"))
+    let .Some(widx) = wasm_obj_widx(vm.heap, meta_oid) else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly exported function"))
     }
-    let .Some(export_idx) = wasm_read_u32_slot(vm, meta_oid, "\0idx") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly export index"))
+    let (inst_handle, export_idx, ptypes) = match vm.heap.wasm_objs[widx].data {
+        .ExportFunc { inst, export_idx, param_types, .. } => (inst, export_idx, param_types.clone())
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly exported function"))
     }
-    let wasm_args: Vec<WasmVal> = []
-    if vm.heap.get_own_prop(meta_oid, "\0params") is .Some(.Array(paid)) {
-        let n = vm.heap.array_len(paid)
-        for i in 0..n {
-            let tag = match vm.heap.array_get(paid, i) {
-                .Number(t) => t.to_u32()
-                _ => 0u32
-            }
-            let arg_v = args.get_cloned(i) ?? .Undefined
-            wasm_args.push(wasm_js_to_val(mut vm, arg_v, wasm_valtype_from_tag(tag))?)
-        }
+    let wasm_args: Vec<WasmVal> = Vec.with_capacity(ptypes.len())
+    for i in 0..ptypes.len() {
+        let arg_v = args.get_cloned(i) ?? .Undefined
+        wasm_args.push(wasm_js_to_val(mut vm, arg_v, ptypes[i])?)
     }
-    let call_res = try WasmBridge.wasm_call_export(mut vm, WasmInstanceHandle { raw: inst_id }, export_idx, wasm_args)
+    let call_res = try WasmBridge.wasm_call_export(mut vm, inst_handle, export_idx, wasm_args)
     let results = match move call_res {
         .Ok(r) => r
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
@@ -1233,7 +1202,7 @@ priv fn wasm_call_exported_func(
     let out_arr = vm.heap.alloc_array()
     for rv in results {
         let jv = wasm_val_to_js(mut vm, rv)
-        vm.heap.array_push(out_arr, jv)
+        let _ = vm.heap.array_push(out_arr, jv)
     }
     .Array(out_arr)
 }
@@ -1274,18 +1243,18 @@ priv fn wasm_construct_memory(
 }
 
 priv fn wasm_memory_buffer_get(mut vm: Vm, receiver: Value) -> Value needs { WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Memory") else {
+    let .Some((oid, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Memory.prototype.buffer called on incompatible receiver"))
     }
-    let .Some(mid) = wasm_read_u32_slot(vm, oid, "\0wasm_mem_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Memory"))
+    let (handle, cached_buf) = match vm.heap.wasm_objs[widx].data {
+        .Memory { handle, buffer } => (handle, buffer)
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Memory.prototype.buffer called on incompatible receiver"))
     }
-    let handle = WasmMemoryHandle { raw: mid }
     let byte_len = match try WasmBridge.wasm_memory_byte_length(handle) {
         .Ok(n) => n
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
-    if vm.heap.get_own_prop(oid, "\0wasm_mem_buf") is .Some(.ArrayBuffer(bid)) {
+    if cached_buf is .Some(bid) {
         let bidx = bid.raw.to_u64()
         if bidx < vm.heap.array_buffers.len()
             && vm.heap.array_buffers[bidx].alive
@@ -1303,20 +1272,20 @@ priv fn wasm_memory_buffer_get(mut vm: Vm, receiver: Value) -> Value needs { Was
     if nbidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[nbidx].alive {
         vm.heap.array_buffers[nbidx].non_detachable = true
     }
-    vm.heap.set_prop(oid, "\0wasm_mem_buf", .ArrayBuffer(new_bid))
+    vm.heap.set_wasm_memory_buffer_slot(oid, new_bid)
     .ArrayBuffer(new_bid)
 }
 
 priv fn wasm_memory_grow_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Memory") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Memory.prototype.grow called on incompatible receiver"))
     }
-    let .Some(mid) = wasm_read_u32_slot(vm, oid, "\0wasm_mem_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Memory"))
+    let handle = match vm.heap.wasm_objs[widx].data {
+        .Memory { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Memory.prototype.grow called on incompatible receiver"))
     }
     let delta_val = args.get_cloned(0) ?? .Undefined
     let delta = wasm_to_u32_limit(mut vm, delta_val, WASM_MAX_MEMORY_PAGES, "delta")?
-    let handle = WasmMemoryHandle { raw: mid }
     let prev = match try WasmBridge.wasm_memory_grow(mut vm, handle, delta) {
         .Ok(p) => p
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
@@ -1373,41 +1342,22 @@ priv fn wasm_construct_table(
                 fail wasm_bridge_err_to_exec(mut vm, e)
             }
             if tbl_val is .Object(toid) {
-                wasm_table_cache_js_slot(mut vm, toid, i, args[1])
+                vm.heap.wasm_table_set_js_slot(toid, i, args[1])
             }
         }
     }
     tbl_val
 }
 
-priv fn wasm_table_cache_js_slot(mut vm: Vm, toid: ObjId, index: u32, val: Value) {
-    if vm.heap.get_own_prop(toid, "\0wasm_tbl_funcs") is .Some(.Array(aid)) {
-        let idx = index.to_u64()
-        while vm.heap.array_len(aid) <= idx {
-            let _ = vm.heap.array_push(aid, .Null)
-        }
-        vm.heap.array_set(aid, idx, val)
-    }
-}
-
-priv fn wasm_table_get_js_slot(vm: Vm, toid: ObjId, index: u32) -> Option<Value> {
-    if vm.heap.get_own_prop(toid, "\0wasm_tbl_funcs") is .Some(.Array(aid)) {
-        let idx = index.to_u64()
-        if idx < vm.heap.array_len(aid) {
-            return .Some(vm.heap.array_get(aid, idx))
-        }
-    }
-    .None
-}
-
 priv fn wasm_table_length_get(mut vm: Vm, receiver: Value) -> Value needs { WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Table") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.length called on incompatible receiver"))
     }
-    let .Some(tid) = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Table"))
+    let handle = match vm.heap.wasm_objs[widx].data {
+        .Table { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.length called on incompatible receiver"))
     }
-    let len = match try WasmBridge.wasm_table_length(WasmTableHandle { raw: tid }) {
+    let len = match try WasmBridge.wasm_table_length(handle) {
         .Ok(n) => n
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
@@ -1415,20 +1365,21 @@ priv fn wasm_table_length_get(mut vm: Vm, receiver: Value) -> Value needs { Wasm
 }
 
 priv fn wasm_table_get_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Table") else {
+    let .Some((oid, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.get called on incompatible receiver"))
     }
-    let .Some(tid) = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Table"))
+    let handle = match vm.heap.wasm_objs[widx].data {
+        .Table { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.get called on incompatible receiver"))
     }
     let idx_val = args.get_cloned(0) ?? .Undefined
     let index = wasm_to_u32_limit(mut vm, idx_val, WASM_MAX_TABLE_ENTRIES, "index")?
-    let wv = match try WasmBridge.wasm_table_get(WasmTableHandle { raw: tid }, index) {
+    let wv = match try WasmBridge.wasm_table_get(handle, index) {
         .Ok(v) => v
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
     if wv is .FuncRef(.Some(_)) {
-        if wasm_table_get_js_slot(vm, oid, index) is .Some(cached) && !(cached is .Null) {
+        if vm.heap.wasm_table_get_js_slot(oid, index) is .Some(cached) && !(cached is .Null) {
             return cached
         }
     }
@@ -1436,34 +1387,32 @@ priv fn wasm_table_get_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -> 
 }
 
 priv fn wasm_table_set_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Table") else {
+    let .Some((oid, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.set called on incompatible receiver"))
     }
-    let .Some(tid) = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Table"))
+    let (handle, elem_type) = match vm.heap.wasm_objs[widx].data {
+        .Table { handle, elem_type } => (handle, elem_type)
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.set called on incompatible receiver"))
     }
-    let elem_tag = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_elem") ?? 4u32
-    let elem_type = wasm_valtype_from_tag(elem_tag)
     let idx_val = args.get_cloned(0) ?? .Undefined
     let index = wasm_to_u32_limit(mut vm, idx_val, WASM_MAX_TABLE_ENTRIES, "index")?
     let val = args.get_cloned(1) ?? .Null
     let wv = wasm_js_to_val(mut vm, val, elem_type)?
-    if (try WasmBridge.wasm_table_set(WasmTableHandle { raw: tid }, index, wv)) is .Err(e) {
+    if (try WasmBridge.wasm_table_set(handle, index, wv)) is .Err(e) {
         fail wasm_bridge_err_to_exec(mut vm, e)
     }
-    wasm_table_cache_js_slot(mut vm, oid, index, if val is .Undefined { .Null } else { val })
+    vm.heap.wasm_table_set_js_slot(oid, index, if val is .Undefined { .Null } else { val })
     .Undefined
 }
 
 priv fn wasm_table_grow_method(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Table") else {
+    let .Some((oid, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.grow called on incompatible receiver"))
     }
-    let .Some(tid) = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Table"))
+    let (handle, elem_type) = match vm.heap.wasm_objs[widx].data {
+        .Table { handle, elem_type } => (handle, elem_type)
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Table.prototype.grow called on incompatible receiver"))
     }
-    let elem_tag = wasm_read_u32_slot(vm, oid, "\0wasm_tbl_elem") ?? 4u32
-    let elem_type = wasm_valtype_from_tag(elem_tag)
     let delta_val = args.get_cloned(0) ?? .Undefined
     let delta = wasm_to_u32_limit(mut vm, delta_val, WASM_MAX_TABLE_ENTRIES, "delta")?
     let init_js = args.get_cloned(1) ?? .Undefined
@@ -1472,13 +1421,13 @@ priv fn wasm_table_grow_method(mut vm: Vm, receiver: Value, args: Vec<Value>) ->
     } else {
         wasm_js_to_val(mut vm, init_js, elem_type)?
     }
-    let prev = match try WasmBridge.wasm_table_grow(WasmTableHandle { raw: tid }, delta, init_wv) {
+    let prev = match try WasmBridge.wasm_table_grow(handle, delta, init_wv) {
         .Ok(p) => p
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
     if !(init_js is .Undefined) {
         for i in 0..delta {
-            wasm_table_cache_js_slot(mut vm, oid, prev + i, init_js)
+            vm.heap.wasm_table_set_js_slot(oid, prev + i, init_js)
         }
     }
     .Number(prev.to_f64())
@@ -1517,13 +1466,14 @@ priv fn wasm_construct_global(
 }
 
 priv fn wasm_global_value_get(mut vm: Vm, receiver: Value) -> Value needs { WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Global") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Global.prototype.value called on incompatible receiver"))
     }
-    let .Some(gid) = wasm_read_u32_slot(vm, oid, "\0wasm_glob_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Global"))
+    let handle = match vm.heap.wasm_objs[widx].data {
+        .Global { handle, .. } => handle
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Global.prototype.value called on incompatible receiver"))
     }
-    let wv = match try WasmBridge.wasm_global_get(WasmGlobalHandle { raw: gid }) {
+    let wv = match try WasmBridge.wasm_global_get(handle) {
         .Ok(v) => v
         .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e)
     }
@@ -1531,24 +1481,19 @@ priv fn wasm_global_value_get(mut vm: Vm, receiver: Value) -> Value needs { Wasm
 }
 
 priv fn wasm_global_value_set(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
-    let .Some(oid) = wasm_obj_brand(vm, receiver, "Global") else {
+    let .Some((_, widx)) = wasm_val_widx(vm.heap, receiver) else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Global.prototype.value called on incompatible receiver"))
     }
-    let .Some(gid) = wasm_read_u32_slot(vm, oid, "\0wasm_glob_id") else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WebAssembly.Global"))
-    }
-    let is_mut = match vm.heap.get_own_prop(oid, "\0wasm_glob_mut") {
-        .Some(.Bool(b)) => b
-        _ => false
+    let (handle, val_type, is_mut) = match vm.heap.wasm_objs[widx].data {
+        .Global { handle, val_type, mutable } => (handle, val_type, mutable)
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Global.prototype.value called on incompatible receiver"))
     }
     if !is_mut {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot modify immutable WebAssembly.Global"))
     }
-    let vtype_tag = wasm_read_u32_slot(vm, oid, "\0wasm_glob_vtype") ?? 0u32
-    let val_type = wasm_valtype_from_tag(vtype_tag)
     let new_v = args.get_cloned(0) ?? .Undefined
     let wv = wasm_js_to_val(mut vm, new_v, val_type)?
-    if (try WasmBridge.wasm_global_set(WasmGlobalHandle { raw: gid }, wv)) is .Err(e) {
+    if (try WasmBridge.wasm_global_set(handle, wv)) is .Err(e) {
         fail wasm_bridge_err_to_exec(mut vm, e)
     }
     .Undefined
@@ -1566,7 +1511,7 @@ priv fn wasm_rejected_promise(mut vm: Vm, reason: Value) -> Value {
 
 priv fn wasm_compile_async(mut vm: Vm, args: Vec<Value>) -> Value needs { WasmBridge } fails { ExecError } {
     let arg = args.get_cloned(0) ?? .Undefined
-    let mod_proto = wasm_get_proto(vm, "\0wasm_mod_proto")
+    let mod_proto = wasm_proto_for(vm, .Module)
     match try wasm_compile_module_from_arg(mut vm, arg, mod_proto) {
         .Ok(mod_val) => new_fulfilled_promise(mut vm, mod_val)
         .Err(.JsThrow(reason)) => wasm_rejected_promise(mut vm, reason)
@@ -1577,16 +1522,16 @@ priv fn wasm_compile_async(mut vm: Vm, args: Vec<Value>) -> Value needs { WasmBr
 priv fn wasm_instantiate_async(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
     let first = args.get_cloned(0) ?? .Undefined
     let import_obj = args.get_cloned(1) ?? .Undefined
-    let inst_proto = wasm_get_proto(vm, "\0wasm_inst_proto")
+    let inst_proto = wasm_proto_for(vm, .Instance)
 
-    if wasm_obj_brand(vm, first, "Module").is_some() {
+    if wasm_is_module(vm.heap, first) {
         return match try wasm_instantiate_module_obj(mut vm, first, import_obj, inst_proto) {
             .Ok(inst_val) => new_fulfilled_promise(mut vm, inst_val)
             .Err(.JsThrow(reason)) => wasm_rejected_promise(mut vm, reason)
             .Err(.VmError(e)) => fail ExecError.VmError(e)
         }
     }
-    let mod_proto = wasm_get_proto(vm, "\0wasm_mod_proto")
+    let mod_proto = wasm_proto_for(vm, .Module)
     let mod_val = match try wasm_compile_module_from_arg(mut vm, first, mod_proto) {
         .Ok(mv) => mv
         .Err(.JsThrow(reason)) => return wasm_rejected_promise(mut vm, reason)
@@ -1611,9 +1556,9 @@ priv fn wasm_resolve_ctor_proto(
     mut vm: Vm,
     fid: FnId,
     new_target: Value,
-    proto_key: str,
+    proto_kind: WasmProtoKind,
 ) -> ObjId needs { HostBridge } fails { ExecError } {
-    let default_proto = wasm_get_proto(vm, proto_key)
+    let default_proto = wasm_proto_for(vm, proto_kind)
     if new_target.strict_eq(.Function(fid), vm.heap) {
         return default_proto
     }
@@ -1633,37 +1578,37 @@ priv fn dispatch_wasm_ctor(
     new_target: Value,
 ) -> Value needs { HostBridge, WasmBridge } fails { ExecError } {
     if native_id == NAT_WASM_COMPILE_ERROR_CTOR {
-        return construct_wasm_error(mut vm, fid, "\0wasm_compile_err_proto", args, is_construct, new_target)?
+        return construct_wasm_error(mut vm, fid, .CompileError, args, is_construct, new_target)?
     }
     if native_id == NAT_WASM_LINK_ERROR_CTOR {
-        return construct_wasm_error(mut vm, fid, "\0wasm_link_err_proto", args, is_construct, new_target)?
+        return construct_wasm_error(mut vm, fid, .LinkError, args, is_construct, new_target)?
     }
     if native_id == NAT_WASM_RUNTIME_ERROR_CTOR {
-        return construct_wasm_error(mut vm, fid, "\0wasm_runtime_err_proto", args, is_construct, new_target)?
+        return construct_wasm_error(mut vm, fid, .RuntimeError, args, is_construct, new_target)?
     }
     if !is_construct {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly constructor requires 'new'"))
     }
     if native_id == NAT_WASM_MODULE_CTOR {
-        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, "\0wasm_mod_proto")?
+        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, .Module)?
         let arg = args.get_cloned(0) ?? .Undefined
         return wasm_compile_module_from_arg(mut vm, arg, proto)?
     }
     if native_id == NAT_WASM_INSTANCE_CTOR {
-        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, "\0wasm_inst_proto")?
+        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, .Instance)?
         let mod_arg = args.get_cloned(0) ?? .Undefined
         let imp_arg = args.get_cloned(1) ?? .Undefined
         return wasm_instantiate_module_obj(mut vm, mod_arg, imp_arg, proto)?
     }
     if native_id == NAT_WASM_MEMORY_CTOR {
-        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, "\0wasm_mem_proto")?
+        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, .Memory)?
         return wasm_construct_memory(mut vm, args, proto)?
     }
     if native_id == NAT_WASM_TABLE_CTOR {
-        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, "\0wasm_tbl_proto")?
+        let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, .Table)?
         return wasm_construct_table(mut vm, args, proto)?
     }
-    let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, "\0wasm_glob_proto")?
+    let proto = wasm_resolve_ctor_proto(mut vm, fid, new_target, .Global)?
     wasm_construct_global(mut vm, args, proto)?
 }
 
@@ -1697,10 +1642,13 @@ priv fn dispatch_wasm_native(
         return wasm_module_custom_sections_static(mut vm, args)?
     }
     if native_id == NAT_WASM_INSTANCE_EXPORTS_GET {
-        let .Some(oid) = wasm_obj_brand(vm, receiver, "Instance") else {
+        let .Some((_, widx)) = wasm_val_widx(vm.heap, receiver) else {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Instance.prototype.exports called on incompatible receiver"))
         }
-        return vm.heap.get_own_prop(oid, "\0wasm_exports_obj") ?? .Undefined
+        if vm.heap.wasm_objs[widx].data is .Instance { exports_obj } {
+            return .Object(exports_obj)
+        }
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WebAssembly.Instance.prototype.exports called on incompatible receiver"))
     }
     if native_id == NAT_WASM_MEMORY_BUFFER_GET {
         return wasm_memory_buffer_get(mut vm, receiver)?

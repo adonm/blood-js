@@ -4606,3 +4606,229 @@ test "Test262 burndown: __proto__ literals, super base order, BigInt loops, priv
     let async_out = (try vm.eval_standalone("fromAsyncOut")).ok() ?? .Undefined
     assert async_out.to_display(vm.heap) == "RangeError"
 }
+
+test "ObjSlot minor and full GC tracing, write barriers, reclamation, and freelist reuse" {
+    let h = Heap.new()
+    h.building_builtins = false
+
+    // 1. Date inline slot: survives minor/full GC when rooted, does not set OBJ_FLAG_HAS_SLOT, resets on death
+    let date_live = h.alloc_object()
+    h.set_obj_date_ms(date_live, 1700000000000.0)
+    assert (h.objects[date_live.raw.to_u64()].obj_flags & OBJ_FLAG_HAS_SLOT) == 0u16
+    assert h.obj_date_ms(date_live) == .Some(1700000000000.0)
+    let date_dead = h.alloc_object()
+    h.set_obj_date_ms(date_dead, 42.0)
+    let _ = h.collect_minor_nursery([.Object(date_live)], [])
+    assert h.obj_date_ms(date_live) == .Some(1700000000000.0)
+    assert h.obj_date_ms(date_dead).is_none()
+
+    // 2. UrlParams: young live traces owner_url; old->young set_obj_url_params barrier + prev slot release;
+    //    dead young bump-truncation releases to freelist; dead old full-GC releases to freelist.
+    let owner1 = h.alloc_object()
+    h.set_prop(owner1, "k", .Number(1.0))
+    let up1 = h.alloc_url_params([UrlParamPair { key: "a", value: "1" }], .Some(owner1))
+    let up_obj = h.alloc_object()
+    h.set_obj_url_params(up_obj, up1)
+    assert h.obj_url_params(up_obj) == .Some(up1)
+    let _ = h.collect_minor_nursery([.Object(up_obj)], [])
+    assert h.objects[owner1.raw.to_u64()].alive
+    assert h.get_prop(owner1, "k").to_number(h) == 1.0
+    assert h.url_params[up1.raw.to_u64()].alive
+
+    // Overwrite slot on old-gen up_obj with a new UrlParams pointing to a young owner2
+    let owner2 = h.alloc_object()
+    h.set_prop(owner2, "k", .Number(2.0))
+    let up2 = h.alloc_url_params([UrlParamPair { key: "b", value: "2" }], .Some(owner2))
+    h.set_obj_url_params(up_obj, up2)
+    assert !h.url_params[up1.raw.to_u64()].alive
+    assert h.obj_url_params(up_obj) == .Some(up2)
+    let _ = h.collect_minor_nursery([.Object(up_obj)], [])
+    assert h.objects[owner2.raw.to_u64()].alive
+    assert h.get_prop(owner2, "k").to_number(h) == 2.0
+
+    // Dead young UrlParams truncated by 0-survivor minor GC releases its arena slot for reuse
+    let dead_up_id = h.alloc_url_params([UrlParamPair { key: "dead", value: "x" }], .None)
+    assert dead_up_id == up1 // reused freelist slot released by overwrite
+    let dead_up_obj = h.alloc_object()
+    h.set_obj_url_params(dead_up_obj, dead_up_id)
+    let _ = h.collect_minor_nursery([.Object(up_obj)], [])
+    assert !h.url_params[dead_up_id.raw.to_u64()].alive
+
+    // 3. Headers: live survives minor+full GC; dead young (bump + recycled) and dead old release & reuse freelist
+    let hdr_live_id = h.alloc_headers([HeaderEntry { name: "x-test", value: "ok" }])
+    let hdr_live = h.alloc_object()
+    h.set_obj_headers_id(hdr_live, hdr_live_id)
+    assert h.obj_headers_id(hdr_live) == .Some(hdr_live_id)
+    let hdr_dead_id = h.alloc_headers([HeaderEntry { name: "x-dead", value: "bye" }])
+    let hdr_dead = h.alloc_object()
+    h.set_obj_headers_id(hdr_dead, hdr_dead_id)
+    let _ = h.collect_minor_nursery([.Object(hdr_live)], [])
+    assert h.obj_headers_id(hdr_live) == .Some(hdr_live_id)
+    assert h.headers_list[hdr_live_id.raw.to_u64()].alive
+    assert !h.headers_list[hdr_dead_id.raw.to_u64()].alive
+    let hdr_reused_id = h.alloc_headers([HeaderEntry { name: "x-reused", value: "1" }])
+    assert hdr_reused_id == hdr_dead_id
+    let hdr_reused = h.alloc_object()
+    h.set_obj_headers_id(hdr_reused, hdr_reused_id)
+    let _ = h.collect_garbage([.Object(hdr_live)])
+    assert h.headers_list[hdr_live_id.raw.to_u64()].alive
+    assert !h.headers_list[hdr_reused_id.raw.to_u64()].alive
+
+    // 4. DataView: keeps backing ArrayBuffer alive across full GC and releases both when dead
+    let ab = h.alloc_array_buffer(16u64)
+    let dv_id = h.alloc_data_view(ab, 0u64, 16u64, false)
+    let dv_obj = h.alloc_object()
+    h.set_obj_data_view(dv_obj, dv_id)
+    assert h.obj_data_view(dv_obj) == .Some(dv_id)
+    let _ = h.collect_garbage([.Object(dv_obj)])
+    assert h.data_views[dv_id.raw.to_u64()].alive
+    assert h.array_buffers[ab.raw.to_u64()].alive
+    let _ = h.collect_garbage([])
+    assert !h.data_views[dv_id.raw.to_u64()].alive
+    assert !h.array_buffers[ab.raw.to_u64()].alive
+
+    // 5. AnnexBRegExpState: traces owner_ctor + young realm_global across minor & full GC, releases when dead
+    let dummy_ctor = h.alloc_bound_native_fn(0u32, "RegExp", .None)
+    let realm_g = h.alloc_object()
+    h.set_prop(realm_g, "r", .Number(7.0))
+    let empty_s = h.alloc_str("")
+    let ab_id = h.alloc_annex_b_re_state(dummy_ctor, .Some(realm_g), empty_s)
+    let ab_obj = h.alloc_object()
+    h.set_obj_slot(ab_obj, .AnnexBRegExpState(ab_id))
+    let _ = h.collect_minor_nursery([.Object(ab_obj)], [])
+    assert h.objects[realm_g.raw.to_u64()].alive
+    assert h.get_prop(realm_g, "r").to_number(h) == 7.0
+    let _ = h.collect_garbage([.Object(ab_obj)])
+    assert h.annex_b_re_states[ab_id.raw.to_u64()].alive
+    assert h.functions[dummy_ctor.raw.to_u64()].alive
+    assert h.objects[realm_g.raw.to_u64()].alive
+    let _ = h.collect_garbage([])
+    assert !h.annex_b_re_states[ab_id.raw.to_u64()].alive
+
+    // 6. Temporal: keeps Instant & ZonedDateTime BigInt slots alive across full GC and releases when dead
+    let bi1 = h.alloc_bigint_i64(123456789i64)
+    let bi2 = h.alloc_bigint_i64(987654321i64)
+    let tz_s = h.alloc_str("UTC")
+    let cal_s = h.alloc_str("iso8601")
+    let t_inst_id = h.alloc_temporal(.Instant(bi1))
+    let t_inst_obj = h.alloc_object()
+    h.set_obj_slot(t_inst_obj, .Temporal(t_inst_id))
+    let t_zdt_id = h.alloc_temporal(.ZonedDateTime { ns: bi2, tz: tz_s, cal: cal_s })
+    let t_zdt_obj = h.alloc_object()
+    h.set_obj_slot(t_zdt_obj, .Temporal(t_zdt_id))
+    let _ = h.collect_garbage([.Object(t_inst_obj), .Object(t_zdt_obj)])
+    assert h.temporals[t_inst_id.raw.to_u64()].alive
+    assert h.temporals[t_zdt_id.raw.to_u64()].alive
+    assert h.bigints[bi1.raw.to_u64()].alive
+    assert h.bigints[bi2.raw.to_u64()].alive
+    let _ = h.collect_garbage([])
+    assert !h.temporals[t_inst_id.raw.to_u64()].alive
+    assert !h.temporals[t_zdt_id.raw.to_u64()].alive
+    assert !h.bigints[bi1.raw.to_u64()].alive
+    assert !h.bigints[bi2.raw.to_u64()].alive
+
+    // 7. Wasm: Memory registration/unregistration + buffer retention; Table old->young write barrier;
+    //    ExportFunc -> Instance -> exports_obj + imported_objs transitive retention across minor & full GC.
+    let mem_buf = h.alloc_array_buffer(64u64)
+    let mem_wid = h.alloc_wasm_obj(.Memory { handle: WasmMemoryHandle { raw: 1u32 }, buffer: .None })
+    let mem_obj = h.alloc_object()
+    h.set_obj_slot(mem_obj, .Wasm(mem_wid))
+    h.set_wasm_memory_buffer_slot(mem_obj, mem_buf)
+    assert h.wasm_mem_objs.len() == 1u64
+    let _ = h.collect_garbage([.Object(mem_obj)])
+    assert h.wasm_objs[mem_wid.raw.to_u64()].alive
+    assert h.array_buffers[mem_buf.raw.to_u64()].alive
+    assert h.wasm_mem_objs.len() == 1u64
+
+    // Dead young Memory unregisters from wasm_mem_objs on minor GC
+    let dead_mem_wid = h.alloc_wasm_obj(.Memory { handle: WasmMemoryHandle { raw: 2u32 }, buffer: .None })
+    let dead_mem_obj = h.alloc_object()
+    h.set_obj_slot(dead_mem_obj, .Wasm(dead_mem_wid))
+    assert h.wasm_mem_objs.len() == 2u64
+    let _ = h.collect_minor_nursery([.Object(mem_obj)], [])
+    assert !h.wasm_objs[dead_mem_wid.raw.to_u64()].alive
+    assert h.wasm_mem_objs.len() == 1u64
+
+    // Old-gen Table receives a young JS Object via wasm_table_set_js_slot write barrier
+    let tbl_wid = h.alloc_wasm_obj(.Table { handle: WasmTableHandle { raw: 3u32 }, elem_type: .ExternRef })
+    let tbl_obj = h.alloc_object()
+    h.set_obj_slot(tbl_obj, .Wasm(tbl_wid))
+    let _ = h.collect_minor_nursery([.Object(tbl_obj)], [])
+    let young_entry = h.alloc_object()
+    h.set_prop(young_entry, "v", .Number(55.0))
+    h.wasm_table_set_js_slot(tbl_obj, 0u32, .Object(young_entry))
+    let _ = h.collect_minor_nursery([.Object(tbl_obj)], [])
+    assert h.objects[young_entry.raw.to_u64()].alive
+    assert h.get_prop(young_entry, "v").to_number(h) == 55.0
+
+    // ExportFunc -> Instance -> exports_obj + imported_objs transitive minor + full GC retention
+    let exp_obj = h.alloc_object()
+    h.set_prop(exp_obj, "e", .Number(9.0))
+    let imp_obj = h.alloc_object()
+    h.set_prop(imp_obj, "i", .Number(8.0))
+    let inst_wid = h.alloc_wasm_instance_obj(exp_obj, [.Object(imp_obj)])
+    let inst_obj = h.alloc_object()
+    h.set_obj_slot(inst_obj, .Wasm(inst_wid))
+    let ef_wid = h.alloc_wasm_obj(.ExportFunc {
+        inst: WasmInstanceHandle { raw: 4u32 }
+        inst_obj
+        export_idx: 0u32
+        param_types: []
+    })
+    let ef_obj = h.alloc_object()
+    h.set_obj_slot(ef_obj, .Wasm(ef_wid))
+    let _ = h.collect_minor_nursery([.Object(ef_obj)], [])
+    assert h.objects[inst_obj.raw.to_u64()].alive
+    assert h.objects[exp_obj.raw.to_u64()].alive
+    assert h.objects[imp_obj.raw.to_u64()].alive
+    let _ = h.collect_garbage([.Object(ef_obj)])
+    assert h.get_prop(exp_obj, "e").to_number(h) == 9.0
+    assert h.get_prop(imp_obj, "i").to_number(h) == 8.0
+    assert !h.wasm_objs[mem_wid.raw.to_u64()].alive
+    assert h.wasm_mem_objs.is_empty()
+    assert !h.wasm_objs[tbl_wid.raw.to_u64()].alive
+    let _ = h.collect_garbage([])
+    assert !h.wasm_objs[ef_wid.raw.to_u64()].alive
+    assert !h.wasm_objs[inst_wid.raw.to_u64()].alive
+}
+
+test "ObjSlot end-to-end JS Date, DataView, Temporal, and Annex B RegExp survive minor and full GC" {
+    let vm = Vm.new()
+    let setup = """
+        globalThis.__d = new Date(1700000000000);
+        var ab = new ArrayBuffer(8);
+        globalThis.__dv = new DataView(ab);
+        globalThis.__dv.setInt32(0, 0x12345678, false);
+        globalThis.__ti = Temporal.Instant.fromEpochNanoseconds(1700000000123456789n);
+        globalThis.__tz = Temporal.ZonedDateTime.from("2025-03-15T10:20:30+00:00[UTC]");
+        /(foo)(bar)/.exec("xxfoobarzz");
+    """
+    assert (try vm.eval_standalone(setup)) is .Ok(_)
+    let base_minor = vm.heap.minor_gc_count
+
+    let churn = """
+        for (var i = 0; i < 4000; i++) {
+            var tmpD = new Date(i);
+            var tmpDv = new DataView(new ArrayBuffer(8));
+            tmpDv.setUint8(0, i & 255);
+            var tmpT = Temporal.PlainDate.from({ year: 2025, month: 1, day: (i % 28) + 1 });
+            if (tmpD.getTime() < 0 || tmpT.year !== 2025) throw new Error("bad");
+        }
+        "ok";
+    """
+    assert (try vm.eval_standalone(churn)) is .Ok(_)
+    assert vm.heap.minor_gc_count > base_minor
+    let _ = vm.collect_garbage()
+
+    let check = """
+        [
+            globalThis.__d.getTime(),
+            globalThis.__dv.getInt32(0, false),
+            globalThis.__ti.epochNanoseconds.toString(),
+            globalThis.__tz.year + "-" + globalThis.__tz.month + "-" + globalThis.__tz.day,
+            RegExp.$1 + ":" + RegExp.$2 + ":" + RegExp.lastMatch,
+        ].join("|");
+    """
+    let res = (try vm.eval_standalone(check)).ok() ?? .Undefined
+    assert res.to_display(vm.heap) == "1700000000000|305419896|1700000000123456789|2025-3-15|foo:bar:foobar"
+}
