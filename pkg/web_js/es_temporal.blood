@@ -1896,59 +1896,86 @@ priv fn t_get_str_to_string_opts(
     (prec, su, inc_ns, rmode)
 }
 
-priv fn t_alloc_instance(mut vm: Vm, slot: str, kind: str, new_target: Option<Value>) -> ObjId needs { HostBridge } fails { ExecError } {
-    let fallback = match vm.heap.get_own_prop(vm.global_obj, slot) {
-        .Some(.Object(oid)) => oid
-        _ => vm.object_proto
+@derive(Copy, Eq)
+priv enum TemporalKind {
+    Instant
+    Duration
+    PlainDate
+    PlainTime
+    PlainDateTime
+    PlainYearMonth
+    PlainMonthDay
+    ZonedDateTime
+}
+
+priv fn t_proto_for(vm: Vm, kind: TemporalKind) -> ObjId {
+    let opt = match kind {
+        .Instant => vm.heap.temporal_protos.instant
+        .Duration => vm.heap.temporal_protos.duration
+        .PlainDate => vm.heap.temporal_protos.plain_date
+        .PlainTime => vm.heap.temporal_protos.plain_time
+        .PlainDateTime => vm.heap.temporal_protos.plain_dt
+        .PlainYearMonth => vm.heap.temporal_protos.plain_ym
+        .PlainMonthDay => vm.heap.temporal_protos.plain_md
+        .ZonedDateTime => vm.heap.temporal_protos.zoned_dt
     }
+    opt ?? vm.object_proto
+}
+
+priv fn t_set_proto_for(mut heap: Heap, kind: TemporalKind, proto: ObjId) {
+    match kind {
+        .Instant => heap.temporal_protos.instant = .Some(proto)
+        .Duration => heap.temporal_protos.duration = .Some(proto)
+        .PlainDate => heap.temporal_protos.plain_date = .Some(proto)
+        .PlainTime => heap.temporal_protos.plain_time = .Some(proto)
+        .PlainDateTime => heap.temporal_protos.plain_dt = .Some(proto)
+        .PlainYearMonth => heap.temporal_protos.plain_ym = .Some(proto)
+        .PlainMonthDay => heap.temporal_protos.plain_md = .Some(proto)
+        .ZonedDateTime => heap.temporal_protos.zoned_dt = .Some(proto)
+    }
+    heap.write_barrier_root(.Object(proto))
+}
+
+priv fn t_alloc_instance(
+    mut vm: Vm,
+    kind: TemporalKind,
+    data: TemporalData,
+    new_target: Option<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let fallback = t_proto_for(vm, kind)
     let oid = if new_target is .Some(nt) {
         let pv = get_prototype_from_constructor(mut vm, nt, "", .Object(fallback))?
         alloc_obj_with_val_proto(mut vm, pv, fallback)
     } else {
         vm.heap.alloc_object_with_proto(.Some(fallback))
     }
-    let ks = vm.heap.alloc_str(kind)
-    vm.heap.set_prop(oid, "\0t_kind", .Str(ks))
-    oid
+    let tid = vm.heap.alloc_temporal(data)
+    vm.heap.set_obj_slot(oid, .Temporal(tid))
+    .Object(oid)
 }
 
-priv fn t_check_brand(mut vm: Vm, val: Value, expected: str) -> ObjId fails { ExecError } {
-    if val is .Object(oid) {
-        if vm.heap.get_own_prop(oid, "\0t_kind") is .Some(.Str(sid)) {
-            if vm.heap.get_str(sid) == expected {
-                return oid
-            }
-        }
+@inline(always)
+priv fn t_get_data(heap: Heap, val: Value) -> Option<TemporalData> {
+    let .Object(oid) = val else { return .None }
+    let .Some(tid) = heap.obj_temporal(oid) else { return .None }
+    let idx = tid.raw.to_u64()
+    if idx < heap.temporals.len() && heap.temporals[idx].alive {
+        return .Some(heap.temporals[idx].data)
     }
-    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.$expected")
+    .None
 }
 
 priv fn t_obj_kind(vm: Vm, val: Value) -> str {
-    if val is .Object(oid) {
-        if vm.heap.get_own_prop(oid, "\0t_kind") is .Some(.Str(sid)) {
-            return vm.heap.get_str(sid)
-        }
-    }
-    ""
-}
-
-priv fn t_slot_i64(vm: Vm, oid: ObjId, key: str) -> i64 {
-    if vm.heap.get_own_prop(oid, key) is .Some(.Number(n)) { n.to_i64() } else { 0 }
-}
-
-priv fn t_slot_f64(vm: Vm, oid: ObjId, key: str) -> f64 {
-    if vm.heap.get_own_prop(oid, key) is .Some(.Number(n)) { n } else { 0.0 }
-}
-
-priv fn t_slot_str(vm: Vm, oid: ObjId, key: str, def: str) -> str {
-    if vm.heap.get_own_prop(oid, key) is .Some(.Str(sid)) { vm.heap.get_str(sid) } else { def.clone() }
-}
-
-priv fn t_slot_bi(vm: Vm, oid: ObjId, key: str) -> std.bigint.BigInt {
-    if vm.heap.get_own_prop(oid, key) is .Some(.BigInt(bid)) {
-        vm.heap.bigint_val(bid)
-    } else {
-        std.bigint.BigInt.zero()
+    match t_get_data(vm.heap, val) {
+        .Some(.Instant(_)) => "Instant"
+        .Some(.Duration { .. }) => "Duration"
+        .Some(.PlainDate { .. }) => "PlainDate"
+        .Some(.PlainTime { .. }) => "PlainTime"
+        .Some(.PlainDateTime { .. }) => "PlainDateTime"
+        .Some(.PlainYearMonth { .. }) => "PlainYearMonth"
+        .Some(.PlainMonthDay { .. }) => "PlainMonthDay"
+        .Some(.ZonedDateTime { .. }) => "ZonedDateTime"
+        .None => ""
     }
 }
 
@@ -1960,157 +1987,156 @@ priv fn t_new_instant(mut vm: Vm, ns: std.bigint.BigInt, nt: Option<Value>) -> V
     if !t_instant_in_range(ns) {
         fail t_throw_range(mut vm, "Instant epochNanoseconds out of range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_instant", "Instant", nt)?
     let bid = vm.heap.alloc_bigint_val(ns.clone())
-    vm.heap.set_prop(oid, "\0t_ns", .BigInt(bid))
-    .Object(oid)
+    t_alloc_instance(mut vm, .Instant, .Instant(bid), nt)?
 }
 
 priv fn t_read_instant(mut vm: Vm, v: Value) -> std.bigint.BigInt fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "Instant")?
-    t_slot_bi(vm, oid, "\0t_ns")
+    if t_get_data(vm.heap, v) is .Some(.Instant(bid)) {
+        return vm.heap.bigint_val(bid)
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.Instant")
 }
 
 priv fn t_new_duration(mut vm: Vm, d: TDuration, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
     if !t_dur_is_valid(d) {
         fail t_throw_range(mut vm, "Invalid Temporal.Duration fields")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_duration", "Duration", nt)?
-    vm.heap.set_prop(oid, "\0t_y", .Number(t_norm_zero(d.years)))
-    vm.heap.set_prop(oid, "\0t_mo", .Number(t_norm_zero(d.months)))
-    vm.heap.set_prop(oid, "\0t_w", .Number(t_norm_zero(d.weeks)))
-    vm.heap.set_prop(oid, "\0t_d", .Number(t_norm_zero(d.days)))
-    vm.heap.set_prop(oid, "\0t_h", .Number(t_norm_zero(d.hours)))
-    vm.heap.set_prop(oid, "\0t_mi", .Number(t_norm_zero(d.minutes)))
-    vm.heap.set_prop(oid, "\0t_s", .Number(t_norm_zero(d.seconds)))
-    vm.heap.set_prop(oid, "\0t_ms", .Number(t_norm_zero(d.milliseconds)))
-    vm.heap.set_prop(oid, "\0t_us", .Number(t_norm_zero(d.microseconds)))
-    vm.heap.set_prop(oid, "\0t_ns", .Number(t_norm_zero(d.nanoseconds)))
-    .Object(oid)
+    t_alloc_instance(mut vm, .Duration, .Duration {
+        years: t_norm_zero(d.years)
+        months: t_norm_zero(d.months)
+        weeks: t_norm_zero(d.weeks)
+        days: t_norm_zero(d.days)
+        hours: t_norm_zero(d.hours)
+        minutes: t_norm_zero(d.minutes)
+        seconds: t_norm_zero(d.seconds)
+        milliseconds: t_norm_zero(d.milliseconds)
+        microseconds: t_norm_zero(d.microseconds)
+        nanoseconds: t_norm_zero(d.nanoseconds)
+    }, nt)?
 }
 
 priv fn t_read_duration(mut vm: Vm, v: Value) -> TDuration fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "Duration")?
-    TDuration {
-        years: t_slot_f64(vm, oid, "\0t_y")
-        months: t_slot_f64(vm, oid, "\0t_mo")
-        weeks: t_slot_f64(vm, oid, "\0t_w")
-        days: t_slot_f64(vm, oid, "\0t_d")
-        hours: t_slot_f64(vm, oid, "\0t_h")
-        minutes: t_slot_f64(vm, oid, "\0t_mi")
-        seconds: t_slot_f64(vm, oid, "\0t_s")
-        milliseconds: t_slot_f64(vm, oid, "\0t_ms")
-        microseconds: t_slot_f64(vm, oid, "\0t_us")
-        nanoseconds: t_slot_f64(vm, oid, "\0t_ns")
+    if t_get_data(vm.heap, v) is .Some(.Duration {
+        years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds
+    }) {
+        return TDuration {
+            years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds
+        }
     }
-}
-
-priv fn t_store_date_slots(mut vm: Vm, oid: ObjId, d: TDate, cal: str) {
-    vm.heap.set_prop(oid, "\0t_y", .Number(d.year.to_f64()))
-    vm.heap.set_prop(oid, "\0t_m", .Number(d.month.to_f64()))
-    vm.heap.set_prop(oid, "\0t_d", .Number(d.day.to_f64()))
-    let cs = vm.heap.alloc_str(cal)
-    vm.heap.set_prop(oid, "\0t_cal", .Str(cs))
-}
-
-priv fn t_store_time_slots(mut vm: Vm, oid: ObjId, t: TTime) {
-    vm.heap.set_prop(oid, "\0t_h", .Number(t.hour.to_f64()))
-    vm.heap.set_prop(oid, "\0t_mi", .Number(t.minute.to_f64()))
-    vm.heap.set_prop(oid, "\0t_s", .Number(t.second.to_f64()))
-    vm.heap.set_prop(oid, "\0t_ms", .Number(t.ms.to_f64()))
-    vm.heap.set_prop(oid, "\0t_us", .Number(t.us.to_f64()))
-    vm.heap.set_prop(oid, "\0t_ns", .Number(t.ns.to_f64()))
-}
-
-priv fn t_load_date_slots(vm: Vm, oid: ObjId) -> (TDate, str) {
-    (
-        TDate {
-            year: t_slot_i64(vm, oid, "\0t_y")
-            month: t_slot_i64(vm, oid, "\0t_m")
-            day: t_slot_i64(vm, oid, "\0t_d")
-        },
-        t_slot_str(vm, oid, "\0t_cal", "iso8601"),
-    )
-}
-
-priv fn t_load_time_slots(vm: Vm, oid: ObjId) -> TTime {
-    TTime {
-        hour: t_slot_i64(vm, oid, "\0t_h")
-        minute: t_slot_i64(vm, oid, "\0t_mi")
-        second: t_slot_i64(vm, oid, "\0t_s")
-        ms: t_slot_i64(vm, oid, "\0t_ms")
-        us: t_slot_i64(vm, oid, "\0t_us")
-        ns: t_slot_i64(vm, oid, "\0t_ns")
-    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.Duration")
 }
 
 priv fn t_new_plain_date(mut vm: Vm, d: TDate, cal: str, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
     if !t_iso_date_within_limits(d) {
         fail t_throw_range(mut vm, "PlainDate out of valid ISO range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_pd", "PlainDate", nt)?
-    t_store_date_slots(mut vm, oid, d, cal)
-    .Object(oid)
+    let cs = vm.heap.alloc_str(cal)
+    t_alloc_instance(mut vm, .PlainDate, .PlainDate {
+        year: d.year
+        month: d.month
+        day: d.day
+        cal: cs
+    }, nt)?
 }
 
 priv fn t_read_plain_date(mut vm: Vm, v: Value) -> (TDate, str) fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "PlainDate")?
-    t_load_date_slots(vm, oid)
+    if t_get_data(vm.heap, v) is .Some(.PlainDate { year, month, day, cal }) {
+        return (TDate { year, month, day }, vm.heap.get_str(cal))
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.PlainDate")
 }
 
 priv fn t_new_plain_time(mut vm: Vm, t: TTime, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
-    let oid = t_alloc_instance(mut vm, "\0t_proto_pt", "PlainTime", nt)?
-    t_store_time_slots(mut vm, oid, t)
-    .Object(oid)
+    t_alloc_instance(mut vm, .PlainTime, .PlainTime {
+        hour: t.hour
+        minute: t.minute
+        second: t.second
+        ms: t.ms
+        us: t.us
+        ns: t.ns
+    }, nt)?
 }
 
 priv fn t_read_plain_time(mut vm: Vm, v: Value) -> TTime fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "PlainTime")?
-    t_load_time_slots(vm, oid)
+    if t_get_data(vm.heap, v) is .Some(.PlainTime { hour, minute, second, ms, us, ns }) {
+        return TTime { hour, minute, second, ms, us, ns }
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.PlainTime")
 }
 
 priv fn t_new_plain_dt(mut vm: Vm, dt: TDateTime, cal: str, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
     if !t_iso_dt_within_limits(dt) {
         fail t_throw_range(mut vm, "PlainDateTime out of valid ISO range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_pdt", "PlainDateTime", nt)?
-    t_store_date_slots(mut vm, oid, dt.date, cal)
-    t_store_time_slots(mut vm, oid, dt.time)
-    .Object(oid)
+    let cs = vm.heap.alloc_str(cal)
+    t_alloc_instance(mut vm, .PlainDateTime, .PlainDateTime {
+        year: dt.date.year
+        month: dt.date.month
+        day: dt.date.day
+        hour: dt.time.hour
+        minute: dt.time.minute
+        second: dt.time.second
+        ms: dt.time.ms
+        us: dt.time.us
+        ns: dt.time.ns
+        cal: cs
+    }, nt)?
 }
 
 priv fn t_read_plain_dt(mut vm: Vm, v: Value) -> (TDateTime, str) fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "PlainDateTime")?
-    let (d, cal) = t_load_date_slots(vm, oid)
-    (TDateTime { date: d, time: t_load_time_slots(vm, oid) }, cal)
+    if t_get_data(vm.heap, v) is .Some(.PlainDateTime {
+        year, month, day, hour, minute, second, ms, us, ns, cal
+    }) {
+        return (
+            TDateTime {
+                date: TDate { year, month, day }
+                time: TTime { hour, minute, second, ms, us, ns }
+            },
+            vm.heap.get_str(cal),
+        )
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.PlainDateTime")
 }
 
 priv fn t_new_plain_ym(mut vm: Vm, d: TDate, cal: str, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
     if !t_iso_ym_within_limits(d.year, d.month) {
         fail t_throw_range(mut vm, "PlainYearMonth out of valid ISO range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_pym", "PlainYearMonth", nt)?
-    t_store_date_slots(mut vm, oid, d, cal)
-    .Object(oid)
+    let cs = vm.heap.alloc_str(cal)
+    t_alloc_instance(mut vm, .PlainYearMonth, .PlainYearMonth {
+        year: d.year
+        month: d.month
+        day: d.day
+        cal: cs
+    }, nt)?
 }
 
 priv fn t_read_plain_ym(mut vm: Vm, v: Value) -> (TDate, str) fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "PlainYearMonth")?
-    t_load_date_slots(vm, oid)
+    if t_get_data(vm.heap, v) is .Some(.PlainYearMonth { year, month, day, cal }) {
+        return (TDate { year, month, day }, vm.heap.get_str(cal))
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.PlainYearMonth")
 }
 
 priv fn t_new_plain_md(mut vm: Vm, d: TDate, cal: str, nt: Option<Value>) -> Value needs { HostBridge } fails { ExecError } {
     if !t_iso_date_within_limits(d) {
         fail t_throw_range(mut vm, "PlainMonthDay out of valid ISO range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_pmd", "PlainMonthDay", nt)?
-    t_store_date_slots(mut vm, oid, d, cal)
-    .Object(oid)
+    let cs = vm.heap.alloc_str(cal)
+    t_alloc_instance(mut vm, .PlainMonthDay, .PlainMonthDay {
+        year: d.year
+        month: d.month
+        day: d.day
+        cal: cs
+    }, nt)?
 }
 
 priv fn t_read_plain_md(mut vm: Vm, v: Value) -> (TDate, str) fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "PlainMonthDay")?
-    t_load_date_slots(vm, oid)
+    if t_get_data(vm.heap, v) is .Some(.PlainMonthDay { year, month, day, cal }) {
+        return (TDate { year, month, day }, vm.heap.get_str(cal))
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.PlainMonthDay")
 }
 
 priv fn t_new_zdt(
@@ -2123,23 +2149,21 @@ priv fn t_new_zdt(
     if !t_instant_in_range(ns) {
         fail t_throw_range(mut vm, "ZonedDateTime epochNanoseconds out of range")
     }
-    let oid = t_alloc_instance(mut vm, "\0t_proto_zdt", "ZonedDateTime", nt)?
     let bid = vm.heap.alloc_bigint_val(ns.clone())
-    vm.heap.set_prop(oid, "\0t_ns", .BigInt(bid))
     let tzs = vm.heap.alloc_str(tz)
-    vm.heap.set_prop(oid, "\0t_tz", .Str(tzs))
     let cs = vm.heap.alloc_str(cal)
-    vm.heap.set_prop(oid, "\0t_cal", .Str(cs))
-    .Object(oid)
+    t_alloc_instance(mut vm, .ZonedDateTime, .ZonedDateTime {
+        ns: bid
+        tz: tzs
+        cal: cs
+    }, nt)?
 }
 
 priv fn t_read_zdt(mut vm: Vm, v: Value) -> (std.bigint.BigInt, str, str) fails { ExecError } {
-    let oid = t_check_brand(mut vm, v, "ZonedDateTime")?
-    (
-        t_slot_bi(vm, oid, "\0t_ns"),
-        t_slot_str(vm, oid, "\0t_tz", "UTC"),
-        t_slot_str(vm, oid, "\0t_cal", "iso8601"),
-    )
+    if t_get_data(vm.heap, v) is .Some(.ZonedDateTime { ns, tz, cal }) {
+        return (vm.heap.bigint_val(ns), vm.heap.get_str(tz), vm.heap.get_str(cal))
+    }
+    fail t_throw_type(mut vm, "Incompatible receiver: expected Temporal.ZonedDateTime")
 }
 
 // Shared calendar / time getter helper (eliminates repetition across PD, PDT, PYM, ZDT)
@@ -2235,13 +2259,13 @@ priv fn t_to_calendar_id_ctor(mut vm: Vm, val: Value) -> str needs { HostBridge 
 }
 
 priv fn t_to_calendar_id_req(mut vm: Vm, val: Value) -> str needs { HostBridge } fails { ExecError } {
-    let kind = t_obj_kind(vm, val)
-    if kind == "PlainDate" || kind == "PlainDateTime" || kind == "PlainYearMonth"
-        || kind == "PlainMonthDay" || kind == "ZonedDateTime"
-    {
-        if val is .Object(oid) {
-            return t_slot_str(vm, oid, "\0t_cal", "iso8601")
-        }
+    match t_get_data(vm.heap, val) {
+        .Some(.PlainDate { cal, .. })
+        | .Some(.PlainDateTime { cal, .. })
+        | .Some(.PlainYearMonth { cal, .. })
+        | .Some(.PlainMonthDay { cal, .. })
+        | .Some(.ZonedDateTime { cal, .. }) => return vm.heap.get_str(cal)
+        _ => ()
     }
     if !(val is .Str(_)) {
         fail t_throw_type(mut vm, "Calendar identifier must be a string")
@@ -2259,9 +2283,9 @@ priv fn t_to_calendar_id(mut vm: Vm, val: Value) -> str needs { HostBridge } fai
 }
 
 priv fn t_to_timezone_id(mut vm: Vm, val: Value) -> str needs { HostBridge } fails { ExecError } {
-    if val is .Object(oid) {
-        if t_obj_kind(vm, val) == "ZonedDateTime" {
-            return t_slot_str(vm, oid, "\0t_tz", "UTC")
+    if val is .Object(_) {
+        if t_get_data(vm.heap, val) is .Some(.ZonedDateTime { tz, .. }) {
+            return vm.heap.get_str(tz)
         }
         fail t_throw_type(mut vm, "Time zone must be a string or Temporal.ZonedDateTime")
     }
@@ -5036,12 +5060,11 @@ priv fn t_bind_getter(mut heap: Heap, obj: ObjId, name: str, op: u32) {
 priv fn t_register_ctor(
     mut heap: Heap,
     temporal_obj: ObjId,
-    global_obj: ObjId,
     sym_to_string_tag: SymId,
     name: str,
     ctor_id: u32,
     arity: u32,
-    proto_slot: str,
+    kind: TemporalKind,
 ) -> (ObjId, ObjId) {
     let proto = heap.alloc_object()
     set_to_string_tag(mut heap, proto, sym_to_string_tag, "Temporal.$name")
@@ -5054,12 +5077,12 @@ priv fn t_register_ctor(
     heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
     heap.set_prop(temporal_obj, name, .Function(ctor))
     heap.set_prop_meta(temporal_obj, name, PropMeta { writable: true, enumerable: false, configurable: true })
-    heap.set_prop(global_obj, proto_slot, .Object(proto))
+    t_set_proto_for(mut heap, kind, proto)
     (ctor_props, proto)
 }
 
-priv fn t_init_instant(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "Instant", NAT_TEMPORAL_INSTANT_CTOR, 1, "\0t_proto_instant")
+priv fn t_init_instant(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "Instant", NAT_TEMPORAL_INSTANT_CTOR, 1, .Instant)
     t_bind_method(mut heap, cp, "from", T_OP_INST_FROM, 1)
     t_bind_method(mut heap, cp, "fromEpochMilliseconds", T_OP_INST_FROM_MS, 1)
     t_bind_method(mut heap, cp, "fromEpochNanoseconds", T_OP_INST_FROM_NS, 1)
@@ -5079,8 +5102,8 @@ priv fn t_init_instant(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymI
     t_bind_method(mut heap, p, "toZonedDateTimeISO", T_OP_INST_TO_ZDT, 1)
 }
 
-priv fn t_init_duration(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "Duration", NAT_TEMPORAL_DURATION_CTOR, 0, "\0t_proto_duration")
+priv fn t_init_duration(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "Duration", NAT_TEMPORAL_DURATION_CTOR, 0, .Duration)
     t_bind_method(mut heap, cp, "from", T_OP_DUR_FROM, 1)
     t_bind_method(mut heap, cp, "compare", T_OP_DUR_COMPARE, 2)
     t_bind_getter(mut heap, p, "years", T_OP_DUR_YEARS)
@@ -5108,8 +5131,8 @@ priv fn t_init_duration(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: Sym
     t_bind_method(mut heap, p, "valueOf", T_OP_DUR_VALUE_OF, 0)
 }
 
-priv fn t_init_plain_date(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "PlainDate", NAT_TEMPORAL_PLAIN_DATE_CTOR, 3, "\0t_proto_pd")
+priv fn t_init_plain_date(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "PlainDate", NAT_TEMPORAL_PLAIN_DATE_CTOR, 3, .PlainDate)
     t_bind_method(mut heap, cp, "from", T_OP_PD_FROM, 1)
     t_bind_method(mut heap, cp, "compare", T_OP_PD_COMPARE, 2)
     t_bind_getter(mut heap, p, "calendarId", T_OP_PD_CAL_ID)
@@ -5145,8 +5168,8 @@ priv fn t_init_plain_date(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: S
     t_bind_method(mut heap, p, "valueOf", T_OP_PD_VALUE_OF, 0)
 }
 
-priv fn t_init_plain_time(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "PlainTime", NAT_TEMPORAL_PLAIN_TIME_CTOR, 0, "\0t_proto_pt")
+priv fn t_init_plain_time(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "PlainTime", NAT_TEMPORAL_PLAIN_TIME_CTOR, 0, .PlainTime)
     t_bind_method(mut heap, cp, "from", T_OP_PT_FROM, 1)
     t_bind_method(mut heap, cp, "compare", T_OP_PT_COMPARE, 2)
     t_bind_getter(mut heap, p, "hour", T_OP_PT_HOUR)
@@ -5168,8 +5191,8 @@ priv fn t_init_plain_time(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: S
     t_bind_method(mut heap, p, "valueOf", T_OP_PT_VALUE_OF, 0)
 }
 
-priv fn t_init_plain_dt(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "PlainDateTime", NAT_TEMPORAL_PLAIN_DATETIME_CTOR, 3, "\0t_proto_pdt")
+priv fn t_init_plain_dt(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "PlainDateTime", NAT_TEMPORAL_PLAIN_DATETIME_CTOR, 3, .PlainDateTime)
     t_bind_method(mut heap, cp, "from", T_OP_PDT_FROM, 1)
     t_bind_method(mut heap, cp, "compare", T_OP_PDT_COMPARE, 2)
     t_bind_getter(mut heap, p, "calendarId", T_OP_PDT_CAL_ID)
@@ -5212,8 +5235,8 @@ priv fn t_init_plain_dt(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: Sym
     t_bind_method(mut heap, p, "valueOf", T_OP_PDT_VALUE_OF, 0)
 }
 
-priv fn t_init_plain_ym_md(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (ym_cp, ym_p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "PlainYearMonth", NAT_TEMPORAL_PLAIN_YM_CTOR, 2, "\0t_proto_pym")
+priv fn t_init_plain_ym_md(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (ym_cp, ym_p) = t_register_ctor(mut heap, t_obj, sym_tag, "PlainYearMonth", NAT_TEMPORAL_PLAIN_YM_CTOR, 2, .PlainYearMonth)
     t_bind_method(mut heap, ym_cp, "from", T_OP_PYM_FROM, 1)
     t_bind_method(mut heap, ym_cp, "compare", T_OP_PYM_COMPARE, 2)
     t_bind_getter(mut heap, ym_p, "calendarId", T_OP_PYM_CAL_ID)
@@ -5238,7 +5261,7 @@ priv fn t_init_plain_ym_md(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: 
     t_bind_method(mut heap, ym_p, "toLocaleString", T_OP_PYM_TO_LOCALE, 0)
     t_bind_method(mut heap, ym_p, "valueOf", T_OP_PYM_VALUE_OF, 0)
 
-    let (md_cp, md_p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "PlainMonthDay", NAT_TEMPORAL_PLAIN_MD_CTOR, 2, "\0t_proto_pmd")
+    let (md_cp, md_p) = t_register_ctor(mut heap, t_obj, sym_tag, "PlainMonthDay", NAT_TEMPORAL_PLAIN_MD_CTOR, 2, .PlainMonthDay)
     t_bind_method(mut heap, md_cp, "from", T_OP_PMD_FROM, 1)
     t_bind_getter(mut heap, md_p, "calendarId", T_OP_PMD_CAL_ID)
     t_bind_getter(mut heap, md_p, "monthCode", T_OP_PMD_MONTH_CODE)
@@ -5252,8 +5275,8 @@ priv fn t_init_plain_ym_md(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: 
     t_bind_method(mut heap, md_p, "valueOf", T_OP_PMD_VALUE_OF, 0)
 }
 
-priv fn t_init_zdt(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
-    let (cp, p) = t_register_ctor(mut heap, t_obj, g_obj, sym_tag, "ZonedDateTime", NAT_TEMPORAL_ZONED_DT_CTOR, 2, "\0t_proto_zdt")
+priv fn t_init_zdt(mut heap: Heap, t_obj: ObjId, sym_tag: SymId) {
+    let (cp, p) = t_register_ctor(mut heap, t_obj, sym_tag, "ZonedDateTime", NAT_TEMPORAL_ZONED_DT_CTOR, 2, .ZonedDateTime)
     t_bind_method(mut heap, cp, "from", T_OP_ZDT_FROM, 1)
     t_bind_method(mut heap, cp, "compare", T_OP_ZDT_COMPARE, 2)
     t_bind_getter(mut heap, p, "calendarId", T_OP_ZDT_CAL_ID)
@@ -5309,7 +5332,6 @@ priv fn t_init_zdt(mut heap: Heap, t_obj: ObjId, g_obj: ObjId, sym_tag: SymId) {
 priv fn init_temporal_builtins(
     mut heap: Heap,
     global_env: EnvId,
-    global_obj: ObjId,
     date_proto: ObjId,
     sym_to_string_tag: SymId,
 ) {
@@ -5327,13 +5349,13 @@ priv fn init_temporal_builtins(
     heap.set_prop(temporal_obj, "Now", .Object(now_obj))
     heap.set_prop_meta(temporal_obj, "Now", PropMeta { writable: true, enumerable: false, configurable: true })
 
-    t_init_instant(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_duration(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_plain_date(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_plain_time(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_plain_dt(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_plain_ym_md(mut heap, temporal_obj, global_obj, sym_to_string_tag)
-    t_init_zdt(mut heap, temporal_obj, global_obj, sym_to_string_tag)
+    t_init_instant(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_duration(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_plain_date(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_plain_time(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_plain_dt(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_plain_ym_md(mut heap, temporal_obj, sym_to_string_tag)
+    t_init_zdt(mut heap, temporal_obj, sym_to_string_tag)
 
     heap.env_define(global_env, "Temporal", .Object(temporal_obj))
     bind_builtin_method(mut heap, date_proto, "toTemporalInstant", NAT_DATE_TO_TEMPORAL_INSTANT, 0)

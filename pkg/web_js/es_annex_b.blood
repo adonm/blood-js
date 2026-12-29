@@ -90,23 +90,16 @@ priv fn init_regexp_legacy_accessors_for(
     is_main_realm: bool,
 ) {
     let re_props = heap.ensure_fn_props(re_ctor)
+    let empty_sid = heap.alloc_str("")
+    let realm_global: Option<ObjId> = match heap.get_own_prop(regexp_proto, "\0realm_global") {
+        .Some(.Object(rg)) => .Some(rg)
+        _ => .None
+    }
+    let abid = heap.alloc_annex_b_re_state(re_ctor, realm_global, empty_sid)
     let leg_state = heap.alloc_object_with_proto(.None)
-    let empty_s = Value.Str(heap.alloc_str(""))
-    for k in [
-        "\0input", "\0lastMatch", "\0lastParen", "\0leftContext", "\0rightContext",
-        "\0p1", "\0p2", "\0p3", "\0p4", "\0p5", "\0p6", "\0p7", "\0p8", "\0p9",
-    ] {
-        heap.set_prop(leg_state, k, empty_s)
-    }
-    heap.set_prop(leg_state, "\0owner_ctor", .Function(re_ctor))
-    if heap.get_own_prop(regexp_proto, "\0realm_global") is .Some(rg) {
-        heap.set_prop(leg_state, "\0realm_global", rg)
-    }
-    heap.set_prop(re_props, "\0re_legacy_state", .Object(leg_state))
+    heap.set_obj_slot(leg_state, .AnnexBRegExpState(abid))
     if is_main_realm {
-        if heap.default_object_proto is .Some(obj_proto) {
-            heap.set_prop(obj_proto, "\0re_legacy_state", .Object(leg_state))
-        }
+        heap.set_main_annex_b_re_state(leg_state)
     }
 
     let in_get = heap.alloc_bound_native_fn(NAT_ANNEX_B_RE_INPUT_GET, "get input", .Some(.Object(leg_state)))
@@ -397,40 +390,6 @@ priv fn call_annex_b_native(
     fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "unimplemented Annex B native #$native_id"))
 }
 
-priv fn annex_b_legacy_slot_key(native_id: u32) -> Option<str> {
-    match native_id {
-        NAT_ANNEX_B_RE_INPUT_GET => .Some("\0input")
-        NAT_ANNEX_B_RE_LAST_MATCH_GET => .Some("\0lastMatch")
-        NAT_ANNEX_B_RE_LAST_PAREN_GET => .Some("\0lastParen")
-        NAT_ANNEX_B_RE_LEFT_CTX_GET => .Some("\0leftContext")
-        NAT_ANNEX_B_RE_RIGHT_CTX_GET => .Some("\0rightContext")
-        NAT_ANNEX_B_RE_PAREN_1_GET => .Some("\0p1")
-        NAT_ANNEX_B_RE_PAREN_2_GET => .Some("\0p2")
-        NAT_ANNEX_B_RE_PAREN_3_GET => .Some("\0p3")
-        NAT_ANNEX_B_RE_PAREN_4_GET => .Some("\0p4")
-        NAT_ANNEX_B_RE_PAREN_5_GET => .Some("\0p5")
-        NAT_ANNEX_B_RE_PAREN_6_GET => .Some("\0p6")
-        NAT_ANNEX_B_RE_PAREN_7_GET => .Some("\0p7")
-        NAT_ANNEX_B_RE_PAREN_8_GET => .Some("\0p8")
-        NAT_ANNEX_B_RE_PAREN_9_GET => .Some("\0p9")
-        _ => .None
-    }
-}
-
-priv fn annex_b_legacy_paren_key(idx: u64) -> str {
-    match idx {
-        1 => "\0p1"
-        2 => "\0p2"
-        3 => "\0p3"
-        4 => "\0p4"
-        5 => "\0p5"
-        6 => "\0p6"
-        7 => "\0p7"
-        8 => "\0p8"
-        _ => "\0p9"
-    }
-}
-
 priv fn annex_b_regexp_legacy_accessor(
     mut vm: Vm,
     fid: FnId,
@@ -441,14 +400,16 @@ priv fn annex_b_regexp_legacy_accessor(
     let .Some(.Object(leg_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "RegExp legacy property accessed on incompatible receiver"))
     }
-    let realm_global: Option<ObjId> = match vm.heap.get_own_prop(leg_oid, "\0realm_global") {
-        .Some(.Object(goid)) => .Some(goid)
-        _ => .None
+    let .Some(abid) = vm.heap.obj_annex_b_re(leg_oid) else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "RegExp legacy property accessed on incompatible receiver"))
     }
-    let .Some(.Function(re_ctor)) = vm.heap.get_own_prop(leg_oid, "\0owner_ctor") else {
-        fail ExecError.JsThrow(new_realm_js_error(mut vm, realm_global, "TypeError", "RegExp legacy property accessed on incompatible receiver"))
+    let aidx = abid.raw.to_u64()
+    if aidx >= vm.heap.annex_b_re_states.len() || !vm.heap.annex_b_re_states[aidx].alive {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "RegExp legacy property accessed on incompatible receiver"))
     }
-    if !(receiver is .Function(rfid)) || rfid != re_ctor {
+    let owner_ctor = vm.heap.annex_b_re_states[aidx].owner_ctor
+    let realm_global = vm.heap.annex_b_re_states[aidx].realm_global
+    if !(receiver is .Function(rfid)) || rfid != owner_ctor {
         fail ExecError.JsThrow(new_realm_js_error(mut vm, realm_global, "TypeError", "RegExp legacy property accessed on incompatible receiver"))
     }
     if realm_global.is_none() {
@@ -456,23 +417,39 @@ priv fn annex_b_regexp_legacy_accessor(
     }
     if native_id == NAT_ANNEX_B_RE_INPUT_SET {
         let s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
-        vm.heap.set_prop(leg_oid, "\0input", .Str(vm.heap.alloc_str(s)))
+        let sid = vm.heap.alloc_str(s)
+        if aidx < vm.heap.annex_b_re_states.len() && vm.heap.annex_b_re_states[aidx].alive {
+            vm.heap.annex_b_re_states[aidx].input = sid
+        }
         return .Undefined
     }
-    if annex_b_legacy_slot_key(native_id) is .Some(slot_key) {
-        if vm.heap.get_own_prop(leg_oid, slot_key) is .Some(v) {
-            return v
-        }
+    match native_id {
+        NAT_ANNEX_B_RE_INPUT_GET => .Str(vm.heap.annex_b_re_states[aidx].input)
+        NAT_ANNEX_B_RE_LAST_MATCH_GET => .Str(vm.heap.annex_b_re_states[aidx].last_match)
+        NAT_ANNEX_B_RE_LAST_PAREN_GET => .Str(vm.heap.annex_b_re_states[aidx].last_paren)
+        NAT_ANNEX_B_RE_LEFT_CTX_GET => .Str(vm.heap.annex_b_re_states[aidx].left_context)
+        NAT_ANNEX_B_RE_RIGHT_CTX_GET => .Str(vm.heap.annex_b_re_states[aidx].right_context)
+        NAT_ANNEX_B_RE_PAREN_1_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[0])
+        NAT_ANNEX_B_RE_PAREN_2_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[1])
+        NAT_ANNEX_B_RE_PAREN_3_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[2])
+        NAT_ANNEX_B_RE_PAREN_4_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[3])
+        NAT_ANNEX_B_RE_PAREN_5_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[4])
+        NAT_ANNEX_B_RE_PAREN_6_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[5])
+        NAT_ANNEX_B_RE_PAREN_7_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[6])
+        NAT_ANNEX_B_RE_PAREN_8_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[7])
+        NAT_ANNEX_B_RE_PAREN_9_GET => .Str(vm.heap.annex_b_re_states[aidx].parens[8])
+        _ => .Str(vm.heap.alloc_str(""))
     }
-    .Str(vm.heap.alloc_str(""))
 }
 
-priv fn regexp_legacy_state_obj(heap: Heap) -> Option<ObjId> {
-    let .Some(obj_proto) = heap.default_object_proto else { return .None }
-    match heap.get_own_prop(obj_proto, "\0re_legacy_state") {
-        .Some(.Object(leg_oid)) => .Some(leg_oid)
-        _ => .None
+priv fn regexp_legacy_state_idx(heap: Heap) -> Option<u64> {
+    let .Some(leg_oid) = heap.main_annex_b_re_state else { return .None }
+    let .Some(abid) = heap.obj_annex_b_re(leg_oid) else { return .None }
+    let aidx = abid.raw.to_u64()
+    if aidx < heap.annex_b_re_states.len() && heap.annex_b_re_states[aidx].alive {
+        return .Some(aidx)
     }
+    .None
 }
 
 priv fn materialize_pending_regexp_legacy(mut heap: Heap) {
@@ -502,44 +479,44 @@ priv fn update_regexp_legacy_ascii(
     cap_set: [bool; 17],
 ) {
     heap.legacy_re_pending = .None
-    let .Some(leg_oid) = regexp_legacy_state_obj(heap) else { return }
+    let .Some(aidx) = regexp_legacy_state_idx(heap) else { return }
     let sidx = input_sid.raw.to_u64()
-    let empty_v = Value.Str(heap.alloc_str(""))
-    let match_v: Value = if lo0 == 0u64 && hi0 == slen { .Str(input_sid) } else { .Str(heap.alloc_ascii_slice(sidx, lo0, hi0)) }
-    let left_v: Value = if lo0 == 0u64 { empty_v } else { .Str(heap.alloc_ascii_slice(sidx, 0u64, lo0)) }
-    let right_v: Value = if hi0 == slen { empty_v } else { .Str(heap.alloc_ascii_slice(sidx, hi0, slen)) }
-    heap.set_prop(leg_oid, "\0input", .Str(input_sid))
-    heap.set_prop(leg_oid, "\0lastMatch", match_v)
-    heap.set_prop(leg_oid, "\0leftContext", left_v)
-    heap.set_prop(leg_oid, "\0rightContext", right_v)
-    let last_paren_v: Value = if ncaps > 0u64 && ncaps <= 16u64 && cap_set[ncaps] {
-        .Str(heap.alloc_ascii_slice(sidx, cap_lo[ncaps], cap_hi[ncaps]))
+    let empty_sid = heap.alloc_str("")
+    let match_sid = if lo0 == 0u64 && hi0 == slen { input_sid } else { heap.alloc_ascii_slice(sidx, lo0, hi0) }
+    let left_sid = if lo0 == 0u64 { empty_sid } else { heap.alloc_ascii_slice(sidx, 0u64, lo0) }
+    let right_sid = if hi0 == slen { empty_sid } else { heap.alloc_ascii_slice(sidx, hi0, slen) }
+    let last_paren_sid = if ncaps > 0u64 && ncaps <= 16u64 && cap_set[ncaps] {
+        heap.alloc_ascii_slice(sidx, cap_lo[ncaps], cap_hi[ncaps])
     } else {
-        empty_v
+        empty_sid
     }
-    heap.set_prop(leg_oid, "\0lastParen", last_paren_v)
+    heap.annex_b_re_states[aidx].input = input_sid
+    heap.annex_b_re_states[aidx].last_match = match_sid
+    heap.annex_b_re_states[aidx].left_context = left_sid
+    heap.annex_b_re_states[aidx].right_context = right_sid
+    heap.annex_b_re_states[aidx].last_paren = last_paren_sid
     for k in 1u64..=9u64 {
-        let pv: Value = if k <= ncaps && cap_set[k] {
-            .Str(heap.alloc_ascii_slice(sidx, cap_lo[k], cap_hi[k]))
+        let psid = if k <= ncaps && cap_set[k] {
+            heap.alloc_ascii_slice(sidx, cap_lo[k], cap_hi[k])
         } else {
-            empty_v
+            empty_sid
         }
-        heap.set_prop(leg_oid, annex_b_legacy_paren_key(k), pv)
+        heap.annex_b_re_states[aidx].parens[k - 1u64] = psid
     }
 }
 
-priv fn annex_b_slice_match_val(
+priv fn annex_b_slice_match_sid(
     mut heap: Heap,
     match_input: str,
     use_pua: bool,
     lo: u64,
     hi: u64,
-    empty_v: Value,
-) -> Value {
-    if lo >= hi { return empty_v }
+    empty_sid: StrId,
+) -> StrId {
+    if lo >= hi { return empty_sid }
     let sv: view str = match_input[lo..hi]
     let s = if use_pua { pua_coalesce_wtf8(sv.to_owned()) } else { sv.to_owned() }
-    .Str(heap.alloc_str(s))
+    heap.alloc_str(s)
 }
 
 priv fn update_regexp_legacy_spans(
@@ -550,31 +527,35 @@ priv fn update_regexp_legacy_spans(
     spans: [Option<(u64, u64)>],
 ) {
     heap.legacy_re_pending = .None
-    let .Some(leg_oid) = regexp_legacy_state_obj(heap) else { return }
+    let .Some(aidx) = regexp_legacy_state_idx(heap) else { return }
     let (m_lo, m_hi) = if !spans.is_empty() && spans[0] is .Some(sp) { sp } else { (0u64, 0u64) }
-    let empty_v = Value.Str(heap.alloc_str(""))
-    heap.set_prop(leg_oid, "\0input", .Str(heap.alloc_str(input_orig)))
-    heap.set_prop(leg_oid, "\0lastMatch", annex_b_slice_match_val(mut heap, match_input, use_pua, m_lo, m_hi, empty_v))
-    heap.set_prop(leg_oid, "\0leftContext", annex_b_slice_match_val(mut heap, match_input, use_pua, 0u64, m_lo, empty_v))
-    heap.set_prop(leg_oid, "\0rightContext", annex_b_slice_match_val(mut heap, match_input, use_pua, m_hi, match_input.len(), empty_v))
-    let last_paren_v = if spans.len() > 1 {
+    let empty_sid = heap.alloc_str("")
+    let input_sid = heap.alloc_str(input_orig)
+    let match_sid = annex_b_slice_match_sid(mut heap, match_input, use_pua, m_lo, m_hi, empty_sid)
+    let left_sid = annex_b_slice_match_sid(mut heap, match_input, use_pua, 0u64, m_lo, empty_sid)
+    let right_sid = annex_b_slice_match_sid(mut heap, match_input, use_pua, m_hi, match_input.len(), empty_sid)
+    let last_paren_sid = if spans.len() > 1 {
         match spans[spans.len() - 1] {
-            .Some((lo, hi)) => annex_b_slice_match_val(mut heap, match_input, use_pua, lo, hi, empty_v)
-            .None => empty_v
+            .Some((lo, hi)) => annex_b_slice_match_sid(mut heap, match_input, use_pua, lo, hi, empty_sid)
+            .None => empty_sid
         }
     } else {
-        empty_v
+        empty_sid
     }
-    heap.set_prop(leg_oid, "\0lastParen", last_paren_v)
+    heap.annex_b_re_states[aidx].input = input_sid
+    heap.annex_b_re_states[aidx].last_match = match_sid
+    heap.annex_b_re_states[aidx].left_context = left_sid
+    heap.annex_b_re_states[aidx].right_context = right_sid
+    heap.annex_b_re_states[aidx].last_paren = last_paren_sid
     for k in 1u64..=9u64 {
-        let pv = if k < spans.len() {
+        let psid = if k < spans.len() {
             match spans[k] {
-                .Some((lo, hi)) => annex_b_slice_match_val(mut heap, match_input, use_pua, lo, hi, empty_v)
-                .None => empty_v
+                .Some((lo, hi)) => annex_b_slice_match_sid(mut heap, match_input, use_pua, lo, hi, empty_sid)
+                .None => empty_sid
             }
         } else {
-            empty_v
+            empty_sid
         }
-        heap.set_prop(leg_oid, annex_b_legacy_paren_key(k), pv)
+        heap.annex_b_re_states[aidx].parens[k - 1u64] = psid
     }
 }
