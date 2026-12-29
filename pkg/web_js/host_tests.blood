@@ -13,14 +13,18 @@ priv layer GenericHostMock: HostBridge {
         is_construct: bool,
         new_target: Value,
     ) -> Value fails { ExecError } {
-        let _ = vm
         let _ = fid
-        let _ = native_id
         let _ = receiver
-        let _ = args
-        let _ = is_construct
         let _ = new_target
-        .Undefined
+        let arg0 = if args.is_empty() { Value.Undefined } else { args[0] }
+        if is_construct {
+            let oid = vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+            let s = vm.heap.alloc_str("ctor:$native_id:${arg0.to_display(vm.heap)}")
+            vm.heap.set_prop(oid, "constructed", .Str(s))
+            return .Object(oid)
+        }
+        let s = vm.heap.alloc_str("host:$native_id:${arg0.to_display(vm.heap)}")
+        .Str(s)
     }
 
     fn host_get_member(
@@ -726,4 +730,123 @@ test "zero-park fast coercions, host expando helpers, and HostBridgeGuard" {
     }
     assert err_res.is_err()
     assert !vm.has_host
+}
+
+test "NativeFn is_native, disjoint Host vs Module, and exhaustive domain dispatch" {
+    let vm = Vm.new()
+
+    // 1. JS function vs Legacy vs Host vs migrated domain variants
+    let js_val = vm.eval_standalone("(function f(x) { return x + 1; })")?
+    let .Function(js_fid) = js_val else { assert false; return }
+    assert !vm.heap.functions[js_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[js_fid.raw.to_u64()].native == .None
+    assert vm.heap.functions[js_fid.raw.to_u64()].legacy_native_id() == 0u32
+
+    let zero_fid = vm.heap.alloc_native_fn(0u32, "")
+    assert !vm.heap.functions[zero_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[zero_fid.raw.to_u64()].native == .None
+    assert vm.heap.functions[zero_fid.raw.to_u64()].legacy_native_id() == 0u32
+
+    let legacy_fid = vm.heap.alloc_native_fn(NAT_PARSE_INT, "parseInt")
+    assert vm.heap.functions[legacy_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[legacy_fid.raw.to_u64()].native == .Some(.Legacy(NAT_PARSE_INT))
+    assert vm.heap.functions[legacy_fid.raw.to_u64()].legacy_native_id() == NAT_PARSE_INT
+
+    let legacy_host_fid = vm.heap.alloc_native_fn(HOST_NATIVE_BASE + 7u32, "hostLegacy")
+    assert vm.heap.functions[legacy_host_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[legacy_host_fid.raw.to_u64()].native == .Some(.Host(HOST_NATIVE_BASE + 7u32))
+    assert vm.heap.functions[legacy_host_fid.raw.to_u64()].legacy_native_id() == 0xFFFF_FFFFu32
+
+    // 0-based and high-numbered (old NAT_MOD_NS_GET = 2_000_000_001) host IDs
+    let host_zero_fid = vm.heap.alloc_host_native_fn(0u32, "hostZero")
+    let host_high_fid = vm.heap.alloc_host_native_fn(2_000_000_001u32, "hostHigh")
+    let host_ctor_fid = vm.heap.alloc_host_native_fn(42u32, "HostCtor")
+    let mod_fid = vm.heap.alloc_native_fn_typed(.Module(.NsGet), "nsGet")
+    let sr_fid = vm.heap.alloc_native_fn_typed(.ShadowRealm(.Evaluate), "evaluate")
+    let atom_fid = vm.heap.alloc_native_fn_typed(.Atomics(.Add), "add")
+
+    assert vm.heap.functions[host_zero_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[host_high_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[mod_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[sr_fid.raw.to_u64()].is_native()
+    assert vm.heap.functions[atom_fid.raw.to_u64()].is_native()
+
+    assert vm.heap.functions[host_zero_fid.raw.to_u64()].legacy_native_id() == 0xFFFF_FFFFu32
+    assert vm.heap.functions[mod_fid.raw.to_u64()].legacy_native_id() == 0xFFFF_FFFFu32
+    assert vm.heap.functions[sr_fid.raw.to_u64()].legacy_native_id() == 0xFFFF_FFFFu32
+    assert vm.heap.functions[atom_fid.raw.to_u64()].legacy_native_id() == 0xFFFF_FFFFu32
+    assert vm.heap.functions[mod_fid.raw.to_u64()].native != vm.heap.functions[host_high_fid.raw.to_u64()].native
+
+    // 2. Host dispatch (0-based, high-ID, legacy HOST_NATIVE_BASE+7, and construct)
+    vm.set_global_val("hostZero", .Function(host_zero_fid))
+    vm.set_global_val("hostHigh", .Function(host_high_fid))
+    vm.set_global_val("hostLegacy", .Function(legacy_host_fid))
+    vm.set_global_val("HostCtor", .Function(host_ctor_fid))
+    vm.set_global_val("AbstractModuleSource", vm.abstract_module_source())
+
+    // Register ES modules to exercise ModuleFn namespace traps + dynamic import under the SAME HostBridge
+    vm.register_module("./dep.js", "export const answer = 77;")
+    vm.register_module(
+        "./entry.js",
+        """
+        import * as dep from "./dep.js";
+        export const out = dep.answer + "|" + ("answer" in dep) + "|" + Object.keys(dep).join(",") + "|" + dep[Symbol.toStringTag];
+        """
+    )
+
+    provide { GenericHostMock } {
+        let host_res = vm.eval_with_host(
+            """
+            hostZero(5) + "|" + hostHigh(3) + "|" + hostLegacy(2) + "|" + (new HostCtor(9)).constructed;
+            """
+        )?
+        assert host_res.to_display(vm.heap) == "host:0:5|host:2000000001:3|host:907:2|ctor:42:9"
+
+        // Module namespace traps must dispatch to ModuleFn, never colliding with Host(2_000_000_001)
+        let ns_oid = match try load_or_eval_module(mut vm, "./entry.js") {
+            .Ok(oid) => oid
+            .Err(_) => { assert false; return }
+        }
+        let mod_out = vm.heap.get_own_prop(ns_oid, "out") ?? .Undefined
+        assert mod_out.to_display(vm.heap) == "77|true|answer|Module"
+
+        let ams_throws = vm.eval_with_host(
+            """
+            let ok = false;
+            try { new AbstractModuleSource(); } catch (e) { ok = e instanceof TypeError; }
+            ok;
+            """
+        )?
+        assert ams_throws == .Bool(true)
+
+        // 3. Exhaustive ShadowRealm dispatch (Ctor, Evaluate, WrappedFn, call-without-new TypeError)
+        let sr_res = vm.eval_with_host(
+            """
+            const sr = new ShadowRealm();
+            const v1 = sr.evaluate("20 + 22");
+            const mul3 = sr.evaluate("(x) => x * 3");
+            const v2 = mul3(7);
+            let bad = false;
+            try { ShadowRealm(); } catch (e) { bad = e instanceof TypeError; }
+            v1 + "|" + v2 + "|" + bad;
+            """
+        )?
+        assert sr_res.to_display(vm.heap) == "42|21|true"
+
+        // 4. Exhaustive Atomics + SharedArrayBuffer dispatch (SabCtor, getters, slice, store/add/load, isLockFree)
+        let atom_res = vm.eval_with_host(
+            """
+            const sab = new SharedArrayBuffer(16);
+            const ta = new Int32Array(sab);
+            Atomics.store(ta, 0, 10);
+            const prev = Atomics.add(ta, 0, 5);
+            const cur = Atomics.load(ta, 0);
+            const sub = sab.slice(0, 8);
+            let badSab = false;
+            try { SharedArrayBuffer(8); } catch (e) { badSab = e instanceof TypeError; }
+            sab.byteLength + "|" + sub.byteLength + "|" + prev + "|" + cur + "|" + Atomics.isLockFree(4) + "|" + badSab;
+            """
+        )?
+        assert atom_res.to_display(vm.heap) == "16|8|10|15|true|true"
+    }
 }

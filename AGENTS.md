@@ -53,4 +53,4 @@ A standalone pure-Blood JavaScript engine (`pkg/web_js`), strictly-layered opt-i
 - **Zero-copy moves.** Use `std.mem.replace(mut slot, empty)` to move vectors/buffers out of structs or `Mutex` state without cloning.
 - **Avoid `needless_clone` and `swappable_str_params` lints.** Pass borrowed `str` directly to read-only parameters; group 4+ related string arguments into a small named struct.
 - **Linear temp dirs in tests.** Always use `std.r#test.TempDir.with_prefix(...)` + `defer std.r#test.TempDir.close_quiet(move temp)` so tests never leak directories under `/tmp`.
-- **Reserved native IDs.** Check `pkg/web_js/native_ids.blood` and existing `NAT_*` ranges before adding new builtin IDs (e.g., `NAT_TEMPORAL` occupies `286..=299`; `NAT_MOD_*` uses `2_000_000_000+`).
+- **Typed `NativeFn` & legacy `NAT_*` IDs.** Prefer adding typed variants to `NativeFn` in `pkg/web_js/native_ids.blood` (`Host`, `Module`, `ShadowRealm`, `Atomics`, and future migrated domains). Check `pkg/web_js/native_ids.blood` before touching legacy `NAT_*` ranges (e.g., `NAT_TEMPORAL` occupies `286..=299`).
