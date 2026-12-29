@@ -184,6 +184,8 @@ pub enum Op {
     LoadModule(u32)
     ExportBinding(u32)
     ExportStar
+    ImportMeta
+    DynamicImport(u8)
     SetFieldInitChunk(u32)
     RunStaticFields(u32)
     DefineClassMethod(u32, bool)
@@ -708,6 +710,8 @@ priv enum Expr {
     TaggedTemplate { tag: ExprId, cooked: Vec<str>, raw: Vec<str>, exprs: Vec<ExprId> }
     ToString(ExprId)
     NewTarget
+    ImportMeta
+    DynamicImport { specifier: ExprId, options: Option<ExprId>, is_defer: bool = false, is_source: bool = false }
     New { callee: ExprId, args: Vec<CallArg> }
     SuperCall(Vec<CallArg>)
     SuperMember(str)
@@ -724,6 +728,52 @@ priv enum ForOfTarget {
 @derive(Copy, Eq)
 priv enum BindMode { Let, Const, Var, Assign }
 
+pub struct ModuleImportReq {
+    pub specifier: str
+    pub is_defer: bool = false
+    pub is_source: bool = false
+    pub attr_type: str = ""
+}
+
+pub struct ModuleImportEntry {
+    pub specifier: str
+    pub imported: str
+    pub local: str
+    pub is_defer: bool = false
+    pub attr_type: str = ""
+}
+
+pub struct ModuleLocalExport {
+    pub exported: str
+    pub local: str
+}
+
+pub struct ModuleIndirectExport {
+    pub specifier: str
+    pub import_name: str
+    pub exported: str
+    pub attr_type: str = ""
+}
+
+pub struct ModuleHoistFn {
+    pub local_name: str
+    pub js_name: str
+    pub chunk_id: u32
+}
+
+pub struct ModuleMeta {
+    pub requested: Vec<ModuleImportReq> = []
+    pub import_entries: Vec<ModuleImportEntry> = []
+    pub local_exports: Vec<ModuleLocalExport> = []
+    pub indirect_exports: Vec<ModuleIndirectExport> = []
+    pub star_exports: Vec<(str, str)> = []
+    pub var_names: Vec<str> = []
+    pub lex_names: Vec<str> = []
+    pub const_names: Vec<str> = []
+    pub hoist_fns: Vec<ModuleHoistFn> = []
+    pub has_tla: bool = false
+}
+
 priv struct ImportSpec {
     imported: str
     local: str
@@ -736,11 +786,11 @@ priv struct ExportSpec {
 
 priv enum Stmt {
     Empty
-    ImportDecl { specs: Vec<ImportSpec>, specifier: str }
+    ImportDecl { specs: Vec<ImportSpec>, specifier: str, is_defer: bool = false, is_source: bool = false, attr_type: str = "" }
     ExportDecl { stmt: StmtId, names: Vec<str> }
-    ExportDefault { expr: Option<ExprId>, stmt: Option<StmtId>, local_name: str }
-    ExportNamed { specs: Vec<ExportSpec>, from_specifier: Option<str> }
-    ExportAll { alias: Option<str>, specifier: str }
+    ExportDefault { expr: Option<ExprId>, stmt: Option<StmtId>, local_name: str, is_anon_fn: bool = false, is_anon_class: bool = false }
+    ExportNamed { specs: Vec<ExportSpec>, from_specifier: Option<str>, attr_type: str = "" }
+    ExportAll { alias: Option<str>, specifier: str, attr_type: str = "" }
     VarDecl { kind: VarKind, decls: Vec<VarInit> }
     FnDecl { name: str, params: Vec<Param>, body: Vec<StmtId>, is_async: bool, is_generator: bool = false, is_strict: bool = false, source_text: str = "" }
     ClassDecl {
@@ -2926,6 +2976,8 @@ priv struct Parser {
     block_depth: u32 = 0
     in_switch_clause: bool = false
     allow_module_syntax: bool = false
+    in_module: bool = false
+    in_new_callee: bool = false
 }
 
 priv fn peek_start(p: Parser) -> u32 {
@@ -3302,7 +3354,23 @@ priv fn parse_program(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { E
     let out: Vec<StmtId> = []
     while peek(p) != .Eof {
         if peek(p) == .Semi { let _ = bump(mut p); out.push(ast.add_stmt(.Empty)); continue }
-        out.push(parse_stmt(mut p, mut ast)?)
+        if p.allow_module_syntax && !peek_had_escape(p) {
+            if peek(p) is .Ident(kw) {
+                if kw == "import" {
+                    let nxt = peek_at(p, 1)
+                    if nxt != .LParen && nxt != .Dot {
+                        out.push(parse_import_decl(mut p, mut ast)?)
+                        continue
+                    }
+                } else if kw == "export" {
+                    out.push(parse_export_decl(mut p, mut ast)?)
+                    continue
+                }
+            }
+        }
+        let sid = parse_stmt(mut p, mut ast)?
+        check_dup_labels_stmt(ast, sid, [])?
+        out.push(sid)
     }
     out
 }
@@ -4013,67 +4081,133 @@ priv fn parse_non_decl_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: b
     parse_stmt(mut p, mut ast)?
 }
 
+priv fn has_lone_surrogate(s: str) -> bool {
+    for cp: u32 in s.chars() {
+        if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || (cp >= 0x10F000u32 && cp <= 0x10F7FFu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_export_name_str(s: str) -> () fails { Error } {
+    if has_lone_surrogate(s) {
+        fail Error.Syntax("Module export name must be a well-formed Unicode string")
+    }
+}
+
+priv fn parse_import_attributes(mut p: Parser) -> str fails { Error } {
+    if peek_had_escape(p) || !peek_kw(p, "with") {
+        return ""
+    }
+    let _ = bump(mut p)
+    expect(mut p, .LBrace)?
+    let seen_keys: Vec<str> = []
+    let attr_type = ""
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        let key: str = match bump(mut p) {
+            .Ident(k) => k
+            .Str(k) => k
+            _ => fail Error.Syntax("Expected import attribute key")
+        }
+        if seen_keys.contains(key) {
+            fail Error.Syntax("Duplicate import attribute '$key'")
+        }
+        seen_keys.push(key.clone())
+        expect(mut p, .Colon)?
+        let .Str(val) = bump(mut p) else {
+            fail Error.Syntax("Expected string literal for import attribute value")
+        }
+        if key == "type" {
+            attr_type = val
+        }
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    expect(mut p, .RBrace)?
+    attr_type
+}
+
+priv fn parse_named_import_list(mut p: Parser, mut specs: Vec<ImportSpec>) -> () fails { Error } {
+    expect(mut p, .LBrace)?
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        let tok_had_esc = peek_had_escape(p)
+        let (imported, was_str) = match bump(mut p) {
+            .Ident(nm) => (nm, false)
+            .Str(nm) => {
+                validate_export_name_str(nm)?
+                (nm, true)
+            }
+            _ => fail Error.Syntax("expected import binding name")
+        }
+        let local = if !peek_had_escape(p) && peek_kw(p, "as") {
+            let _ = bump(mut p)
+            let .Ident(ln) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+            validate_binding_ident(ln, true, true, true, false)?
+            ln
+        } else {
+            if was_str {
+                fail Error.Syntax("string literal import specifier requires `as <binding>`")
+            }
+            let _ = tok_had_esc
+            validate_binding_ident(imported, true, true, true, false)?
+            imported.clone()
+        }
+        specs.push(ImportSpec { imported: move imported, local: move local })
+        if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+    }
+    expect(mut p, .RBrace)?
+}
+
 priv fn parse_import_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
     let _ = bump(mut p) // consume 'import'
     let specs: Vec<ImportSpec> = []
     if peek(p) is .Str(spec_s) {
         let _ = bump(mut p)
+        let attr_type = parse_import_attributes(mut p)?
         expect_semi(mut p)?
-        return ast.add_stmt(.ImportDecl { specs: [], specifier: move spec_s })
+        return ast.add_stmt(.ImportDecl { specs: [], specifier: move spec_s, attr_type: move attr_type })
     }
-    if peek(p) == .Star {
-        let _ = bump(mut p)
-        if !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `import *`") }
+    let is_defer = false
+    let is_source = false
+    if !peek_had_escape(p) && peek_kw(p, "defer") && peek_line(p) == peek_line_at(p, 1) && peek_at(p, 1) == .Star {
+        let _ = bump(mut p) // consume 'defer'
+        let _ = bump(mut p) // consume '*'
+        is_defer = true
+        if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `import defer *`") }
         let _ = bump(mut p)
         let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+        validate_binding_ident(local, true, true, true, false)?
+        specs.push(ImportSpec { imported: "*", local: move local })
+    } else if !peek_had_escape(p) && peek_kw(p, "source") && peek_at(p, 1) is .Ident(_) && !peek_at_had_escape(p, 2) && peek_at(p, 2) is .Ident(fkw) && fkw == "from" {
+        let _ = bump(mut p) // consume 'source'
+        is_source = true
+        let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `import source`") }
+        validate_binding_ident(local, true, true, true, false)?
+        specs.push(ImportSpec { imported: "\0source", local: move local })
+    } else if peek(p) == .Star {
+        let _ = bump(mut p)
+        if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `import *`") }
+        let _ = bump(mut p)
+        let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+        validate_binding_ident(local, true, true, true, false)?
         specs.push(ImportSpec { imported: "*", local: move local })
     } else if peek(p) == .LBrace {
-        let _ = bump(mut p)
-        while peek(p) != .RBrace && peek(p) != .Eof {
-            let imported = match bump(mut p) {
-                .Ident(nm) | .Str(nm) => nm
-                _ => fail Error.Syntax("expected import binding name")
-            }
-            let local = if peek_kw(p, "as") {
-                let _ = bump(mut p)
-                let .Ident(ln) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
-                ln
-            } else {
-                imported.clone()
-            }
-            specs.push(ImportSpec { imported: move imported, local: move local })
-            if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-        }
-        expect(mut p, .RBrace)?
+        parse_named_import_list(mut p, mut specs)?
     } else if peek(p) is .Ident(def_nm) {
         let _ = bump(mut p)
+        validate_binding_ident(def_nm, true, true, true, false)?
         specs.push(ImportSpec { imported: "default", local: move def_nm })
         if peek(p) == .Comma {
             let _ = bump(mut p)
             if peek(p) == .Star {
                 let _ = bump(mut p)
-                if !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `*`") }
+                if peek_had_escape(p) || !peek_kw(p, "as") { fail Error.Syntax("expected `as` after `*`") }
                 let _ = bump(mut p)
                 let .Ident(local) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
+                validate_binding_ident(local, true, true, true, false)?
                 specs.push(ImportSpec { imported: "*", local: move local })
             } else if peek(p) == .LBrace {
-                let _ = bump(mut p)
-                while peek(p) != .RBrace && peek(p) != .Eof {
-                    let imported = match bump(mut p) {
-                        .Ident(nm) | .Str(nm) => nm
-                        _ => fail Error.Syntax("expected import binding name")
-                    }
-                    let local = if peek_kw(p, "as") {
-                        let _ = bump(mut p)
-                        let .Ident(ln) = bump(mut p) else { fail Error.Syntax("expected identifier after `as`") }
-                        ln
-                    } else {
-                        imported.clone()
-                    }
-                    specs.push(ImportSpec { imported: move imported, local: move local })
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
-                }
-                expect(mut p, .RBrace)?
+                parse_named_import_list(mut p, mut specs)?
             } else {
                 fail Error.Syntax("expected `*` or `{` after default import comma")
             }
@@ -4081,89 +4215,193 @@ priv fn parse_import_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Er
     } else {
         fail Error.Syntax("unexpected token after `import`")
     }
-    if !peek_kw(p, "from") { fail Error.Syntax("expected `from` in import declaration") }
+    if peek_had_escape(p) || !peek_kw(p, "from") { fail Error.Syntax("expected `from` in import declaration") }
     let _ = bump(mut p)
     let .Str(specifier) = bump(mut p) else { fail Error.Syntax("expected module specifier string after `from`") }
+    let attr_type = parse_import_attributes(mut p)?
     expect_semi(mut p)?
-    ast.add_stmt(.ImportDecl { specs: move specs, specifier: move specifier })
+    ast.add_stmt(.ImportDecl { specs: move specs, specifier: move specifier, is_defer, is_source, attr_type: move attr_type })
+}
+
+priv fn parse_export_default_fn_decl(mut p: Parser, mut ast: AstArena, is_async: bool) -> (StmtId, str, bool) fails { Error } {
+    let fn_start = peek_start(p)
+    if is_async { let _ = bump(mut p) }
+    let _ = bump(mut p) // consume 'function'
+    let is_generator = if peek(p) == .Star { let _ = bump(mut p); true } else { false }
+    let (name, is_anon) = if peek(p) is .Ident(nm) {
+        let _ = bump(mut p)
+        validate_binding_ident(nm, true, true, true, false)?
+        (nm, false)
+    } else {
+        ("\0default", true)
+    }
+    let prev_async = p.in_async
+    let prev_no_await = p.disallow_await_expr
+    let prev_gen = p.in_generator
+    let prev_no_yield = p.disallow_yield_expr
+    let prev_sc = p.allow_super_call
+    let prev_sp = p.allow_super_prop
+    let prev_fi = p.in_field_init
+    p.in_async = is_async
+    p.disallow_await_expr = is_async
+    p.in_generator = is_generator
+    p.disallow_yield_expr = is_generator
+    p.allow_super_call = false
+    p.allow_super_prop = false
+    p.in_field_init = false
+    let params = parse_param_list(mut p, mut ast)?
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false)?
+    p.in_async = prev_async
+    p.disallow_await_expr = prev_no_await
+    p.in_generator = prev_gen
+    p.disallow_yield_expr = prev_no_yield
+    p.allow_super_call = prev_sc
+    p.allow_super_prop = prev_sp
+    p.in_field_init = prev_fi
+    let fn_src = slice_source(p, fn_start, prev_end(p))
+    let local_name = name.clone()
+    let sid = ast.add_stmt(.FnDecl {
+        name: move name
+        params: move params
+        body: move body
+        is_async
+        is_generator
+        is_strict
+        source_text: move fn_src
+    })
+    (sid, local_name, is_anon)
+}
+
+priv fn parse_export_default_class_decl(mut p: Parser, mut ast: AstArena) -> (StmtId, str, bool) fails { Error } {
+    let cls_start = peek_start(p)
+    let decs: Vec<ExprId> = if peek(p) == .At {
+        parse_decorator_list(mut p, mut ast)?
+    } else {
+        []
+    }
+    if !peek_kw(p, "class") {
+        fail Error.Syntax("decorators are only valid before class declarations")
+    }
+    let _ = bump(mut p)
+    let cls = parse_class_parts(mut p, mut ast, false, cls_start)?
+    let is_anon = cls.name.is_empty()
+    let local_name = if is_anon { "\0default" } else { cls.name.clone() }
+    let sid = ast.add_stmt(.ClassDecl {
+        name: if is_anon { "\0default" } else { move cls.name }
+        class_id: cls.class_id
+        super_expr: cls.super_expr
+        ctor_params: move cls.ctor_params
+        ctor_body: move cls.ctor_body
+        methods: move cls.methods
+        fields: move cls.fields
+        static_blocks: move cls.static_blocks
+        static_block_orders: move cls.static_block_orders
+        decorators: move decs
+        source_text: move cls.source_text
+    })
+    (sid, local_name, is_anon)
 }
 
 priv fn parse_export_decl(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
     let _ = bump(mut p) // consume 'export'
     if peek(p) == .Star {
         let _ = bump(mut p)
-        let alias: Option<str> = if peek_kw(p, "as") {
+        let alias: Option<str> = if !peek_had_escape(p) && peek_kw(p, "as") {
             let _ = bump(mut p)
-            let .Ident(nm) = bump(mut p) else { fail Error.Syntax("expected identifier after `export * as`") }
+            let nm: str = match bump(mut p) {
+                .Ident(s) => s
+                .Str(s) => {
+                    validate_export_name_str(s)?
+                    s
+                }
+                _ => fail Error.Syntax("expected identifier or string after `export * as`")
+            }
             .Some(move nm)
         } else {
             .None
         }
-        if !peek_kw(p, "from") { fail Error.Syntax("expected `from` after `export *`") }
+        if peek_had_escape(p) || !peek_kw(p, "from") { fail Error.Syntax("expected `from` after `export *`") }
         let _ = bump(mut p)
         let .Str(specifier) = bump(mut p) else { fail Error.Syntax("expected module specifier string") }
+        let attr_type = parse_import_attributes(mut p)?
         expect_semi(mut p)?
-        return ast.add_stmt(.ExportAll { alias: move alias, specifier: move specifier })
+        return ast.add_stmt(.ExportAll { alias: move alias, specifier: move specifier, attr_type: move attr_type })
     }
     if peek(p) == .LBrace {
         let _ = bump(mut p)
         let specs: Vec<ExportSpec> = []
+        let local_was_str: Vec<bool> = []
         while peek(p) != .RBrace && peek(p) != .Eof {
-            let local = match bump(mut p) {
-                .Ident(nm) | .Str(nm) => nm
+            let (local, was_str) = match bump(mut p) {
+                .Ident(nm) => (nm, false)
+                .Str(nm) => {
+                    validate_export_name_str(nm)?
+                    (nm, true)
+                }
                 _ => fail Error.Syntax("expected export binding name")
             }
-            let exported = if peek_kw(p, "as") {
+            let exported = if !peek_had_escape(p) && peek_kw(p, "as") {
                 let _ = bump(mut p)
                 match bump(mut p) {
-                    .Ident(en) | .Str(en) => en
+                    .Ident(en) => en
+                    .Str(en) => {
+                        validate_export_name_str(en)?
+                        en
+                    }
                     _ => fail Error.Syntax("expected export name after `as`")
                 }
             } else {
                 local.clone()
             }
             specs.push(ExportSpec { local: move local, exported: move exported })
+            local_was_str.push(was_str)
             if peek(p) == .Comma { let _ = bump(mut p) } else { break }
         }
         expect(mut p, .RBrace)?
-        let from_spec: Option<str> = if peek_kw(p, "from") {
+        let from_spec: Option<str> = if !peek_had_escape(p) && peek_kw(p, "from") {
             let _ = bump(mut p)
             let .Str(s) = bump(mut p) else { fail Error.Syntax("expected module specifier string after `from`") }
             .Some(move s)
         } else {
             .None
         }
+        if from_spec.is_none() {
+            for i in 0..specs.len() {
+                if local_was_str[i] {
+                    fail Error.Syntax("string literal cannot be used as local export binding without `from`")
+                }
+                validate_ident_ref(p, specs[i].local, false)?
+            }
+        }
+        let attr_type = if from_spec.is_some() { parse_import_attributes(mut p)? } else { "" }
         expect_semi(mut p)?
-        return ast.add_stmt(.ExportNamed { specs: move specs, from_specifier: move from_spec })
+        return ast.add_stmt(.ExportNamed { specs: move specs, from_specifier: move from_spec, attr_type: move attr_type })
     }
-    if peek_kw(p, "default") {
+    if !peek_had_escape(p) && peek_kw(p, "default") {
         let _ = bump(mut p)
-        let is_named_fn = (peek_kw(p, "function") && (peek_at(p, 1) is .Ident(_) || (peek_at(p, 1) == .Star && peek_at(p, 2) is .Ident(_))))
-            || (peek_kw(p, "async") && peek_at_kw(p, 1, "function") && (peek_at(p, 2) is .Ident(_) || (peek_at(p, 2) == .Star && peek_at(p, 3) is .Ident(_))))
-        if is_named_fn {
-            let sid = parse_stmt(mut p, mut ast)?
-            let local_name = match ast.stmts[sid.raw.to_u64()] {
-                .FnDecl { name, .. } => name.clone()
-                _ => ""
-            }
-            return ast.add_stmt(.ExportDefault { expr: .None, stmt: .Some(sid), local_name })
+        if !peek_had_escape(p) && peek_kw(p, "function") {
+            let (sid, local_name, is_anon) = parse_export_default_fn_decl(mut p, mut ast, false)?
+            return ast.add_stmt(.ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_fn: is_anon })
         }
-        if peek_kw(p, "class") && peek_at(p, 1) is .Ident(cnm) && cnm != "extends" {
-            let sid = parse_stmt(mut p, mut ast)?
-            let local_name = match ast.stmts[sid.raw.to_u64()] {
-                .ClassDecl { name, .. } => name.clone()
-                _ => ""
-            }
-            return ast.add_stmt(.ExportDefault { expr: .None, stmt: .Some(sid), local_name })
+        if !peek_had_escape(p) && peek_kw(p, "async") && peek_line(p) == peek_line_at(p, 1) && peek_at_kw(p, 1, "function") {
+            let (sid, local_name, is_anon) = parse_export_default_fn_decl(mut p, mut ast, true)?
+            return ast.add_stmt(.ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_fn: is_anon })
         }
+        if (!peek_had_escape(p) && peek_kw(p, "class")) || peek(p) == .At {
+            let (sid, local_name, is_anon) = parse_export_default_class_decl(mut p, mut ast)?
+            return ast.add_stmt(.ExportDefault { expr: .None, stmt: .Some(sid), local_name, is_anon_class: is_anon })
+        }
+        let prev_no_in = p.no_in
+        p.no_in = false
         let expr = parse_expr(mut p, mut ast)?
+        p.no_in = prev_no_in
         expect_semi(mut p)?
-        return ast.add_stmt(.ExportDefault { expr: .Some(expr), stmt: .None, local_name: "" })
+        return ast.add_stmt(.ExportDefault { expr: .Some(expr), stmt: .None, local_name: "\0default" })
     }
-    if peek_kw(p, "const") || peek_kw(p, "let") || peek_kw(p, "var")
+    if (!peek_had_escape(p) && (peek_kw(p, "const") || peek_kw(p, "let") || peek_kw(p, "var")
         || peek_kw(p, "function") || peek_kw(p, "class")
+        || (peek_kw(p, "async") && peek_line(p) == peek_line_at(p, 1) && peek_at_kw(p, 1, "function"))))
         || peek(p) == .At
-        || (peek_kw(p, "async") && peek_at_kw(p, 1, "function"))
     {
         let sid = parse_stmt(mut p, mut ast)?
         let names: Vec<str> = []
@@ -4213,26 +4451,11 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
     }
     if tok is .Ident(kw) {
         let had_esc = peek_had_escape(p)
-        if !had_esc && kw == "import" && !p.in_function && p.block_depth == 0 {
-            let nxt = peek_at(p, 1)
-            if nxt != .LParen && nxt != .Dot {
-                if !p.allow_module_syntax {
-                    fail Error.Syntax("Cannot use import statement outside a module")
-                }
-                return parse_import_decl(mut p, mut ast)?
-            }
-        }
-        if !had_esc && kw == "export" && !p.in_function && p.block_depth == 0 {
-            if !p.allow_module_syntax {
-                fail Error.Syntax("Unexpected token 'export'")
-            }
-            return parse_export_decl(mut p, mut ast)?
-        }
         if !had_esc && is_await_using_decl_start(p) {
             if !p.in_async {
                 fail Error.Syntax("'await using' declaration is only allowed in async functions")
             }
-            if p.in_switch_clause || (!p.in_function && p.block_depth == 0) {
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0 && !p.in_module) {
                 fail Error.Syntax("'await using' declaration is not allowed here")
             }
             let _ = bump(mut p)
@@ -4240,7 +4463,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             return parse_var_decl(mut p, mut ast, .AwaitUsing, true)?
         }
         if !had_esc && is_using_decl_start(p) {
-            if p.in_switch_clause || (!p.in_function && p.block_depth == 0) {
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0 && !p.in_module) {
                 fail Error.Syntax("'using' declaration is not allowed here")
             }
             let _ = bump(mut p)
@@ -5397,11 +5620,14 @@ priv fn parse_update(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error }
 }
 
 priv fn parse_new_callee(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let prev_nc = p.in_new_callee
+    p.in_new_callee = true
     let expr = if peek_kw(p, "new") {
         parse_new_expr(mut p, mut ast)?
     } else {
         parse_primary(mut p, mut ast)?
     }
+    p.in_new_callee = prev_nc
     loop {
         if peek(p) == .Dot {
             let _ = bump(mut p)
@@ -5867,6 +6093,97 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                 } else {
                     fail Error.Syntax("unexpected `super`")
                 }
+            } else if !had_esc && s == "import" {
+                if peek(p) == .Dot {
+                    let _ = bump(mut p)
+                    if !peek_had_escape(p) && peek_kw(p, "meta") {
+                        if !p.in_module {
+                            fail Error.Syntax("Cannot use 'import.meta' outside a module")
+                        }
+                        let _ = bump(mut p)
+                        ast.add_expr(.ImportMeta)
+                    } else if !peek_had_escape(p) && peek_kw(p, "defer") {
+                        if p.in_new_callee {
+                            fail Error.Syntax("Cannot use new with import.defer()")
+                        }
+                        let _ = bump(mut p)
+                        expect(mut p, .LParen)?
+                        let prev_no_in = p.no_in
+                        let prev_nc = p.in_new_callee
+                        p.no_in = false
+                        p.in_new_callee = false
+                        let spec_e = parse_expr(mut p, mut ast)?
+                        let opts_e: Option<ExprId> = if peek(p) == .Comma {
+                            let _ = bump(mut p)
+                            if peek(p) == .RParen {
+                                .None
+                            } else {
+                                let oe = parse_expr(mut p, mut ast)?
+                                if peek(p) == .Comma { let _ = bump(mut p) }
+                                .Some(oe)
+                            }
+                        } else {
+                            .None
+                        }
+                        p.no_in = prev_no_in
+                        p.in_new_callee = prev_nc
+                        expect(mut p, .RParen)?
+                        ast.add_expr(.DynamicImport { specifier: spec_e, options: opts_e, is_defer: true })
+                    } else if peek_kw(p, "source") && !peek_had_escape(p) && peek_at(p, 1) == .LParen {
+                        if p.in_new_callee {
+                            fail Error.Syntax("Cannot use new with import.source()")
+                        }
+                        let _ = bump(mut p) // consume 'source'
+                        let _ = bump(mut p) // consume '('
+                        let prev_no_in = p.no_in
+                        let prev_nc = p.in_new_callee
+                        p.no_in = false
+                        p.in_new_callee = false
+                        let spec_e = parse_expr(mut p, mut ast)?
+                        let opts_e: Option<ExprId> = .None
+                        if peek(p) == .Comma {
+                            let _ = bump(mut p)
+                            if peek(p) != .RParen {
+                                opts_e = .Some(parse_expr(mut p, mut ast)?)
+                                if peek(p) == .Comma { let _ = bump(mut p) }
+                            }
+                        }
+                        p.no_in = prev_no_in
+                        p.in_new_callee = prev_nc
+                        expect(mut p, .RParen)?
+                        ast.add_expr(.DynamicImport { specifier: spec_e, options: opts_e, is_defer: false, is_source: true })
+                    } else {
+                        fail Error.Syntax("Unexpected import meta property")
+                    }
+                } else if peek(p) == .LParen {
+                    if p.in_new_callee {
+                        fail Error.Syntax("Cannot use new with import()")
+                    }
+                    let _ = bump(mut p)
+                    let prev_no_in = p.no_in
+                    let prev_nc = p.in_new_callee
+                    p.no_in = false
+                    p.in_new_callee = false
+                    let spec_e = parse_expr(mut p, mut ast)?
+                    let opts_e: Option<ExprId> = if peek(p) == .Comma {
+                        let _ = bump(mut p)
+                        if peek(p) == .RParen {
+                            .None
+                        } else {
+                            let oe = parse_expr(mut p, mut ast)?
+                            if peek(p) == .Comma { let _ = bump(mut p) }
+                            .Some(oe)
+                        }
+                    } else {
+                        .None
+                    }
+                    p.no_in = prev_no_in
+                    p.in_new_callee = prev_nc
+                    expect(mut p, .RParen)?
+                    ast.add_expr(.DynamicImport { specifier: spec_e, options: opts_e, is_defer: false })
+                } else {
+                    fail Error.Syntax("Unexpected reserved word `import`")
+                }
             } else {
                 validate_ident_ref(p, s, had_esc)?
                 if s == "arguments" && p.in_field_init {
@@ -5877,9 +6194,12 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
         }
         .LParen => {
             let prev_no_in = p.no_in
+            let prev_nc = p.in_new_callee
             p.no_in = false
+            p.in_new_callee = false
             let inner = parse_comma_expr(mut p, mut ast)?
             p.no_in = prev_no_in
+            p.in_new_callee = prev_nc
             expect(mut p, .RParen)?
             if ast.exprs[inner.raw.to_u64()] is .ArrayLit(_) || ast.exprs[inner.raw.to_u64()] is .ObjectLit(_) {
                 ast.add_expr(.Seq([inner]))
@@ -6282,6 +6602,7 @@ priv struct LocalScope {
 priv struct Compiler {
     chunk: Chunk
     is_script: bool
+    is_module: bool = false
     is_fast_frame: bool = false
     env_depth: u32 = 0
     try_depth: u32 = 0
@@ -6473,6 +6794,596 @@ priv fn compile_source_full(
     )?
 }
 
+priv fn expr_has_top_level_await(ast: AstArena, root: ExprId) -> bool {
+    let work: Vec<ExprId> = [root]
+    while work.try_pop() is .Some(eid) {
+        match ast.exprs[eid.raw.to_u64()] {
+            .Unary { op: .Await, .. } => return true
+            .Unary { rhs, .. } | .Update { target: rhs, .. } | .ToString(rhs)
+            | .Member { object: rhs, .. } | .OptMember { object: rhs, .. }
+            | .SuperIndex(rhs) => work.push(rhs)
+            .Binary { lhs, rhs, .. } | .Assign { target: lhs, value: rhs, .. }
+            | .Index { object: lhs, index: rhs } | .OptIndex { object: lhs, index: rhs } => {
+                work.push(lhs)
+                work.push(rhs)
+            }
+            .Ternary { cond, then_expr, else_expr } => {
+                work.push(cond)
+                work.push(then_expr)
+                work.push(else_expr)
+            }
+            .DestructAssign { pat, value } => {
+                push_pat_exprs(ast, pat, mut work)
+                work.push(value)
+            }
+            .Call { callee, args } | .OptCall { callee, args } | .New { callee, args } => {
+                work.push(callee)
+                for a in args { work.push(a.expr) }
+            }
+            .SuperCall(args) => for a in args { work.push(a.expr) }
+            .TaggedTemplate { tag, exprs, .. } => {
+                work.push(tag)
+                for e in exprs { work.push(e) }
+            }
+            .Seq(es) => for e in es { work.push(e) }
+            .ArrayLit(items) => {
+                for it in items { if it.expr is .Some(e) { work.push(e) } }
+            }
+            .ObjectLit(entries) => {
+                for en in entries {
+                    match en {
+                        .Prop { val, .. } => work.push(val)
+                        .ShorthandInit { default_val, .. } => work.push(default_val)
+                        .Computed { key_expr, val } => { work.push(key_expr); work.push(val) }
+                        .GetterComputed { key_expr, .. } | .SetterComputed { key_expr, .. } => work.push(key_expr)
+                        .Spread(e) | .SpreadTrailing(e) => work.push(e)
+                        .Getter { .. } | .Setter { .. } => {}
+                    }
+                }
+            }
+            .ClassExpr { super_expr, methods, fields, decorators, .. } => {
+                if super_expr is .Some(se) { work.push(se) }
+                for d in decorators { work.push(d) }
+                for m in methods { if m.computed_key is .Some(ke) { work.push(ke) } }
+                for f in fields { if f.computed_key is .Some(ke) { work.push(ke) } }
+            }
+            .DynamicImport { specifier, options, .. } => {
+                work.push(specifier)
+                if options is .Some(o) { work.push(o) }
+            }
+            .PrivateIn { rhs, .. } => work.push(rhs)
+            .Yield { value, .. } => if value is .Some(v) { work.push(v) }
+            .FnExpr { .. } | .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
+            | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget
+            | .ImportMeta | .SuperMember(_) => {}
+        }
+    }
+    false
+}
+
+priv fn stmt_has_top_level_await(ast: AstArena, roots: Vec<StmtId>) -> bool {
+    let work: Vec<StmtId> = []
+    for s in roots { work.push(s) }
+    while work.try_pop() is .Some(sid) {
+        match ast.stmts[sid.raw.to_u64()] {
+            .ForOf { target, iterable, body, is_await } => {
+                if is_await { return true }
+                if expr_has_top_level_await(ast, iterable) { return true }
+                match target {
+                    .Decl { pat, .. } | .AssignPat(pat) => {
+                        let pe: Vec<ExprId> = []
+                        push_pat_exprs(ast, pat, mut pe)
+                        for e in pe { if expr_has_top_level_await(ast, e) { return true } }
+                    }
+                    .Assign(e) => if expr_has_top_level_await(ast, e) { return true }
+                }
+                work.push(body)
+            }
+            .VarDecl { kind, decls } => {
+                if kind == .AwaitUsing { return true }
+                for d in decls {
+                    let pe: Vec<ExprId> = []
+                    push_pat_exprs(ast, d.pat, mut pe)
+                    for e in pe { if expr_has_top_level_await(ast, e) { return true } }
+                    if d.init is .Some(ie) && expr_has_top_level_await(ast, ie) { return true }
+                }
+            }
+            .ExportDecl { stmt, .. } => work.push(stmt)
+            .ExportDefault { expr, stmt, .. } => {
+                if expr is .Some(e) && expr_has_top_level_await(ast, e) { return true }
+                if stmt is .Some(s) { work.push(s) }
+            }
+            .ClassDecl { super_expr, methods, fields, decorators, .. } => {
+                if super_expr is .Some(se) && expr_has_top_level_await(ast, se) { return true }
+                for d in decorators { if expr_has_top_level_await(ast, d) { return true } }
+                for m in methods { if m.computed_key is .Some(ke) && expr_has_top_level_await(ast, ke) { return true } }
+                for f in fields { if f.computed_key is .Some(ke) && expr_has_top_level_await(ast, ke) { return true } }
+            }
+            .Expr(e) | .Throw(e) => if expr_has_top_level_await(ast, e) { return true }
+            .Return(opt_e) => if opt_e is .Some(e) && expr_has_top_level_await(ast, e) { return true }
+            .With { object, body } => {
+                if expr_has_top_level_await(ast, object) { return true }
+                work.push(body)
+            }
+            .Labeled { body, .. } => work.push(body)
+            .Block(ss) => for s in ss { work.push(s) }
+            .If { cond, then_branch, else_branch } => {
+                if expr_has_top_level_await(ast, cond) { return true }
+                work.push(then_branch)
+                if else_branch is .Some(eb) { work.push(eb) }
+            }
+            .Switch { disc, cases } => {
+                if expr_has_top_level_await(ast, disc) { return true }
+                for c in cases {
+                    if c.match_expr is .Some(te) && expr_has_top_level_await(ast, te) { return true }
+                    for s in c.stmts { work.push(s) }
+                }
+            }
+            .While { cond, body } | .DoWhile { body, cond } => {
+                if expr_has_top_level_await(ast, cond) { return true }
+                work.push(body)
+            }
+            .For { init, cond, update, body } => {
+                if init is .Some(s) { work.push(s) }
+                if cond is .Some(e) && expr_has_top_level_await(ast, e) { return true }
+                if update is .Some(e) && expr_has_top_level_await(ast, e) { return true }
+                work.push(body)
+            }
+            .ForIn { target, object, body } => {
+                if expr_has_top_level_await(ast, object) { return true }
+                match target {
+                    .Decl { pat, .. } | .AssignPat(pat) => {
+                        let pe: Vec<ExprId> = []
+                        push_pat_exprs(ast, pat, mut pe)
+                        for e in pe { if expr_has_top_level_await(ast, e) { return true } }
+                    }
+                    .Assign(e) => if expr_has_top_level_await(ast, e) { return true }
+                }
+                work.push(body)
+            }
+            .Try { try_body, catch_param, catch_body, finally_body } => {
+                for s in try_body { work.push(s) }
+                if catch_param is .Some(cp) {
+                    let pe: Vec<ExprId> = []
+                    push_pat_exprs(ast, cp, mut pe)
+                    for e in pe { if expr_has_top_level_await(ast, e) { return true } }
+                }
+                if catch_body is .Some(cb) { for s in cb { work.push(s) } }
+                if finally_body is .Some(fb) { for s in fb { work.push(s) } }
+            }
+            .FnDecl { .. } | .Empty | .Break(_) | .Continue(_)
+            | .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } => {}
+        }
+    }
+    false
+}
+
+priv fn add_module_lex_decl(mut lex_set: Vec<str>, name: str) -> () fails { Error } {
+    if lex_set.contains(name) {
+        fail Error.Syntax("Identifier '$name' has already been declared")
+    }
+    lex_set.push(name.clone())
+}
+
+priv fn add_module_exported_name(mut exported_set: Vec<str>, name: str) -> () fails { Error } {
+    if exported_set.contains(name) {
+        fail Error.Syntax("Duplicate export of '$name'")
+    }
+    exported_set.push(name.clone())
+}
+
+priv fn collect_module_meta(
+    ast: AstArena,
+    roots: Vec<StmtId>,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> ModuleMeta fails { Error } {
+    let meta = ModuleMeta {}
+    let lex_set: Vec<str> = []
+    let var_set: Vec<str> = []
+    let exported_set: Vec<str> = []
+    let local_export_checks: Vec<str> = []
+
+    for sid in roots {
+        match ast.stmts[sid.raw.to_u64()] {
+            .ImportDecl { specs, specifier, is_defer, is_source, attr_type } => {
+                meta.requested.push(ModuleImportReq {
+                    specifier: specifier.clone()
+                    is_defer
+                    is_source
+                    attr_type: attr_type.clone()
+                })
+                for sp in specs {
+                    add_module_lex_decl(mut lex_set, sp.local.clone())?
+                    meta.import_entries.push(ModuleImportEntry {
+                        specifier: specifier.clone()
+                        imported: sp.imported.clone()
+                        local: sp.local.clone()
+                        is_defer
+                        attr_type: attr_type.clone()
+                    })
+                }
+            }
+            .ExportAll { alias, specifier, attr_type } => {
+                meta.requested.push(ModuleImportReq {
+                    specifier: specifier.clone()
+                    is_defer: false
+                    is_source: false
+                    attr_type: attr_type.clone()
+                })
+                if alias is .Some(a) {
+                    add_module_exported_name(mut exported_set, a.clone())?
+                    meta.indirect_exports.push(ModuleIndirectExport {
+                        specifier: specifier.clone()
+                        import_name: "*"
+                        exported: a.clone()
+                        attr_type: attr_type.clone()
+                    })
+                } else {
+                    meta.star_exports.push((specifier.clone(), attr_type.clone()))
+                }
+            }
+            .ExportNamed { specs, from_specifier, attr_type } => {
+                if from_specifier is .Some(fspec) {
+                    meta.requested.push(ModuleImportReq {
+                        specifier: fspec.clone()
+                        is_defer: false
+                        is_source: false
+                        attr_type: attr_type.clone()
+                    })
+                    for sp in specs {
+                        add_module_exported_name(mut exported_set, sp.exported.clone())?
+                        meta.indirect_exports.push(ModuleIndirectExport {
+                            specifier: fspec.clone()
+                            import_name: sp.local.clone()
+                            exported: sp.exported.clone()
+                            attr_type: attr_type.clone()
+                        })
+                    }
+                } else {
+                    for sp in specs {
+                        add_module_exported_name(mut exported_set, sp.exported.clone())?
+                        local_export_checks.push(sp.local.clone())
+                        meta.local_exports.push(ModuleLocalExport {
+                            exported: sp.exported.clone()
+                            local: sp.local.clone()
+                        })
+                    }
+                }
+            }
+            .ExportDecl { stmt: inner_sid, names } => {
+                for nm in names {
+                    add_module_exported_name(mut exported_set, nm.clone())?
+                    meta.local_exports.push(ModuleLocalExport {
+                        exported: nm.clone()
+                        local: nm.clone()
+                    })
+                }
+                collect_module_decl_stmt(ast, inner_sid, mut lex_set, mut var_set, mut meta, mut chunks, mut heap)?
+            }
+            .ExportDefault { stmt: inner_opt, local_name, is_anon_fn, is_anon_class, .. } => {
+                add_module_exported_name(mut exported_set, "default")?
+                let eff_local = if local_name.is_empty() { "\0default" } else { local_name.clone() }
+                meta.local_exports.push(ModuleLocalExport {
+                    exported: "default"
+                    local: eff_local.clone()
+                })
+                if inner_opt is .Some(inner_sid) {
+                    match ast.stmts[inner_sid.raw.to_u64()] {
+                        .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
+                            if !is_anon_fn {
+                                add_module_lex_decl(mut lex_set, name.clone())?
+                            }
+                            let js_name = if is_anon_fn { "default" } else { name.clone() }
+                            let fcid = compile_stmts_to_chunk(
+                                js_name.clone(),
+                                "",
+                                false,
+                                is_async,
+                                is_generator,
+                                true || is_strict,
+                                params,
+                                body,
+                                false,
+                                [],
+                                ast,
+                                mut chunks,
+                                mut heap,
+                            )?
+                            chunks[fcid.to_u64()].source_text = source_text.clone()
+                            meta.hoist_fns.push(ModuleHoistFn {
+                                local_name: eff_local.clone()
+                                js_name: move js_name
+                                chunk_id: fcid
+                            })
+                        }
+                        .ClassDecl { name, .. } => {
+                            if !is_anon_class {
+                                add_module_lex_decl(mut lex_set, name.clone())?
+                            }
+                            meta.lex_names.push(eff_local.clone())
+                        }
+                        _ => {}
+                    }
+                } else {
+                    meta.lex_names.push(eff_local)
+                }
+            }
+            _ => {
+                collect_module_decl_stmt(ast, sid, mut lex_set, mut var_set, mut meta, mut chunks, mut heap)?
+            }
+        }
+    }
+
+    for vn in var_set {
+        if lex_set.contains(vn) {
+            fail Error.Syntax("Identifier '$vn' has already been declared")
+        }
+        if !meta.var_names.contains(vn) {
+            meta.var_names.push(vn.clone())
+        }
+    }
+    for ln in local_export_checks {
+        if !lex_set.contains(ln) && !var_set.contains(ln) {
+            fail Error.Syntax("Export '$ln' is not defined")
+        }
+    }
+    meta.has_tla = stmt_has_top_level_await(ast, roots)
+    meta
+}
+
+priv fn collect_module_decl_stmt(
+    ast: AstArena,
+    sid: StmtId,
+    mut lex_set: Vec<str>,
+    mut var_set: Vec<str>,
+    mut meta: ModuleMeta,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    match ast.stmts[sid.raw.to_u64()] {
+        .VarDecl { kind, decls } => {
+            if is_lex_var_kind(kind) {
+                let bnames: Vec<str> = []
+                for d in decls { collect_pat_names(ast, d.pat, mut bnames) }
+                for nm in bnames {
+                    add_module_lex_decl(mut lex_set, nm.clone())?
+                    meta.lex_names.push(nm.clone())
+                    if is_const_var_kind(kind) {
+                        meta.const_names.push(nm.clone())
+                    }
+                }
+            } else {
+                collect_var_decls_stmt(ast, sid, mut var_set)
+            }
+        }
+        .ClassDecl { name, .. } => {
+            add_module_lex_decl(mut lex_set, name.clone())?
+            meta.lex_names.push(name.clone())
+        }
+        .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
+            add_module_lex_decl(mut lex_set, name.clone())?
+            let fcid = compile_stmts_to_chunk(
+                name.clone(),
+                "",
+                false,
+                is_async,
+                is_generator,
+                true || is_strict,
+                params,
+                body,
+                false,
+                [],
+                ast,
+                mut chunks,
+                mut heap,
+            )?
+            chunks[fcid.to_u64()].source_text = source_text.clone()
+            meta.hoist_fns.push(ModuleHoistFn {
+                local_name: name.clone()
+                js_name: name.clone()
+                chunk_id: fcid
+            })
+        }
+        _ => {
+            collect_var_decls_stmt(ast, sid, mut var_set)
+        }
+    }
+}
+
+/// Parse and compile an ES module source into a bytecode `Chunk` and static `ModuleMeta`.
+pub fn compile_module_source(
+    source: str,
+    mut ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> (u32, ModuleMeta) fails { Error } {
+    let tokens = tokenize(source, true)?
+    let p = Parser {
+        src: source.clone()
+        tokens: move tokens
+        pos: 0
+        in_strict: true
+        in_function: false
+        in_async: true
+        allow_new_target: false
+        allow_super_call: false
+        allow_super_prop: false
+        in_field_init: false
+        allow_module_syntax: true
+        in_module: true
+    }
+    let roots = parse_program(mut p, mut ast)?
+    let meta = collect_module_meta(ast, roots, mut chunks, mut heap)?
+    let comp = Compiler {
+        chunk: Chunk {
+            name: "<module>"
+            self_name: ""
+            is_arrow: false
+            is_async: meta.has_tla
+            is_generator: false
+            is_strict: true
+            has_param_exprs: false
+            arity: .Some(0u32)
+        }
+        is_script: false
+        is_module: true
+    }
+    compile_module_body(mut comp, roots, ast, mut chunks, mut heap)?
+    let _ = comp.chunk.emit(.Undefined)
+    let _ = comp.chunk.emit(.Return)
+    let chunk = move comp.chunk
+    chunk.finalize_ics(mut heap)
+    let id = chunks.len().to_u32()
+    chunks.push(move chunk)
+    (id, meta)
+}
+
+priv fn compile_module_body(
+    mut comp: Compiler,
+    stmts: Vec<StmtId>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let has_using = false
+    let has_await_using = false
+    for sid in stmts {
+        if ast.stmts[sid.raw.to_u64()] is .VarDecl { kind, .. } {
+            if kind == .Using { has_using = true }
+            if kind == .AwaitUsing { has_using = true; has_await_using = true }
+        }
+    }
+    let disp_ni: u32 = 0
+    let disp_try: u32 = 0
+    let disp_seq: u32 = 0
+    if has_using {
+        disp_seq = comp.temp_seq
+        comp.temp_seq += 1
+        disp_ni = comp.chunk.add_name("\0ds_$disp_seq")
+        let _ = comp.chunk.emit(.NewDisposeScope)
+        let _ = comp.chunk.emit(.DefineLet(disp_ni))
+        comp.dispose_scope_stack.push(disp_ni)
+        let outer_try_depth = comp.try_depth
+        let outer_env_depth = comp.env_depth
+        disp_try = comp.chunk.emit(.PushFinally(0))
+        comp.try_depth += 1
+        comp.finally_stack.push(FinallyContext {
+            fin_stmts: []
+            outer_try_depth
+            outer_env_depth
+            dispose_var: .Some(disp_ni)
+            is_async_dispose: has_await_using
+        })
+    }
+    for sid in stmts {
+        match ast.stmts[sid.raw.to_u64()] {
+            .ImportDecl { .. } | .ExportNamed { .. } | .ExportAll { .. } | .FnDecl { .. } => continue
+            .ExportDecl { stmt: inner_sid, .. } => {
+                if ast.stmts[inner_sid.raw.to_u64()] is .FnDecl { .. } { continue }
+                compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?
+            }
+            .ExportDefault { expr, stmt: inner_opt, local_name, is_anon_class, .. } => {
+                if inner_opt is .Some(inner_sid) {
+                    match ast.stmts[inner_sid.raw.to_u64()] {
+                        .FnDecl { .. } => continue
+                        .ClassDecl { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } => {
+                            let cls_js_name = if is_anon_class { "default" } else { name }
+                            let bind_nm = if is_anon_class { "\0default" } else { local_name }
+                            compile_class_common(
+                                mut comp,
+                                cls_js_name,
+                                !is_anon_class,
+                                class_id,
+                                super_expr,
+                                ctor_params,
+                                ctor_body,
+                                methods,
+                                fields,
+                                static_blocks,
+                                static_block_orders,
+                                decorators,
+                                source_text,
+                                ast,
+                                mut chunks,
+                                mut heap,
+                            )?
+                            let ni = comp.chunk.add_name(bind_nm)
+                            let _ = comp.chunk.emit(.DefineLet(ni))
+                        }
+                        _ => {}
+                    }
+                } else if expr is .Some(eid) {
+                    if ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && name.is_empty() {
+                        compile_fn_closure(mut comp, "default", "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
+                    } else if ast.exprs[eid.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
+                        compile_class_common(
+                            mut comp,
+                            "default",
+                            false,
+                            class_id,
+                            super_expr,
+                            ctor_params,
+                            ctor_body,
+                            methods,
+                            fields,
+                            static_blocks,
+                            static_block_orders,
+                            decorators,
+                            source_text,
+                            ast,
+                            mut chunks,
+                            mut heap,
+                        )?
+                    } else {
+                        compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
+                    }
+                    let dni = comp.chunk.add_name("\0default")
+                    let _ = comp.chunk.emit(.DefineLet(dni))
+                }
+            }
+            _ => compile_stmt(mut comp, sid, ast, mut chunks, mut heap)?
+        }
+    }
+    if has_using {
+        let _ = comp.dispose_scope_stack.try_pop()
+        let _ = comp.finally_stack.try_pop()
+        let _ = comp.chunk.emit(.PopTry)
+        comp.try_depth -= 1
+        if has_await_using {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+            let _ = comp.chunk.emit(.Await)
+            let _ = comp.chunk.emit(.Pop)
+            let after_a = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk, after_a)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(false))
+        }
+        let skip_catch = comp.chunk.emit(.Jump(0))
+        let catch_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(disp_try, catch_pc)
+        let err_ni = comp.chunk.add_name("\0dse_$disp_seq")
+        let _ = comp.chunk.emit(.DefineLet(err_ni))
+        if has_await_using {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
+            let _ = comp.chunk.emit(.Await)
+            let after_e = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk2, after_e)
+            let _ = comp.chunk.emit(.Throw)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(true))
+            let _ = comp.chunk.emit(.Throw)
+        }
+        let end_disp = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_catch, end_disp)
+    }
+}
 priv fn collect_pat_names(ast: AstArena, pat: PatId, mut out: Vec<str>) {
     match ast.pats[pat.raw.to_u64()] {
         .Ident(nm) => out.push(nm.clone())
@@ -7047,7 +7958,11 @@ priv fn for_let_needs_per_iter_env(
             match ast.exprs[eid.raw.to_u64()] {
                 .FnExpr { .. } | .ClassExpr { .. } => return true
                 .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-                | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget => {}
+                | .Bool(_) | .Null | .Undefined | .Ident(_) | .NewTarget | .ImportMeta => {}
+                .DynamicImport { specifier, options, .. } => {
+                    exprs.push(specifier)
+                    if options is .Some(o) { exprs.push(o) }
+                }
                 .ArrayLit(items) => {
                     for it in items {
                         if it.expr is .Some(e) { exprs.push(e) }
@@ -7334,7 +8249,7 @@ priv fn fast_frame_mode(
         if work_exprs.try_pop() is .Some(eid) {
             match ast.exprs[eid.raw.to_u64()] {
                 .FnExpr { .. } | .ClassExpr { .. } | .DestructAssign { .. }
-                | .SuperCall(_) | .SuperMember(_) | .SuperIndex(_) | .NewTarget
+                | .SuperCall(_) | .SuperMember(_) | .SuperIndex(_) | .NewTarget | .ImportMeta | .DynamicImport { .. }
                 | .Yield { .. } | .OptMember { .. } | .OptIndex { .. } | .OptCall { .. }
                 | .TaggedTemplate { .. } => return .None
                 .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
@@ -7463,7 +8378,11 @@ priv fn stmts_and_exprs_allow_flat_locals(
                 .FnExpr { .. } | .ClassExpr { .. } => return false
                 .Ident(nm) => if nm == "eval" { return false }
                 .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
-                | .Bool(_) | .Null | .Undefined | .NewTarget | .SuperMember(_) => {}
+                | .Bool(_) | .Null | .Undefined | .NewTarget | .ImportMeta | .SuperMember(_) => {}
+                .DynamicImport { specifier, options, .. } => {
+                    work_exprs.push(specifier)
+                    if options is .Some(o) { work_exprs.push(o) }
+                }
                 .ArrayLit(items) => {
                     for it in items {
                         if it.expr is .Some(e) { work_exprs.push(e) }
@@ -7833,7 +8752,7 @@ priv fn compile_fields_init_chunk(
                 .Some(ie) => compile_expr(mut fcomp, ie, ast, mut chunks, mut heap)?
                 .None => { let _ = fcomp.chunk.emit(.Undefined) }
             }
-            let _ = fcomp.chunk.emit(.SetIndex)
+            let _ = fcomp.chunk.emit(.SetIndexInit)
             let _ = fcomp.chunk.emit(.Pop)
         } else {
             let resolved = resolve_prop_name(inner_scopes, f.name)?
@@ -8550,7 +9469,7 @@ priv fn compile_stmt_labeled(
     match stmt {
         .Empty => {}
         .Labeled { .. } => {}
-        .ImportDecl { specs, specifier } => {
+        .ImportDecl { specs, specifier, .. } => {
             let sni = comp.chunk.add_name(specifier)
             let _ = comp.chunk.emit(.LoadModule(sni))
             if specs.is_empty() {
@@ -8579,7 +9498,7 @@ priv fn compile_stmt_labeled(
                 let _ = comp.chunk.emit(.ExportBinding(ni))
             }
         }
-        .ExportDefault { expr, stmt: inner_opt, local_name } => {
+        .ExportDefault { expr, stmt: inner_opt, local_name, .. } => {
             let def_ni = comp.chunk.add_name("default")
             if inner_opt is .Some(inner_sid) {
                 compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?
@@ -8591,7 +9510,7 @@ priv fn compile_stmt_labeled(
                 let _ = comp.chunk.emit(.ExportBinding(def_ni))
             }
         }
-        .ExportNamed { specs, from_specifier } => {
+        .ExportNamed { specs, from_specifier, .. } => {
             if from_specifier is .Some(fspec) {
                 let sni = comp.chunk.add_name(fspec)
                 let _ = comp.chunk.emit(.LoadModule(sni))
@@ -8615,7 +9534,7 @@ priv fn compile_stmt_labeled(
                 }
             }
         }
-        .ExportAll { alias, specifier } => {
+        .ExportAll { alias, specifier, .. } => {
             let sni = comp.chunk.add_name(specifier)
             let _ = comp.chunk.emit(.LoadModule(sni))
             if alias is .Some(aname) {
@@ -10308,6 +11227,18 @@ priv fn compile_expr(
         .NewTarget => {
             let ni = comp.chunk.add_name("\0new_target")
             let _ = comp.chunk.emit(.LoadVar(ni))
+        }
+        .ImportMeta => {
+            let _ = comp.chunk.emit(.ImportMeta)
+        }
+        .DynamicImport { specifier, options, is_defer, is_source } => {
+            compile_expr(mut comp, specifier, ast, mut chunks, mut heap)?
+            let flags: u8 = (if is_defer { 2u8 } else { 0u8 }) | (if is_source { 4u8 } else { 0u8 })
+            if options is .Some(oe) {
+                compile_expr(mut comp, oe, ast, mut chunks, mut heap)?
+                flags |= 1u8
+            }
+            let _ = comp.chunk.emit(.DynamicImport(flags))
         }
         .Null => { let _ = comp.chunk.emit(.Null) }
         .Undefined => { let _ = comp.chunk.emit(.Undefined) }
