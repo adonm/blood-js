@@ -30,6 +30,7 @@ pub enum Op {
     StoreResult
     LoadResult
     PushEnv
+    PushSimpleCatchEnv
     PushVarEnv
     PushWith
     PopEnv
@@ -38,6 +39,8 @@ pub enum Op {
     DefineLetUninit(u32)
     DefineVar(u32)
     DefineVarIfAbsent(u32)
+    AnnexBHoistFn(u32)
+    AnnexBUpdateFn(u32)
     LoadVar(u32)
     LoadCallIdent(u32)
     TypeOfVar(u32)
@@ -153,6 +156,7 @@ pub enum Op {
     YieldStarThrowPrep(u32)
     YieldStarReturnPrep(u32)
     ThrowNoThrowMethod
+    ThrowInvalidLhs
     IterRest
     IterClose
     IterCloseOnThrow
@@ -447,6 +451,7 @@ pub struct Chunk {
     pub script_lex_names: Vec<str> = []
     pub script_var_names: Vec<str> = []
     pub script_fn_names: Vec<str> = []
+    pub script_annex_b_fns: Vec<str> = []
     priv priv_scopes: Vec<ClassPrivScope> = []
 }
 
@@ -847,6 +852,7 @@ priv enum Stmt {
     }
     ForIn {
         target: ForOfTarget
+        init: Option<ExprId> = .None
         object: ExprId
         body: StmtId
     }
@@ -2300,7 +2306,7 @@ priv fn parse_radix_f64(digits: str, radix: u32) -> f64 {
     acc
 }
 
-priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
+priv fn tokenize(src: str, allow_hashbang: bool, allow_html_comments: bool) -> Vec<Tok> fails { Error } {
     let tokens: Vec<Tok> = []
     let paren_kind_stack: Vec<u8> = []
     let brace_is_expr_stack: Vec<bool> = []
@@ -2327,10 +2333,14 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
         }
     }
 
+    let at_line_start = true
     while i < n {
         let b = src.byte(i)
         if is_ws(b) {
-            if b == '\n' || b == '\r' { line += 1 }
+            if b == '\n' || b == '\r' {
+                line += 1
+                at_line_start = true
+            }
             i += 1
             continue
         }
@@ -2339,6 +2349,7 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
             let cp = dec.c
             if is_unicode_line_term(cp) {
                 line += 1
+                at_line_start = true
                 i += dec.len
                 continue
             }
@@ -2371,10 +2382,10 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
                     break
                 }
                 let cb = src.byte(i)
-                if cb == '\n' || cb == '\r' { line += 1; i += 1 }
+                if cb == '\n' || cb == '\r' { line += 1; at_line_start = true; i += 1 }
                 else if cb >= 0x80 {
                     let dec = std.text.decode_char(src, i)
-                    if is_unicode_line_term(dec.c) { line += 1 }
+                    if is_unicode_line_term(dec.c) { line += 1; at_line_start = true }
                     i += dec.len
                 } else {
                     i += 1
@@ -2385,6 +2396,37 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
             }
             continue
         }
+        if allow_html_comments && b == '<' && i + 3 < n && src.byte(i + 1) == '!' && src.byte(i + 2) == '-' && src.byte(i + 3) == '-' {
+            i += 4
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '\n' || cb == '\r' { break }
+                if cb >= 0x80 {
+                    let dec = std.text.decode_char(src, i)
+                    if is_unicode_line_term(dec.c) { break }
+                    i += dec.len
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if allow_html_comments && at_line_start && b == '-' && i + 2 < n && src.byte(i + 1) == '-' && src.byte(i + 2) == '>' {
+            i += 3
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '\n' || cb == '\r' { break }
+                if cb >= 0x80 {
+                    let dec = std.text.decode_char(src, i)
+                    if is_unicode_line_term(dec.c) { break }
+                    i += dec.len
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        at_line_start = false
         if b == '/' && can_start_regex(tokens, last_rparen_kind, last_rbrace_is_expr) {
             let regex_start = i
             let start_line = line
@@ -2641,7 +2683,7 @@ priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
                     }
                     if depth != 0 { fail Error.Syntax("unterminated template expression") }
                     let ev: view str = src[expr_start..i]
-                    let inner_toks = tokenize(ev.to_owned(), false)?
+                    let inner_toks = tokenize(ev.to_owned(), false, allow_html_comments)?
                     for it in inner_toks {
                         if it.kind != .Eof {
                             tokens.push(Tok {
@@ -4224,7 +4266,11 @@ priv fn parse_non_decl_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: b
         expect_semi(mut p)?
         return ast.add_stmt(.Expr(e))
     }
-    parse_stmt(mut p, mut ast)?
+    let stmt = parse_stmt(mut p, mut ast)?
+    if allow_sloppy_fn && !p.in_strict && ast.stmts[stmt.raw.to_u64()] is .FnDecl { is_async: false, is_generator: false, .. } {
+        return ast.add_stmt(.Block([stmt]))
+    }
+    stmt
 }
 
 priv fn has_lone_surrogate(s: str) -> bool {
@@ -4971,7 +5017,21 @@ priv fn parse_stmt_inner(mut p: Parser, mut ast: AstArena) -> StmtId fails { Err
                 let decls: Vec<VarInit> = []
                 let first_init: Option<ExprId> = if peek(p) == .Assign {
                     let _ = bump(mut p)
-                    .Some(parse_expr(mut p, mut ast)?)
+                    let init_e = parse_expr(mut p, mut ast)?
+                    if kind == .Var && !p.in_strict && ast.pats[first_pat.raw.to_u64()] is .Ident(_) && peek_kw(p, "in") {
+                        p.no_in = prev_no_in
+                        let _ = bump(mut p)
+                        let rhs_expr = parse_comma_expr(mut p, mut ast)?
+                        expect(mut p, .RParen)?
+                        let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                        return ast.add_stmt(.ForIn {
+                            target: .Decl { kind, pat: first_pat }
+                            init: .Some(init_e)
+                            object: rhs_expr
+                            body
+                        })
+                    }
+                    .Some(init_e)
                 } else {
                     if kind == .Const || is_using {
                         fail Error.Syntax("Missing initializer in const or using declaration")
@@ -5020,7 +5080,7 @@ priv fn parse_stmt_inner(mut p: Parser, mut ast: AstArena) -> StmtId fails { Err
                     if !is_in && !is_await && p.pos == saved_pos + 1 && p.tokens[saved_pos].kind == .Ident("async") && !p.tokens[saved_pos].had_escape {
                         fail Error.Syntax("The left-hand side of a for-of loop may not be 'async'")
                     }
-                    let target: ForOfTarget = if is_assign_target(ast, e) {
+                    let target: ForOfTarget = if is_assign_target(ast, e) || is_web_compat_assign_target(ast, e, p.in_strict) {
                         if p.in_strict { validate_assign_target_strict(ast, e)? }
                         .Assign(e)
                     } else if ast.exprs[e.raw.to_u64()] is .ArrayLit(_)
@@ -5323,6 +5383,10 @@ priv fn is_assign_target(ast: AstArena, id: ExprId) -> bool {
     }
 }
 
+priv fn is_web_compat_assign_target(ast: AstArena, id: ExprId, in_strict: bool) -> bool {
+    !in_strict && ast.exprs[id.raw.to_u64()] is .Call { .. }
+}
+
 priv fn parse_comma_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     let first = parse_expr(mut p, mut ast)?
     if peek(p) != .Comma { return first }
@@ -5481,7 +5545,7 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
             let value = parse_expr(mut p, mut ast)?
             return ast.add_expr(.DestructAssign { pat, value })
         }
-        if !is_assign_target(ast, lhs) {
+        if !is_assign_target(ast, lhs) && !is_web_compat_assign_target(ast, lhs, p.in_strict) {
             fail Error.Syntax("invalid assignment target")
         }
         if p.in_strict { validate_assign_target_strict(ast, lhs)? }
@@ -5759,7 +5823,7 @@ priv fn parse_update(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error }
     if tok == .PlusPlus {
         let _ = bump(mut p)
         let target = parse_unary(mut p, mut ast)?
-        if !is_assign_target(ast, target) {
+        if !is_assign_target(ast, target) && !is_web_compat_assign_target(ast, target, p.in_strict) {
             fail Error.Syntax("invalid increment target")
         }
         if p.in_strict { validate_assign_target_strict(ast, target)? }
@@ -5768,7 +5832,7 @@ priv fn parse_update(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error }
     if tok == .MinusMinus {
         let _ = bump(mut p)
         let target = parse_unary(mut p, mut ast)?
-        if !is_assign_target(ast, target) {
+        if !is_assign_target(ast, target) && !is_web_compat_assign_target(ast, target, p.in_strict) {
             fail Error.Syntax("invalid decrement target")
         }
         if p.in_strict { validate_assign_target_strict(ast, target)? }
@@ -5962,7 +6026,7 @@ priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             ast.set_expr_loc(expr, call_loc)
         } else if (peek(p) == .PlusPlus || peek(p) == .MinusMinus) && peek_line(p) == prev_end_line(p) {
             let uop: UpdateOp = if bump(mut p) == .PlusPlus { .Inc } else { .Dec }
-            if !is_assign_target(ast, expr) {
+            if !is_assign_target(ast, expr) && !is_web_compat_assign_target(ast, expr, p.in_strict) {
                 fail Error.Syntax("invalid postfix update target")
             }
             if p.in_strict { validate_assign_target_strict(ast, expr)? }
@@ -6775,6 +6839,7 @@ priv struct Compiler {
     is_script: bool
     is_fast_frame: bool = false
     env_depth: u32 = 0
+    var_env_depth: u32 = 0
     try_depth: u32 = 0
     with_depth: u32 = 0
     temp_seq: u32 = 0
@@ -6783,6 +6848,8 @@ priv struct Compiler {
     dispose_scope_stack: Vec<u32> = []
     priv_scopes: Vec<ClassPrivScope> = []
     local_scopes: Vec<LocalScope> = []
+    catch_params: Vec<str> = []
+    annex_b_eligible_sids: Vec<u32> = []
 }
 
 priv fn resolve_local(comp: Compiler, name: str) -> Option<(u32, bool, bool)> {
@@ -6948,7 +7015,7 @@ priv fn compile_source_full(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { Error } {
-    let tokens = tokenize(source, true)?
+    let tokens = tokenize(source, true, true)?
     let line_starts = compute_line_starts(source)
     let p = Parser {
         src: source.clone()
@@ -7124,7 +7191,8 @@ priv fn stmt_has_top_level_await(ast: AstArena, roots: Vec<StmtId>) -> bool {
                 if update is .Some(e) && expr_has_top_level_await(ast, e) { return true }
                 work.push(body)
             }
-            .ForIn { target, object, body } => {
+            .ForIn { target, init, object, body } => {
+                if init is .Some(ie) && expr_has_top_level_await(ast, ie) { return true }
                 if expr_has_top_level_await(ast, object) { return true }
                 match target {
                     .Decl { pat, .. } | .AssignPat(pat) => {
@@ -7393,7 +7461,7 @@ pub fn compile_module_source(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> (u32, ModuleMeta) fails { Error } {
-    let tokens = tokenize(source, true)?
+    let tokens = tokenize(source, true, false)?
     let line_starts = compute_line_starts(source)
     let p = Parser {
         src: source.clone()
@@ -7609,7 +7677,13 @@ priv fn emit_bind_name(mut comp: Compiler, name: str, mode: BindMode) {
     }
     let ni = comp.chunk.add_name(name)
     match mode {
-        .Var => { let _ = comp.chunk.emit(.DefineVar(ni)) }
+        .Var => {
+            if comp.catch_params.contains(name) {
+                let _ = comp.chunk.emit(.StoreVarPop(ni))
+            } else {
+                let _ = comp.chunk.emit(.DefineVar(ni))
+            }
+        }
         .Let => { let _ = comp.chunk.emit(.DefineLet(ni)) }
         .Const => { let _ = comp.chunk.emit(.DefineConst(ni)) }
         .Assign => { let _ = comp.chunk.emit(.StoreVarPop(ni)) }
@@ -8135,7 +8209,8 @@ priv fn for_let_needs_per_iter_env(
                     exprs.push(iterable)
                     stmts.push(fb)
                 }
-                .ForIn { target, object, body: fb } => {
+                .ForIn { target, init: finit, object, body: fb } => {
+                    if finit is .Some(ie) { exprs.push(ie) }
                     match target {
                         .Decl { pat, .. } | .AssignPat(pat) => push_pat_exprs(ast, pat, mut exprs)
                         .Assign(e) => exprs.push(e)
@@ -8306,6 +8381,149 @@ priv fn collect_script_decl_names(
     }
 }
 
+priv fn collect_annex_b_in_block(
+    ast: AstArena,
+    stmts: Vec<StmtId>,
+    blocked: Vec<str>,
+    mut eligible_sids: Vec<u32>,
+    mut hoist_names: Vec<str>,
+) {
+    let non_fn_lex: Vec<str> = []
+    let plain_fn_names: Vec<str> = []
+    for sid in stmts {
+        match ast.stmts[sid.raw.to_u64()] {
+            .VarDecl { kind, decls } => {
+                if is_lex_var_kind(kind) {
+                    for d in decls { collect_pat_names(ast, d.pat, mut non_fn_lex) }
+                }
+            }
+            .ClassDecl { name, .. } => {
+                if !name.is_empty() { non_fn_lex.push(name.clone()) }
+            }
+            .FnDecl { name, is_async, is_generator, .. } => {
+                if !name.is_empty() {
+                    if is_async || is_generator {
+                        non_fn_lex.push(name.clone())
+                    } else {
+                        plain_fn_names.push(name.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for sid in stmts {
+        if ast.stmts[sid.raw.to_u64()] is .FnDecl { name, is_async: false, is_generator: false, .. } {
+            if !name.is_empty() && !blocked.contains(name) && !non_fn_lex.contains(name) {
+                eligible_sids.push(sid.raw)
+                if !hoist_names.contains(name) {
+                    hoist_names.push(name.clone())
+                }
+            }
+        }
+    }
+    let child_blocked = blocked.clone()
+    for nm in non_fn_lex {
+        if !child_blocked.contains(nm) { child_blocked.push(nm.clone()) }
+    }
+    for nm in plain_fn_names {
+        if !child_blocked.contains(nm) { child_blocked.push(nm.clone()) }
+    }
+    for sid in stmts {
+        if !(ast.stmts[sid.raw.to_u64()] is .FnDecl { .. }) {
+            collect_annex_b_in_stmt(ast, sid, child_blocked, mut eligible_sids, mut hoist_names)
+        }
+    }
+}
+
+priv fn collect_annex_b_in_stmt(
+    ast: AstArena,
+    sid: StmtId,
+    blocked: Vec<str>,
+    mut eligible_sids: Vec<u32>,
+    mut hoist_names: Vec<str>,
+) {
+    match ast.stmts[sid.raw.to_u64()] {
+        .Block(bstmts) => {
+            collect_annex_b_in_block(ast, bstmts, blocked, mut eligible_sids, mut hoist_names)
+        }
+        .Switch { cases, .. } => {
+            let all_stmts: Vec<StmtId> = []
+            for c in cases {
+                for cs in c.stmts { all_stmts.push(cs) }
+            }
+            collect_annex_b_in_block(ast, all_stmts, blocked, mut eligible_sids, mut hoist_names)
+        }
+        .If { then_branch, else_branch, .. } => {
+            collect_annex_b_in_stmt(ast, then_branch, blocked, mut eligible_sids, mut hoist_names)
+            if else_branch is .Some(eb) {
+                collect_annex_b_in_stmt(ast, eb, blocked, mut eligible_sids, mut hoist_names)
+            }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .With { body, .. } | .Labeled { body, .. } => {
+            collect_annex_b_in_stmt(ast, body, blocked, mut eligible_sids, mut hoist_names)
+        }
+        .For { init, body, .. } => {
+            let child_blocked = blocked.clone()
+            if init is .Some(init_sid) {
+                if ast.stmts[init_sid.raw.to_u64()] is .VarDecl { kind, decls } && is_lex_var_kind(kind) {
+                    for d in decls { collect_pat_names(ast, d.pat, mut child_blocked) }
+                }
+            }
+            collect_annex_b_in_stmt(ast, body, child_blocked, mut eligible_sids, mut hoist_names)
+        }
+        .ForIn { target, body, .. } | .ForOf { target, body, .. } => {
+            let child_blocked = blocked.clone()
+            if target is .Decl { kind, pat } && is_lex_var_kind(kind) {
+                collect_pat_names(ast, pat, mut child_blocked)
+            }
+            collect_annex_b_in_stmt(ast, body, child_blocked, mut eligible_sids, mut hoist_names)
+        }
+        .Try { try_body, catch_param, catch_body, finally_body } => {
+            collect_annex_b_in_block(ast, try_body, blocked, mut eligible_sids, mut hoist_names)
+            if catch_body is .Some(cb) {
+                let catch_blocked = blocked.clone()
+                if catch_param is .Some(cpat) && !(ast.pats[cpat.raw.to_u64()] is .Ident(_)) {
+                    collect_pat_names(ast, cpat, mut catch_blocked)
+                }
+                collect_annex_b_in_block(ast, cb, catch_blocked, mut eligible_sids, mut hoist_names)
+            }
+            if finally_body is .Some(fb) {
+                collect_annex_b_in_block(ast, fb, blocked, mut eligible_sids, mut hoist_names)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_annex_b_block_fns(
+    ast: AstArena,
+    stmts: Vec<StmtId>,
+    initial_blocked: Vec<str>,
+    mut eligible_sids: Vec<u32>,
+    mut hoist_names: Vec<str>,
+) {
+    let top_blocked = initial_blocked.clone()
+    for sid in stmts {
+        match ast.stmts[sid.raw.to_u64()] {
+            .VarDecl { kind, decls } => {
+                if is_lex_var_kind(kind) {
+                    for d in decls { collect_pat_names(ast, d.pat, mut top_blocked) }
+                }
+            }
+            .ClassDecl { name, .. } => {
+                if !name.is_empty() { top_blocked.push(name.clone()) }
+            }
+            _ => {}
+        }
+    }
+    for sid in stmts {
+        if !(ast.stmts[sid.raw.to_u64()] is .FnDecl { .. }) {
+            collect_annex_b_in_stmt(ast, sid, top_blocked, mut eligible_sids, mut hoist_names)
+        }
+    }
+}
+
 priv fn validate_no_dup_names(names: Vec<str>) -> () fails { Error } {
     let seen: Vec<str> = []
     for nm in names {
@@ -8356,7 +8574,7 @@ priv fn validate_scope_decls(
                     if lex_names.contains(name) || extra_lex.contains(name) {
                         fail Error.Syntax("Identifier '$name' has already been declared")
                     }
-                    if !is_plain || is_strict || is_switch {
+                    if !is_plain || is_strict {
                         if plain_fn_names.contains(name) {
                             fail Error.Syntax("Identifier '$name' has already been declared")
                         }
@@ -8881,6 +9099,7 @@ priv fn compile_stmts_to_chunk(
         if has_param_exprs {
             let _ = comp.chunk.emit(.PushVarEnv)
             comp.env_depth += 1
+            comp.var_env_depth = comp.env_depth
         }
 
         // Hoist `var` declarations to function/script scope without overwriting existing bindings.
@@ -8889,6 +9108,23 @@ priv fn compile_stmts_to_chunk(
         for vn in hoisted_vars {
             let ni = comp.chunk.add_name(vn)
             let _ = comp.chunk.emit(.DefineVarIfAbsent(ni))
+        }
+
+        // Annex B.3.3: block-level function declarations in sloppy mode.
+        if !is_strict {
+            let ab_sids: Vec<u32> = []
+            let ab_names: Vec<str> = []
+            let init_blocked: Vec<str> = if is_script { [] } else { comp.chunk.param_bound_names.clone() }
+            collect_annex_b_block_fns(ast, stmts, init_blocked, mut ab_sids, mut ab_names)
+            comp.annex_b_eligible_sids = move ab_sids
+            if is_script {
+                comp.chunk.script_annex_b_fns = ab_names.clone()
+            }
+            for abn in ab_names {
+                if !is_script && abn == "arguments" { continue }
+                let ni = comp.chunk.add_name(abn)
+                let _ = comp.chunk.emit(.AnnexBHoistFn(ni))
+            }
         }
     }
 
@@ -9403,7 +9639,14 @@ priv fn compile_stmt_list_with_flat(
     }
     for si in 0..stmts.len() {
         let sid = stmts[si]
-        if ast.stmts[sid.raw.to_u64()] is .FnDecl { .. } || ast.stmts[sid.raw.to_u64()] is .ImportDecl { .. } { continue }
+        if ast.stmts[sid.raw.to_u64()] is .FnDecl { name, .. } {
+            if comp.annex_b_eligible_sids.contains(sid.raw) {
+                let ni = comp.chunk.add_name(name)
+                let _ = comp.chunk.emit(.AnnexBUpdateFn(ni))
+            }
+            continue
+        }
+        if ast.stmts[sid.raw.to_u64()] is .ImportDecl { .. } { continue }
         if comp.is_script && si + 1 < stmts.len() {
             if ast.stmts[sid.raw.to_u64()] is .Expr(eid) && ast.stmts[stmts[si + 1].raw.to_u64()] is .Expr(_) {
                 compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
@@ -9622,6 +9865,41 @@ priv fn compile_stmt(
     compile_stmt_labeled(mut comp, sid, [], ast, mut chunks, mut heap)?
 }
 
+priv fn compile_catch_block(
+    mut comp: Compiler,
+    catch_param: Option<PatId>,
+    c_stmts: Vec<StmtId>,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    if comp.is_script {
+        let _ = comp.chunk.emit(.Undefined)
+        let _ = comp.chunk.emit(.StoreResult)
+    }
+    let is_simple_cp = catch_param is .Some(cpat) && ast.pats[cpat.raw.to_u64()] is .Ident(_)
+    let _ = comp.chunk.emit(if is_simple_cp { .PushSimpleCatchEnv } else { .PushEnv })
+    comp.env_depth += 1
+    let pushed_cp = false
+    if catch_param is .Some(cpat) {
+        compile_pattern_bind(mut comp, cpat, .Let, ast, mut chunks, mut heap)?
+        if ast.pats[cpat.raw.to_u64()] is .Ident(cname) {
+            comp.catch_params.push(cname.clone())
+            pushed_cp = true
+        }
+    } else {
+        let _ = comp.chunk.emit(.Pop)
+    }
+    let _ = comp.chunk.emit(.PushEnv)
+    comp.env_depth += 1
+    compile_stmt_list(mut comp, c_stmts, ast, mut chunks, mut heap)?
+    if pushed_cp { let _ = comp.catch_params.try_pop() }
+    let _ = comp.chunk.emit(.PopEnv)
+    comp.env_depth -= 1
+    let _ = comp.chunk.emit(.PopEnv)
+    comp.env_depth -= 1
+}
+
 priv fn compile_stmt_labeled(
     mut comp: Compiler,
     sid: StmtId,
@@ -9809,7 +10087,7 @@ priv fn compile_stmt_labeled(
         .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
             compile_fn_closure(mut comp, name, "", false, is_async, is_generator, false, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
             let ni = comp.chunk.add_name(name)
-            if comp.is_script && comp.env_depth == 0 {
+            if comp.env_depth == comp.var_env_depth {
                 let _ = comp.chunk.emit(.DefineVar(ni))
             } else {
                 let _ = comp.chunk.emit(.DefineLet(ni))
@@ -10020,6 +10298,11 @@ priv fn compile_stmt_labeled(
                     _ => {}
                 }
             }
+            for cs in all_case_stmts {
+                if ast.stmts[cs.raw.to_u64()] is .FnDecl { .. } {
+                    compile_stmt(mut comp, cs, ast, mut chunks, mut heap)?
+                }
+            }
 
             let case_jumps: Vec<Option<u32>> = []
             for i in 0..cases.len() {
@@ -10052,7 +10335,14 @@ priv fn compile_stmt_labeled(
                     comp.chunk.patch_jump(default_jump, body_pc)
                 }
                 for s in cases[i].stmts {
-                    compile_stmt(mut comp, s, ast, mut chunks, mut heap)?
+                    if ast.stmts[s.raw.to_u64()] is .FnDecl { name, .. } {
+                        if comp.annex_b_eligible_sids.contains(s.raw) {
+                            let ni = comp.chunk.add_name(name)
+                            let _ = comp.chunk.emit(.AnnexBUpdateFn(ni))
+                        }
+                    } else {
+                        compile_stmt(mut comp, s, ast, mut chunks, mut heap)?
+                    }
                 }
             }
             let ctx = comp.loops.try_pop() ?? LoopContext {
@@ -10363,10 +10653,14 @@ priv fn compile_stmt_labeled(
             }
             compile_for_of_lazy(mut comp, target, iterable, body, is_await, labels, ast, mut chunks, mut heap)?
         }
-        .ForIn { target, object, body } => {
+        .ForIn { target, init, object, body } => {
             if comp.is_script {
                 let _ = comp.chunk.emit(.Undefined)
                 let _ = comp.chunk.emit(.StoreResult)
+            }
+            if init is .Some(init_eid) && target is .Decl { kind: .Var, pat } {
+                compile_expr(mut comp, init_eid, ast, mut chunks, mut heap)?
+                compile_pattern_bind(mut comp, pat, .Var, ast, mut chunks, mut heap)?
             }
             compile_for_iter(mut comp, target, object, body, .EnumKeys, labels, ast, mut chunks, mut heap)?
         }
@@ -10414,24 +10708,7 @@ priv fn compile_stmt_labeled(
                     let skip_catch = comp.chunk.emit(.Jump(0))
                     let catch_pc = comp.chunk.ops.len().to_u32()
                     comp.chunk.patch_jump(inner_try, catch_pc)
-                    if comp.is_script {
-                        let _ = comp.chunk.emit(.Undefined)
-                        let _ = comp.chunk.emit(.StoreResult)
-                    }
-                    let _ = comp.chunk.emit(.PushEnv)
-                    comp.env_depth += 1
-                    if catch_param is .Some(cpat) {
-                        compile_pattern_bind(mut comp, cpat, .Let, ast, mut chunks, mut heap)?
-                    } else {
-                        let _ = comp.chunk.emit(.Pop)
-                    }
-                    let _ = comp.chunk.emit(.PushEnv)
-                    comp.env_depth += 1
-                    compile_stmt_list(mut comp, c_stmts, ast, mut chunks, mut heap)?
-                    let _ = comp.chunk.emit(.PopEnv)
-                    comp.env_depth -= 1
-                    let _ = comp.chunk.emit(.PopEnv)
-                    comp.env_depth -= 1
+                    compile_catch_block(mut comp, catch_param, c_stmts, ast, mut chunks, mut heap)?
                     let after_catch = comp.chunk.ops.len().to_u32()
                     comp.chunk.patch_jump(skip_catch, after_catch)
                 } else {
@@ -10485,24 +10762,7 @@ priv fn compile_stmt_labeled(
                 let end_jump = comp.chunk.emit(.Jump(0))
                 let catch_pc = comp.chunk.ops.len().to_u32()
                 comp.chunk.patch_jump(try_patch, catch_pc)
-                if comp.is_script {
-                    let _ = comp.chunk.emit(.Undefined)
-                    let _ = comp.chunk.emit(.StoreResult)
-                }
-                let _ = comp.chunk.emit(.PushEnv)
-                comp.env_depth += 1
-                if catch_param is .Some(cpat) {
-                    compile_pattern_bind(mut comp, cpat, .Let, ast, mut chunks, mut heap)?
-                } else {
-                    let _ = comp.chunk.emit(.Pop)
-                }
-                let _ = comp.chunk.emit(.PushEnv)
-                comp.env_depth += 1
-                compile_stmt_list(mut comp, c_stmts, ast, mut chunks, mut heap)?
-                let _ = comp.chunk.emit(.PopEnv)
-                comp.env_depth -= 1
-                let _ = comp.chunk.emit(.PopEnv)
-                comp.env_depth -= 1
+                compile_catch_block(mut comp, catch_param, c_stmts, ast, mut chunks, mut heap)?
                 let end_pc = comp.chunk.ops.len().to_u32()
                 comp.chunk.patch_jump(end_jump, end_pc)
             }
@@ -10706,6 +10966,11 @@ priv fn compile_for_of_lazy(
                     let _ = comp.chunk.emit(.LoadVar(val_ni))
                     let _ = comp.chunk.emit(.SetIndex)
                     let _ = comp.chunk.emit(.Pop)
+                }
+                .Call { .. } => {
+                    compile_expr(mut comp, target_eid, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.Pop)
+                    let _ = comp.chunk.emit(.ThrowInvalidLhs)
                 }
                 _ => fail Error.Syntax("invalid left-hand side in for-of loop")
             }
@@ -10947,6 +11212,11 @@ priv fn compile_for_iter(
                     let _ = comp.chunk.emit(.GetIndex)
                     let _ = comp.chunk.emit(.SetIndex)
                     let _ = comp.chunk.emit(.Pop)
+                }
+                .Call { .. } => {
+                    compile_expr(mut comp, target_eid, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.Pop)
+                    let _ = comp.chunk.emit(.ThrowInvalidLhs)
                 }
                 _ => fail Error.Syntax("invalid left-hand side in for loop")
             }
@@ -11879,6 +12149,11 @@ priv fn compile_expr(
                         comp.env_depth -= 1
                     }
                 }
+                .Call { .. } => {
+                    compile_expr(mut comp, target, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.Pop)
+                    let _ = comp.chunk.emit(.ThrowInvalidLhs)
+                }
                 _ => fail Error.Syntax("invalid update target")
             }
         }
@@ -12241,6 +12516,11 @@ priv fn compile_expr(
                         emit_assign_arith(mut comp, op)
                         let _ = comp.chunk.emit(.SuperSetIndexWithBase)
                     }
+                }
+                .Call { .. } => {
+                    compile_expr(mut comp, target, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.Pop)
+                    let _ = comp.chunk.emit(.ThrowInvalidLhs)
                 }
                 _ => fail Error.Syntax("invalid assignment target")
             }

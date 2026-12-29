@@ -1522,7 +1522,60 @@ priv const NAT_MOD_ASYNC_REJECTED: u32 = 2_000_000_013u32
 priv const NAT_MOD_DYN_FULFILLED: u32 = 2_000_000_014u32
 priv const NAT_MOD_DYN_REJECTED: u32 = 2_000_000_015u32
 priv const NAT_MOD_DYN_LOAD: u32 = 2_000_000_016u32
+priv const NAT_MOD_ABSTRACT_SOURCE_CTOR: u32 = 2_000_000_017u32
+priv const NAT_MOD_ABSTRACT_SOURCE_TAG_GET: u32 = 2_000_000_018u32
 priv const NAT_MOD_INTERNAL_END: u32 = 2_000_000_030u32
+
+priv fn ensure_abstract_module_source(mut vm: Vm) -> (FnId, ObjId) {
+    if vm.abstract_module_source_ctor is .Some(c) && vm.abstract_module_source_proto is .Some(p) {
+        return (c, p)
+    }
+    let proto = vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+    let ctor = vm.heap.alloc_native_fn_meta(NAT_MOD_ABSTRACT_SOURCE_CTOR, "AbstractModuleSource", 0, true)
+    let ctor_props = vm.heap.ensure_fn_props(ctor)
+    vm.heap.set_prop(ctor_props, "prototype", .Object(proto))
+    vm.heap.set_prop_meta(ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(proto, "constructor", .Function(ctor))
+    vm.heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    let tag_get = vm.heap.alloc_native_fn_meta(NAT_MOD_ABSTRACT_SOURCE_TAG_GET, "get [Symbol.toStringTag]", 0, false)
+    let tag_key = "\0sym:${vm.sym_to_string_tag.raw}"
+    heap_define_accessor(mut vm.heap, proto, tag_key, .Getter, .Function(tag_get), false)
+    vm.abstract_module_source_ctor = .Some(ctor)
+    vm.abstract_module_source_proto = .Some(proto)
+    (ctor, proto)
+}
+
+priv fn register_module_source_record(mut vm: Vm, specifier: str, source_name: str) -> Value {
+    let key = module_cache_key(specifier, "")
+    if vm.module_by_key.lookup(key) is .Some(existing_id) {
+        if vm.module_records[existing_id.to_u64()].module_source is .Some(ms) {
+            return ms
+        }
+    }
+    let (_, proto) = ensure_abstract_module_source(mut vm)
+    let sub_proto = vm.heap.alloc_object_with_proto(.Some(proto))
+    let src_oid = vm.heap.alloc_object_with_proto(.Some(sub_proto))
+    let name_sid = vm.heap.alloc_str(source_name)
+    vm.heap.set_prop(src_oid, "\0module_source_name", .Str(name_sid))
+    let src_val = Value.Object(src_oid)
+    let mod_id = vm.module_records.len().to_u32()
+    let ns_oid = vm.heap.alloc_object_with_proto(.None)
+    let rec = ModuleRecord {
+        id: mod_id
+        specifier: specifier.clone()
+        cache_key: key.clone()
+        kind: .Source
+        status: .Evaluated
+        ns_oid
+        has_ns_oid: true
+        module_source: .Some(src_val)
+        exported_names_sorted: []
+        has_exported_names: true
+    }
+    vm.module_records.push(move rec)
+    vm.module_by_key.insert(key, mod_id)
+    src_val
+}
 
 priv const MOD_DEFER_BIT: u32 = 0x8000_0000u32
 
@@ -1775,6 +1828,10 @@ priv fn resolved_exports_equal(a: ResolvedExport, b: ResolvedExport) -> bool {
             .Namespace(m2) => m1 == m2
             _ => false
         }
+        .Source(m1) => match b {
+            .Source(m2) => m1 == m2
+            _ => false
+        }
         .Ambiguous => false
     }
 }
@@ -1792,7 +1849,10 @@ priv fn resolve_export_rec(
     }
     visited.push((mod_id, export_name.clone()))
     let rec = vm.module_records[mod_id.to_u64()]
-    if rec.kind == .Json || rec.kind == .Bytes {
+    if rec.kind == .Source {
+        return .None
+    }
+    if rec.kind == .Json || rec.kind == .Bytes || rec.kind == .Text {
         if export_name == "default" {
             return .Some(.Binding { mod_id, local_name: "\0default" })
         }
@@ -1804,6 +1864,9 @@ priv fn resolve_export_rec(
                 if ie.local == le.local {
                     let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ie.specifier, ie.attr_type) else {
                         return .None
+                    }
+                    if ie.imported == "\0source" {
+                        return .Some(.Source(dep_id))
                     }
                     if ie.imported == "*" {
                         if ie.is_defer {
@@ -1899,7 +1962,7 @@ priv fn ensure_exported_names(mut vm: Vm, mod_id: u32) -> Vec<str> {
     let unambiguous: Vec<str> = []
     for nm in raw {
         match resolve_export(vm, mod_id, nm) {
-            .Some(.Binding { .. }) | .Some(.Namespace(_)) => unambiguous.push(nm.clone())
+            .Some(.Binding { .. }) | .Some(.Namespace(_)) | .Some(.Source(_)) => unambiguous.push(nm.clone())
             _ => {}
         }
     }
@@ -1924,6 +1987,9 @@ priv fn ensure_module_env_allocated(mut vm: Vm, mod_id: u32) -> EnvId {
 priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { ExecError } {
     let kind = vm.module_records[mod_id.to_u64()].kind
     let mod_env = ensure_module_env_allocated(mut vm, mod_id)
+    if kind == .Source {
+        return
+    }
     if kind == .Json || kind == .Bytes || kind == .Text {
         let syn_val = vm.module_records[mod_id.to_u64()].synthetic_default
         vm.heap.env_define_const(mod_env, "\0default", syn_val)
@@ -1936,7 +2002,7 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Cannot resolve module '${ind.specifier}'"))
         }
         match resolve_export(vm, dep_id, ind.import_name) {
-            .Some(.Binding { .. }) | .Some(.Namespace(_)) => {}
+            .Some(.Binding { .. }) | .Some(.Namespace(_)) | .Some(.Source(_)) => {}
             _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "The requested module '${ind.specifier}' does not provide an export named '${ind.import_name}'"))
         }
     }
@@ -1947,7 +2013,10 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Cannot resolve module '${ie.specifier}'"))
         }
         if ie.imported == "\0source" {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '${ie.specifier}'"))
+            match vm.module_records[dep_id.to_u64()].module_source {
+                .Some(src_obj) => vm.heap.env_define_const(mod_env, ie.local, src_obj)
+                .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '${ie.specifier}'"))
+            }
         } else if ie.imported == "*" {
             let ns_val: Value = if ie.is_defer {
                 .Proxy(get_module_namespace_proxy(mut vm, dep_id, true))
@@ -1960,6 +2029,12 @@ priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { Exe
                 .Some(.Namespace(ns_mid)) => {
                     let ns_val = Value.Proxy(get_module_namespace_proxy(mut vm, ns_mid, false))
                     vm.heap.env_define_const(mod_env, ie.local, ns_val)
+                }
+                .Some(.Source(src_mid)) => {
+                    match vm.module_records[src_mid.to_u64()].module_source {
+                        .Some(src_obj) => vm.heap.env_define_const(mod_env, ie.local, src_obj)
+                        .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '${ie.specifier}'"))
+                    }
                 }
                 .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
                     let orig_env = ensure_module_env_allocated(mut vm, orig_mid)
@@ -2013,6 +2088,7 @@ priv fn inner_module_linking(
 
     let reqs = vm.module_records[mod_id.to_u64()].meta.requested.clone()
     for req in reqs {
+        if req.is_source { continue }
         let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Cannot resolve module '${req.specifier}'"))
         }
@@ -2091,6 +2167,11 @@ priv fn mirror_module_exports_to_ns_oid(mut vm: Vm, mod_id: u32) {
             .Some(.Namespace(ns_mid)) => {
                 let p = get_module_namespace_proxy(mut vm, ns_mid, false)
                 vm.heap.set_prop(ns_oid, nm, .Proxy(p))
+            }
+            .Some(.Source(src_mid)) => {
+                if vm.module_records[src_mid.to_u64()].module_source is .Some(src_obj) {
+                    vm.heap.set_prop(ns_oid, nm, src_obj)
+                }
             }
             .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
                 if vm.module_records[orig_mid.to_u64()].has_env {
@@ -2245,6 +2326,7 @@ priv fn inner_module_evaluation(
     let eval_list: Vec<u32> = []
     let reqs = vm.module_records[mod_id.to_u64()].meta.requested.clone()
     for req in reqs {
+        if req.is_source { continue }
         let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else { continue }
         if req.is_defer {
             let seen: Vec<u32> = []
@@ -2422,6 +2504,12 @@ priv fn read_live_export_value(mut vm: Vm, mod_id: u32, key: str) -> Option<Valu
     if !names.contains(key) { return .None }
     match resolve_export(vm, mod_id, key) {
         .Some(.Namespace(ns_mid)) => .Some(.Proxy(get_module_namespace_proxy(mut vm, ns_mid, false)))
+        .Some(.Source(src_mid)) => {
+            match vm.module_records[src_mid.to_u64()].module_source {
+                .Some(src_obj) => .Some(src_obj)
+                .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$key' before initialization"))
+            }
+        }
         .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
             if !vm.module_records[orig_mid.to_u64()].has_env {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$key' before initialization"))
@@ -2603,8 +2691,20 @@ priv fn call_module_internal_native(
     mut vm: Vm,
     fid: FnId,
     native_id: u32,
+    receiver: Value,
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_MOD_ABSTRACT_SOURCE_CTOR {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "AbstractModuleSource cannot be called or constructed"))
+    }
+    if native_id == NAT_MOD_ABSTRACT_SOURCE_TAG_GET {
+        if receiver is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0module_source_name") is .Some(.Str(sid)) {
+                return .Str(sid)
+            }
+        }
+        return .Undefined
+    }
     if native_id == NAT_MOD_ASYNC_FULFILLED {
         let (mod_id, _) = decode_mod_ns_bound(vm, fid)
         async_module_execution_fulfilled(mut vm, mod_id)?
@@ -2769,6 +2869,13 @@ priv fn continue_dynamic_import_vm(
     out_pid: PromiseId,
 ) -> () needs { HostBridge } fails { ExecError } {
     if is_source {
+        let key = module_cache_key(resolved_spec, attr_type)
+        if vm.module_by_key.lookup(key) is .Some(mid) {
+            if vm.module_records[mid.to_u64()].module_source is .Some(src_obj) {
+                resolve_promise(mut vm, out_pid, src_obj)
+                return
+            }
+        }
         let err = new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '$resolved_spec'")
         reject_promise(mut vm, out_pid, err)
         return
