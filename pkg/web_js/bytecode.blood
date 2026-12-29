@@ -676,7 +676,7 @@ priv enum Expr {
     Ident(str)
     ArrayLit(Vec<ArrayItem>)
     ObjectLit(Vec<ObjEntry>)
-    FnExpr { name: str, params: Vec<Param>, body: Vec<StmtId>, is_arrow: bool, is_async: bool, is_generator: bool = false, is_method: bool = false, source_text: str = "" }
+    FnExpr { name: str, params: Vec<Param>, body: Vec<StmtId>, is_arrow: bool, is_async: bool, is_generator: bool = false, is_method: bool = false, is_strict: bool = false, source_text: str = "" }
     ClassExpr {
         name: str
         class_id: u32
@@ -742,7 +742,7 @@ priv enum Stmt {
     ExportNamed { specs: Vec<ExportSpec>, from_specifier: Option<str> }
     ExportAll { alias: Option<str>, specifier: str }
     VarDecl { kind: VarKind, decls: Vec<VarInit> }
-    FnDecl { name: str, params: Vec<Param>, body: Vec<StmtId>, is_async: bool, is_generator: bool = false, source_text: str = "" }
+    FnDecl { name: str, params: Vec<Param>, body: Vec<StmtId>, is_async: bool, is_generator: bool = false, is_strict: bool = false, source_text: str = "" }
     ClassDecl {
         name: str
         class_id: u32
@@ -2138,7 +2138,7 @@ priv fn parse_radix_f64(digits: str, radix: u32) -> f64 {
     acc
 }
 
-priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
+priv fn tokenize(src: str, allow_hashbang: bool) -> Vec<Tok> fails { Error } {
     let tokens: Vec<Tok> = []
     let paren_kind_stack: Vec<u8> = []
     let brace_is_expr_stack: Vec<bool> = []
@@ -2149,8 +2149,8 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
     let i: u64 = 0
     let line: u32 = 1
 
-    // Hashbang comment (#!...) allowed at start of script/eval/module
-    if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
+    // Hashbang comment (#!...) allowed only at start of Script/Module source text
+    if allow_hashbang && n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
         i = 2
         while i < n {
             let cb = src.byte(i)
@@ -2479,7 +2479,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                     }
                     if depth != 0 { fail Error.Syntax("unterminated template expression") }
                     let ev: view str = src[expr_start..i]
-                    let inner_toks = tokenize(ev.to_owned())?
+                    let inner_toks = tokenize(ev.to_owned(), false)?
                     for it in inner_toks {
                         if it.kind != .Eof {
                             tokens.push(Tok {
@@ -3026,6 +3026,60 @@ priv fn expect(mut p: Parser, wanted: Token) -> () fails { Error } {
     if got != wanted { fail Error.Syntax("unexpected token") }
 }
 
+priv fn can_continue_expr_after_newline(tok: Tok) -> bool {
+    match tok.kind {
+        .Dot
+        | .QuestionDot
+        | .LParen
+        | .LBracket
+        | .TplNoSub { .. }
+        | .TplHead { .. }
+        | .Plus
+        | .Minus
+        | .Star
+        | .StarStar
+        | .Slash
+        | .Percent
+        | .LtLt
+        | .GtGt
+        | .GtGtGt
+        | .Lt
+        | .Le
+        | .Gt
+        | .Ge
+        | .EqEq
+        | .BangEq
+        | .EqEqEq
+        | .BangEqEq
+        | .Amp
+        | .Caret
+        | .Pipe
+        | .AndAnd
+        | .OrOr
+        | .QuestionQuestion
+        | .Question
+        | .Comma
+        | .Assign
+        | .PlusEq
+        | .MinusEq
+        | .StarEq
+        | .StarStarEq
+        | .SlashEq
+        | .PercentEq
+        | .LtLtEq
+        | .GtGtEq
+        | .GtGtGtEq
+        | .AmpEq
+        | .CaretEq
+        | .PipeEq
+        | .AndAndEq
+        | .OrOrEq
+        | .QuestionQuestionEq => true
+        .Ident(kw) => !tok.had_escape && (kw == "in" || kw == "instanceof")
+        _ => false
+    }
+}
+
 priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
     let idx = start_idx
     while idx < p.tokens.len() {
@@ -3040,10 +3094,7 @@ priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
                     || nk == .RBrace
                     || nk == .Eof
                     || (p.tokens[nxt_idx].line > end_ln
-                        && nk != .Plus
-                        && nk != .Dot
-                        && nk != .LParen
-                        && nk != .LBracket)
+                        && !can_continue_expr_after_newline(p.tokens[nxt_idx]))
             }
             if !is_stmt_end { break }
             if !p.tokens[idx].had_escape && !p.tokens[idx].was_template && s == "use strict" {
@@ -3196,7 +3247,7 @@ priv fn parse_checked_fn_body(
     allow_super_call: bool,
     allow_super_prop: bool,
     keep_field_init: bool,
-) -> Vec<StmtId> fails { Error } {
+) -> (Vec<StmtId>, bool) fails { Error } {
     let body_has_strict = peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1)
     let eff_strict = p.in_strict || body_has_strict
     let simple = is_simple_param_list(ast, params)
@@ -3241,7 +3292,7 @@ priv fn parse_checked_fn_body(
     p.allow_super_prop = prev_sp
     p.in_field_init = prev_fi
     p.in_static_block = prev_sb
-    body
+    (body, eff_strict)
 }
 
 priv fn parse_program(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
@@ -3696,7 +3747,7 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             if kind == .Setter && (params.len() != 1 || params[0].is_rest) {
                 fail Error.Syntax("Setter must have exactly one non-rest formal parameter")
             }
-            let body = parse_checked_fn_body(
+            let (body, _) = parse_checked_fn_body(
                 mut p,
                 mut ast,
                 mname,
@@ -4232,7 +4283,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
                 validate_binding_ident(name, true, false, prev_async, prev_gen)?
             }
-            let body = parse_checked_fn_body(mut p, mut ast, "", params, false, false, true, is_generator, false, false, false)?
+            let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, true, is_generator, false, false, false)?
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
@@ -4247,6 +4298,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 body: move body
                 is_async: true
                 is_generator
+                is_strict
                 source_text: move fn_src
             })
         }
@@ -4274,7 +4326,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
                 validate_binding_ident(name, true, false, prev_async, prev_gen)?
             }
-            let body = parse_checked_fn_body(mut p, mut ast, "", params, false, false, false, is_generator, false, false, false)?
+            let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, false, is_generator, false, false, false)?
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
@@ -4289,6 +4341,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 body: move body
                 is_async: false
                 is_generator
+                is_strict
                 source_text: move fn_src
             })
         }
@@ -4969,7 +5022,7 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
         p.disallow_await_expr = prev_no_await
         p.disallow_yield_expr = prev_no_yield
         expect(mut p, .Arrow)?
-        let body: Vec<StmtId> = if peek(p) == .LBrace {
+        let (body, is_strict): (Vec<StmtId>, bool) = if peek(p) == .LBrace {
             parse_checked_fn_body(
                 mut p,
                 mut ast,
@@ -5001,7 +5054,7 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
             p.disallow_await_expr = prev_na
             p.in_generator = prev_g
             p.in_static_block = prev_sb
-            [ast.add_stmt(.Return(.Some(expr)))]
+            ([ast.add_stmt(.Return(.Some(expr)))], p.in_strict)
         }
         let arrow_src = slice_source(p, arrow_start, prev_end(p))
         return ast.add_expr(.FnExpr {
@@ -5011,6 +5064,7 @@ priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
             is_arrow: true
             is_async
             is_generator: false
+            is_strict
             source_text: move arrow_src
         })
     }
@@ -5554,7 +5608,7 @@ priv fn parse_fn_expr_after_kw(mut p: Parser, mut ast: AstArena, is_async: bool,
     p.allow_super_prop = false
     p.in_field_init = false
     let params = parse_param_list(mut p, mut ast)?
-    let body = parse_checked_fn_body(mut p, mut ast, fn_name, params, false, false, is_async, is_generator, false, false, false)?
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, fn_name, params, false, false, is_async, is_generator, false, false, false)?
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
     p.in_generator = prev_gen
@@ -5570,6 +5624,7 @@ priv fn parse_fn_expr_after_kw(mut p: Parser, mut ast: AstArena, is_async: bool,
         is_arrow: false
         is_async
         is_generator
+        is_strict
         source_text: move fn_src
     })
 }
@@ -5648,17 +5703,13 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             if has_oct && p.in_strict {
                 fail Error.Syntax("Octal escape sequences are not allowed in strict mode")
             }
-            let is_esc_strict = had_esc && s == "use strict"
-            let sid = ast.add_expr(.Str(move s))
-            if is_esc_strict { ast.add_expr(.Seq([sid])) } else { sid }
+            ast.add_expr(.Str(move s))
         }
         .TplNoSub { cooked, .. } => {
             if cooked == "\0invalid_tpl" {
                 fail Error.Syntax("Invalid escape sequence in template string")
             }
-            let is_strict_str = cooked == "use strict"
-            let sid = ast.add_expr(.Str(move cooked))
-            if is_strict_str { ast.add_expr(.Seq([sid])) } else { sid }
+            ast.add_expr(.Str(move cooked))
         }
         .TplHead { cooked, .. } => {
             if cooked == "\0invalid_tpl" {
@@ -5858,7 +5909,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         p.allow_super_prop = true
                         p.in_field_init = false
                         let params = parse_param_list(mut p, mut ast)?
-                        let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
+                        let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
                         p.in_async = prev_async
                         p.disallow_await_expr = prev_no_await
                         p.in_generator = prev_gen
@@ -5874,6 +5925,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                             is_async: false
                             is_generator: false
                             is_method: true
+                            is_strict
                             source_text: move m_src
                         })
                         entries.push(.Computed { key_expr, val })
@@ -5927,7 +5979,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     if !params.is_empty() {
                         fail Error.Syntax("Getter must not have any formal parameters")
                     }
-                    let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
+                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
                     p.in_async = prev_async
                     p.disallow_await_expr = prev_no_await
                     p.in_generator = prev_gen
@@ -5943,6 +5995,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_async: false
                         is_generator: false
                         is_method: true
+                        is_strict
                         source_text: move m_src
                     })
                     if comp_key is .Some(ke) {
@@ -5993,7 +6046,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     if params.len() != 1 || params[0].is_rest {
                         fail Error.Syntax("Setter must have exactly one non-rest formal parameter")
                     }
-                    let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
+                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, false, false, false, true, false)?
                     p.in_async = prev_async
                     p.disallow_await_expr = prev_no_await
                     p.in_generator = prev_gen
@@ -6009,6 +6062,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_async: false
                         is_generator: false
                         is_method: true
+                        is_strict
                         source_text: move m_src
                     })
                     if comp_key is .Some(ke) {
@@ -6051,7 +6105,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     p.allow_super_prop = true
                     p.in_field_init = false
                     let params = parse_param_list(mut p, mut ast)?
-                    let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, method_async, method_gen, false, true, false)?
+                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, method_async, method_gen, false, true, false)?
                     p.in_async = prev_async
                     p.disallow_await_expr = prev_no_await
                     p.in_generator = prev_gen
@@ -6068,6 +6122,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_async: method_async
                         is_generator: method_gen
                         is_method: true
+                        is_strict
                         source_text: move m_src
                     })
                     entries.push(.Computed { key_expr, val })
@@ -6107,7 +6162,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     p.allow_super_prop = true
                     p.in_field_init = false
                     let params = parse_param_list(mut p, mut ast)?
-                    let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, method_async, method_gen, false, true, false)?
+                    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, true, method_async, method_gen, false, true, false)?
                     p.in_async = prev_async
                     p.disallow_await_expr = prev_no_await
                     p.in_generator = prev_gen
@@ -6124,6 +6179,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_async: method_async
                         is_generator: method_gen
                         is_method: true
+                        is_strict
                         source_text: move m_src
                     })
                     entries.push(.Prop { key: move key, val })
@@ -6362,23 +6418,6 @@ priv fn resolve_prop_name(priv_scopes: Vec<ClassPrivScope>, prop: str) -> str fa
     fail Error.Syntax("Private field '$prop' must be declared in an enclosing class")
 }
 
-priv fn has_use_strict_directive(ast: AstArena, stmts: Vec<StmtId>) -> bool {
-    for sid in stmts {
-        match ast.stmts[sid.raw.to_u64()] {
-            .Expr(eid) => {
-                match ast.exprs[eid.raw.to_u64()] {
-                    .Str(s) => {
-                        if s == "use strict" { return true }
-                    }
-                    _ => break
-                }
-            }
-            _ => break
-        }
-    }
-    false
-}
-
 /// Parse and compile JS source into a bytecode `Chunk` appended to `chunks`.
 pub fn compile_source(
     source: str,
@@ -6427,7 +6466,7 @@ priv fn compile_source_full(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { Error } {
-    let tokens = tokenize(source)?
+    let tokens = tokenize(source, true)?
     let p = Parser {
         src: source.clone()
         tokens: move tokens
@@ -6447,7 +6486,7 @@ priv fn compile_source_full(
         false,
         false,
         false,
-        outer_strict,
+        p.in_strict,
         [],
         roots,
         true,
@@ -6492,6 +6531,46 @@ priv fn emit_bind_name(mut comp: Compiler, name: str, mode: BindMode) {
     }
 }
 
+priv fn compile_fn_closure(
+    mut comp: Compiler,
+    name: str,
+    self_name: str,
+    is_arrow: bool,
+    is_async: bool,
+    is_generator: bool,
+    is_method: bool,
+    is_strict: bool,
+    params: Vec<Param>,
+    body: Vec<StmtId>,
+    source_text: str,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    let strict = comp.chunk.is_strict || is_strict
+    let cid = compile_stmts_to_chunk(
+        name,
+        self_name,
+        is_arrow,
+        is_async,
+        is_generator,
+        strict,
+        params,
+        body,
+        false,
+        comp.priv_scopes,
+        ast,
+        mut chunks,
+        mut heap,
+    )?
+    chunks[cid.to_u64()].is_method = is_method
+    chunks[cid.to_u64()].source_text = source_text.clone()
+    if is_arrow && chunks[cid.to_u64()].uses_arguments {
+        comp.chunk.uses_arguments = true
+    }
+    let _ = comp.chunk.emit(.MakeClosure(cid))
+}
+
 priv fn compile_default_expr(
     mut comp: Compiler,
     def_e: ExprId,
@@ -6505,25 +6584,8 @@ priv fn compile_default_expr(
     } else {
         .None
     }
-    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } && name.is_empty() {
-        let cid = compile_stmts_to_chunk(
-            vname,
-            "",
-            is_arrow,
-            is_async,
-            is_generator,
-            comp.chunk.is_strict,
-            params,
-            body,
-            false,
-            comp.priv_scopes,
-            ast,
-            mut chunks,
-            mut heap,
-        )?
-        chunks[cid.to_u64()].is_method = is_method
-        chunks[cid.to_u64()].source_text = source_text.clone()
-        let _ = comp.chunk.emit(.MakeClosure(cid))
+    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && name.is_empty() {
+        compile_fn_closure(mut comp, vname, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
         return
     }
     if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
@@ -7569,7 +7631,7 @@ priv fn compile_stmts_to_chunk(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { Error } {
-    let is_strict = outer_strict || has_use_strict_directive(ast, stmts)
+    let is_strict = outer_strict
     let all_param_bound: Vec<str> = []
     for pr in params { collect_pat_names(ast, pr.pat, mut all_param_bound) }
     validate_scope_decls(ast, stmts, is_strict, true, false, all_param_bound, false)?
@@ -7802,7 +7864,7 @@ priv fn compile_fields_init_chunk(
             let fni = fcomp.chunk.add_name(resolved)
             match f.init {
                 .Some(ie) => {
-                    if ast.exprs[ie.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
+                    if ast.exprs[ie.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, is_strict: _, source_text } && fn_nm.is_empty() {
                         let cid = compile_stmts_to_chunk(f.name, "", is_arrow, is_async, is_generator, true, params, body, false, inner_scopes, ast, mut chunks, mut heap)?
                         chunks[cid.to_u64()].is_method = is_method
                         chunks[cid.to_u64()].source_text = source_text.clone()
@@ -8606,25 +8668,8 @@ priv fn compile_stmt_labeled(
                         } else {
                             .None
                         }
-                        if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } && name.is_empty() {
-                            let cid = compile_stmts_to_chunk(
-                                vname,
-                                "",
-                                is_arrow,
-                                is_async,
-                                is_generator,
-                                comp.chunk.is_strict,
-                                params,
-                                body,
-                                false,
-                                comp.priv_scopes,
-                                ast,
-                                mut chunks,
-                                mut heap,
-                            )?
-                            chunks[cid.to_u64()].is_method = is_method
-                            chunks[cid.to_u64()].source_text = source_text.clone()
-                            let _ = comp.chunk.emit(.MakeClosure(cid))
+                        if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && name.is_empty() {
+                            compile_fn_closure(mut comp, vname, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
                         } else if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
                             compile_class_common(
                                 mut comp,
@@ -8664,24 +8709,8 @@ priv fn compile_stmt_labeled(
                 }
             }
         }
-        .FnDecl { name, params, body, is_async, is_generator, source_text } => {
-            let cid = compile_stmts_to_chunk(
-                name,
-                "",
-                false,
-                is_async,
-                is_generator,
-                comp.chunk.is_strict,
-                params,
-                body,
-                false,
-                comp.priv_scopes,
-                ast,
-                mut chunks,
-                mut heap,
-            )?
-            chunks[cid.to_u64()].source_text = source_text.clone()
-            let _ = comp.chunk.emit(.MakeClosure(cid))
+        .FnDecl { name, params, body, is_async, is_generator, is_strict, source_text } => {
+            compile_fn_closure(mut comp, name, "", false, is_async, is_generator, false, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
             let ni = comp.chunk.add_name(name)
             if comp.is_script && comp.env_depth == 0 {
                 let _ = comp.chunk.emit(.DefineVar(ni))
@@ -10370,11 +10399,8 @@ priv fn compile_expr(
             for e in entries {
                 match e {
                     .Prop { key, val } => {
-                        if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
-                            let cid = compile_stmts_to_chunk(key, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
-                            chunks[cid.to_u64()].is_method = is_method
-                            chunks[cid.to_u64()].source_text = source_text.clone()
-                            let _ = comp.chunk.emit(.MakeClosure(cid))
+                        if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && fn_nm.is_empty() {
+                            compile_fn_closure(mut comp, key, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
                         } else if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
                             compile_class_common(mut comp, key, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
@@ -10421,28 +10447,8 @@ priv fn compile_expr(
                 }
             }
         }
-        .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } => {
-            let cid = compile_stmts_to_chunk(
-                name,
-                name,
-                is_arrow,
-                is_async,
-                is_generator,
-                comp.chunk.is_strict,
-                params,
-                body,
-                false,
-                comp.priv_scopes,
-                ast,
-                mut chunks,
-                mut heap,
-            )?
-            chunks[cid.to_u64()].is_method = is_method
-            chunks[cid.to_u64()].source_text = source_text.clone()
-            if is_arrow && chunks[cid.to_u64()].uses_arguments {
-                comp.chunk.uses_arguments = true
-            }
-            let _ = comp.chunk.emit(.MakeClosure(cid))
+        .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } => {
+            compile_fn_closure(mut comp, name, name, is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
         }
         .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } => {
             compile_class_common(
@@ -10907,11 +10913,8 @@ priv fn compile_expr(
                         } else {
                             comp.chunk.emit(.JumpIfTrueKeep(0))
                         }
-                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
-                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
-                            chunks[cid.to_u64()].is_method = is_method
-                            chunks[cid.to_u64()].source_text = source_text.clone()
-                            let _ = comp.chunk.emit(.MakeClosure(cid))
+                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && fn_nm.is_empty() {
+                            compile_fn_closure(mut comp, name, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
                         } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
                             compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
@@ -10931,11 +10934,8 @@ priv fn compile_expr(
                             let ni = comp.chunk.add_name(name)
                             let _ = comp.chunk.emit(.ResolveWithRef(ni))
                         }
-                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
-                            let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
-                            chunks[cid.to_u64()].is_method = is_method
-                            chunks[cid.to_u64()].source_text = source_text.clone()
-                            let _ = comp.chunk.emit(.MakeClosure(cid))
+                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, is_strict, source_text } && fn_nm.is_empty() {
+                            compile_fn_closure(mut comp, name, "", is_arrow, is_async, is_generator, is_method, is_strict, params, body, source_text, ast, mut chunks, mut heap)?
                         } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
                             compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
