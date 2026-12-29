@@ -1,0 +1,440 @@
+namespace web_js
+
+priv fn annex_b_eval(source: str) -> str {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone(source)
+    match move res {
+        .Ok(val) => val.to_display(vm.heap)
+        .Err(e) => "ERROR: ${e.message()}"
+    }
+}
+
+test "annex_b: global escape and unescape ASCII, Latin-1, BMP, astral, surrogates, and malformed %" {
+    let out = annex_b_eval("""
+        const unescaped = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./";
+        const r1 = escape(unescaped) === unescaped;
+        const r2 = escape("hello world!") === "hello%20world%21";
+        const r3 = escape("\\x00\\x09\\x0a\\x7f\\x80\\xff") === "%00%09%0A%7F%80%FF";
+        const r4 = escape("\\u0100\\u20AC\\uFFFF") === "%u0100%u20AC%uFFFF";
+        // Astral characters encode as UTF-16 surrogate pairs
+        const emoji = "\\u{1F600}";
+        const r5 = escape(emoji) === "%uD83D%uDE00";
+        const r6 = unescape("%uD83D%uDE00") === emoji;
+        // Lone surrogates round-trip as UTF-16 code units
+        const lone = "\\uD800";
+        const r7 = escape(lone) === "%uD800";
+        const r8 = unescape("%uD800").charCodeAt(0) === 0xD800;
+        // Lowercase hex & mixed %XX / %uXXXX
+        const r9 = unescape("a%20b%3a%u00e9%u20ac") === "a b:\\u00e9\\u20ac";
+        // Malformed % sequences stay literal (including uppercase %U)
+        const r10 = unescape("%") === "%"
+            && unescape("%2") === "%2"
+            && unescape("%ZZ") === "%ZZ"
+            && unescape("%u") === "%u"
+            && unescape("%u123") === "%u123"
+            && unescape("%uZZZZ") === "%uZZZZ"
+            && unescape("%u004G") === "%u004G"
+            && unescape("%U0041") === "%U0041"
+            && unescape("%%41") === "%A";
+        // Missing arg, ToString coercion, Symbol TypeError, descriptors
+        const r11 = escape() === "undefined"
+            && unescape() === "undefined"
+            && escape(null) === "null"
+            && escape({ toString() { return "a b"; } }) === "a%20b"
+            && unescape({ toString() { return "a%20b"; } }) === "a b";
+        let symErr1 = false;
+        try { escape(Symbol("x")); } catch (e) { symErr1 = e instanceof TypeError; }
+        let symErr2 = false;
+        try { unescape(Symbol("x")); } catch (e) { symErr2 = e instanceof TypeError; }
+        let ctorErr = false;
+        try { new escape("a"); } catch (e) { ctorErr = e instanceof TypeError; }
+        const dEsc = Object.getOwnPropertyDescriptor(globalThis, "escape");
+        const dUnesc = Object.getOwnPropertyDescriptor(globalThis, "unescape");
+        const r12 = escape.length === 1 && escape.name === "escape"
+            && unescape.length === 1 && unescape.name === "unescape"
+            && dEsc.writable && !dEsc.enumerable && dEsc.configurable
+            && dUnesc.writable && !dUnesc.enumerable && dUnesc.configurable;
+        [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, symErr1, symErr2, ctorErr, r12].every(Boolean);
+    """)
+    assert out == "true"
+}
+
+test "annex_b: Object.prototype.__proto__, __defineGetter__/__defineSetter__, __lookupGetter__/__lookupSetter__" {
+    let out = annex_b_eval("""
+        // __proto__ descriptor & getter/setter behavior
+        const protoDesc = Object.getOwnPropertyDescriptor(Object.prototype, "__proto__");
+        const dOk = protoDesc && !protoDesc.enumerable && protoDesc.configurable
+            && typeof protoDesc.get === "function" && typeof protoDesc.set === "function"
+            && protoDesc.get.name === "get __proto__" && protoDesc.set.name === "set __proto__";
+
+        const base = { a: 1 };
+        const child = { b: 2 };
+        child.__proto__ = base;
+        const p1 = child.__proto__ === base && child.a === 1 && Object.getPrototypeOf(child) === base;
+        child.__proto__ = null;
+        const p2 = Object.getPrototypeOf(child) === null;
+        // Primitive getter / setter semantics
+        const p3 = (42).__proto__ === Number.prototype
+            && "hi".__proto__ === String.prototype
+            && true.__proto__ === Boolean.prototype;
+        // Setting __proto__ to non-object/non-null is ignored
+        const o1 = {};
+        o1.__proto__ = 123;
+        const p4 = Object.getPrototypeOf(o1) === Object.prototype;
+        // Setting __proto__ on primitive does not throw (returns undefined)
+        const p5 = protoDesc.set.call(42, {}) === undefined;
+        // Null/undefined receiver throws TypeError
+        let nullGetErr = false;
+        try { protoDesc.get.call(null); } catch (e) { nullGetErr = e instanceof TypeError; }
+        let undefSetErr = false;
+        try { protoDesc.set.call(undefined, {}); } catch (e) { undefSetErr = e instanceof TypeError; }
+
+        // __defineGetter__ / __defineSetter__ / __lookupGetter__ / __lookupSetter__
+        const gp = {};
+        let store = 0;
+        function g1() { return store + 10; }
+        function s1(v) { store = v; }
+        gp.__defineGetter__("x", g1);
+        gp.__defineSetter__("x", s1);
+        const mid = Object.create(gp);
+        const leaf = Object.create(mid);
+        leaf.x = 5;
+        const a1 = leaf.x === 15
+            && leaf.__lookupGetter__("x") === g1
+            && leaf.__lookupSetter__("x") === s1
+            && gp.__lookupGetter__("x") === g1
+            && gp.__lookupSetter__("x") === s1;
+        const xDesc = Object.getOwnPropertyDescriptor(gp, "x");
+        const a2 = xDesc.enumerable === true && xDesc.configurable === true
+            && xDesc.get === g1 && xDesc.set === s1;
+
+        // Own data property shadows inherited getter/setter
+        const shadowed = Object.create(gp);
+        shadowed.x = 99;
+        Object.defineProperty(shadowed, "x", { value: 77, writable: true, enumerable: true, configurable: true });
+        const a3 = shadowed.__lookupGetter__("x") === undefined
+            && shadowed.__lookupSetter__("x") === undefined;
+
+        // Symbol key support
+        const sym = Symbol("k");
+        function sg() { return "symval"; }
+        const so = {};
+        so.__defineGetter__(sym, sg);
+        const a4 = so[sym] === "symval" && so.__lookupGetter__(sym) === sg;
+
+        // Non-callable throws TypeError BEFORE ToPropertyKey(P)
+        let keyEvaluated = false;
+        let badCbErr = false;
+        try {
+            ({}).__defineGetter__({ toString() { keyEvaluated = true; return "k"; } }, 123);
+        } catch (e) {
+            badCbErr = e instanceof TypeError;
+        }
+        const a5 = badCbErr && !keyEvaluated;
+
+        let badSetterErr = false;
+        try { ({}).__defineSetter__("k", null); } catch (e) { badSetterErr = e instanceof TypeError; }
+
+        // RequireObjectCoercible / ToObject throws TypeError on null & undefined
+        const rocOk = [
+            () => Object.prototype.__defineGetter__.call(null, "a", () => 1),
+            () => Object.prototype.__defineGetter__.call(undefined, "a", () => 1),
+            () => Object.prototype.__defineSetter__.call(null, "a", () => {}),
+            () => Object.prototype.__defineSetter__.call(undefined, "a", () => {}),
+            () => Object.prototype.__lookupGetter__.call(null, "a"),
+            () => Object.prototype.__lookupGetter__.call(undefined, "a"),
+            () => Object.prototype.__lookupSetter__.call(null, "a"),
+            () => Object.prototype.__lookupSetter__.call(undefined, "a"),
+        ].every(fn => {
+            try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+        });
+
+        // Primitive lookup walks prototype chain
+        const primLookup = (42).__lookupGetter__("__proto__") === protoDesc.get;
+        const lengthsOk = Object.prototype.__defineGetter__.length === 2
+            && Object.prototype.__defineSetter__.length === 2
+            && Object.prototype.__lookupGetter__.length === 1
+            && Object.prototype.__lookupSetter__.length === 1;
+
+        [dOk, p1, p2, p3, p4, p5, nullGetErr, undefSetErr, a1, a2, a3, a4, a5, badSetterErr, rocOk, primLookup, lengthsOk].every(Boolean);
+    """)
+    assert out == "true"
+}
+
+test "annex_b: String.prototype.substr and trimLeft/trimRight" {
+    let out = annex_b_eval("""
+        const s = "abcdefghij";
+        const r1 = s.substr(1, 2) === "bc"
+            && s.substr(-3, 2) === "hi"
+            && s.substr(-3) === "hij"
+            && s.substr(1) === "bcdefghij"
+            && s.substr(-20, 2) === "ab"
+            && s.substr(20, 2) === ""
+            && s.substr(2, 0) === ""
+            && s.substr(2, -1) === ""
+            && s.substr(2, undefined) === "cdefghij"
+            && s.substr(undefined, 3) === "abc"
+            && s.substr(NaN, 3) === "abc"
+            && s.substr(2, NaN) === ""
+            && s.substr(2, Infinity) === "cdefghij"
+            && s.substr(-Infinity, 3) === "abc"
+            && s.substr(Infinity, 3) === ""
+            && s.substr(2, -Infinity) === ""
+            && s.substr() === "abcdefghij";
+
+        // UTF-16 code units with astral characters
+        const u = "A\\u{1F600}B";
+        const r2 = u.substr(1, 2) === "\\u{1F600}"
+            && u.substr(1, 1).charCodeAt(0) === 0xD83D
+            && u.substr(-1, 1) === "B";
+
+        // Non-string this coercion & RequireObjectCoercible
+        const r3 = String.prototype.substr.call({ toString() { return "hello"; } }, 1, 3) === "ell";
+        let nullErr = false;
+        try { String.prototype.substr.call(null, 0, 1); } catch (e) { nullErr = e instanceof TypeError; }
+        let undefErr = false;
+        try { String.prototype.substr.call(undefined, 0, 1); } catch (e) { undefErr = e instanceof TypeError; }
+
+        // trimLeft / trimRight strict aliases
+        const r4 = String.prototype.trimLeft === String.prototype.trimStart
+            && String.prototype.trimRight === String.prototype.trimEnd
+            && "  hi  ".trimLeft() === "hi  "
+            && "  hi  ".trimRight() === "  hi"
+            && String.prototype.substr.length === 2;
+        let tlNull = false;
+        try { String.prototype.trimLeft.call(null); } catch (e) { tlNull = e instanceof TypeError; }
+        let trUndef = false;
+        try { String.prototype.trimRight.call(undefined); } catch (e) { trUndef = e instanceof TypeError; }
+
+        [r1, r2, r3, nullErr, undefErr, r4, tlNull, trUndef].every(Boolean);
+    """)
+    assert out == "true"
+}
+
+test "annex_b: String.prototype HTML wrapper methods and CreateHTML quote escaping" {
+    let out = annex_b_eval("""
+        // All 13 methods basic output
+        const r1 = "text".anchor("top") === '<a name="top">text</a>'
+            && "text".big() === "<big>text</big>"
+            && "text".blink() === "<blink>text</blink>"
+            && "text".bold() === "<b>text</b>"
+            && "text".fixed() === "<tt>text</tt>"
+            && "text".fontcolor("red") === '<font color="red">text</font>'
+            && "text".fontsize(7) === '<font size="7">text</font>'
+            && "text".italics() === "<i>text</i>"
+            && "text".link("https://example.com") === '<a href="https://example.com">text</a>'
+            && "text".small() === "<small>text</small>"
+            && "text".strike() === "<strike>text</strike>"
+            && "text".sub() === "<sub>text</sub>"
+            && "text".sup() === "<sup>text</sup>";
+
+        // CreateHTML escaping: ONLY " -> &quot; in attribute value, NOT in body, NOT < > & '
+        const r2 = 'a"b<c>'.anchor('x"y""z<>&\\'') === '<a name="x&quot;y&quot;&quot;z<>&\\'">a"b<c></a>'
+            && "hi".fontcolor('"blue"') === '<font color="&quot;blue&quot;">hi</font>'
+            && "hi".fontsize('3"4') === '<font size="3&quot;4">hi</font>'
+            && "hi".link('http://a.b/?q="1"&r=2') === '<a href="http://a.b/?q=&quot;1&quot;&r=2">hi</a>';
+
+        // Missing/undefined attribute argument becomes "undefined"
+        const r3 = "x".anchor() === '<a name="undefined">x</a>'
+            && "x".fontcolor() === '<font color="undefined">x</font>'
+            && "x".fontsize() === '<font size="undefined">x</font>'
+            && "x".link() === '<a href="undefined">x</a>';
+
+        // Evaluation order: ToString(this) happens before ToString(attrValue)
+        const order = [];
+        const resOrder = String.prototype.anchor.call(
+            { toString() { order.push("this"); return "body"; } },
+            { toString() { order.push("arg"); return "nm"; } }
+        );
+        const r4 = resOrder === '<a name="nm">body</a>' && order.join(",") === "this,arg";
+
+        // RequireObjectCoercible throws TypeError on null & undefined for ALL 13 methods
+        const methods = [
+            ["anchor", 1], ["big", 0], ["blink", 0], ["bold", 0], ["fixed", 0],
+            ["fontcolor", 1], ["fontsize", 1], ["italics", 0], ["link", 1],
+            ["small", 0], ["strike", 0], ["sub", 0], ["sup", 0],
+        ];
+        const r5 = methods.every(([name, len]) => {
+            const fn = String.prototype[name];
+            const desc = Object.getOwnPropertyDescriptor(String.prototype, name);
+            if (!desc || !desc.writable || desc.enumerable || !desc.configurable) return false;
+            if (fn.length !== len || fn.name !== name) return false;
+            let nullThrew = false;
+            try { fn.call(null, "a"); } catch (e) { nullThrew = e instanceof TypeError; }
+            let undefThrew = false;
+            try { fn.call(undefined, "a"); } catch (e) { undefThrew = e instanceof TypeError; }
+            let ctorThrew = false;
+            try { new fn("a"); } catch (e) { ctorThrew = e instanceof TypeError; }
+            return nullThrew && undefThrew && ctorThrew;
+        });
+
+        [r1, r2, r3, r4, r5].every(Boolean);
+    """)
+    assert out == "true"
+}
+
+test "annex_b: Date.prototype getYear, setYear, and toGMTString" {
+    let out = annex_b_eval("""
+        // toGMTString is strictly identical to toUTCString
+        const d0 = new Date(Date.UTC(2025, 0, 15, 12, 30, 45));
+        const gmtDesc = Object.getOwnPropertyDescriptor(Date.prototype, "toGMTString");
+        const r1 = Date.prototype.toGMTString === Date.prototype.toUTCString
+            && d0.toGMTString() === d0.toUTCString()
+            && gmtDesc.writable && !gmtDesc.enumerable && gmtDesc.configurable;
+
+        // getYear
+        const r2 = new Date(Date.UTC(1900, 0, 1)).getYear() === 0
+            && new Date(Date.UTC(1999, 5, 10)).getYear() === 99
+            && new Date(Date.UTC(2000, 0, 1)).getYear() === 100
+            && new Date(Date.UTC(1899, 11, 31)).getYear() === -1
+            && new Date(Date.UTC(2026, 11, 29)).getYear() === 126
+            && Number.isNaN(new Date(NaN).getYear());
+
+        // setYear: 0..99 -> 1900+y, otherwise year; preserves month/day/time
+        const d1 = new Date(Date.UTC(2020, 4, 15, 8, 9, 10, 11));
+        d1.setYear(95);
+        const r3 = d1.getUTCFullYear() === 1995
+            && d1.getUTCMonth() === 4
+            && d1.getUTCDate() === 15
+            && d1.getUTCHours() === 8
+            && d1.getUTCMinutes() === 9
+            && d1.getUTCSeconds() === 10
+            && d1.getUTCMilliseconds() === 11;
+
+        d1.setYear(0);
+        const r4 = d1.getUTCFullYear() === 1900;
+        d1.setYear(99.9);
+        const r5 = d1.getUTCFullYear() === 1999;
+        d1.setYear(-0.5);
+        const r6 = d1.getUTCFullYear() === 1900;
+        d1.setYear(100);
+        const r7 = d1.getUTCFullYear() === 100;
+        d1.setYear(2025);
+        const r8 = d1.getUTCFullYear() === 2025;
+        d1.setYear(-1);
+        const r9 = d1.getUTCFullYear() === -1;
+
+        // setYear on Invalid Date starts from +0 (1970-01-01T00:00:00.000Z)
+        const dInv = new Date(NaN);
+        const invRes = dInv.setYear(98);
+        const r10 = !Number.isNaN(invRes)
+            && dInv.getUTCFullYear() === 1998
+            && dInv.getUTCMonth() === 0
+            && dInv.getUTCDate() === 1;
+
+        // setYear with NaN / Infinity / missing arg sets Invalid Date
+        const dNan = new Date(Date.UTC(2020, 0, 1));
+        const r11 = Number.isNaN(dNan.setYear(NaN)) && Number.isNaN(dNan.getTime());
+        const dInf = new Date(Date.UTC(2020, 0, 1));
+        const r12 = Number.isNaN(dInf.setYear(Infinity)) && Number.isNaN(dInf.getTime());
+        const dNoArg = new Date(Date.UTC(2020, 0, 1));
+        const r13 = Number.isNaN(dNoArg.setYear()) && Number.isNaN(dNoArg.getTime());
+
+        // Non-Date receivers throw TypeError
+        const nonDateErrs = [
+            () => Date.prototype.getYear.call({}),
+            () => Date.prototype.getYear.call(null),
+            () => Date.prototype.getYear.call(undefined),
+            () => Date.prototype.setYear.call({}, 99),
+            () => Date.prototype.setYear.call(null, 99),
+            () => Date.prototype.toGMTString.call({}),
+        ].every(fn => {
+            try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+        });
+
+        [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, nonDateErrs].every(Boolean);
+    """)
+    assert out == "true"
+}
+
+test "annex_b: RegExp.prototype.compile semantics, cache invalidation, and error handling" {
+    let out = annex_b_eval("""
+        // Descriptor, name, length, non-constructor
+        const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, "compile");
+        let ctorErr = false;
+        try { new RegExp.prototype.compile("a"); } catch (e) { ctorErr = e instanceof TypeError; }
+        const r1 = desc.writable && !desc.enumerable && desc.configurable
+            && RegExp.prototype.compile.length === 2
+            && RegExp.prototype.compile.name === "compile"
+            && ctorErr;
+
+        // Basic recompile, returns this, resets lastIndex, invalidates ASCII fast-path cache
+        const re = /abc/g;
+        re.customProp = "keep";
+        const preTest = re.test("abc");
+        const preLi = re.lastIndex;
+        const ret = re.compile("xyz", "i");
+        const r2 = preTest === true
+            && preLi === 3
+            && ret === re
+            && re.source === "xyz"
+            && re.flags === "i"
+            && re.ignoreCase === true
+            && re.global === false
+            && re.lastIndex === 0
+            && re.customProp === "keep"
+            && re.test("XYZ") === true
+            && re.test("abc") === false;
+
+        // Custom non-numeric lastIndex resets to 0
+        re.lastIndex = "custom";
+        re.compile("foo", "gm");
+        const r3 = re.lastIndex === 0 && re.source === "foo" && re.flags === "gm";
+
+        // RegExp argument copies source & flags; passing flags throws TypeError
+        const srcRe = /hello\\d+/ims;
+        re.compile(srcRe);
+        const r4 = re.source === srcRe.source && re.flags === "ims" && re.test("HELLO42");
+        re.compile(srcRe, undefined);
+        const r5 = re.source === srcRe.source && re.flags === "ims";
+        // Self-compile
+        re.lastIndex = 9;
+        const selfRet = re.compile(re);
+        const r6 = selfRet === re && re.source === srcRe.source && re.flags === "ims" && re.lastIndex === 0;
+
+        let reWithFlagsErr = false;
+        try { re.compile(/abc/, "g"); } catch (e) { reWithFlagsErr = e instanceof TypeError; }
+        let reWithEmptyFlagsErr = false;
+        try { re.compile(/abc/, ""); } catch (e) { reWithEmptyFlagsErr = e instanceof TypeError; }
+
+        // Object with Symbol.match (NOT a RegExp slot) uses ToString(pattern)
+        const fakeRe = { [Symbol.match]: true, source: "wrong", toString() { return "right"; } };
+        re.compile(fakeRe, "i");
+        const r7 = re.source === "right" && re.flags === "i" && re.test("RIGHT");
+
+        // Missing / undefined pattern & flags -> /(?:)/
+        re.compile();
+        const r8 = re.source === "(?:)" && re.flags === "" && re.lastIndex === 0;
+
+        // SyntaxError on bad pattern or flags does NOT mutate receiver
+        re.compile("good", "g");
+        re.lastIndex = 4;
+        let badPatErr = false;
+        try { re.compile("[unterminated", "i"); } catch (e) { badPatErr = e instanceof SyntaxError; }
+        let badFlgErr = false;
+        try { re.compile("ok", "zz"); } catch (e) { badFlgErr = e instanceof SyntaxError; }
+        const r9 = badPatErr && badFlgErr && re.source === "good" && re.flags === "g" && re.lastIndex === 4;
+
+        // Non-writable lastIndex throws TypeError on compile
+        const frozenLi = /old/g;
+        Object.defineProperty(frozenLi, "lastIndex", { value: 5, writable: false });
+        let roLiErr = false;
+        try { frozenLi.compile("new", "i"); } catch (e) { roLiErr = e instanceof TypeError; }
+        const r10 = roLiErr && frozenLi.source === "new" && frozenLi.flags === "i" && frozenLi.lastIndex === 5;
+
+        // Incompatible receivers throw TypeError
+        const badRecv = [
+            () => RegExp.prototype.compile("a"),
+            () => RegExp.prototype.compile.call(Object.create(RegExp.prototype), "a"),
+            () => RegExp.prototype.compile.call({}, "a"),
+            () => RegExp.prototype.compile.call(null, "a"),
+            () => RegExp.prototype.compile.call(undefined, "a"),
+            () => RegExp.prototype.compile.call(42, "a"),
+        ].every(fn => {
+            try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+        });
+
+        [r1, r2, r3, r4, r5, r6, reWithFlagsErr, reWithEmptyFlagsErr, r7, r8, r9, r10, badRecv].every(Boolean);
+    """)
+    assert out == "true"
+}
