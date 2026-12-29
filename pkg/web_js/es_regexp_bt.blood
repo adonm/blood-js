@@ -1,873 +1,41 @@
 namespace web_js
 
 // =========================================================================
-// JS RegExp Pattern Translator & Unicode-Sets (v-mode) Rewriter
-// =========================================================================
-
-priv fn decode_q_item_str(raw: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    let n = raw.len()
-    while i < n {
-        let b = raw.byte(i)
-        if b == '\\' && i + 1 < n {
-            let nxt = raw.byte(i + 1)
-            if nxt == 'u' {
-                if i + 2 < n && raw.byte(i + 2) == '{' {
-                    let j = i + 3
-                    let cp: u32 = 0
-                    while j < n && raw.byte(j) != '}' {
-                        cp = cp * 16 + hex_val(raw.byte(j))
-                        j += 1
-                    }
-                    if j < n && raw.byte(j) == '}' {
-                        if cp >= 0xD800 && cp <= 0xDFFF {
-                            std.text.push_scalar(mut out, 0x10F000u32 + (cp - 0xD800u32))
-                        } else {
-                            std.text.push_scalar(mut out, cp)
-                        }
-                        i = j + 1
-                        continue
-                    }
-                } else if i + 6 <= n {
-                    let cp = hex_val(raw.byte(i + 2)) * 4096
-                        + hex_val(raw.byte(i + 3)) * 256
-                        + hex_val(raw.byte(i + 4)) * 16
-                        + hex_val(raw.byte(i + 5))
-                    if cp >= 0xD800 && cp <= 0xDFFF {
-                        std.text.push_scalar(mut out, 0x10F000u32 + (cp - 0xD800u32))
-                    } else {
-                        std.text.push_scalar(mut out, cp)
-                    }
-                    i += 6
-                    continue
-                }
-            } else if nxt == 'n' { out.push("\n"); i += 2; continue }
-            else if nxt == 'r' { out.push("\r"); i += 2; continue }
-            else if nxt == 't' { out.push("\t"); i += 2; continue }
-            else if nxt == 'f' { std.text.push_scalar(mut out, 12); i += 2; continue }
-            else if nxt == 'v' { std.text.push_scalar(mut out, 11); i += 2; continue }
-            else {
-                let dec = std.text.decode_char(raw, i + 1)
-                std.text.push_char(mut out, dec.c)
-                i += 1 + dec.len
-                continue
-            }
-        }
-        let dec = std.text.decode_char(raw, i)
-        std.text.push_char(mut out, dec.c)
-        i += dec.len
-    }
-    out
-}
-
-priv fn escape_for_regex_literal(s: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')'
-            || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '^' || b == '$'
-        {
-            out.push("\\")
-            let sv: view str = s[i..(i + 1)]
-            out.push(sv.to_owned())
-            i += 1
-        } else {
-            let dec = std.text.decode_char(s, i)
-            std.text.push_char(mut out, dec.c)
-            i += dec.len
-        }
-    }
-    out
-}
-
-priv fn v_fold_str_ic(s: str, ic: bool) -> str {
-    if !ic { return s.clone() }
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let dec = std.text.decode_char(s, i)
-        let cp = dec.c
-        let fcp: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 }
-            else if cp == 0x017Fu32 { 115u32 } // ſ -> s
-            else if cp == 0x212Au32 { 107u32 } // K -> k
-            else { cp }
-        std.text.push_scalar(mut out, fcp)
-        i += dec.len
-    }
-    out
-}
-
-priv fn parse_q_escape_alts(inner: str, k: u64, mut alts: Vec<str>) -> u64 {
-    let qstart = k + 3
-    let qend = qstart
-    while qend < inner.len() {
-        if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
-        if inner.byte(qend) == '}' { break }
-        qend += 1
-    }
-    let qbody_v: view str = inner[qstart..qend]
-    let qbody = qbody_v.to_owned()
-    for part in qbody.split("|") {
-        let dec_p = decode_q_item_str(part)
-        if !alts.contains(dec_p) { alts.push(dec_p) }
-    }
-    if qend < inner.len() { qend + 1 } else { qend }
-}
-
-priv fn extract_q_alts(inner: str) -> Vec<str> {
-    let alts: Vec<str> = []
-    let k: u64 = 0
-    while k < inner.len() {
-        if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
-            k = parse_q_escape_alts(inner, k, mut alts)
-        } else {
-            k += 1
-        }
-    }
-    alts
-}
-
-priv fn v_single_char_matches_rhs(ch: u32, rhs: str, ignore_case: bool) -> bool {
-    if rhs == "\\p{Any}" { return true }
-    if rhs == "\\p{ASCII}" { return ch < 128u32 }
-    if rhs == "\\d" { return ch >= 48u32 && ch <= 57u32 }
-    if rhs == "\\D" { return !(ch >= 48u32 && ch <= 57u32) }
-    if rhs == "\\w" { return bt_is_word(ch) }
-    if rhs == "\\W" { return !bt_is_word(ch) }
-    if rhs == "\\s" { return bt_is_space(ch) }
-    if rhs == "\\S" { return !bt_is_space(ch) }
-    if rhs == "\\p{ASCII_Hex_Digit}" || rhs == "\\p{AHex}" {
-        return (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 70u32) || (ch >= 97u32 && ch <= 102u32)
-    }
-    let r = rhs.clone()
-    let neg = false
-    if r.len() >= 2 && r.byte(0) == '[' && r.byte(r.len() - 1) == ']' {
-        let inner_v: view str = r[1..(r.len() - 1)]
-        r = inner_v.to_owned()
-        if !r.is_empty() && r.byte(0) == '^' {
-            neg = true
-            let rest_v: view str = r[1..r.len()]
-            r = rest_v.to_owned()
-        }
-    }
-    let ch_f = if ignore_case && ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
-    let hit = false
-    let k: u64 = 0
-    while k < r.len() {
-        let c1_dec: u32 = if r.byte(k) == '\\' && k + 1 < r.len() {
-            let d = std.text.decode_char(r, k + 1)
-            k += 1 + d.len
-            d.c
-        } else {
-            let d = std.text.decode_char(r, k)
-            k += d.len
-            d.c
-        }
-        if k + 1 < r.len() && r.byte(k) == '-' {
-            k += 1
-            let c2: u32 = if r.byte(k) == '\\' && k + 1 < r.len() {
-                let d = std.text.decode_char(r, k + 1)
-                k += 1 + d.len
-                d.c
-            } else {
-                let d = std.text.decode_char(r, k)
-                k += d.len
-                d.c
-            }
-            if (ch >= c1_dec && ch <= c2) || (ignore_case && ch_f >= c1_dec && ch_f <= c2) {
-                hit = true
-                break
-            }
-        } else {
-            let c1_f = if ignore_case && c1_dec >= 65u32 && c1_dec <= 90u32 { c1_dec + 32u32 } else { c1_dec }
-            if ch == c1_dec || (ignore_case && ch_f == c1_f) {
-                hit = true
-                break
-            }
-        }
-    }
-    if neg { !hit } else { hit }
-}
-
-priv fn is_re_ascii_alpha(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-priv fn is_re_class_ctrl_letter(b: u8) -> bool {
-    is_re_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_'
-}
-
-priv fn parse_re_legacy_octal(pat: str, pos: u64) -> (u32, u64) {
-    let n = pat.len()
-    let d0 = pat.byte(pos)
-    let val: u32 = (d0 - '0').to_u32()
-    let next = pos + 1
-    if next < n {
-        let d1 = pat.byte(next)
-        if d1 >= '0' && d1 <= '7' {
-            val = val * 8u32 + (d1 - '0').to_u32()
-            next += 1
-            if d0 <= '3' && next < n {
-                let d2 = pat.byte(next)
-                if d2 >= '0' && d2 <= '7' {
-                    val = val * 8u32 + (d2 - '0').to_u32()
-                    next += 1
-                }
-            }
-        }
-    }
-    (val, next)
-}
-
-priv fn push_re_escaped_cp(mut out: str, cp: u32) {
-    if cp < 128u32 {
-        out.push("\\x")
-        out.push(hex2_lower(cp))
-    } else {
-        std.text.push_scalar(mut out, cp)
-    }
-}
-
-priv fn is_re_special_class_letter(b: u8) -> bool {
-    b == 'd' || b == 'D' || b == 's' || b == 'S' || b == 'w' || b == 'W'
-        || b == 't' || b == 'n' || b == 'v' || b == 'f' || b == 'r'
-}
-
-priv fn is_re_special_atom_letter(b: u8) -> bool {
-    is_re_special_class_letter(b) || b == 'b' || b == 'B'
-}
-
-priv fn translate_escape_non_unicode(
-    pattern: str,
-    i: u64,
-    in_class: bool,
-    mut out: str,
-) -> u64 {
-    let n = pattern.len()
-    let nxt = pattern.byte(i + 1)
-    if nxt == 'c' {
-        let valid_ctrl = if i + 2 < n {
-            let cb = pattern.byte(i + 2)
-            if in_class { is_re_class_ctrl_letter(cb) } else { is_re_ascii_alpha(cb) }
-        } else {
-            false
-        }
-        if valid_ctrl {
-            push_re_escaped_cp(mut out, (pattern.byte(i + 2) % 32u8).to_u32())
-            return i + 3
-        }
-        // Annex B B.1.4: invalid \c -> literal '\', leaving 'c' for next atom
-        out.push("\\\\")
-        return i + 1
-    }
-    if in_class && nxt == 'b' {
-        out.push("\\x08")
-        return i + 2
-    }
-    if nxt >= '0' && nxt <= '7' {
-        let (oct_cp, next_i) = parse_re_legacy_octal(pattern, i + 1)
-        push_re_escaped_cp(mut out, oct_cp)
-        return next_i
-    }
-    if nxt == '8' || nxt == '9' {
-        std.text.push_scalar(mut out, nxt.to_u32())
-        return i + 2
-    }
-    if nxt == 'x' {
-        if i + 4 <= n {
-            if bt_parse_hex_digits(pattern, i + 2, 2) is .Some(v) {
-                push_re_escaped_cp(mut out, v)
-                return i + 4
-            }
-        }
-        out.push("x")
-        return i + 2
-    }
-    if nxt == 'u' {
-        if i + 6 <= n {
-            if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) {
-                if code >= 0xD800u32 && code <= 0xDFFFu32 {
-                    std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
-                } else {
-                    push_re_escaped_cp(mut out, code)
-                }
-                return i + 6
-            }
-        }
-        out.push("u")
-        return i + 2
-    }
-    let is_special = if in_class { is_re_special_class_letter(nxt) } else { is_re_special_atom_letter(nxt) }
-    if is_re_ascii_alpha(nxt) && !is_special {
-        std.text.push_scalar(mut out, nxt.to_u32())
-        return i + 2
-    }
-    if !in_class && (nxt == '<' || nxt == '>') {
-        std.text.push_scalar(mut out, nxt.to_u32())
-        return i + 2
-    }
-    let dec = std.text.decode_char(pattern, i + 1)
-    out.push("\\")
-    std.text.push_char(mut out, dec.c)
-    i + 1 + dec.len
-}
-
-priv fn try_push_unicode_surrogate_pair(pattern: str, i: u64, mut out: str) -> Option<u64> {
-    let n = pattern.len()
-    if i + 12 <= n && pattern.byte(i + 1) == 'u' && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u' {
-        if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi) && hi >= 0xD800u32 && hi <= 0xDBFFu32 {
-            if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
-                let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
-                std.text.push_scalar(mut out, combined)
-                return .Some(i + 12)
-            }
-        }
-    }
-    .None
-}
-
-priv fn push_re_translated_char(c: std.text.Char, unicode: bool, unicode_sets: bool, mut out: str) {
-    if !unicode && !unicode_sets && c > 0xFFFFu32 {
-        let cp = c - 0x10000u32
-        let hi = 0xD800u32 + (cp >> 10u32)
-        let lo = 0xDC00u32 + (cp & 0x3FFu32)
-        std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
-        std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
-    } else {
-        std.text.push_char(mut out, c)
-    }
-}
-
-priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, unicode_sets: bool, ignore_case: bool) -> str {
-    let n = pattern.len()
-    let out = ""
-    let i: u64 = 0
-    let in_class: u32 = 0
-    let class_prev_kind: u8 = 0u8
-    let dot_all_stack: Vec<bool> = [dot_all]
-    let ic_stack: Vec<bool> = [ignore_case]
-    while i < n {
-        let cur_dot_all = dot_all_stack[dot_all_stack.len() - 1]
-        let cur_ic = ic_stack[ic_stack.len() - 1]
-        let b = pattern.byte(i)
-        if in_class > 0 {
-            if b == '\\' && i + 1 < n {
-                if !unicode && !unicode_sets {
-                    let nxt = pattern.byte(i + 1)
-                    if nxt == 'd' || nxt == 'D' || nxt == 's' || nxt == 'S' || nxt == 'w' || nxt == 'W' {
-                        out.push("\\")
-                        std.text.push_scalar(mut out, nxt.to_u32())
-                        class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 2u8 }
-                        i += 2
-                        continue
-                    }
-                    i = translate_escape_non_unicode(pattern, i, true, mut out)
-                    class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
-                    continue
-                }
-                if try_push_unicode_surrogate_pair(pattern, i, mut out) is .Some(next_i) {
-                    i = next_i
-                    continue
-                }
-                let dec = std.text.decode_char(pattern, i + 1)
-                out.push("\\")
-                std.text.push_char(mut out, dec.c)
-                i += 1 + dec.len
-                continue
-            }
-            if b == ']' {
-                in_class -= 1
-                class_prev_kind = 0u8
-                out.push("]")
-                i += 1
-                continue
-            }
-            if unicode_sets && b == '[' {
-                in_class += 1
-                out.push("[")
-                i += 1
-                continue
-            }
-            if !unicode && !unicode_sets && b == '-' {
-                if class_prev_kind == 2u8 && i + 1 < n && pattern.byte(i + 1) != ']' {
-                    out.push("\\-")
-                    class_prev_kind = 4u8
-                    i += 1
-                    continue
-                }
-                if class_prev_kind == 1u8 && i + 1 < n && pattern.byte(i + 1) != ']' {
-                    let next_is_cls = i + 2 < n && pattern.byte(i + 1) == '\\' && {
-                        let nb2 = pattern.byte(i + 2)
-                        nb2 == 'd' || nb2 == 'D' || nb2 == 's' || nb2 == 'S' || nb2 == 'w' || nb2 == 'W'
-                    }
-                    if next_is_cls {
-                        out.push("\\-")
-                    } else {
-                        out.push("-")
-                    }
-                    class_prev_kind = 3u8
-                    i += 1
-                    continue
-                }
-                out.push("\\-")
-                class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
-                i += 1
-                continue
-            }
-            let dec = std.text.decode_char(pattern, i)
-            push_re_translated_char(dec.c, unicode, unicode_sets, mut out)
-            class_prev_kind = if class_prev_kind == 3u8 || class_prev_kind == 4u8 { 0u8 } else { 1u8 }
-            i += dec.len
-            continue
-        }
-        if unicode_sets && b == '[' {
-            let is_neg_cls = i + 1 < n && pattern.byte(i + 1) == '^'
-            // Scan matching ']' to see if this v-mode class contains \q{...} or property of strings
-            let j = i + 1
-            let depth: u32 = 1
-            let has_q = false
-            let has_keycap = false
-            let has_diff = false
-            let has_inter = false
-            while j < n && depth > 0 {
-                let cb = pattern.byte(j)
-                if cb == '\\' && j + 1 < n {
-                    if pattern.byte(j + 1) == 'q' && j + 2 < n && pattern.byte(j + 2) == '{' {
-                        has_q = true
-                    }
-                    if pattern.byte(j + 1) == 'p' && j + 23 <= n && std.text.matches_at(pattern, j, "\\p{Emoji_Keycap_Sequence}") {
-                        has_keycap = true
-                    }
-                    j += 2
-                    continue
-                }
-                if cb == '-' && depth == 1 && j + 1 < n && pattern.byte(j + 1) == '-' { has_diff = true }
-                if cb == '&' && depth == 1 && j + 1 < n && pattern.byte(j + 1) == '&' { has_inter = true }
-                if cb == '[' { depth += 1 }
-                else if cb == ']' { depth -= 1 }
-                j += 1
-            }
-            if depth == 0 && (has_q || has_keycap) {
-                let body_start = if is_neg_cls { i + 2 } else { i + 1 }
-                let inner_v: view str = pattern[body_start..(j - 1)]
-                let inner = inner_v.to_owned()
-                if is_neg_cls && has_q && !has_diff && !has_inter {
-                    let qalts = extract_q_alts(inner)
-                    out.push("[^")
-                    for qa in qalts {
-                        let f = v_fold_str_ic(qa, ignore_case)
-                        out.push(escape_for_regex_literal(f))
-                        if ignore_case && f == "k" { std.text.push_scalar(mut out, 0x212Au32) }
-                        if ignore_case && f == "s" { std.text.push_scalar(mut out, 0x017Fu32) }
-                    }
-                    out.push("]")
-                    i = j
-                    continue
-                }
-                if has_diff && !is_neg_cls {
-                    if (try inner.find("--")).ok() is .Some(dpos) {
-                        let lv: view str = inner[0..dpos]
-                        let rv: view str = inner[(dpos + 2)..inner.len()]
-                        let lhs = lv.to_owned()
-                        let rhs = rv.to_owned()
-                        if lhs == "\\p{Emoji_Keycap_Sequence}" && rhs == "\\p{Emoji_Keycap_Sequence}" {
-                            out.push("[^\\s\\S]")
-                            i = j
-                            continue
-                        }
-                        if rhs == "\\p{Emoji_Keycap_Sequence}" {
-                            if lhs.starts_with("\\q{") {
-                                let lalts = extract_q_alts(lhs)
-                                let kept: Vec<str> = []
-                                for la in lalts {
-                                    // Check if la is [0-9#*]\uFE0F\u20E3
-                                    let is_kc = if la.len() == 7 {
-                                        let b0 = la.byte(0)
-                                        let ok0 = (b0 >= '0' && b0 <= '9') || b0 == '#' || b0 == '*'
-                                        ok0 && la.byte(1) == 0xEFu8 && la.byte(2) == 0xB8u8 && la.byte(3) == 0x8Fu8
-                                            && la.byte(4) == 0xE2u8 && la.byte(5) == 0x83u8 && la.byte(6) == 0xA3u8
-                                    } else {
-                                        false
-                                    }
-                                    if !is_kc { kept.push(la.clone()) }
-                                }
-                                if kept.is_empty() {
-                                    out.push("[^\\s\\S]")
-                                } else {
-                                    out.push("(?:")
-                                    for ki in 0..kept.len() {
-                                        if ki > 0 { out.push("|") }
-                                        out.push(escape_for_regex_literal(kept[ki]))
-                                    }
-                                    out.push(")")
-                                }
-                            } else {
-                                out.push("[$lhs]")
-                            }
-                            i = j
-                            continue
-                        }
-                        if lhs == "\\p{Emoji_Keycap_Sequence}" {
-                            out.push(expand_keycap_regex())
-                            i = j
-                            continue
-                        }
-                        if lhs.starts_with("\\q{") && rhs.starts_with("\\q{") {
-                            let lalts = extract_q_alts(lhs)
-                            let ralts = extract_q_alts(rhs)
-                            let rfolded: Vec<str> = []
-                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
-                            let kept: Vec<str> = []
-                            for la in lalts {
-                                let lf = v_fold_str_ic(la, ignore_case)
-                                if !rfolded.contains(lf) { kept.push(la.clone()) }
-                            }
-                            if kept.is_empty() {
-                                out.push("[^\\s\\S]")
-                            } else {
-                                out.push("(?:")
-                                for ki in 0..kept.len() {
-                                    if ki > 0 { out.push("|") }
-                                    out.push(escape_for_regex_literal(kept[ki]))
-                                }
-                                out.push(")")
-                            }
-                            i = j
-                            continue
-                        }
-                        if lhs == "\\p{Any}" && rhs.starts_with("\\q{") {
-                            let ralts = extract_q_alts(rhs)
-                            out.push("[^")
-                            for ra in ralts {
-                                let rf = v_fold_str_ic(ra, ignore_case)
-                                out.push(escape_for_regex_literal(rf))
-                                if ignore_case && rf == "k" { std.text.push_scalar(mut out, 0x212Au32) }
-                                if ignore_case && rf == "s" { std.text.push_scalar(mut out, 0x017Fu32) }
-                            }
-                            out.push("]")
-                            i = j
-                            continue
-                        }
-                        if lhs.starts_with("\\q{") {
-                            let lalts = extract_q_alts(lhs)
-                            let kept: Vec<str> = []
-                            for la in lalts {
-                                let is_single = if !la.is_empty() {
-                                    let d0 = std.text.decode_char(la, 0)
-                                    d0.len == la.len()
-                                } else { false }
-                                let remove_it = if is_single {
-                                    let d0 = std.text.decode_char(la, 0)
-                                    v_single_char_matches_rhs(d0.c, rhs, ignore_case)
-                                } else { false }
-                                if !remove_it { kept.push(la.clone()) }
-                            }
-                            if kept.is_empty() {
-                                out.push("[^\\s\\S]")
-                            } else {
-                                out.push("(?:")
-                                for ki in 0..kept.len() {
-                                    if ki > 0 { out.push("|") }
-                                    out.push(escape_for_regex_literal(kept[ki]))
-                                }
-                                out.push(")")
-                            }
-                            i = j
-                            continue
-                        }
-                        if rhs.starts_with("\\q{") {
-                            let ralts = extract_q_alts(rhs)
-                            let rfolded: Vec<str> = []
-                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
-                            let lf = v_fold_str_ic(lhs, ignore_case)
-                            if rfolded.contains(lf) {
-                                out.push("[^\\s\\S]")
-                            } else {
-                                out.push("[$lhs]")
-                            }
-                            i = j
-                            continue
-                        }
-                    }
-                }
-                if has_inter && !is_neg_cls {
-                    if (try inner.find("&&")).ok() is .Some(apos) {
-                        let lv: view str = inner[0..apos]
-                        let rv: view str = inner[(apos + 2)..inner.len()]
-                        let lhs = lv.to_owned()
-                        let rhs = rv.to_owned()
-                        if lhs == "\\p{Emoji_Keycap_Sequence}" && rhs == "\\p{Emoji_Keycap_Sequence}" {
-                            out.push(expand_keycap_regex())
-                            i = j
-                            continue
-                        }
-                        if lhs.starts_with("\\q{") && rhs.starts_with("\\q{") {
-                            let lalts = extract_q_alts(lhs)
-                            let ralts = extract_q_alts(rhs)
-                            let rfolded: Vec<str> = []
-                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
-                            let kept: Vec<str> = []
-                            for la in lalts {
-                                let lf = v_fold_str_ic(la, ignore_case)
-                                if rfolded.contains(lf) { kept.push(lf) }
-                            }
-                            if kept.is_empty() {
-                                out.push("[^\\s\\S]")
-                            } else {
-                                out.push("(?:")
-                                for ki in 0..kept.len() {
-                                    if ki > 0 { out.push("|") }
-                                    out.push(escape_for_regex_literal(kept[ki]))
-                                }
-                                out.push(")")
-                            }
-                            i = j
-                            continue
-                        }
-                        if lhs.starts_with("\\q{") || rhs.starts_with("\\q{") {
-                            let qside = if lhs.starts_with("\\q{") { lhs.clone() } else { rhs.clone() }
-                            let oside = if lhs.starts_with("\\q{") { rhs.clone() } else { lhs.clone() }
-                            let qalts = extract_q_alts(qside)
-                            let kept: Vec<str> = []
-                            for qa in qalts {
-                                if oside == "\\p{Emoji_Keycap_Sequence}" {
-                                    if qa.len() == 7 {
-                                        let b0 = qa.byte(0)
-                                        let is_kc_base = (b0 >= '0' && b0 <= '9') || b0 == '#' || b0 == '*'
-                                        if is_kc_base {
-                                            let d1 = std.text.decode_char(qa, 1)
-                                            let d2 = std.text.decode_char(qa, 1 + d1.len)
-                                            if d1.c == 0xFE0Fu32 && d2.c == 0x20E3u32 {
-                                                if !kept.contains(qa) { kept.push(qa.clone()) }
-                                            }
-                                        }
-                                    }
-                                    continue
-                                }
-                                let qf = v_fold_str_ic(qa, ignore_case)
-                                let is_single = if !qf.is_empty() {
-                                    let d0 = std.text.decode_char(qf, 0)
-                                    d0.len == qf.len()
-                                } else { false }
-                                if is_single {
-                                    let d0 = std.text.decode_char(qf, 0)
-                                    if v_single_char_matches_rhs(d0.c, oside, ignore_case) {
-                                        if !kept.contains(qf) { kept.push(qf) }
-                                    }
-                                }
-                            }
-                            if kept.is_empty() {
-                                out.push("[^\\s\\S]")
-                            } else {
-                                out.push("(?:")
-                                for ki in 0..kept.len() {
-                                    if ki > 0 { out.push("|") }
-                                    out.push(escape_for_regex_literal(kept[ki]))
-                                }
-                                out.push(")")
-                            }
-                            i = j
-                            continue
-                        }
-                    }
-                }
-                if !is_neg_cls && !has_diff && !has_inter {
-                    let alts: Vec<str> = []
-                    let rest = ""
-                    let include_keycap = false
-                    let k: u64 = 0
-                    while k < inner.len() {
-                        if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
-                            k = parse_q_escape_alts(inner, k, mut alts)
-                        } else if inner.byte(k) == '\\' && k + 25 <= inner.len() && std.text.matches_at(inner, k, "\\p{Emoji_Keycap_Sequence}") {
-                            include_keycap = true
-                            k += 25
-                        } else {
-                            let dec = std.text.decode_char(inner, k)
-                            std.text.push_char(mut rest, dec.c)
-                            k += dec.len
-                        }
-                    }
-                    // Sort alts longest-first (insertion sort)
-                    let ai: u64 = 1
-                    while ai < alts.len() {
-                        let aj = ai
-                        while aj > 0 && alts[aj].len() > alts[aj - 1].len() {
-                            let tmp = alts[aj].clone()
-                            alts[aj] = alts[aj - 1].clone()
-                            alts[aj - 1] = tmp
-                            aj -= 1
-                        }
-                        ai += 1
-                    }
-                    out.push("(?:")
-                    let first_alt = true
-                    if include_keycap {
-                        out.push(expand_keycap_regex())
-                        first_alt = false
-                    }
-                    for a in alts {
-                        if !first_alt { out.push("|") }
-                        first_alt = false
-                        out.push(escape_for_regex_literal(a))
-                    }
-                    if !rest.is_empty() {
-                        if !first_alt { out.push("|") }
-                        out.push("[$rest]")
-                    }
-                    out.push(")")
-                    i = j
-                    continue
-                }
-            }
-        }
-        if b == '[' {
-            in_class = 1
-            class_prev_kind = 0u8
-            out.push("[")
-            i += 1
-            if i < n && pattern.byte(i) == '^' {
-                out.push("^")
-                i += 1
-            }
-            continue
-        }
-        if (unicode || unicode_sets) && b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\z)") {
-            out.push("\\z")
-            i += 6
-            continue
-        }
-        if (unicode || unicode_sets) && b == '(' && i + 6 <= n && std.text.matches_at(pattern, i, "(?=\\A)") {
-            out.push("\\A")
-            i += 6
-            continue
-        }
-        if b == '(' {
-            let next_da = cur_dot_all
-            let next_ic = cur_ic
-            let mod_end: Option<u64> = .None
-            let mod_trailing_dash = false
-            if i + 2 < n && pattern.byte(i + 1) == '?' {
-                let mpos = i + 2
-                let in_rem = false
-                let rem_count: u32 = 0
-                let valid_mod = false
-                while mpos < n && pattern.byte(mpos) != ':' {
-                    let mb = pattern.byte(mpos)
-                    if mb == '-' { in_rem = true }
-                    else if mb == 's' { next_da = !in_rem; valid_mod = true; if in_rem { rem_count += 1 } }
-                    else if mb == 'i' { next_ic = !in_rem; valid_mod = true; if in_rem { rem_count += 1 } }
-                    else if mb == 'm' { valid_mod = true; if in_rem { rem_count += 1 } }
-                    else { valid_mod = false; break }
-                    mpos += 1
-                }
-                if valid_mod && mpos < n && pattern.byte(mpos) == ':' {
-                    mod_end = .Some(mpos)
-                    mod_trailing_dash = in_rem && rem_count == 0
-                } else {
-                    next_da = cur_dot_all
-                    next_ic = cur_ic
-                }
-            }
-            dot_all_stack.push(next_da)
-            ic_stack.push(next_ic)
-            if mod_trailing_dash && mod_end is .Some(me) {
-                // Strip trailing '-' in (?ims-:...) since Rust regex rejects empty remove flags
-                let mv: view str = pattern[i..(me - 1)]
-                out.push(mv.to_owned())
-                out.push(":")
-                i = me + 1
-                continue
-            }
-            out.push("(")
-            i += 1
-            continue
-        }
-        if b == ')' {
-            if dot_all_stack.len() > 1 { let _ = dot_all_stack.try_pop() }
-            if ic_stack.len() > 1 { let _ = ic_stack.try_pop() }
-            out.push(")")
-            i += 1
-            continue
-        }
-        if b == '\\' && i + 1 < n {
-            let nxt = pattern.byte(i + 1)
-            if (unicode || unicode_sets) && nxt == 'Z' {
-                out.push("(?:\\r\\n|[\\n\\r")
-                std.text.push_scalar(mut out, 0x2028)
-                std.text.push_scalar(mut out, 0x2029)
-                out.push("])?\\z")
-                i += 2
-                continue
-            }
-            if (unicode || unicode_sets) && (nxt == 'p' || nxt == 'P') && i + 2 < n && pattern.byte(i + 2) == '{' {
-                let pe = i + 3
-                while pe < n && pattern.byte(pe) != '}' { pe += 1 }
-                if pe < n {
-                    let pv: view str = pattern[(i + 3)..pe]
-                    let pstr = pv.to_owned()
-                    if nxt == 'P' && cur_ic && unicode && !unicode_sets {
-                        if pstr == "Lu" || pstr == "Uppercase_Letter" || pstr == "gc=Lu" || pstr == "General_Category=Uppercase_Letter" {
-                            out.push("[\\P{Lu}\\p{Changes_When_Lowercased}]")
-                            i = pe + 1
-                            continue
-                        }
-                        if pstr == "Ll" || pstr == "Lowercase_Letter" || pstr == "gc=Ll" || pstr == "General_Category=Lowercase_Letter" {
-                            out.push("[\\P{Ll}\\p{Changes_When_Uppercased}]")
-                            i = pe + 1
-                            continue
-                        }
-                    }
-                    if expand_unicode17_prop(pstr, nxt == 'P') is .Some(rep) {
-                        out.push(rep)
-                        i = pe + 1
-                        continue
-                    }
-                }
-            }
-            if !unicode && !unicode_sets {
-                i = translate_escape_non_unicode(pattern, i, false, mut out)
-                continue
-            }
-            if try_push_unicode_surrogate_pair(pattern, i, mut out) is .Some(next_i) {
-                i = next_i
-                continue
-            }
-            if nxt == '<' || nxt == '>' {
-                std.text.push_scalar(mut out, nxt.to_u32())
-                i += 2
-                continue
-            }
-            let dec = std.text.decode_char(pattern, i + 1)
-            out.push("\\")
-            std.text.push_char(mut out, dec.c)
-            i += 1 + dec.len
-            continue
-        }
-        if b == '.' {
-            if !cur_dot_all {
-                out.push("[^\\n\\r")
-                std.text.push_scalar(mut out, 0x2028)
-                std.text.push_scalar(mut out, 0x2029)
-                out.push("]")
-            } else {
-                out.push(".")
-            }
-            i += 1
-            continue
-        }
-        let dec = std.text.decode_char(pattern, i)
-        push_re_translated_char(dec.c, unicode, unicode_sets, mut out)
-        i += dec.len
-    }
-    out
-}
-
-// =========================================================================
 // Pure-Blood JS Backtracking RegExp AST, Parser & Engine
 // =========================================================================
+
+priv fn regexp_needs_bt_group_open(
+    pattern: str,
+    i: u64,
+    has_prop_esc: bool,
+    mut group_has_inner_cap: Vec<bool>,
+) -> bool {
+    let is_cap = true
+    if i + 2 < pattern.len() && pattern.byte(i + 1) == '?' {
+        let c2 = pattern.byte(i + 2)
+        if c2 == '=' || c2 == '!' || c2 == '<' { return true }
+        if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !has_prop_esc { return true }
+        is_cap = false
+    }
+    if is_cap {
+        for elem in mut group_has_inner_cap { elem = true }
+    }
+    group_has_inner_cap.push(false)
+    false
+}
+
+priv fn regexp_needs_bt_group_close(
+    pattern: str,
+    i: u64,
+    has_prop_esc: bool,
+    mut group_has_inner_cap: Vec<bool>,
+) -> bool {
+    let had_inner = group_has_inner_cap.try_pop() ?? false
+    if has_prop_esc || i + 1 >= pattern.len() { return false }
+    let nb = pattern.byte(i + 1)
+    if nb != '*' && nb != '+' && nb != '{' { return false }
+    had_inner || pattern.contains("??") || pattern.contains("*?") || pattern.contains("+?")
+}
 
 priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
     let n = pattern.len()
@@ -875,7 +43,6 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
     let in_class = false
     let has_prop_esc = pattern.contains("\\p{") || pattern.contains("\\P{")
     let group_has_inner_cap: Vec<bool> = []
-    let group_is_cap: Vec<bool> = []
     while i < n {
         let b = pattern.byte(i)
         if in_class {
@@ -884,11 +51,7 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
             i += 1
             continue
         }
-        if b == '[' {
-            in_class = true
-            i += 1
-            continue
-        }
+        if b == '[' { in_class = true; i += 1; continue }
         if b == '\\' && i + 1 < n {
             let nxt = pattern.byte(i + 1)
             if (nxt >= '1' && nxt <= '9') || nxt == 'k' { return true }
@@ -896,37 +59,11 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
             i += 2
             continue
         }
-        if b == '(' {
-            let is_cap = true
-            if i + 2 < n && pattern.byte(i + 1) == '?' {
-                let c2 = pattern.byte(i + 2)
-                if c2 == '=' || c2 == '!' || c2 == '<' { return true }
-                if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !has_prop_esc {
-                    return true
-                }
-                is_cap = false
-            }
-            if is_cap {
-                for elem in mut group_has_inner_cap {
-                    elem = true
-                }
-            }
-            group_is_cap.push(is_cap)
-            group_has_inner_cap.push(false)
-            i += 1
-            continue
+        if b == '(' && regexp_needs_bt_group_open(pattern, i, has_prop_esc, mut group_has_inner_cap) {
+            return true
         }
-        if b == ')' {
-            let had_inner = group_has_inner_cap.try_pop() ?? false
-            let _ = group_is_cap.try_pop()
-            if !has_prop_esc && i + 1 < n {
-                let nb = pattern.byte(i + 1)
-                if nb == '*' || nb == '+' || nb == '{' {
-                    if had_inner || pattern.contains("??") || pattern.contains("*?") || pattern.contains("+?") {
-                        return true
-                    }
-                }
-            }
+        if b == ')' && regexp_needs_bt_group_close(pattern, i, has_prop_esc, mut group_has_inner_cap) {
+            return true
         }
         i += 1
     }
@@ -1060,65 +197,74 @@ priv fn bt_parse_hex_digits(pat: str, start: u64, count: u64) -> Option<u32> {
     .Some(acc)
 }
 
+
+priv fn bt_parse_braced_unicode_escape(mut p: BtParser) -> Option<u32> {
+    let n = p.pat.len()
+    let j = p.pos + 1
+    let acc: u32 = 0
+    let cnt: u64 = 0
+    while j < n && p.pat.byte(j) != '}' {
+        let hb = p.pat.byte(j)
+        let d: u32 = if hb >= '0' && hb <= '9' { (hb - '0').to_u32() }
+            else if hb >= 'a' && hb <= 'f' { (hb - 'a' + 10).to_u32() }
+            else if hb >= 'A' && hb <= 'F' { (hb - 'A' + 10).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+        cnt += 1
+        j += 1
+    }
+    if j < n && p.pat.byte(j) == '}' && cnt > 0 && acc <= 0x10FFFFu32 {
+        p.pos = j + 1
+        return .Some(acc)
+    }
+    .None
+}
+
+priv fn bt_parse_unicode_escape_cp(mut p: BtParser, umode: bool) -> Option<u32> {
+    if umode && p.pos < p.pat.len() && p.pat.byte(p.pos) == '{' {
+        return bt_parse_braced_unicode_escape(mut p)
+    }
+    if bt_parse_hex_digits(p.pat, p.pos, 4) is .Some(v) {
+        p.pos += 4
+        return .Some(v)
+    }
+    .Some(117u32)
+}
+
 priv fn bt_decode_escape_cp(mut p: BtParser) -> Option<u32> {
     let n = p.pat.len()
     if p.pos >= n { return .None }
     let b = p.pat.byte(p.pos)
     p.pos += 1
-    if b == 'n' { return .Some(10u32) }
-    if b == 'r' { return .Some(13u32) }
-    if b == 't' { return .Some(9u32) }
-    if b == 'f' { return .Some(12u32) }
-    if b == 'v' { return .Some(11u32) }
     let umode = p.opts.unicode || p.opts.unicode_sets
-    if b == '0' {
-        if !umode && p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '7' {
-            let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos - 1)
-            p.pos = next_pos
-            return .Some(oct_cp)
+    match b {
+        'n' => return .Some(10u32)
+        'r' => return .Some(13u32)
+        't' => return .Some(9u32)
+        'f' => return .Some(12u32)
+        'v' => return .Some(11u32)
+        '0' => {
+            if !umode && p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '7' {
+                let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos - 1)
+                p.pos = next_pos
+                return .Some(oct_cp)
+            }
+            return .Some(0u32)
         }
-        return .Some(0u32)
-    }
-    if b == 'c' && p.pos < n {
-        let cb = p.pat.byte(p.pos)
-        if is_re_ascii_alpha(cb) {
+        'c' if p.pos < n && is_re_ascii_alpha(p.pat.byte(p.pos)) => {
+            let cb = p.pat.byte(p.pos)
             p.pos += 1
             return .Some((cb % 32u8).to_u32())
         }
-    }
-    if b == 'x' {
-        if bt_parse_hex_digits(p.pat, p.pos, 2) is .Some(v) {
-            p.pos += 2
-            return .Some(v)
-        }
-        return .Some(120u32)
-    }
-    if b == 'u' {
-        if umode && p.pos < n && p.pat.byte(p.pos) == '{' {
-            let j = p.pos + 1
-            let acc: u32 = 0
-            let cnt: u64 = 0
-            while j < n && p.pat.byte(j) != '}' {
-                let hb = p.pat.byte(j)
-                let d: u32 = if hb >= '0' && hb <= '9' { (hb - '0').to_u32() }
-                    else if hb >= 'a' && hb <= 'f' { (hb - 'a' + 10).to_u32() }
-                    else if hb >= 'A' && hb <= 'F' { (hb - 'A' + 10).to_u32() }
-                    else { return .None }
-                acc = (acc << 4u32) | d
-                cnt += 1
-                j += 1
+        'x' => {
+            if bt_parse_hex_digits(p.pat, p.pos, 2) is .Some(v) {
+                p.pos += 2
+                return .Some(v)
             }
-            if j < n && p.pat.byte(j) == '}' && cnt > 0 && acc <= 0x10FFFFu32 {
-                p.pos = j + 1
-                return .Some(acc)
-            }
-            return .None
+            return .Some(120u32)
         }
-        if bt_parse_hex_digits(p.pat, p.pos, 4) is .Some(v) {
-            p.pos += 4
-            return .Some(v)
-        }
-        return .Some(117u32)
+        'u' => return bt_parse_unicode_escape_cp(mut p, umode)
+        _ => ()
     }
     p.pos -= 1
     let dec = std.text.decode_char(p.pat, p.pos)
@@ -1162,62 +308,45 @@ priv fn bt_decode_class_escape(mut p: BtParser, mut escapes: Vec<u8>) -> Option<
     bt_decode_escape_cp(mut p)
 }
 
+priv fn bt_parse_class_atom(mut p: BtParser, mut escapes: Vec<u8>) -> Option<u32> fails { Error } {
+    if p.pat.byte(p.pos) == '\\' {
+        p.pos += 1
+        return bt_decode_class_escape(mut p, mut escapes)?
+    }
+    let dec = std.text.decode_char(p.pat, p.pos)
+    p.pos += dec.len
+    let cp: u32 = dec.c
+    .Some(cp)
+}
+
 priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
     let n = p.pat.len()
     p.pos += 1 // skip '['
-    let negated = false
-    if p.pos < n && p.pat.byte(p.pos) == '^' {
-        negated = true
-        p.pos += 1
-    }
+    let negated = p.pos < n && p.pat.byte(p.pos) == '^'
+    if negated { p.pos += 1 }
     let ranges: Vec<(u32, u32)> = []
     let escapes: Vec<u8> = []
     while p.pos < n && p.pat.byte(p.pos) != ']' {
-        let lo_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
-            p.pos += 1
-            bt_decode_class_escape(mut p, mut escapes)?
-        } else {
-            let dec = std.text.decode_char(p.pat, p.pos)
-            p.pos += dec.len
-            let cp: u32 = dec.c
-            .Some(cp)
-        }
+        let lo_cp = bt_parse_class_atom(mut p, mut escapes)?
+        let has_dash = p.pos + 1 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']'
         if lo_cp is .Some(lo) {
-            if p.pos + 1 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']' {
-                p.pos += 1 // skip '-'
-                let hi_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
-                    p.pos += 1
-                    bt_decode_class_escape(mut p, mut escapes)?
-                } else {
-                    let dec = std.text.decode_char(p.pat, p.pos)
-                    p.pos += dec.len
-                    let cp: u32 = dec.c
-                    .Some(cp)
-                }
-                if hi_cp is .Some(hi) {
-                    if hi < lo { fail Error.Syntax("Range out of order in character class") }
-                    ranges.push((lo, hi))
-                } else {
-                    ranges.push((lo, lo))
-                    ranges.push((45u32, 45u32))
-                }
+            if !has_dash {
+                ranges.push((lo, lo))
+                continue
+            }
+            p.pos += 1 // skip '-'
+            if bt_parse_class_atom(mut p, mut escapes)? is .Some(hi) {
+                if hi < lo { fail Error.Syntax("Range out of order in character class") }
+                ranges.push((lo, hi))
             } else {
                 ranges.push((lo, lo))
+                ranges.push((45u32, 45u32))
             }
-        } else if p.pos + 1 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']' {
+        } else if has_dash {
             // Annex B B.1.4.1.1: class escape followed by '-' and atom -> union with '-'
             p.pos += 1
             ranges.push((45u32, 45u32))
-            let hi_cp: Option<u32> = if p.pat.byte(p.pos) == '\\' {
-                p.pos += 1
-                bt_decode_class_escape(mut p, mut escapes)?
-            } else {
-                let dec = std.text.decode_char(p.pat, p.pos)
-                p.pos += dec.len
-                let cp: u32 = dec.c
-                .Some(cp)
-            }
-            if hi_cp is .Some(hi) {
+            if bt_parse_class_atom(mut p, mut escapes)? is .Some(hi) {
                 ranges.push((hi, hi))
             }
         }
@@ -1229,135 +358,136 @@ priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
     p.add_node(.CharClass { negated, ranges: move ranges, escapes: move escapes })
 }
 
-priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
+priv fn bt_expect_close_paren(mut p: BtParser, msg: str) fails { Error } {
+    if p.pos >= p.pat.len() || p.pat.byte(p.pos) != ')' { fail Error.Syntax(msg.clone()) }
+    p.pos += 1
+}
+
+priv fn bt_parse_mod_group(mut p: BtParser) -> u32 fails { Error } {
     let n = p.pat.len()
-    let b = p.pat.byte(p.pos)
-    if b == '^' { p.pos += 1; return p.add_node(.AnchorStart) }
-    if b == '$' { p.pos += 1; return p.add_node(.AnchorEnd) }
-    if b == '.' { p.pos += 1; return p.add_node(.Dot) }
-    if b == '[' { return bt_parse_class(mut p)? }
-    if b == '(' {
+    let set_mask: u8 = 0u8
+    let clear_mask: u8 = 0u8
+    let in_rem = false
+    while p.pos < n && p.pat.byte(p.pos) != ':' {
+        match p.pat.byte(p.pos) {
+            '-' => { in_rem = true }
+            'i' => { if in_rem { clear_mask |= 1u8 } else { set_mask |= 1u8 } }
+            'm' => { if in_rem { clear_mask |= 2u8 } else { set_mask |= 2u8 } }
+            's' => { if in_rem { clear_mask |= 4u8 } else { set_mask |= 4u8 } }
+            _ => ()
+        }
         p.pos += 1
-        if p.pos < n && p.pat.byte(p.pos) == '?' {
-            p.pos += 1
-            if p.pos >= n { fail Error.Syntax("Invalid group") }
-            let c2 = p.pat.byte(p.pos)
-            if c2 == ':' {
-                p.pos += 1
-                let inner = bt_parse_disjunction(mut p)?
-                if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated group") }
-                p.pos += 1
-                return inner
-            }
-            if c2 == '=' || c2 == '!' {
-                p.pos += 1
-                let inner = bt_parse_disjunction(mut p)?
-                if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated lookahead") }
-                p.pos += 1
-                return p.add_node(.Lookahead { child: inner, positive: c2 == '=' })
-            }
-            if c2 == '<' {
-                p.pos += 1
-                if p.pos >= n { fail Error.Syntax("Invalid group") }
-                let c3 = p.pat.byte(p.pos)
-                if c3 == '=' || c3 == '!' {
-                    p.pos += 1
-                    let inner = bt_parse_disjunction(mut p)?
-                    if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated lookbehind") }
-                    p.pos += 1
-                    return p.add_node(.Lookbehind { child: inner, positive: c3 == '=' })
-                }
-                let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos)?
-                p.pos = next_pos
-                p.prog.num_caps += 1
-                let cap_idx = p.prog.num_caps
-                p.prog.cap_names.push(gname.clone())
-                if !p.prog.distinct_names.contains(gname) {
-                    p.prog.distinct_names.push(move gname)
-                }
-                let inner = bt_parse_disjunction(mut p)?
-                if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated named group") }
-                p.pos += 1
-                return p.add_node(.Group { child: inner, cap_idx })
-            }
-            // Modifier group (?ims-ims:...)
-            let set_mask: u8 = 0u8
-            let clear_mask: u8 = 0u8
-            let in_rem = false
-            while p.pos < n && p.pat.byte(p.pos) != ':' {
-                let mb = p.pat.byte(p.pos)
-                if mb == '-' { in_rem = true }
-                else if mb == 'i' { if in_rem { clear_mask |= 1u8 } else { set_mask |= 1u8 } }
-                else if mb == 'm' { if in_rem { clear_mask |= 2u8 } else { set_mask |= 2u8 } }
-                else if mb == 's' { if in_rem { clear_mask |= 4u8 } else { set_mask |= 4u8 } }
-                p.pos += 1
-            }
-            if p.pos >= n { fail Error.Syntax("Unterminated modifier group") }
+    }
+    if p.pos >= n { fail Error.Syntax("Unterminated modifier group") }
+    p.pos += 1
+    let inner = bt_parse_disjunction(mut p)?
+    bt_expect_close_paren(mut p, "Unterminated modifier group")?
+    p.add_node(.ModGroup { child: inner, set_mask, clear_mask })
+}
+
+priv fn bt_parse_angle_group(mut p: BtParser) -> u32 fails { Error } {
+    p.pos += 1
+    if p.pos >= p.pat.len() { fail Error.Syntax("Invalid group") }
+    let c3 = p.pat.byte(p.pos)
+    if c3 == '=' || c3 == '!' {
+        p.pos += 1
+        let inner = bt_parse_disjunction(mut p)?
+        bt_expect_close_paren(mut p, "Unterminated lookbehind")?
+        return p.add_node(.Lookbehind { child: inner, positive: c3 == '=' })
+    }
+    let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos)?
+    p.pos = next_pos
+    p.prog.num_caps += 1
+    let cap_idx = p.prog.num_caps
+    p.prog.cap_names.push(gname.clone())
+    if !p.prog.distinct_names.contains(gname) {
+        p.prog.distinct_names.push(move gname)
+    }
+    let inner = bt_parse_disjunction(mut p)?
+    bt_expect_close_paren(mut p, "Unterminated named group")?
+    p.add_node(.Group { child: inner, cap_idx })
+}
+
+priv fn bt_parse_group(mut p: BtParser) -> u32 fails { Error } {
+    p.pos += 1
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
+        p.pos += 1
+        if p.pos >= p.pat.len() { fail Error.Syntax("Invalid group") }
+        let c2 = p.pat.byte(p.pos)
+        if c2 == ':' {
             p.pos += 1
             let inner = bt_parse_disjunction(mut p)?
-            if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated modifier group") }
-            p.pos += 1
-            return p.add_node(.ModGroup { child: inner, set_mask, clear_mask })
+            bt_expect_close_paren(mut p, "Unterminated group")?
+            return inner
         }
-        p.prog.num_caps += 1
-        let cap_idx = p.prog.num_caps
-        p.prog.cap_names.push("")
-        let inner = bt_parse_disjunction(mut p)?
-        if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated capturing group") }
-        p.pos += 1
-        return p.add_node(.Group { child: inner, cap_idx })
+        if c2 == '=' || c2 == '!' {
+            p.pos += 1
+            let inner = bt_parse_disjunction(mut p)?
+            bt_expect_close_paren(mut p, "Unterminated lookahead")?
+            return p.add_node(.Lookahead { child: inner, positive: c2 == '=' })
+        }
+        if c2 == '<' { return bt_parse_angle_group(mut p)? }
+        return bt_parse_mod_group(mut p)?
     }
-    if b == '\\' {
+    p.prog.num_caps += 1
+    let cap_idx = p.prog.num_caps
+    p.prog.cap_names.push("")
+    let inner = bt_parse_disjunction(mut p)?
+    bt_expect_close_paren(mut p, "Unterminated capturing group")?
+    p.add_node(.Group { child: inner, cap_idx })
+}
+
+priv fn bt_parse_decimal_escape(mut p: BtParser, eb: u8, umode: bool) -> u32 fails { Error } {
+    let n = p.pat.len()
+    let scan = p.pos
+    let num: u32 = 0
+    while scan < n && p.pat.byte(scan) >= '0' && p.pat.byte(scan) <= '9' {
+        if num < 1000000u32 { num = num * 10u32 + (p.pat.byte(scan) - '0').to_u32() }
+        scan += 1
+    }
+    if num <= p.total_caps {
+        p.pos = scan
+        return p.add_node(.BackRefNum(num))
+    }
+    if !umode {
+        if eb <= '7' {
+            let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos)
+            p.pos = next_pos
+            return p.add_node(.Literal(oct_cp))
+        }
         p.pos += 1
-        if p.pos >= n { fail Error.Syntax("Trailing backslash") }
-        let eb = p.pat.byte(p.pos)
-        let umode = p.opts.unicode || p.opts.unicode_sets
-        if eb == 'b' { p.pos += 1; return p.add_node(.WordBoundary(true)) }
-        if eb == 'B' { p.pos += 1; return p.add_node(.WordBoundary(false)) }
-        if umode && eb == 'A' { p.pos += 1; return p.add_node(.AnchorBufStart) }
-        if umode && eb == 'z' { p.pos += 1; return p.add_node(.AnchorBufEnd) }
-        if umode && eb == 'Z' { p.pos += 1; return p.add_node(.AnchorBufEndOptNl) }
-        if eb == 'd' || eb == 'D' || eb == 'w' || eb == 'W' || eb == 's' || eb == 'S' {
+        return p.add_node(.Literal(eb.to_u32()))
+    }
+    fail Error.Syntax("Invalid decimal escape")
+}
+
+priv fn bt_parse_backslash_atom(mut p: BtParser) -> u32 fails { Error } {
+    let n = p.pat.len()
+    p.pos += 1
+    if p.pos >= n { fail Error.Syntax("Trailing backslash") }
+    let eb = p.pat.byte(p.pos)
+    let umode = p.opts.unicode || p.opts.unicode_sets
+    match eb {
+        'b' => { p.pos += 1; return p.add_node(.WordBoundary(true)) }
+        'B' => { p.pos += 1; return p.add_node(.WordBoundary(false)) }
+        'A' if umode => { p.pos += 1; return p.add_node(.AnchorBufStart) }
+        'z' if umode => { p.pos += 1; return p.add_node(.AnchorBufEnd) }
+        'Z' if umode => { p.pos += 1; return p.add_node(.AnchorBufEndOptNl) }
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
             p.pos += 1
             return p.add_node(.CharClass { negated: false, ranges: [], escapes: [eb] })
         }
-        if eb == 'c' {
+        'c' => {
             if p.pos + 1 < n && is_re_ascii_alpha(p.pat.byte(p.pos + 1)) {
                 let cb = p.pat.byte(p.pos + 1)
                 p.pos += 2
                 return p.add_node(.Literal((cb % 32u8).to_u32()))
             }
-            if !umode {
-                // Annex B B.1.4: invalid \c outside [...] -> literal '\', leaving 'c' for next atom
-                return p.add_node(.Literal(92u32))
-            }
+            if !umode { return p.add_node(.Literal(92u32)) }
             fail Error.Syntax("Invalid control escape")
         }
-        if eb >= '1' && eb <= '9' {
-            let scan = p.pos
-            let num: u32 = 0
-            while scan < n && p.pat.byte(scan) >= '0' && p.pat.byte(scan) <= '9' {
-                if num < 1000000u32 {
-                    num = num * 10u32 + (p.pat.byte(scan) - '0').to_u32()
-                }
-                scan += 1
-            }
-            if num <= p.total_caps {
-                p.pos = scan
-                return p.add_node(.BackRefNum(num))
-            }
-            if !umode {
-                if eb <= '7' {
-                    let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos)
-                    p.pos = next_pos
-                    return p.add_node(.Literal(oct_cp))
-                }
-                p.pos += 1
-                return p.add_node(.Literal(eb.to_u32()))
-            }
-            fail Error.Syntax("Invalid decimal escape")
-        }
-        if eb == 'k' {
+        d if d >= '1' && d <= '9' => return bt_parse_decimal_escape(mut p, eb, umode)?
+        'k' => {
             if (umode || p.has_named_groups) && p.pos + 1 < n && p.pat.byte(p.pos + 1) == '<' {
                 let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos + 2)?
                 p.pos = next_pos
@@ -1368,102 +498,86 @@ priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
                 return p.add_node(.Literal(107u32))
             }
         }
-        let .Some(cp) = bt_decode_escape_cp(mut p) else {
-            fail Error.Syntax("Invalid escape sequence")
-        }
-        return p.add_node(.Literal(cp))
+        _ => ()
     }
-    let dec = std.text.decode_char(p.pat, p.pos)
-    p.pos += dec.len
-    p.add_node(.Literal(dec.c))
+    let .Some(cp) = bt_decode_escape_cp(mut p) else {
+        fail Error.Syntax("Invalid escape sequence")
+    }
+    p.add_node(.Literal(cp))
+}
+
+priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
+    match p.pat.byte(p.pos) {
+        '^' => { p.pos += 1; p.add_node(.AnchorStart) }
+        '$' => { p.pos += 1; p.add_node(.AnchorEnd) }
+        '.' => { p.pos += 1; p.add_node(.Dot) }
+        '[' => bt_parse_class(mut p)?
+        '(' => bt_parse_group(mut p)?
+        '\\' => bt_parse_backslash_atom(mut p)?
+        _ => {
+            let dec = std.text.decode_char(p.pat, p.pos)
+            p.pos += dec.len
+            p.add_node(.Literal(dec.c))
+        }
+    }
+}
+
+priv fn bt_parse_quant_u32(mut p: BtParser) -> (u32, bool) {
+    let n = p.pat.len()
+    let start = p.pos
+    let val_u64: u64 = 0
+    while p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '9' {
+        let d = (p.pat.byte(p.pos) - '0').to_u64()
+        val_u64 = if val_u64 < 429496729u64 { val_u64 * 10u64 + d } else { 0xFFFFFFFEu64 }
+        p.pos += 1
+    }
+    (val_u64.to_u32(), p.pos > start)
+}
+
+priv fn bt_parse_brace_quantifier(mut p: BtParser) -> Option<(u32, u32)> fails { Error } {
+    let n = p.pat.len()
+    let save = p.pos
+    p.pos += 1
+    let (v1, has_d1) = bt_parse_quant_u32(mut p)
+    if !has_d1 || p.pos >= n { p.pos = save; return .None }
+    if p.pat.byte(p.pos) == '}' {
+        p.pos += 1
+        return .Some((v1, v1))
+    }
+    if p.pat.byte(p.pos) != ',' { p.pos = save; return .None }
+    p.pos += 1
+    if p.pos < n && p.pat.byte(p.pos) == '}' {
+        p.pos += 1
+        return .Some((v1, 0xFFFFFFFFu32))
+    }
+    let (v2, has_d2) = bt_parse_quant_u32(mut p)
+    if has_d2 && p.pos < n && p.pat.byte(p.pos) == '}' {
+        p.pos += 1
+        if v2 < v1 { fail Error.Syntax("Numbers out of order in quantifier") }
+        return .Some((v1, v2))
+    }
+    p.pos = save
+    .None
+}
+
+priv fn bt_parse_quantifier(mut p: BtParser) -> Option<(u32, u32)> fails { Error } {
+    if p.pos >= p.pat.len() { return .None }
+    match p.pat.byte(p.pos) {
+        '*' => { p.pos += 1; .Some((0u32, 0xFFFFFFFFu32)) }
+        '+' => { p.pos += 1; .Some((1u32, 0xFFFFFFFFu32)) }
+        '?' => { p.pos += 1; .Some((0u32, 1u32)) }
+        '{' => bt_parse_brace_quantifier(mut p)?
+        _ => .None
+    }
 }
 
 priv fn bt_parse_term(mut p: BtParser) -> u32 fails { Error } {
     let cap_before = p.prog.num_caps
     let atom = bt_parse_atom(mut p)?
     let cap_after = p.prog.num_caps
-    let n = p.pat.len()
-    if p.pos >= n { return atom }
-    let qb = p.pat.byte(p.pos)
-    let has_q = false
-    let min: u32 = 0
-    let max: u32 = 0
-    if qb == '*' {
-        has_q = true
-        min = 0u32
-        max = 0xFFFFFFFFu32
-        p.pos += 1
-    } else if qb == '+' {
-        has_q = true
-        min = 1u32
-        max = 0xFFFFFFFFu32
-        p.pos += 1
-    } else if qb == '?' {
-        has_q = true
-        min = 0u32
-        max = 1u32
-        p.pos += 1
-    } else if qb == '{' {
-        let save = p.pos
-        p.pos += 1
-        let d1_start = p.pos
-        let v1_u64: u64 = 0
-        while p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '9' {
-            let d = (p.pat.byte(p.pos) - '0').to_u64()
-            if v1_u64 < 429496729u64 {
-                v1_u64 = v1_u64 * 10u64 + d
-            } else {
-                v1_u64 = 0xFFFFFFFEu64
-            }
-            p.pos += 1
-        }
-        let v1 = v1_u64.to_u32()
-        if p.pos > d1_start && p.pos < n {
-            if p.pat.byte(p.pos) == '}' {
-                p.pos += 1
-                has_q = true
-                min = v1
-                max = v1
-            } else if p.pat.byte(p.pos) == ',' {
-                p.pos += 1
-                if p.pos < n && p.pat.byte(p.pos) == '}' {
-                    p.pos += 1
-                    has_q = true
-                    min = v1
-                    max = 0xFFFFFFFFu32
-                } else {
-                    let d2_start = p.pos
-                    let v2_u64: u64 = 0
-                    while p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '9' {
-                        let d = (p.pat.byte(p.pos) - '0').to_u64()
-                        if v2_u64 < 429496729u64 {
-                            v2_u64 = v2_u64 * 10u64 + d
-                        } else {
-                            v2_u64 = 0xFFFFFFFEu64
-                        }
-                        p.pos += 1
-                    }
-                    let v2 = v2_u64.to_u32()
-                    if p.pos > d2_start && p.pos < n && p.pat.byte(p.pos) == '}' {
-                        p.pos += 1
-                        if v2 < v1 { fail Error.Syntax("Numbers out of order in quantifier") }
-                        has_q = true
-                        min = v1
-                        max = v2
-                    } else {
-                        p.pos = save
-                    }
-                }
-            } else {
-                p.pos = save
-            }
-        } else {
-            p.pos = save
-        }
-    }
-    if !has_q { return atom }
+    let .Some((min, max)) = bt_parse_quantifier(mut p)? else { return atom }
     let greedy = true
-    if p.pos < n && p.pat.byte(p.pos) == '?' {
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
         greedy = false
         p.pos += 1
     }
@@ -1569,6 +683,231 @@ priv fn bt_match_backref_span(
     .Some(next_pos)
 }
 
+priv enum BtStepOutcome {
+    Continue
+    Fail
+    Matched(u64, Vec<Option<(u64, u64)>>)
+}
+
+@inline(always)
+priv fn bt_clear_sub_caps(mut caps: Vec<Option<(u64, u64)>>, sub_cap_lo: u32, sub_cap_hi: u32) {
+    if sub_cap_lo == 0u32 { return }
+    for ci in sub_cap_lo.to_u64()..=sub_cap_hi.to_u64() {
+        if ci < caps.len() { caps[ci] = .None }
+    }
+}
+
+@inline(always)
+priv fn bt_step_char_pos(cur_pos: u64, n: u64, dir: i32) -> Option<(u64, u64)> {
+    if dir >= 0 {
+        if cur_pos >= n { return .None }
+        .Some((cur_pos, cur_pos + 1))
+    } else {
+        if cur_pos == 0 { return .None }
+        .Some((cur_pos - 1, cur_pos - 1))
+    }
+}
+
+@inline(always)
+priv fn bt_apply_mod_flags(mut cur_opts: RegExpFlags, set_mask: u8, clear_mask: u8) {
+    if (set_mask & 1u8) != 0u8 { cur_opts.ignore_case = true }
+    if (clear_mask & 1u8) != 0u8 { cur_opts.ignore_case = false }
+    if (set_mask & 2u8) != 0u8 { cur_opts.multiline = true }
+    if (clear_mask & 2u8) != 0u8 { cur_opts.multiline = false }
+    if (set_mask & 4u8) != 0u8 { cur_opts.dot_all = true }
+    if (clear_mask & 4u8) != 0u8 { cur_opts.dot_all = false }
+}
+
+priv fn bt_find_named_cap(prog: BtProgram, caps: [Option<(u64, u64)>], nm: str) -> Option<(u64, u64)> {
+    for gi in 1..prog.cap_names.len() {
+        if prog.cap_names[gi] == nm {
+            if caps[gi] is .Some(sp) { return .Some(sp) }
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn bt_match_anchor_node(node: BtNode, cur_opts: RegExpFlags, cps: [u32], cur_pos: u64) -> bool {
+    let n = cps.len
+    match node {
+        .AnchorStart => cur_pos == 0 || (cur_opts.multiline && cur_pos > 0 && bt_is_line_term(cps[cur_pos - 1]))
+        .AnchorEnd => cur_pos == n || (cur_opts.multiline && cur_pos < n && bt_is_line_term(cps[cur_pos]))
+        .AnchorBufStart => cur_pos == 0
+        .AnchorBufEnd => cur_pos == n
+        .AnchorBufEndOptNl => {
+            cur_pos == n
+                || (cur_pos + 1 == n && bt_is_line_term(cps[cur_pos]))
+                || (cur_pos + 2 == n && cps[cur_pos] == 13u32 && cps[cur_pos + 1] == 10u32)
+        }
+        .WordBoundary(is_b) => {
+            let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
+            let prev_w = cur_pos > 0 && bt_is_word_ic(cps[cur_pos - 1], uic)
+            let next_w = cur_pos < n && bt_is_word_ic(cps[cur_pos], uic)
+            (prev_w != next_w) == is_b
+        }
+        _ => true
+    }
+}
+
+@inline(always)
+priv fn bt_match_leaf_node(
+    node: BtNode,
+    prog: BtProgram,
+    cur_opts: RegExpFlags,
+    cps: [u32],
+    mut cur_pos: u64,
+    caps: [Option<(u64, u64)>],
+    dir: i32,
+) -> bool {
+    match node {
+        .Empty => true
+        .Literal(want) => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            if bt_fold_cp(cps[ci], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return false }
+            cur_pos = np
+            true
+        }
+        .Dot => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            if !cur_opts.dot_all && bt_is_line_term(cps[ci]) { return false }
+            cur_pos = np
+            true
+        }
+        .CharClass { negated, ranges, escapes } => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
+            if !bt_match_class_cp(cps[ci], negated, ranges, escapes, cur_opts.ignore_case, uic) { return false }
+            cur_pos = np
+            true
+        }
+        .AnchorStart | .AnchorEnd | .AnchorBufStart | .AnchorBufEnd | .AnchorBufEndOptNl | .WordBoundary(_) => {
+            bt_match_anchor_node(node, cur_opts, cps, cur_pos)
+        }
+        .BackRefNum(k) => {
+            let ki = k.to_u64()
+            if ki < caps.len && caps[ki] is .Some((clo, chi)) {
+                let .Some(np) = bt_match_backref_span(cps, cur_pos, dir, clo, chi, cur_opts.ignore_case) else { return false }
+                cur_pos = np
+            }
+            true
+        }
+        .BackRefName(nm) => {
+            if bt_find_named_cap(prog, caps, nm) is .Some((clo, chi)) {
+                let .Some(np) = bt_match_backref_span(cps, cur_pos, dir, clo, chi, cur_opts.ignore_case) else { return false }
+                cur_pos = np
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn bt_handle_repeat_step(
+    prog: BtProgram,
+    cur_opts: RegExpFlags,
+    cps: Vec<u32>,
+    cur_pos: u64,
+    nid: u32,
+    dir: i32,
+    count: u32,
+    prev_pos: u64,
+    mut caps: Vec<Option<(u64, u64)>>,
+    mut tasks: Vec<BtTask>,
+    mut steps: u64,
+) -> BtStepOutcome {
+    let .Repeat { child, min, max, greedy, sub_cap_lo, sub_cap_hi } = prog.nodes[nid.to_u64()] else {
+        return .Fail
+    }
+    if count > min && cur_pos == prev_pos { return .Fail }
+    if count < min {
+        bt_clear_sub_caps(mut caps, sub_cap_lo, sub_cap_hi)
+        tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
+        tasks.push(.MatchNode { nid: child, dir })
+        return .Continue
+    }
+    if count == max { return .Continue }
+    if greedy {
+        let try_caps = caps.clone()
+        bt_clear_sub_caps(mut try_caps, sub_cap_lo, sub_cap_hi)
+        let try_tasks = tasks.clone()
+        try_tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
+        try_tasks.push(.MatchNode { nid: child, dir })
+        if bt_run(prog, cur_opts, cps, cur_pos, move try_caps, move try_tasks, mut steps) is .Some((ep, rc)) {
+            return .Matched(ep, move rc)
+        }
+        return .Continue
+    }
+    let skip_caps = caps.clone()
+    let skip_tasks = tasks.clone()
+    if bt_run(prog, cur_opts, cps, cur_pos, move skip_caps, move skip_tasks, mut steps) is .Some((ep, rc)) {
+        return .Matched(ep, move rc)
+    }
+    bt_clear_sub_caps(mut caps, sub_cap_lo, sub_cap_hi)
+    tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
+    tasks.push(.MatchNode { nid: child, dir })
+    .Continue
+}
+
+priv fn bt_push_seq_tasks(items: [u32], dir: i32, mut tasks: Vec<BtTask>) {
+    if dir >= 0 {
+        loop (k: u64 = items.len) {
+            if k == 0 { break }
+            let idx = k - 1
+            tasks.push(.MatchNode { nid: items[idx], dir })
+            continue(idx)
+        }
+    } else {
+        for idx in 0..items.len {
+            tasks.push(.MatchNode { nid: items[idx], dir })
+        }
+    }
+}
+
+priv fn bt_run_alt(
+    prog: BtProgram,
+    cur_opts: RegExpFlags,
+    cps: Vec<u32>,
+    cur_pos: u64,
+    caps: Vec<Option<(u64, u64)>>,
+    tasks: Vec<BtTask>,
+    branches: [u32],
+    dir: i32,
+    mut steps: u64,
+) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
+    for bi in 0..branches.len {
+        let b_caps = caps.clone()
+        let b_tasks = tasks.clone()
+        b_tasks.push(.MatchNode { nid: branches[bi], dir })
+        if bt_run(prog, cur_opts, cps, cur_pos, move b_caps, move b_tasks, mut steps) is .Some(res) {
+            return .Some(move res)
+        }
+    }
+    .None
+}
+
+priv fn bt_run_lookaround(
+    prog: BtProgram,
+    cur_opts: RegExpFlags,
+    cps: Vec<u32>,
+    cur_pos: u64,
+    mut caps: Vec<Option<(u64, u64)>>,
+    child: u32,
+    positive: bool,
+    dir: i32,
+    mut steps: u64,
+) -> bool {
+    let sub_caps = caps.clone()
+    let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir }]
+    let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
+    if positive {
+        let .Some((_, nc)) = move sub_res else { return false }
+        caps = move nc
+        return true
+    }
+    sub_res.is_none()
+}
+
 priv fn bt_run(
     prog: BtProgram,
     opts: RegExpFlags,
@@ -1580,7 +919,6 @@ priv fn bt_run(
 ) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
     let cur_pos = pos
     let cur_opts = opts
-    let n = cps.len()
     while !tasks.is_empty() {
         steps += 1
         if steps > 2_000_000u64 { return .None }
@@ -1598,213 +936,34 @@ priv fn bt_run(
                 }
             }
             .RepeatStep { nid, dir, count, prev_pos } => {
-                let .Repeat { child, min, max, greedy, sub_cap_lo, sub_cap_hi } = prog.nodes[nid.to_u64()] else {
-                    return .None
-                }
-                if count > min && cur_pos == prev_pos {
-                    return .None
-                }
-                if count < min {
-                    if sub_cap_lo > 0u32 {
-                        for ci in sub_cap_lo.to_u64()..=sub_cap_hi.to_u64() {
-                            if ci < caps.len() { caps[ci] = .None }
-                        }
-                    }
-                    tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
-                    tasks.push(.MatchNode { nid: child, dir })
-                    continue
-                }
-                if count == max {
-                    continue
-                }
-                if greedy {
-                    let try_caps = caps.clone()
-                    if sub_cap_lo > 0u32 {
-                        for ci in sub_cap_lo.to_u64()..=sub_cap_hi.to_u64() {
-                            if ci < try_caps.len() { try_caps[ci] = .None }
-                        }
-                    }
-                    let try_tasks = tasks.clone()
-                    try_tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
-                    try_tasks.push(.MatchNode { nid: child, dir })
-                    if bt_run(prog, cur_opts, cps, cur_pos, move try_caps, move try_tasks, mut steps) is .Some(res) {
-                        return .Some(move res)
-                    }
-                    continue
-                } else {
-                    let skip_caps = caps.clone()
-                    let skip_tasks = tasks.clone()
-                    if bt_run(prog, cur_opts, cps, cur_pos, move skip_caps, move skip_tasks, mut steps) is .Some(res) {
-                        return .Some(move res)
-                    }
-                    if sub_cap_lo > 0u32 {
-                        for ci in sub_cap_lo.to_u64()..=sub_cap_hi.to_u64() {
-                            if ci < caps.len() { caps[ci] = .None }
-                        }
-                    }
-                    tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
-                    tasks.push(.MatchNode { nid: child, dir })
-                    continue
+                match bt_handle_repeat_step(prog, cur_opts, cps, cur_pos, nid, dir, count, prev_pos, mut caps, mut tasks, mut steps) {
+                    .Continue => continue
+                    .Fail => return .None
+                    .Matched(ep, rc) => return .Some((ep, move rc))
                 }
             }
             .MatchNode { nid, dir } => {
                 match prog.nodes[nid.to_u64()] {
-                    .Empty => {}
-                    .Literal(want) => {
-                        if dir >= 0 {
-                            if cur_pos >= n { return .None }
-                            if bt_fold_cp(cps[cur_pos], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return .None }
-                            cur_pos += 1
-                        } else {
-                            if cur_pos == 0 { return .None }
-                            cur_pos -= 1
-                            if bt_fold_cp(cps[cur_pos], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return .None }
-                        }
-                    }
-                    .Dot => {
-                        if dir >= 0 {
-                            if cur_pos >= n { return .None }
-                            if !cur_opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
-                            cur_pos += 1
-                        } else {
-                            if cur_pos == 0 { return .None }
-                            cur_pos -= 1
-                            if !cur_opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
-                        }
-                    }
-                    .CharClass { negated, ranges, escapes } => {
-                        let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
-                        if dir >= 0 {
-                            if cur_pos >= n { return .None }
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case, uic) { return .None }
-                            cur_pos += 1
-                        } else {
-                            if cur_pos == 0 { return .None }
-                            cur_pos -= 1
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case, uic) { return .None }
-                        }
-                    }
-                    .AnchorStart => {
-                        let ok = cur_pos == 0 || (cur_opts.multiline && cur_pos > 0 && bt_is_line_term(cps[cur_pos - 1]))
-                        if !ok { return .None }
-                    }
-                    .AnchorEnd => {
-                        let ok = cur_pos == n || (cur_opts.multiline && cur_pos < n && bt_is_line_term(cps[cur_pos]))
-                        if !ok { return .None }
-                    }
-                    .AnchorBufStart => {
-                        if cur_pos != 0 { return .None }
-                    }
-                    .AnchorBufEnd => {
-                        if cur_pos != n { return .None }
-                    }
-                    .AnchorBufEndOptNl => {
-                        let ok = cur_pos == n
-                            || (cur_pos + 1 == n && bt_is_line_term(cps[cur_pos]))
-                            || (cur_pos + 2 == n && cps[cur_pos] == 13u32 && cps[cur_pos + 1] == 10u32)
-                        if !ok { return .None }
-                    }
-                    .WordBoundary(is_b) => {
-                        let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
-                        let prev_w = cur_pos > 0 && bt_is_word_ic(cps[cur_pos - 1], uic)
-                        let next_w = cur_pos < n && bt_is_word_ic(cps[cur_pos], uic)
-                        if (prev_w != next_w) != is_b { return .None }
-                    }
-                    .BackRefNum(k) => {
-                        let ki = k.to_u64()
-                        if ki < caps.len() {
-                            if caps[ki] is .Some((clo, chi)) {
-                                let .Some(next_pos) = bt_match_backref_span(cps.view_of(), cur_pos, dir, clo, chi, cur_opts.ignore_case) else {
-                                    return .None
-                                }
-                                cur_pos = next_pos
-                            }
-                        }
-                    }
-                    .BackRefName(nm) => {
-                        let found_span: Option<(u64, u64)> = .None
-                        for gi in 1..prog.cap_names.len() {
-                            if prog.cap_names[gi] == nm {
-                                if caps[gi] is .Some(sp) {
-                                    found_span = .Some(sp)
-                                    break
-                                }
-                            }
-                        }
-                        if found_span is .Some((clo, chi)) {
-                            let .Some(next_pos) = bt_match_backref_span(cps.view_of(), cur_pos, dir, clo, chi, cur_opts.ignore_case) else {
-                                return .None
-                            }
-                            cur_pos = next_pos
-                        }
-                    }
-                    .Seq(items) => {
-                        if dir >= 0 {
-                            loop (k: u64 = items.len()) {
-                                if k == 0 { break }
-                                let idx = k - 1
-                                tasks.push(.MatchNode { nid: items[idx], dir })
-                                continue(idx)
-                            }
-                        } else {
-                            for idx in 0..items.len() {
-                                tasks.push(.MatchNode { nid: items[idx], dir })
-                            }
-                        }
-                    }
-                    .Alt(branches) => {
-                        for bi in 0..branches.len() {
-                            let b_caps = caps.clone()
-                            let b_tasks = tasks.clone()
-                            b_tasks.push(.MatchNode { nid: branches[bi], dir })
-                            if bt_run(prog, cur_opts, cps, cur_pos, move b_caps, move b_tasks, mut steps) is .Some(res) {
-                                return .Some(move res)
-                            }
-                        }
-                        return .None
-                    }
+                    .Seq(items) => bt_push_seq_tasks(items, dir, mut tasks)
+                    .Alt(branches) => return bt_run_alt(prog, cur_opts, cps, cur_pos, caps, tasks, branches, dir, mut steps)
                     .Group { child, cap_idx } => {
-                        if cap_idx > 0u32 {
-                            tasks.push(.CloseCap { cap_idx, start_pos: cur_pos, dir })
-                        }
+                        if cap_idx > 0u32 { tasks.push(.CloseCap { cap_idx, start_pos: cur_pos, dir }) }
                         tasks.push(.MatchNode { nid: child, dir })
                     }
                     .ModGroup { child, set_mask, clear_mask } => {
-                        tasks.push(.RestoreFlags {
-                            prev_i: cur_opts.ignore_case
-                            prev_m: cur_opts.multiline
-                            prev_s: cur_opts.dot_all
-                        })
-                        if (set_mask & 1u8) != 0u8 { cur_opts.ignore_case = true }
-                        if (clear_mask & 1u8) != 0u8 { cur_opts.ignore_case = false }
-                        if (set_mask & 2u8) != 0u8 { cur_opts.multiline = true }
-                        if (clear_mask & 2u8) != 0u8 { cur_opts.multiline = false }
-                        if (set_mask & 4u8) != 0u8 { cur_opts.dot_all = true }
-                        if (clear_mask & 4u8) != 0u8 { cur_opts.dot_all = false }
+                        tasks.push(.RestoreFlags { prev_i: cur_opts.ignore_case, prev_m: cur_opts.multiline, prev_s: cur_opts.dot_all })
+                        bt_apply_mod_flags(mut cur_opts, set_mask, clear_mask)
                         tasks.push(.MatchNode { nid: child, dir })
                     }
-                    .Repeat { .. } => {
-                        tasks.push(.RepeatStep { nid, dir, count: 0u32, prev_pos: 0xFFFFFFFFFFFFFFFFu64 })
-                    }
+                    .Repeat { .. } => tasks.push(.RepeatStep { nid, dir, count: 0u32, prev_pos: 0xFFFFFFFFFFFFFFFFu64 })
                     .Lookahead { child, positive } => {
-                        let sub_caps = caps.clone()
-                        let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir: 1 }]
-                        let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
-                        if positive {
-                            let .Some((_, nc)) = move sub_res else { return .None }
-                            caps = move nc
-                        } else if sub_res.is_some() {
-                            return .None
-                        }
+                        if !bt_run_lookaround(prog, cur_opts, cps, cur_pos, mut caps, child, positive, 1, mut steps) { return .None }
                     }
                     .Lookbehind { child, positive } => {
-                        let sub_caps = caps.clone()
-                        let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir: -1 }]
-                        let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
-                        if positive {
-                            let .Some((_, nc)) = move sub_res else { return .None }
-                            caps = move nc
-                        } else if sub_res.is_some() {
+                        if !bt_run_lookaround(prog, cur_opts, cps, cur_pos, mut caps, child, positive, -1, mut steps) { return .None }
+                    }
+                    _ => {
+                        if !bt_match_leaf_node(prog.nodes[nid.to_u64()], prog, cur_opts, cps.view_of(), mut cur_pos, caps.view_of(), dir) {
                             return .None
                         }
                     }

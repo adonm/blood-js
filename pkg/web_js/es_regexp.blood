@@ -4,11 +4,20 @@ namespace web_js
 // RegExp Compilation, Source Escaping & String Iterator Helpers
 // =========================================================================
 
-pub fn compile_js_regexp_full(
-    mut vm: Vm,
-    pattern: str,
-    flags: str,
-) -> RegExpId fails { ExecError } {
+priv fn format_canon_regexp_flags(opts: RegExpFlags) -> str {
+    let out = ""
+    if opts.has_indices { out.push("d") }
+    if opts.global { out.push("g") }
+    if opts.ignore_case { out.push("i") }
+    if opts.multiline { out.push("m") }
+    if opts.dot_all { out.push("s") }
+    if opts.unicode { out.push("u") }
+    if opts.unicode_sets { out.push("v") }
+    if opts.sticky { out.push("y") }
+    out
+}
+
+priv fn parse_js_regexp_flags(mut vm: Vm, flags: str) -> (RegExpFlags, str) fails { ExecError } {
     let has_indices = false
     let global = false
     let ignore_case = false
@@ -19,47 +28,80 @@ pub fn compile_js_regexp_full(
     let seen_y = false
     for i in 0..flags.len() {
         let b = flags.byte(i)
-        if b == 'd' {
-            if has_indices { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            has_indices = true
-        } else if b == 'g' {
-            if global { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            global = true
-        } else if b == 'i' {
-            if ignore_case { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            ignore_case = true
-        } else if b == 'm' {
-            if multiline { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            multiline = true
-        } else if b == 's' {
-            if dot_all { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            dot_all = true
-        } else if b == 'u' {
-            if seen_u { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            seen_u = true
-        } else if b == 'v' {
-            if seen_v { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            seen_v = true
-        } else if b == 'y' {
-            if seen_y { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags")) }
-            seen_y = true
-        } else {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags: `$flags`"))
+        let dup = match b {
+            'd' => { let d = has_indices; has_indices = true; d }
+            'g' => { let d = global; global = true; d }
+            'i' => { let d = ignore_case; ignore_case = true; d }
+            'm' => { let d = multiline; multiline = true; d }
+            's' => { let d = dot_all; dot_all = true; d }
+            'u' => { let d = seen_u; seen_u = true; d }
+            'v' => { let d = seen_v; seen_v = true; d }
+            'y' => { let d = seen_y; seen_y = true; d }
+            _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags: `$flags`"))
+        }
+        if dup {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags"))
         }
     }
     if seen_u && seen_v {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags: cannot combine 'u' and 'v'"))
     }
-    let canon_flags = ""
-    if has_indices { canon_flags.push("d") }
-    if global { canon_flags.push("g") }
-    if ignore_case { canon_flags.push("i") }
-    if multiline { canon_flags.push("m") }
-    if dot_all { canon_flags.push("s") }
-    if seen_u { canon_flags.push("u") }
-    if seen_v { canon_flags.push("v") }
-    if seen_y { canon_flags.push("y") }
+    let opts = RegExpFlags {
+        global
+        ignore_case
+        multiline
+        dot_all
+        sticky: seen_y
+        unicode: seen_u
+        has_indices
+        unicode_sets: seen_v
+    }
+    (opts, format_canon_regexp_flags(opts))
+}
 
+priv fn cache_and_alloc_bt_or_fast_regexp(
+    mut vm: Vm,
+    pattern: str,
+    opts: RegExpFlags,
+    canon_flags: str,
+    use_bt: bool,
+    fast_kind: u8,
+    move cache_key: str,
+) -> RegExpId {
+    vm.heap.re_cache_put(move cache_key, CachedRegExpPlan {
+        canon_flags: canon_flags.clone()
+        options: opts
+        matcher_idx: .None
+        ascii_fast: .None
+        use_bt
+        fast_kind
+    })
+    vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, use_bt, fast_kind)
+}
+
+priv fn pattern_needs_legacy_ic_bt(pattern: str, opts: RegExpFlags) -> bool {
+    if !opts.ignore_case || opts.unicode || opts.unicode_sets { return false }
+    pattern.contains("\\u212a") || pattern.contains("\\u212A")
+        || pattern.contains("\\u017f") || pattern.contains("\\u017F")
+        || pattern.contains("K") || pattern.contains("ſ")
+}
+
+priv fn build_regex_flag_prefix(opts: RegExpFlags) -> str {
+    if !opts.ignore_case && !opts.multiline && !opts.dot_all { return "" }
+    let prefix = "(?"
+    if opts.ignore_case { prefix.push("i") }
+    if opts.multiline { prefix.push("m") }
+    if opts.dot_all { prefix.push("s") }
+    prefix.push(")")
+    prefix
+}
+
+pub fn compile_js_regexp_full(
+    mut vm: Vm,
+    pattern: str,
+    flags: str,
+) -> RegExpId fails { ExecError } {
+    let (opts, canon_flags) = parse_js_regexp_flags(mut vm, flags)?
     let cache_key = "$pattern\0$canon_flags"
     if vm.heap.re_cache_get(cache_key) is .Some(plan) {
         return vm.heap.alloc_regexp_pooled(
@@ -72,98 +114,32 @@ pub fn compile_js_regexp_full(
             plan.fast_kind,
         )
     }
-
-    let opts = RegExpFlags {
-        global
-        ignore_case
-        multiline
-        dot_all
-        sticky: seen_y
-        unicode: seen_u
-        has_indices
-        unicode_sets: seen_v
-    }
     let fk = detect_fast_regexp_kind(pattern, opts)
     if fk != 0u8 {
-        vm.heap.re_cache_put(move cache_key, CachedRegExpPlan {
-            canon_flags: canon_flags.clone()
-            options: opts
-            matcher_idx: .None
-            ascii_fast: .None
-            use_bt: false
-            fast_kind: fk
-        })
-        return vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, false, fk)
+        return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, false, fk, move cache_key)
     }
-    let val_res = try validate_js_regexp(pattern, flags)
-    if val_res is .Err(err) {
+    if (try validate_js_regexp(pattern, flags)) is .Err(err) {
         let msg = match err { .Syntax(m) => m, _ => "Invalid regular expression" }
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg))
     }
-    if regexp_needs_bt(pattern, seen_u || seen_v) {
-        let parsed = try bt_parse_pattern(pattern, opts)
-        if parsed is .Ok(_) {
-            vm.heap.re_cache_put(move cache_key, CachedRegExpPlan {
-                canon_flags: canon_flags.clone()
-                options: opts
-                matcher_idx: .None
-                ascii_fast: .None
-                use_bt: true
-                fast_kind: 0u8
-            })
-            return vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, true, 0u8)
+    if regexp_needs_bt(pattern, opts.unicode || opts.unicode_sets) || pattern_needs_legacy_ic_bt(pattern, opts) {
+        if (try bt_parse_pattern(pattern, opts)) is .Ok(_) {
+            return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, move cache_key)
         }
     }
-    if ignore_case && !seen_u && !seen_v {
-        if pattern.contains("\\u212a") || pattern.contains("\\u212A")
-            || pattern.contains("\\u017f") || pattern.contains("\\u017F")
-            || pattern.contains("K") || pattern.contains("ſ")
-        {
-            let parsed = try bt_parse_pattern(pattern, opts)
-            if parsed is .Ok(_) {
-                vm.heap.re_cache_put(move cache_key, CachedRegExpPlan {
-                    canon_flags: canon_flags.clone()
-                    options: opts
-                    matcher_idx: .None
-                    ascii_fast: .None
-                    use_bt: true
-                    fast_kind: 0u8
-                })
-                return vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, true, 0u8)
-            }
-        }
-    }
-
-    let prefix = ""
-    if ignore_case || multiline || dot_all {
-        prefix.push("(?")
-        if ignore_case { prefix.push("i") }
-        if multiline { prefix.push("m") }
-        if dot_all { prefix.push("s") }
-        prefix.push(")")
-    }
+    let prefix = build_regex_flag_prefix(opts)
     let eff_pat = if pattern.is_empty() {
         "(?:)"
     } else {
-        translate_js_regexp_pattern(pattern, dot_all, seen_u, seen_v, ignore_case)
+        translate_js_regexp_pattern(pattern, opts.dot_all, opts.unicode, opts.unicode_sets, opts.ignore_case)
     }
     let full_pat = "$prefix$eff_pat"
     let compiled = try regex.Matcher.compile(full_pat, regex.CompileOptions { budget: .Runtime })
     let .Ok(matcher) = move compiled else {
-        let bt_res = try bt_parse_pattern(pattern, opts)
-        if bt_res is .Ok(_) {
-            vm.heap.re_cache_put(move cache_key, CachedRegExpPlan {
-                canon_flags: canon_flags.clone()
-                options: opts
-                matcher_idx: .None
-                ascii_fast: .None
-                use_bt: true
-                fast_kind: 0u8
-            })
-            return vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, true, 0u8)
+        if (try bt_parse_pattern(pattern, opts)) is .Ok(_) {
+            return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, move cache_key)
         }
-        let err = new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression `/$pattern/$canon_flags`")
-        fail ExecError.JsThrow(err)
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression `/$pattern/$canon_flags`"))
     }
     let ascii_fast = compile_ascii_fast_re(pattern, opts)
     let midx = vm.heap.alloc_re_matcher(move matcher)
@@ -518,6 +494,27 @@ priv fn bytes_are_ascii_simd(s: str) -> bool {
 }
 
 /// SIMD `u8x32` two-byte-filtered literal prefix scanner (32 bytes/iteration).
+@inline(always)
+priv fn ascii_lit_mid_matches(b: [u8], pos: u64, lit: [u8], plen: u64) -> bool {
+    if plen <= 2u64 { return true }
+    for j in 1u64..(plen - 1u64) {
+        if b[pos + j] != lit[j] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn find_ascii_lit_scalar(b: [u8], start: u64, limit: u64, lit: [u8], plen: u64, b0: u8, blast: u8) -> Option<u64> {
+    let pos = start
+    while pos < limit {
+        if b[pos] == b0 && b[pos + plen - 1u64] == blast && ascii_lit_mid_matches(b, pos, lit, plen) {
+            return .Some(pos)
+        }
+        pos += 1u64
+    }
+    .None
+}
+
 priv fn find_ascii_lit_simd(hay: str, lit: [u8], start: u64) -> Option<u64> {
     let b: [u8] = hay
     let n = b.len
@@ -537,38 +534,13 @@ priv fn find_ascii_lit_simd(hay: str, lit: [u8], start: u64) -> Option<u64> {
             m = m & ml
         }
         while m != 0u32 {
-            let tz = std.u32.trailing_zeros(m).to_u64()
-            let cand = pos + tz
-            let ok = if plen <= 2u64 {
-                true
-            } else {
-                for j in 1u64..(plen - 1u64) {
-                    if b[cand + j] != lit[j] { break false }
-                } else {
-                    true
-                }
-            }
-            if ok { return .Some(cand) }
+            let cand = pos + std.u32.trailing_zeros(m).to_u64()
+            if ascii_lit_mid_matches(b, cand, lit, plen) { return .Some(cand) }
             m = m & (m - 1u32)
         }
         pos += 32u64
     }
-    while pos < limit {
-        if b[pos] == b0 && b[pos + plen - 1u64] == blast {
-            let ok = if plen <= 2u64 {
-                true
-            } else {
-                for j in 1u64..(plen - 1u64) {
-                    if b[pos + j] != lit[j] { break false }
-                } else {
-                    true
-                }
-            }
-            if ok { return .Some(pos) }
-        }
-        pos += 1u64
-    }
-    .None
+    find_ascii_lit_scalar(b, pos, limit, lit, plen, b0, blast)
 }
 
 @inline(always)
@@ -697,13 +669,264 @@ priv fn compile_ascii_fast_steps(
     compiled_steps
 }
 
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn parse_ascii_simple_ctrl_esc(pattern: str, pos: u64, allow_bs: bool) -> Option<u8> {
+    let eb = pattern.byte(pos + 1)
+    match eb {
+        'n' => .Some(10u8)
+        'r' => .Some(13u8)
+        't' => .Some(9u8)
+        'f' => .Some(12u8)
+        'v' => .Some(11u8)
+        'b' if allow_bs => .Some(8u8)
+        '0' if pos + 2 >= pattern.len() || pattern.byte(pos + 2) < '0' || pattern.byte(pos + 2) > '9' => .Some(0u8)
+        _ => .None
+    }
+}
+
+priv fn parse_ascii_class_range_end(pattern: str, pos: u64) -> Option<(u8, u64)> {
+    let n = pattern.len()
+    if pos >= n { return .None }
+    if pattern.byte(pos) != '\\' {
+        return .Some((pattern.byte(pos), pos + 1))
+    }
+    if pos + 1 >= n { return .None }
+    let eb2 = pattern.byte(pos + 1)
+    let c2: u8 = match eb2 {
+        'n' => 10u8
+        'r' => 13u8
+        't' => 9u8
+        _ => {
+            if is_ascii_alnum_byte(eb2) { return .None }
+            eb2
+        }
+    }
+    .Some((c2, pos + 2))
+}
+
+priv fn parse_ascii_class_item(pattern: str, pos: u64, mut lo: u64, mut hi: u64) -> Option<(u8, bool, u64)> {
+    let n = pattern.len()
+    let cb = pattern.byte(pos)
+    if cb != '\\' { return .Some((cb, false, pos + 1)) }
+    if pos + 1 >= n { return .None }
+    let eb = pattern.byte(pos + 1)
+    if ascii_mask_set_class_esc(mut lo, mut hi, eb) {
+        return .Some((0u8, true, pos + 2))
+    }
+    if parse_ascii_simple_ctrl_esc(pattern, pos, true) is .Some(ch) {
+        return .Some((ch, false, pos + 2))
+    }
+    if is_ascii_alnum_byte(eb) { return .None }
+    .Some((eb, false, pos + 2))
+}
+
+priv fn parse_ascii_fast_char_class(pattern: str, start: u64, ic: bool) -> Option<(u64, u64, u64)> {
+    let n = pattern.len()
+    let i = start + 1
+    let neg = i < n && pattern.byte(i) == '^'
+    if neg { i += 1 }
+    let lo = 0u64
+    let hi = 0u64
+    let first = true
+    while i < n {
+        if pattern.byte(i) == ']' && !first {
+            if neg {
+                lo = lo ^ 0xFFFFFFFFFFFFFFFFu64
+                hi = hi ^ 0xFFFFFFFFFFFFFFFFu64
+            }
+            return .Some((lo, hi, i + 1))
+        }
+        first = false
+        let .Some((c1, is_esc_cls, next_i)) = parse_ascii_class_item(pattern, i, mut lo, mut hi) else { return .None }
+        i = next_i
+        let has_dash = i + 1 < n && pattern.byte(i) == '-' && pattern.byte(i + 1) != ']'
+        if is_esc_cls {
+            if has_dash { return .None }
+            continue
+        }
+        if has_dash {
+            let .Some((c2, after_c2)) = parse_ascii_class_range_end(pattern, i + 1) else { return .None }
+            if c2 < c1 { return .None }
+            for r in c1..=c2 { ascii_mask_set_ic(mut lo, mut hi, r, ic) }
+            i = after_c2
+        } else {
+            ascii_mask_set_ic(mut lo, mut hi, c1, ic)
+        }
+    }
+    .None
+}
+
+priv fn parse_ascii_fast_atom_escape(pattern: str, pos: u64, ic: bool) -> Option<(u64, u64, u64)> {
+    let n = pattern.len()
+    if pos + 1 >= n { return .None }
+    let eb = pattern.byte(pos + 1)
+    let lo = 0u64
+    let hi = 0u64
+    if ascii_mask_set_class_esc(mut lo, mut hi, eb) {
+        return .Some((lo, hi, pos + 2))
+    }
+    if parse_ascii_simple_ctrl_esc(pattern, pos, false) is .Some(ch) {
+        ascii_mask_set(mut lo, mut hi, ch)
+        return .Some((lo, hi, pos + 2))
+    }
+    if is_ascii_alnum_byte(eb) { return .None }
+    ascii_mask_set_ic(mut lo, mut hi, eb, ic)
+    .Some((lo, hi, pos + 2))
+}
+
+priv fn parse_ascii_digits_bounded(pattern: str, start: u64) -> (u64, u32, u64) {
+    let n = pattern.len()
+    let qi = start
+    let val: u64 = 0
+    let count: u32 = 0
+    while qi < n && pattern.byte(qi) >= '0' && pattern.byte(qi) <= '9' {
+        if val < 1000000 { val = val * 10 + (pattern.byte(qi) - '0').to_u64() }
+        count += 1
+        qi += 1
+    }
+    (val, count, qi)
+}
+
+priv fn parse_ascii_fast_brace_quant(pattern: str, start: u64) -> Option<(u32, u32, u64)> {
+    let n = pattern.len()
+    let (qm, d1, qi) = parse_ascii_digits_bounded(pattern, start + 1)
+    if d1 == 0 || qi >= n { return .None }
+    if pattern.byte(qi) == '}' {
+        let end_i = qi + 1
+        if end_i < n && pattern.byte(end_i) == '?' { return .None }
+        return .Some((qm.to_u32(), qm.to_u32(), end_i))
+    }
+    if pattern.byte(qi) != ',' { return .None }
+    let (qn, d2, qi2) = parse_ascii_digits_bounded(pattern, qi + 1)
+    if qi2 >= n || pattern.byte(qi2) != '}' { return .None }
+    let min_rep = qm.to_u32()
+    let max_rep = if d2 == 0 { 0xFFFFFFFFu32 } else { qn.to_u32() }
+    if max_rep < min_rep { return .None }
+    let end_i = qi2 + 1
+    if end_i < n && pattern.byte(end_i) == '?' { return .None }
+    .Some((min_rep, max_rep, end_i))
+}
+
+priv fn parse_ascii_fast_quantifier(pattern: str, pos: u64) -> Option<(u32, u32, u64)> {
+    let n = pattern.len()
+    if pos >= n { return .Some((1u32, 1u32, pos)) }
+    let qb = pattern.byte(pos)
+    if qb == '{' { return parse_ascii_fast_brace_quant(pattern, pos) }
+    let qpair: Option<(u32, u32)> = match qb {
+        '*' => .Some((0u32, 0xFFFFFFFFu32))
+        '+' => .Some((1u32, 0xFFFFFFFFu32))
+        '?' => .Some((0u32, 1u32))
+        _ => .None
+    }
+    let .Some((min_rep, max_rep)) = qpair else { return .Some((1u32, 1u32, pos)) }
+    let next_i = pos + 1
+    if next_i < n && pattern.byte(next_i) == '?' { return .None }
+    .Some((min_rep, max_rep, next_i))
+}
+
+priv fn parse_ascii_fast_group_open(
+    pattern: str,
+    i: u64,
+    mut num_caps: u8,
+    mut group_stack: Vec<u8>,
+    mut steps: Vec<AsciiReStep>,
+) -> Option<u64> {
+    let n = pattern.len()
+    if i + 1 < n && pattern.byte(i + 1) == '?' {
+        if i + 2 < n && pattern.byte(i + 2) == ':' {
+            group_stack.push(0u8)
+            return .Some(i + 3)
+        }
+        return .None
+    }
+    if num_caps >= 16u8 { return .None }
+    num_caps += 1u8
+    group_stack.push(num_caps)
+    steps.push(AsciiReStep { kind: 1u8, group: num_caps })
+    .Some(i + 1)
+}
+
+priv fn parse_ascii_fast_group_close(
+    pattern: str,
+    i: u64,
+    mut group_stack: Vec<u8>,
+    mut steps: Vec<AsciiReStep>,
+) -> Option<u64> {
+    let .Some(g) = group_stack.try_pop() else { return .None }
+    if i + 1 < pattern.len() {
+        let nb = pattern.byte(i + 1)
+        if nb == '*' || nb == '+' || nb == '?' || nb == '{' { return .None }
+    }
+    if g > 0u8 { steps.push(AsciiReStep { kind: 2u8, group: g }) }
+    .Some(i + 1)
+}
+
+priv fn parse_ascii_fast_atom_mask(pattern: str, i: u64, opts: RegExpFlags) -> Option<(u64, u64, u64)> {
+    let b = pattern.byte(i)
+    if b == '.' {
+        let lo = if opts.dot_all { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << 10u64) ^ (1u64 << 13u64) }
+        return .Some((lo, 0xFFFFFFFFFFFFFFFFu64, i + 1))
+    }
+    if b == '[' { return parse_ascii_fast_char_class(pattern, i, opts.ignore_case) }
+    if b == '\\' { return parse_ascii_fast_atom_escape(pattern, i, opts.ignore_case) }
+    let lo = 0u64
+    let hi = 0u64
+    ascii_mask_set_ic(mut lo, mut hi, b, opts.ignore_case)
+    .Some((lo, hi, i + 1))
+}
+
+priv fn ascii_fast_steps_are_disjoint(steps: [AsciiReStep]) -> bool {
+    for si in 0..steps.len() {
+        let st = steps[si]
+        if st.kind != 0u8 || st.max_rep <= st.min_rep { continue }
+        for nj in (si + 1)..steps.len() {
+            let nst = steps[nj]
+            if nst.kind != 0u8 { continue }
+            let ok = nst.min_rep >= 1u32 && (st.lo_mask & nst.lo_mask) == 0u64 && (st.hi_mask & nst.hi_mask) == 0u64
+            if !ok { return false }
+            break
+        }
+    }
+    true
+}
+
+priv fn ascii_fast_extract_first_mask(steps: [AsciiReStep]) -> (bool, u64, u64) {
+    for st in steps {
+        if st.kind != 0u8 { continue }
+        if st.min_rep >= 1u32 { return (true, st.lo_mask, st.hi_mask) }
+        return (false, 0u64, 0u64)
+    }
+    (false, 0u64, 0u64)
+}
+
+priv fn ascii_fast_select_prefilter(compiled_steps: [AsciiReStep]) -> (u32, u32, u32, u32, bool) {
+    if !compiled_steps.is_empty() && compiled_steps[0].kind == 3u8 && compiled_steps[0].min_rep == 0u32 {
+        return (compiled_steps[0].max_rep, 1u32, 0u32, 0u32, false)
+    }
+    let lead_i: u64 = 0u64
+    while lead_i < compiled_steps.len() && compiled_steps[lead_i].kind == 1u8 {
+        lead_i += 1u64
+    }
+    if lead_i < compiled_steps.len() && compiled_steps[lead_i].kind == 3u8 {
+        return (0u32, 0u32, compiled_steps[lead_i].min_rep, compiled_steps[lead_i].max_rep, true)
+    }
+    let req_lit_off: u32 = 0u32
+    let req_lit_len: u32 = 0u32
+    for cst in compiled_steps {
+        if cst.kind == 3u8 && cst.max_rep > req_lit_len {
+            req_lit_off = cst.min_rep
+            req_lit_len = cst.max_rep
+        }
+    }
+    (0u32, 0u32, req_lit_off, req_lit_len, false)
+}
+
 priv fn compile_ascii_fast_re(pattern: str, opts: RegExpFlags) -> Option<AsciiFastRe> {
     let n = pattern.len()
-    if n == 0 || n > 256 || opts.multiline || opts.unicode_sets { return .None }
-    for k in 0..n {
-        if pattern.byte(k) >= 0x80u8 { return .None }
-    }
-    let ic = opts.ignore_case
+    if n == 0 || n > 256 || opts.multiline || opts.unicode_sets || !bytes_are_ascii_simd(pattern) { return .None }
     let anchored_start = false
     let anchored_end = false
     let num_caps: u8 = 0
@@ -714,261 +937,31 @@ priv fn compile_ascii_fast_re(pattern: str, opts: RegExpFlags) -> Option<AsciiFa
         let b = pattern.byte(i)
         if b == '^' {
             if i != 0 { return .None }
-            anchored_start = true
-            i += 1
-            continue
+            anchored_start = true; i += 1; continue
         }
         if b == '$' {
             if i + 1 != n { return .None }
-            anchored_end = true
-            i += 1
-            continue
+            anchored_end = true; i += 1; continue
         }
-        if b == '|' { return .None }
+        if b == '|' || b == '*' || b == '+' || b == '?' || b == '{' { return .None }
         if b == '(' {
-            if i + 1 < n && pattern.byte(i + 1) == '?' {
-                if i + 2 < n && pattern.byte(i + 2) == ':' {
-                    group_stack.push(0u8)
-                    i += 3
-                    continue
-                }
-                return .None
-            }
-            if num_caps >= 16u8 { return .None }
-            num_caps += 1u8
-            group_stack.push(num_caps)
-            steps.push(AsciiReStep { kind: 1u8, group: num_caps })
-            i += 1
-            continue
+            let .Some(ni) = parse_ascii_fast_group_open(pattern, i, mut num_caps, mut group_stack, mut steps) else { return .None }
+            i = ni; continue
         }
         if b == ')' {
-            let .Some(g) = group_stack.try_pop() else { return .None }
-            if i + 1 < n {
-                let nb = pattern.byte(i + 1)
-                if nb == '*' || nb == '+' || nb == '?' || nb == '{' { return .None }
-            }
-            if g > 0u8 {
-                steps.push(AsciiReStep { kind: 2u8, group: g })
-            }
-            i += 1
-            continue
+            let .Some(ni) = parse_ascii_fast_group_close(pattern, i, mut group_stack, mut steps) else { return .None }
+            i = ni; continue
         }
-        if b == '*' || b == '+' || b == '?' || b == '{' { return .None }
-        let lo = 0u64
-        let hi = 0u64
-        if b == '.' {
-            lo = 0xFFFFFFFFFFFFFFFFu64
-            hi = 0xFFFFFFFFFFFFFFFFu64
-            if !opts.dot_all {
-                lo = lo ^ (1u64 << 10u64) ^ (1u64 << 13u64)
-            }
-            i += 1
-        } else if b == '[' {
-            i += 1
-            let neg = false
-            if i < n && pattern.byte(i) == '^' {
-                neg = true
-                i += 1
-            }
-            let first = true
-            let closed = false
-            while i < n {
-                let cb = pattern.byte(i)
-                if cb == ']' && !first {
-                    closed = true
-                    i += 1
-                    break
-                }
-                first = false
-                let c1: u8 = 0u8
-                let is_esc_cls = false
-                if cb == '\\' {
-                    if i + 1 >= n { return .None }
-                    let eb = pattern.byte(i + 1)
-                    if ascii_mask_set_class_esc(mut lo, mut hi, eb) {
-                        is_esc_cls = true
-                        i += 2
-                    } else if eb == 'n' { c1 = 10u8; i += 2 }
-                    else if eb == 'r' { c1 = 13u8; i += 2 }
-                    else if eb == 't' { c1 = 9u8; i += 2 }
-                    else if eb == 'f' { c1 = 12u8; i += 2 }
-                    else if eb == 'v' { c1 = 11u8; i += 2 }
-                    else if eb == 'b' { c1 = 8u8; i += 2 }
-                    else if eb == '0' && (i + 2 >= n || pattern.byte(i + 2) < '0' || pattern.byte(i + 2) > '9') { c1 = 0u8; i += 2 }
-                    else if (eb >= 'a' && eb <= 'z') || (eb >= 'A' && eb <= 'Z') || (eb >= '0' && eb <= '9') { return .None }
-                    else { c1 = eb; i += 2 }
-                } else {
-                    c1 = cb
-                    i += 1
-                }
-                if is_esc_cls {
-                    if i + 1 < n && pattern.byte(i) == '-' && pattern.byte(i + 1) != ']' {
-                        return .None
-                    }
-                } else {
-                    if i + 1 < n && pattern.byte(i) == '-' && pattern.byte(i + 1) != ']' {
-                        i += 1
-                        let c2: u8 = if pattern.byte(i) == '\\' {
-                            if i + 1 >= n { return .None }
-                            let eb2 = pattern.byte(i + 1)
-                            if eb2 == 'n' { i += 2; 10u8 }
-                            else if eb2 == 'r' { i += 2; 13u8 }
-                            else if eb2 == 't' { i += 2; 9u8 }
-                            else if (eb2 >= 'a' && eb2 <= 'z') || (eb2 >= 'A' && eb2 <= 'Z') || (eb2 >= '0' && eb2 <= '9') { return .None }
-                            else { i += 2; eb2 }
-                        } else {
-                            let v = pattern.byte(i)
-                            i += 1
-                            v
-                        }
-                        if c2 < c1 { return .None }
-                        for r in c1..=c2 {
-                            ascii_mask_set_ic(mut lo, mut hi, r, ic)
-                        }
-                    } else {
-                        ascii_mask_set_ic(mut lo, mut hi, c1, ic)
-                    }
-                }
-            }
-            if !closed { return .None }
-            if neg {
-                lo = lo ^ 0xFFFFFFFFFFFFFFFFu64
-                hi = hi ^ 0xFFFFFFFFFFFFFFFFu64
-            }
-        } else if b == '\\' {
-            if i + 1 >= n { return .None }
-            let eb = pattern.byte(i + 1)
-            if ascii_mask_set_class_esc(mut lo, mut hi, eb) {
-                i += 2
-            } else if eb == 'n' { ascii_mask_set(mut lo, mut hi, 10u8); i += 2 }
-            else if eb == 'r' { ascii_mask_set(mut lo, mut hi, 13u8); i += 2 }
-            else if eb == 't' { ascii_mask_set(mut lo, mut hi, 9u8); i += 2 }
-            else if eb == 'f' { ascii_mask_set(mut lo, mut hi, 12u8); i += 2 }
-            else if eb == 'v' { ascii_mask_set(mut lo, mut hi, 11u8); i += 2 }
-            else if eb == '0' && (i + 2 >= n || pattern.byte(i + 2) < '0' || pattern.byte(i + 2) > '9') { ascii_mask_set(mut lo, mut hi, 0u8); i += 2 }
-            else if (eb >= 'a' && eb <= 'z') || (eb >= 'A' && eb <= 'Z') || (eb >= '0' && eb <= '9') { return .None }
-            else { ascii_mask_set_ic(mut lo, mut hi, eb, ic); i += 2 }
-        } else {
-            ascii_mask_set_ic(mut lo, mut hi, b, ic)
-            i += 1
-        }
-        let min_rep: u32 = 1
-        let max_rep: u32 = 1
-        if i < n {
-            let qb = pattern.byte(i)
-            if qb == '*' {
-                min_rep = 0u32
-                max_rep = 0xFFFFFFFFu32
-                i += 1
-                if i < n && pattern.byte(i) == '?' { return .None }
-            } else if qb == '+' {
-                min_rep = 1u32
-                max_rep = 0xFFFFFFFFu32
-                i += 1
-                if i < n && pattern.byte(i) == '?' { return .None }
-            } else if qb == '?' {
-                min_rep = 0u32
-                max_rep = 1u32
-                i += 1
-                if i < n && pattern.byte(i) == '?' { return .None }
-            } else if qb == '{' {
-                let qi = i + 1
-                let qm: u64 = 0
-                let d1: u32 = 0
-                while qi < n && pattern.byte(qi) >= '0' && pattern.byte(qi) <= '9' {
-                    if qm < 1000000 { qm = qm * 10 + (pattern.byte(qi) - '0').to_u64() }
-                    d1 += 1
-                    qi += 1
-                }
-                if d1 == 0 || qi >= n { return .None }
-                if pattern.byte(qi) == '}' {
-                    min_rep = qm.to_u32()
-                    max_rep = qm.to_u32()
-                    i = qi + 1
-                    if i < n && pattern.byte(i) == '?' { return .None }
-                } else if pattern.byte(qi) == ',' {
-                    qi += 1
-                    let qn: u64 = 0
-                    let d2: u32 = 0
-                    while qi < n && pattern.byte(qi) >= '0' && pattern.byte(qi) <= '9' {
-                        if qn < 1000000 { qn = qn * 10 + (pattern.byte(qi) - '0').to_u64() }
-                        d2 += 1
-                        qi += 1
-                    }
-                    if qi >= n || pattern.byte(qi) != '}' { return .None }
-                    min_rep = qm.to_u32()
-                    max_rep = if d2 == 0 { 0xFFFFFFFFu32 } else { qn.to_u32() }
-                    if max_rep < min_rep { return .None }
-                    i = qi + 1
-                    if i < n && pattern.byte(i) == '?' { return .None }
-                } else {
-                    return .None
-                }
-            }
-        }
+        let .Some((lo, hi, after_atom)) = parse_ascii_fast_atom_mask(pattern, i, opts) else { return .None }
+        let .Some((min_rep, max_rep, after_q)) = parse_ascii_fast_quantifier(pattern, after_atom) else { return .None }
         steps.push(AsciiReStep { kind: 0u8, lo_mask: lo, hi_mask: hi, min_rep, max_rep })
+        i = after_q
     }
-    if !group_stack.is_empty() || steps.is_empty() { return .None }
-    // Verify disjointness for all variable-length steps (guarantees exact greedy NFA equivalence)
-    for si in 0..steps.len() {
-        let st = steps[si]
-        if st.kind == 0u8 && st.max_rep > st.min_rep {
-            let next_found = false
-            let next_ok = false
-            for nj in (si + 1)..steps.len() {
-                if steps[nj].kind == 0u8 {
-                    next_found = true
-                    let nst = steps[nj]
-                    next_ok = nst.min_rep >= 1u32 && (st.lo_mask & nst.lo_mask) == 0u64 && (st.hi_mask & nst.hi_mask) == 0u64
-                    break
-                }
-            }
-            if next_found && !next_ok { return .None }
-        }
-    }
-    let has_first_mask = false
-    let first_lo = 0u64
-    let first_hi = 0u64
-    for st in steps {
-        if st.kind == 0u8 {
-            if st.min_rep >= 1u32 {
-                has_first_mask = true
-                first_lo = st.lo_mask
-                first_hi = st.hi_mask
-            }
-            break
-        }
-    }
+    if !group_stack.is_empty() || steps.is_empty() || !ascii_fast_steps_are_disjoint(steps) { return .None }
+    let (has_first_mask, first_lo, first_hi) = ascii_fast_extract_first_mask(steps)
     let lit_pool: Vec<u8> = []
     let compiled_steps = compile_ascii_fast_steps(steps, mut lit_pool)
-    let prefix_len: u32 = 0u32
-    let post_prefix_step: u32 = 0u32
-    let req_lit_off: u32 = 0u32
-    let req_lit_len: u32 = 0u32
-    let req_from_prefix = false
-    if !compiled_steps.is_empty() && compiled_steps[0].kind == 3u8 && compiled_steps[0].min_rep == 0u32 {
-        prefix_len = compiled_steps[0].max_rep
-        post_prefix_step = 1u32
-    } else {
-        // Extend required-literal extraction past leading capture-open (`kind == 1`) steps.
-        let lead_i: u64 = 0u64
-        while lead_i < compiled_steps.len() && compiled_steps[lead_i].kind == 1u8 {
-            lead_i += 1u64
-        }
-        if lead_i < compiled_steps.len() && compiled_steps[lead_i].kind == 3u8 {
-            req_lit_off = compiled_steps[lead_i].min_rep
-            req_lit_len = compiled_steps[lead_i].max_rep
-            req_from_prefix = true
-        } else {
-            // Find the longest required literal anywhere in this straight-line sequence.
-            for cst in compiled_steps {
-                if cst.kind == 3u8 && cst.max_rep > req_lit_len {
-                    req_lit_off = cst.min_rep
-                    req_lit_len = cst.max_rep
-                }
-            }
-        }
-    }
+    let (prefix_len, post_prefix_step, req_lit_off, req_lit_len, req_from_prefix) = ascii_fast_select_prefilter(compiled_steps)
     .Some(AsciiFastRe {
         anchored_start
         anchored_end
@@ -987,6 +980,212 @@ priv fn compile_ascii_fast_re(pattern: str, opts: RegExpFlags) -> Option<AsciiFa
     })
 }
 
+@inline(always)
+priv fn simd_match_ascii_range_run(b: [u8], start: u64, rlo: u8, rhi: u8, min_rep: u32, max_rep: u32) -> Option<u64> {
+    let n = b.len
+    let pos = start
+    let count: u32 = 0u32
+    while pos + 32u64 <= n && max_rep - count >= 32u32 {
+        let chunk = std.simd.u8x32.load_slice(b, pos)
+        let dm = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, rlo, rhi))
+        if dm == 0xFFFFFFFFu32 {
+            pos += 32u64
+            count += 32u32
+        } else {
+            let run = std.u32.trailing_zeros(~dm).to_u64()
+            pos += run
+            count += run.to_u32()
+            break
+        }
+    }
+    while pos < n && count < max_rep {
+        let ch = b[pos]
+        if ch < rlo || ch > rhi { break }
+        pos += 1u64
+        count += 1u32
+    }
+    if count < min_rep { .None } else { .Some(pos) }
+}
+
+@inline(always)
+priv fn simd_match_ascii_word_run(b: [u8], start: u64, allow_slash: bool, min_rep: u32, max_rep: u32) -> Option<u64> {
+    let n = b.len
+    let pos = start
+    let count: u32 = 0u32
+    while pos + 32u64 <= n && max_rep - count >= 32u32 {
+        let mm = simd_word_mask_at(b, pos, allow_slash)
+        if mm == 0xFFFFFFFFu32 {
+            pos += 32u64
+            count += 32u32
+        } else {
+            let run = std.u32.trailing_zeros(~mm).to_u64()
+            pos += run
+            count += run.to_u32()
+            break
+        }
+    }
+    while pos < n && count < max_rep {
+        let ch = b[pos]
+        let hit = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || (allow_slash && ch == '/')
+        if !hit { break }
+        pos += 1u64
+        count += 1u32
+    }
+    if count < min_rep { .None } else { .Some(pos) }
+}
+
+@inline(always)
+priv fn simd_match_ascii_not_byte_run(b: [u8], start: u64, stop_b: u8, min_rep: u32, max_rep: u32) -> Option<u64> {
+    let n = b.len
+    let pos = start
+    let count: u32 = 0u32
+    while pos + 32u64 <= n && max_rep - count >= 32u32 {
+        let chunk = std.simd.u8x32.load_slice(b, pos)
+        let sm = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, stop_b, stop_b))
+        if sm == 0u32 {
+            pos += 32u64
+            count += 32u32
+        } else {
+            let run = std.u32.trailing_zeros(sm).to_u64()
+            pos += run
+            count += run.to_u32()
+            break
+        }
+    }
+    while pos < n && count < max_rep && b[pos] != stop_b {
+        pos += 1u64
+        count += 1u32
+    }
+    if count < min_rep { .None } else { .Some(pos) }
+}
+
+@inline(always)
+priv fn match_ascii_mask_run(b: [u8], start: u64, lo_mask: u64, hi_mask: u64, min_rep: u32, max_rep: u32) -> Option<u64> {
+    let n = b.len
+    let pos = start
+    let count: u32 = 0u32
+    while pos < n && count < max_rep && ascii_mask_has(lo_mask, hi_mask, b[pos]) {
+        pos += 1u64
+        count += 1u32
+    }
+    if count < min_rep { .None } else { .Some(pos) }
+}
+
+@inline(always)
+priv fn run_ascii_fast_step(
+    st: AsciiReStep,
+    b: [u8],
+    pos: u64,
+    lit_all: [u8],
+    record_caps: bool,
+    mut cap_lo: [u64; 17],
+    mut cap_hi: [u64; 17],
+    mut cap_set: [bool; 17],
+) -> Option<u64> {
+    match st.kind {
+        1u8 => {
+            if record_caps { cap_lo[st.group.to_u64()] = pos }
+            .Some(pos)
+        }
+        2u8 => {
+            if record_caps {
+                let g = st.group.to_u64()
+                cap_hi[g] = pos
+                cap_set[g] = true
+            }
+            .Some(pos)
+        }
+        3u8 => {
+            let llen = st.max_rep.to_u64()
+            if match_ascii_lit_at(b, pos, lit_all, st.min_rep.to_u64(), llen) { .Some(pos + llen) } else { .None }
+        }
+        4u8 => simd_match_ascii_range_run(b, pos, '0', '9', st.min_rep, st.max_rep)
+        5u8 => simd_match_ascii_word_run(b, pos, false, st.min_rep, st.max_rep)
+        6u8 => simd_match_ascii_word_run(b, pos, true, st.min_rep, st.max_rep)
+        7u8 => simd_match_ascii_range_run(b, pos, st.aux_lo, st.aux_hi, st.min_rep, st.max_rep)
+        8u8 => simd_match_ascii_not_byte_run(b, pos, st.aux_lo, st.min_rep, st.max_rep)
+        _ => match_ascii_mask_run(b, pos, st.lo_mask, st.hi_mask, st.min_rep, st.max_rep)
+    }
+}
+
+@inline(always)
+priv fn run_ascii_fast_steps_inline(
+    csteps: [AsciiReStep],
+    first_si: u64,
+    b: [u8],
+    start_pos: u64,
+    lit_all: [u8],
+    record_caps: bool,
+    num_caps: u8,
+    mut cap_lo: [u64; 17],
+    mut cap_hi: [u64; 17],
+    mut cap_set: [bool; 17],
+) -> Option<u64> {
+    if record_caps && num_caps > 0u8 {
+        for g in 1u64..=(num_caps.to_u64()) {
+            cap_set[g] = false
+        }
+    }
+    let pos = start_pos
+    for si in first_si..csteps.len() {
+        let .Some(next_pos) = run_ascii_fast_step(
+            csteps[si], b, pos, lit_all, record_caps, mut cap_lo, mut cap_hi, mut cap_set,
+        ) else {
+            return .None
+        }
+        pos = next_pos
+    }
+    .Some(pos)
+}
+
+@inline(always)
+priv fn ascii_fast_seek_start(
+    af: AsciiFastRe,
+    input: str,
+    b: [u8],
+    lit_all: [u8],
+    try_pos: u64,
+    sticky: bool,
+    has_req_inner: bool,
+    mut req_next_hit: u64,
+) -> Option<(u64, u64)> {
+    let plen = af.prefix_len.to_u64()
+    if plen > 0u64 {
+        if !af.anchored_start && !sticky {
+            let .Some(found) = find_ascii_lit_simd(input, lit_all[0u64..plen], try_pos) else { return .None }
+            return .Some((found, found + plen))
+        }
+        return if match_ascii_lit_at(b, try_pos, lit_all, 0u64, plen) { .Some((try_pos, try_pos + plen)) } else { .None }
+    }
+    let req_off = af.req_lit_off.to_u64()
+    let req_len = af.req_lit_len.to_u64()
+    if af.req_from_prefix && req_len > 0u64 {
+        if !af.anchored_start && !sticky {
+            let .Some(found) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], try_pos) else { return .None }
+            return .Some((found, found))
+        }
+        return if match_ascii_lit_at(b, try_pos, lit_all, req_off, req_len) { .Some((try_pos, try_pos)) } else { .None }
+    }
+    if has_req_inner && try_pos > req_next_hit {
+        let .Some(rh) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], try_pos) else { return .None }
+        req_next_hit = rh
+    }
+    .Some((try_pos, try_pos))
+}
+
+@inline(always)
+priv fn ascii_fast_skip_first_mask(af: AsciiFastRe, b: [u8], start: u64, max_try: u64, sticky: bool) -> Option<u64> {
+    let n = b.len
+    let p = start
+    while p <= max_try {
+        if p >= n { return .None }
+        if ascii_mask_has(af.first_lo, af.first_hi, b[p]) { return .Some(p) }
+        if af.anchored_start || sticky { return .None }
+        p += 1u64
+    }
+    .None
+}
+
 priv fn exec_ascii_fast_re_match_inline(
     af: AsciiFastRe,
     input: str,
@@ -1000,224 +1199,37 @@ priv fn exec_ascii_fast_re_match_inline(
     let b: [u8] = input
     let n = b.len
     if start_byte > n { return .None }
-    let max_try: u64 = if af.anchored_start {
-        if start_byte == 0u64 { 0u64 } else { return .None }
-    } else if sticky {
-        start_byte
-    } else {
-        n
-    }
+    if af.anchored_start && start_byte != 0u64 { return .None }
+    let max_try: u64 = if af.anchored_start { 0u64 } else if sticky { start_byte } else { n }
     let csteps = af.compiled_steps
-    let slen = csteps.len()
     let lit_all: [u8] = af.lit_pool
-    let plen = af.prefix_len.to_u64()
-    let has_prefix = plen > 0u64
+    let has_prefix = af.prefix_len > 0u32
     let req_off = af.req_lit_off.to_u64()
     let req_len = af.req_lit_len.to_u64()
-    let has_req_prefix = !has_prefix && af.req_from_prefix && req_len > 0u64
-    // Upfront SIMD prefilter for non-leading required literals: reject non-matching strings at 32B/iter.
+    let has_lead_lit = has_prefix || (af.req_from_prefix && req_len > 0u64)
+    let has_req_inner = !has_lead_lit && req_len > 0u64 && !af.anchored_start && !sticky
     let req_next_hit: u64 = 0u64
-    let has_req_inner = !has_prefix && !has_req_prefix && req_len > 0u64 && !af.anchored_start && !sticky
     if has_req_inner {
-        let .Some(rh) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], start_byte) else {
-            return .None
-        }
+        let .Some(rh) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], start_byte) else { return .None }
         req_next_hit = rh
     }
     let first_si = if has_prefix { af.post_prefix_step.to_u64() } else { 0u64 }
     let try_pos = start_byte
     while try_pos <= max_try {
-        let pos = try_pos
-        if has_prefix {
-            if !af.anchored_start && !sticky {
-                let .Some(found) = find_ascii_lit_simd(input, lit_all[0u64..plen], try_pos) else {
-                    return .None
-                }
-                try_pos = found
-                pos = found + plen
-            } else {
-                if !match_ascii_lit_at(b, try_pos, lit_all, 0u64, plen) {
-                    return .None
-                }
-                pos = try_pos + plen
-            }
-        } else if has_req_prefix {
-            if !af.anchored_start && !sticky {
-                let .Some(found) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], try_pos) else {
-                    return .None
-                }
-                try_pos = found
-                pos = found
-            } else if !match_ascii_lit_at(b, try_pos, lit_all, req_off, req_len) {
-                return .None
-            }
+        let .Some((cand_try, start_pos)) = ascii_fast_seek_start(af, input, b, lit_all, try_pos, sticky, has_req_inner, mut req_next_hit) else {
+            return .None
+        }
+        try_pos = cand_try
+        let eff_start = if !has_lead_lit && af.has_first_mask {
+            let .Some(p) = ascii_fast_skip_first_mask(af, b, try_pos, max_try, sticky) else { return .None }
+            try_pos = p
+            p
         } else {
-            if has_req_inner && try_pos > req_next_hit {
-                let .Some(rh) = find_ascii_lit_simd(input, lit_all[req_off..(req_off + req_len)], try_pos) else {
-                    return .None
-                }
-                req_next_hit = rh
-            }
-            if af.has_first_mask {
-                if try_pos >= n { return .None }
-                if !ascii_mask_has(af.first_lo, af.first_hi, b[try_pos]) {
-                    if af.anchored_start || sticky { return .None }
-                    try_pos += 1u64
-                    continue
-                }
-            }
+            start_pos
         }
-        if record_caps && af.num_caps > 0u8 {
-            for g in 1u64..=(af.num_caps.to_u64()) {
-                cap_set[g] = false
-            }
-        }
-        let ok = for si in first_si..slen {
-            let st = csteps[si]
-            if st.kind == 1u8 {
-                if record_caps { cap_lo[st.group.to_u64()] = pos }
-                continue
-            }
-            if st.kind == 2u8 {
-                if record_caps {
-                    let g = st.group.to_u64()
-                    cap_hi[g] = pos
-                    cap_set[g] = true
-                }
-                continue
-            }
-            if st.kind == 3u8 {
-                let loff = st.min_rep.to_u64()
-                let llen = st.max_rep.to_u64()
-                if !match_ascii_lit_at(b, pos, lit_all, loff, llen) {
-                    break false
-                }
-                pos += llen
-                continue
-            }
-            if st.kind == 4u8 {
-                let count: u32 = 0u32
-                let max_r = st.max_rep
-                while pos + 32u64 <= n && max_r - count >= 32u32 {
-                    let chunk = std.simd.u8x32.load_slice(b, pos)
-                    let dm = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, '0', '9'))
-                    if dm == 0xFFFFFFFFu32 {
-                        pos += 32u64
-                        count += 32u32
-                    } else {
-                        let run = std.u32.trailing_zeros(~dm).to_u64()
-                        pos += run
-                        count += run.to_u32()
-                        break
-                    }
-                }
-                while pos < n && count < max_r {
-                    let ch = b[pos]
-                    if ch < '0' || ch > '9' { break }
-                    pos += 1u64
-                    count += 1u32
-                }
-                if count < st.min_rep {
-                    break false
-                }
-                continue
-            }
-            if st.kind == 5u8 || st.kind == 6u8 {
-                let allow_slash = st.kind == 6u8
-                let count: u32 = 0u32
-                let max_r = st.max_rep
-                while pos + 32u64 <= n && max_r - count >= 32u32 {
-                    let mm = simd_word_mask_at(b, pos, allow_slash)
-                    if mm == 0xFFFFFFFFu32 {
-                        pos += 32u64
-                        count += 32u32
-                    } else {
-                        let run = std.u32.trailing_zeros(~mm).to_u64()
-                        pos += run
-                        count += run.to_u32()
-                        break
-                    }
-                }
-                while pos < n && count < max_r {
-                    let ch = b[pos]
-                    let hit = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || (allow_slash && ch == '/')
-                    if !hit { break }
-                    pos += 1u64
-                    count += 1u32
-                }
-                if count < st.min_rep {
-                    break false
-                }
-                continue
-            }
-            if st.kind == 7u8 {
-                let rlo = st.aux_lo
-                let rhi = st.aux_hi
-                let count: u32 = 0u32
-                let max_r = st.max_rep
-                while pos + 32u64 <= n && max_r - count >= 32u32 {
-                    let chunk = std.simd.u8x32.load_slice(b, pos)
-                    let rm = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, rlo, rhi))
-                    if rm == 0xFFFFFFFFu32 {
-                        pos += 32u64
-                        count += 32u32
-                    } else {
-                        let run = std.u32.trailing_zeros(~rm).to_u64()
-                        pos += run
-                        count += run.to_u32()
-                        break
-                    }
-                }
-                while pos < n && count < max_r {
-                    let ch = b[pos]
-                    if ch < rlo || ch > rhi { break }
-                    pos += 1u64
-                    count += 1u32
-                }
-                if count < st.min_rep {
-                    break false
-                }
-                continue
-            }
-            if st.kind == 8u8 {
-                let stop_b = st.aux_lo
-                let count: u32 = 0u32
-                let max_r = st.max_rep
-                while pos + 32u64 <= n && max_r - count >= 32u32 {
-                    let chunk = std.simd.u8x32.load_slice(b, pos)
-                    let sm = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, stop_b, stop_b))
-                    if sm == 0u32 {
-                        pos += 32u64
-                        count += 32u32
-                    } else {
-                        let run = std.u32.trailing_zeros(sm).to_u64()
-                        pos += run
-                        count += run.to_u32()
-                        break
-                    }
-                }
-                while pos < n && count < max_r && b[pos] != stop_b {
-                    pos += 1u64
-                    count += 1u32
-                }
-                if count < st.min_rep {
-                    break false
-                }
-                continue
-            }
-            let count: u32 = 0u32
-            while pos < n && count < st.max_rep && ascii_mask_has(st.lo_mask, st.hi_mask, b[pos]) {
-                pos += 1u64
-                count += 1u32
-            }
-            if count < st.min_rep {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok && (!af.anchored_end || pos == n) {
-            return .Some((try_pos, pos))
+        let end_opt = run_ascii_fast_steps_inline(csteps, first_si, b, eff_start, lit_all, record_caps, af.num_caps, mut cap_lo, mut cap_hi, mut cap_set)
+        if end_opt is .Some(end_pos) && (!af.anchored_end || end_pos == n) {
+            return .Some((try_pos, end_pos))
         }
         if af.anchored_start || sticky { return .None }
         try_pos += 1u64
@@ -1522,217 +1534,212 @@ priv fn pua_coalesce_wtf8(s: str) -> str {
     out
 }
 
-priv fn regexp_builtin_exec_spec(
+@inline(always)
+priv fn regexp_set_last_index_fast(
     mut vm: Vm,
     rid: RegExpId,
-    input: str,
+    ridx: u64,
+    val: u64,
+) needs { HostBridge } fails { ExecError } {
+    if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
+        vm.heap.regexps[ridx].last_index = val
+        vm.heap.regexps[ridx].last_index_val = .Number(val.to_f64())
+    } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(val.to_f64()))? {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
+    }
+}
+
+@inline(always)
+priv fn regexp_miss_result(
+    mut vm: Vm,
+    rid: RegExpId,
+    ridx: u64,
+    update_li: bool,
     is_test: bool,
-    real_pua: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let ridx = rid.raw.to_u64()
-    if ridx >= vm.heap.regexps.len() || !vm.heap.regexps[ridx].alive {
-        return if is_test { .Bool(false) } else { .Null }
+    if update_li {
+        regexp_set_last_index_fast(mut vm, rid, ridx, 0u64)?
     }
-    let opts = vm.heap.regexps[ridx].options
-    let is_global = opts.global
-    let is_sticky = opts.sticky
-    let full_unicode = opts.unicode || opts.unicode_sets
-    let li: u64 = if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-        vm.heap.regexps[ridx].last_index
+    if is_test { .Bool(false) } else { .Null }
+}
+
+@inline(always)
+priv fn regexp_exec_ascii_fast_path(
+    mut vm: Vm,
+    rid: RegExpId,
+    ridx: u64,
+    input: str,
+    eff_li: u64,
+    update_li: bool,
+    is_sticky: bool,
+    is_test: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let (ncaps, match_res): (u64, Option<(u64, u64)>) = if vm.heap.regexps[ridx].ascii_fast is .Some(af) {
+        let nc = af.num_caps.to_u64()
+        let want_caps = !is_test || (vm.heap.regexps[ridx].custom_proto.is_none() && nc > 0u64)
+        (nc, exec_ascii_fast_re_match_inline(af, input, eff_li, is_sticky, want_caps, mut cap_lo, mut cap_hi, mut cap_set))
     } else {
-        let li_val = get_member(mut vm, .RegExp(rid), "lastIndex")?
-        to_length_vm(mut vm, li_val)?
+        (0u64, .None)
     }
-    let eff_li = if is_global || is_sticky { li } else { 0u64 }
-    let is_ascii = bytes_are_ascii_simd(input)
-    if is_ascii
-        && !opts.has_indices
-        && vm.heap.regexps[ridx].fast_kind == 0u8
-        && !vm.heap.regexps[ridx].use_bt
-        && !vm.heap.regexps[ridx].has_named_groups
-    {
-        if eff_li > input.len() {
-            if is_global || is_sticky {
-                if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                    vm.heap.regexps[ridx].last_index = 0
-                    vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-                } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                }
-            }
-            return if is_test { .Bool(false) } else { .Null }
-        }
-        if vm.heap.regexps[ridx].ascii_fast is .Some(af) {
-            let ncaps = af.num_caps.to_u64()
-            let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-            let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-            let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
-            let want_caps = !is_test || (vm.heap.regexps[ridx].custom_proto.is_none() && ncaps > 0u64)
-            let .Some((lo0, hi0)) = exec_ascii_fast_re_match_inline(af, input, eff_li, is_sticky, want_caps, mut cap_lo, mut cap_hi, mut cap_set) else {
-                if is_global || is_sticky {
-                    if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                        vm.heap.regexps[ridx].last_index = 0
-                        vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-                    } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                    }
-                }
-                return if is_test { .Bool(false) } else { .Null }
-            }
-            if is_global || is_sticky {
-                if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                    vm.heap.regexps[ridx].last_index = hi0
-                    vm.heap.regexps[ridx].last_index_val = .Number(hi0.to_f64())
-                } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(hi0.to_f64()))? {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                }
-            }
-            let input_sid = vm.heap.alloc_str(input)
-            if vm.heap.regexps[ridx].custom_proto.is_none() {
-                update_regexp_legacy_ascii(mut vm.heap, input_sid, input.len(), lo0, hi0, ncaps, cap_lo, cap_hi, cap_set)
-            }
-            if is_test { return .Bool(true) }
-            let input_sidx = input_sid.raw.to_u64()
-            let input_nan = NanVal.from_str(input_sid)
-            let items: Vec<NanVal> = Vec.with_capacity(ncaps + 1u64)
-            if lo0 == 0u64 && hi0 == input.len() {
-                items.push(input_nan)
-            } else {
-                items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(input_sidx, lo0, hi0)))
-            }
-            for g in 1u64..=ncaps {
-                if cap_set[g] {
-                    let glo = cap_lo[g]
-                    let ghi = cap_hi[g]
-                    if glo == 0u64 && ghi == input.len() {
-                        items.push(input_nan)
-                    } else {
-                        items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(input_sidx, glo, ghi)))
-                    }
-                } else {
-                    items.push(NAN_UNDEF)
-                }
-            }
-            let aid = vm.heap.alloc_array_with_nan(move items)
-            vm.heap.set_arr_match_meta(aid, lo0, input_sid, vm.regexp_result_shape)
-            return .Array(aid)
-        }
-        if vm.heap.regexps[ridx].matcher_idx is .Some(midx)
-            && vm.heap.re_matchers[midx.to_u64()] is .Some(matcher)
-        {
-            let found_caps = matcher.captures_at(input, eff_li)
-            let .Some(caps) = move found_caps else {
-                if is_global || is_sticky {
-                    if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                        vm.heap.regexps[ridx].last_index = 0
-                        vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-                    } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                    }
-                }
-                return if is_test { .Bool(false) } else { .Null }
-            }
-            let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
-            if is_sticky && sp0.lo != eff_li {
-                if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                    vm.heap.regexps[ridx].last_index = 0
-                    vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-                } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                }
-                return if is_test { .Bool(false) } else { .Null }
-            }
-            if is_global || is_sticky {
-                if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                    vm.heap.regexps[ridx].last_index = sp0.hi
-                    vm.heap.regexps[ridx].last_index_val = .Number(sp0.hi.to_f64())
-                } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(sp0.hi.to_f64()))? {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-                }
-            }
-            if vm.heap.regexps[ridx].custom_proto.is_none() {
-                let leg_spans: Vec<Option<(u64, u64)>> = Vec.with_capacity(caps.len())
-                for g in 0..caps.len() {
-                    match caps.get(g) {
-                        .Some(sp) => leg_spans.push(.Some((sp.lo, sp.hi)))
-                        .None => leg_spans.push(.None)
-                    }
-                }
-                update_regexp_legacy_spans(mut vm.heap, input, input, false, leg_spans)
-            }
-            if is_test { return .Bool(true) }
-            let input_val = Value.Str(vm.heap.alloc_str(input))
-            let ncaps = caps.len()
-            let items: Vec<Value> = Vec.with_capacity(ncaps)
-            for g in 0..ncaps {
-                match caps.get(g) {
-                    .Some(sp) => {
-                        if sp.lo == 0 && sp.hi == input.len() {
-                            items.push(input_val)
-                        } else {
-                            let sv: view str = input[sp.lo..sp.hi]
-                            items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
-                        }
-                    }
-                    .None => items.push(.Undefined)
-                }
-            }
-            let aid = vm.heap.alloc_array_with(move items)
-            let ep_oid = vm.heap.alloc_object_with_shape(
-                .None,
-                vm.regexp_result_shape,
-                [.Number(sp0.lo.to_f64()), input_val, .Undefined],
-                [],
-                false,
-            )
-            vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
-            return .Array(aid)
-        }
+    let .Some((lo0, hi0)) = match_res else {
+        return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
     }
-    let use_pua = !is_ascii && !full_unicode && str_has_non_bmp(input)
-    let match_input = if use_pua { str_to_utf16_pua(input) } else { input.clone() }
-    let start_byte_opt: Option<u64> = if is_ascii {
-        if eff_li <= input.len() { .Some(eff_li) } else { .None }
-    } else {
-        utf16_offset_to_utf8_byte(match_input, eff_li, full_unicode)
-    }
-    let .Some(start_byte) = start_byte_opt else {
-        if is_global || is_sticky {
-            if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                vm.heap.regexps[ridx].last_index = 0
-                vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-            } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-            }
-        }
-        return if is_test { .Bool(false) } else { .Null }
-    }
-    let found = regexp_match_at(vm.heap, vm.heap.regexps[ridx], match_input, start_byte, is_sticky, real_pua)
-    let .Some(m) = move found else {
-        if is_global || is_sticky {
-            if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-                vm.heap.regexps[ridx].last_index = 0
-                vm.heap.regexps[ridx].last_index_val = .Number(0.0)
-            } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0))? {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-            }
-        }
-        return if is_test { .Bool(false) } else { .Null }
-    }
-    let (m_lo, m_hi) = if !m.spans.is_empty() && m.spans[0] is .Some(sp) { sp } else { (0u64, 0u64) }
-    let end_u16 = if is_ascii { m_hi } else { utf8_byte_to_utf16_offset(match_input, m_hi) }
-    if is_global || is_sticky {
-        if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
-            vm.heap.regexps[ridx].last_index = end_u16
-            vm.heap.regexps[ridx].last_index_val = .Number(end_u16.to_f64())
-        } else if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(end_u16.to_f64()))? {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
-        }
-    }
+    if update_li { regexp_set_last_index_fast(mut vm, rid, ridx, hi0)? }
+    let input_sid = vm.heap.alloc_str(input)
     if vm.heap.regexps[ridx].custom_proto.is_none() {
-        update_regexp_legacy_spans(mut vm.heap, input, match_input, use_pua, m.spans)
+        update_regexp_legacy_ascii(mut vm.heap, input_sid, input.len(), lo0, hi0, ncaps, cap_lo, cap_hi, cap_set)
     }
     if is_test { return .Bool(true) }
+    let input_sidx = input_sid.raw.to_u64()
+    let input_nan = NanVal.from_str(input_sid)
+    let items: Vec<NanVal> = Vec.with_capacity(ncaps + 1u64)
+    if lo0 == 0u64 && hi0 == input.len() {
+        items.push(input_nan)
+    } else {
+        items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(input_sidx, lo0, hi0)))
+    }
+    for g in 1u64..=ncaps {
+        if cap_set[g] {
+            let glo = cap_lo[g]
+            let ghi = cap_hi[g]
+            if glo == 0u64 && ghi == input.len() {
+                items.push(input_nan)
+            } else {
+                items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(input_sidx, glo, ghi)))
+            }
+        } else {
+            items.push(NAN_UNDEF)
+        }
+    }
+    let aid = vm.heap.alloc_array_with_nan(move items)
+    vm.heap.set_arr_match_meta(aid, lo0, input_sid, vm.regexp_result_shape)
+    .Array(aid)
+}
+
+priv fn regexp_exec_ascii_matcher_path(
+    mut vm: Vm,
+    rid: RegExpId,
+    ridx: u64,
+    midx: u32,
+    input: str,
+    eff_li: u64,
+    update_li: bool,
+    is_sticky: bool,
+    is_test: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let found_caps: Option<regex.Captures> = if vm.heap.re_matchers[midx.to_u64()] is .Some(matcher) {
+        matcher.captures_at(input, eff_li)
+    } else {
+        .None
+    }
+    let .Some(caps) = move found_caps else {
+        return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
+    }
+    let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
+    if is_sticky && sp0.lo != eff_li {
+        return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
+    }
+    if update_li { regexp_set_last_index_fast(mut vm, rid, ridx, sp0.hi)? }
+    if vm.heap.regexps[ridx].custom_proto.is_none() {
+        let leg_spans: Vec<Option<(u64, u64)>> = Vec.with_capacity(caps.len())
+        for g in 0..caps.len() {
+            match caps.get(g) {
+                .Some(sp) => leg_spans.push(.Some((sp.lo, sp.hi)))
+                .None => leg_spans.push(.None)
+            }
+        }
+        update_regexp_legacy_spans(mut vm.heap, input, input, false, leg_spans)
+    }
+    if is_test { return .Bool(true) }
+    let input_val = Value.Str(vm.heap.alloc_str(input))
+    let ncaps = caps.len()
+    let items: Vec<Value> = Vec.with_capacity(ncaps)
+    for g in 0..ncaps {
+        match caps.get(g) {
+            .Some(sp) => {
+                if sp.lo == 0 && sp.hi == input.len() {
+                    items.push(input_val)
+                } else {
+                    let sv: view str = input[sp.lo..sp.hi]
+                    items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
+                }
+            }
+            .None => items.push(.Undefined)
+        }
+    }
+    let aid = vm.heap.alloc_array_with(move items)
+    let ep_oid = vm.heap.alloc_object_with_shape(
+        .None,
+        vm.regexp_result_shape,
+        [.Number(sp0.lo.to_f64()), input_val, .Undefined],
+        [],
+        false,
+    )
+    vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
+    .Array(aid)
+}
+
+priv fn build_regexp_named_groups(mut heap: Heap, match_input: str, use_pua: bool, m: JsRegExpMatch) -> Value {
+    if m.distinct_names.is_empty() { return .Undefined }
+    let goid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names { heap.set_prop(goid, nm, .Undefined) }
+    for gi in 1..m.spans.len() {
+        if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
+            if m.spans[gi] is .Some((lo, hi)) {
+                let sv: view str = match_input[lo..hi]
+                let sub_s = if use_pua { pua_coalesce_wtf8(sv.to_owned()) } else { sv.to_owned() }
+                heap.set_prop(goid, m.group_names[gi], .Str(heap.alloc_str(sub_s)))
+            }
+        }
+    }
+    .Object(goid)
+}
+
+priv fn build_regexp_indices_array(mut heap: Heap, match_input: str, m: JsRegExpMatch) -> ArrId {
+    let ind_items: Vec<Value> = Vec.with_capacity(m.spans.len())
+    for sp_opt in m.spans {
+        match sp_opt {
+            .Some((lo, hi)) => {
+                let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
+                let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
+                ind_items.push(.Array(heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
+            }
+            .None => ind_items.push(.Undefined)
+        }
+    }
+    let ind_aid = heap.alloc_array_with(move ind_items)
+    if m.distinct_names.is_empty() {
+        heap.set_array_extra_prop(ind_aid, "groups", .Undefined)
+        return ind_aid
+    }
+    let igoid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names { heap.set_prop(igoid, nm, .Undefined) }
+    for gi in 1..m.spans.len() {
+        if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
+            if m.spans[gi] is .Some((lo, hi)) {
+                let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
+                let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
+                heap.set_prop(igoid, m.group_names[gi], .Array(heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
+            }
+        }
+    }
+    heap.set_array_extra_prop(ind_aid, "groups", .Object(igoid))
+    ind_aid
+}
+
+priv fn build_regexp_match_result(
+    mut vm: Vm,
+    input: str,
+    is_ascii: bool,
+    match_input: str,
+    use_pua: bool,
+    has_indices: bool,
+    m: JsRegExpMatch,
+) -> Value {
+    let m_lo = if !m.spans.is_empty() && m.spans[0] is .Some((lo, _)) { lo } else { 0u64 }
     let items: Vec<Value> = Vec.with_capacity(m.spans.len())
     for sp_opt in m.spans {
         match sp_opt {
@@ -1747,22 +1754,7 @@ priv fn regexp_builtin_exec_spec(
     let aid = vm.heap.alloc_array_with(move items)
     let start_u16 = if is_ascii { m_lo } else { utf8_byte_to_utf16_offset(match_input, m_lo) }
     let input_val = Value.Str(vm.heap.alloc_str(input))
-    let groups_val: Value = if !m.distinct_names.is_empty() {
-        let goid = vm.heap.alloc_object_with_proto(.None)
-        for nm in m.distinct_names { vm.heap.set_prop(goid, nm, .Undefined) }
-        for gi in 1..m.spans.len() {
-            if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
-                if m.spans[gi] is .Some((lo, hi)) {
-                    let sv: view str = match_input[lo..hi]
-                    let sub_s = if use_pua { pua_coalesce_wtf8(sv.to_owned()) } else { sv.to_owned() }
-                    vm.heap.set_prop(goid, m.group_names[gi], .Str(vm.heap.alloc_str(sub_s)))
-                }
-            }
-        }
-        .Object(goid)
-    } else {
-        .Undefined
-    }
+    let groups_val = build_regexp_named_groups(mut vm.heap, match_input, use_pua, m)
     let ep_oid = vm.heap.alloc_object_with_shape(
         .None,
         vm.regexp_result_shape,
@@ -1771,38 +1763,73 @@ priv fn regexp_builtin_exec_spec(
         false,
     )
     vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
-    if opts.has_indices {
-        let ind_items: Vec<Value> = Vec.with_capacity(m.spans.len())
-        for sp_opt in m.spans {
-            match sp_opt {
-                .Some((lo, hi)) => {
-                    let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
-                    let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
-                    ind_items.push(.Array(vm.heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
-                }
-                .None => ind_items.push(.Undefined)
-            }
-        }
-        let ind_aid = vm.heap.alloc_array_with(move ind_items)
-        if !m.distinct_names.is_empty() {
-            let igoid = vm.heap.alloc_object_with_proto(.None)
-            for nm in m.distinct_names { vm.heap.set_prop(igoid, nm, .Undefined) }
-            for gi in 1..m.spans.len() {
-                if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
-                    if m.spans[gi] is .Some((lo, hi)) {
-                        let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
-                        let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
-                        vm.heap.set_prop(igoid, m.group_names[gi], .Array(vm.heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
-                    }
-                }
-            }
-            vm.heap.set_array_extra_prop(ind_aid, "groups", .Object(igoid))
-        } else {
-            vm.heap.set_array_extra_prop(ind_aid, "groups", .Undefined)
-        }
+    if has_indices {
+        let ind_aid = build_regexp_indices_array(mut vm.heap, match_input, m)
         vm.heap.set_array_extra_prop(aid, "indices", .Array(ind_aid))
     }
     .Array(aid)
+}
+
+priv fn regexp_builtin_exec_spec(
+    mut vm: Vm,
+    rid: RegExpId,
+    input: str,
+    is_test: bool,
+    real_pua: bool,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let ridx = rid.raw.to_u64()
+    if ridx >= vm.heap.regexps.len() || !vm.heap.regexps[ridx].alive {
+        return if is_test { .Bool(false) } else { .Null }
+    }
+    let opts = vm.heap.regexps[ridx].options
+    let update_li = opts.global || opts.sticky
+    let full_unicode = opts.unicode || opts.unicode_sets
+    let li: u64 = if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
+        vm.heap.regexps[ridx].last_index
+    } else {
+        let li_val = get_member(mut vm, .RegExp(rid), "lastIndex")?
+        to_length_vm(mut vm, li_val)?
+    }
+    let eff_li = if update_li { li } else { 0u64 }
+    let is_ascii = bytes_are_ascii_simd(input)
+    let can_ascii_direct = is_ascii
+        && !opts.has_indices
+        && vm.heap.regexps[ridx].fast_kind == 0u8
+        && !vm.heap.regexps[ridx].use_bt
+        && !vm.heap.regexps[ridx].has_named_groups
+    if can_ascii_direct {
+        if eff_li > input.len() {
+            return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
+        }
+        if vm.heap.regexps[ridx].ascii_fast.is_some() {
+            return regexp_exec_ascii_fast_path(mut vm, rid, ridx, input, eff_li, update_li, opts.sticky, is_test)?
+        }
+        if vm.heap.regexps[ridx].matcher_idx is .Some(midx) && vm.heap.re_matchers[midx.to_u64()].is_some() {
+            return regexp_exec_ascii_matcher_path(mut vm, rid, ridx, midx, input, eff_li, update_li, opts.sticky, is_test)?
+        }
+    }
+    let use_pua = !is_ascii && !full_unicode && str_has_non_bmp(input)
+    let match_input = if use_pua { str_to_utf16_pua(input) } else { input.clone() }
+    let start_byte_opt: Option<u64> = if is_ascii {
+        if eff_li <= input.len() { .Some(eff_li) } else { .None }
+    } else {
+        utf16_offset_to_utf8_byte(match_input, eff_li, full_unicode)
+    }
+    let .Some(start_byte) = start_byte_opt else {
+        return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
+    }
+    let found = regexp_match_at(vm.heap, vm.heap.regexps[ridx], match_input, start_byte, opts.sticky, real_pua)
+    let .Some(m) = move found else {
+        return regexp_miss_result(mut vm, rid, ridx, update_li, is_test)?
+    }
+    let m_hi = if !m.spans.is_empty() && m.spans[0] is .Some((_, hi)) { hi } else { 0u64 }
+    let end_u16 = if is_ascii { m_hi } else { utf8_byte_to_utf16_offset(match_input, m_hi) }
+    if update_li { regexp_set_last_index_fast(mut vm, rid, ridx, end_u16)? }
+    if vm.heap.regexps[ridx].custom_proto.is_none() {
+        update_regexp_legacy_spans(mut vm.heap, input, match_input, use_pua, m.spans)
+    }
+    if is_test { return .Bool(true) }
+    build_regexp_match_result(mut vm, input, is_ascii, match_input, use_pua, opts.has_indices, m)
 }
 
 priv fn regexp_exec_vm(
@@ -1844,6 +1871,79 @@ priv fn regexp_exec_vm(
     res
 }
 
+priv fn subst_named_capture(
+    mut vm: Vm,
+    rep: str,
+    i: u64,
+    named_caps: Value,
+    mut out: str,
+) -> Option<u64> needs { HostBridge } fails { ExecError } {
+    if named_caps is .Undefined { return .None }
+    let n = rep.len()
+    let close_i = i + 2
+    while close_i < n && rep.byte(close_i) != '>' { close_i += 1 }
+    if close_i >= n || rep.byte(close_i) != '>' { return .None }
+    let gn_v: view str = rep[(i + 2)..close_i]
+    let cap_v = get_member(mut vm, named_caps, gn_v.to_owned())?
+    if !(cap_v is .Undefined) {
+        out.push(to_string_vm(mut vm, cap_v)?)
+    }
+    .Some(close_i + 1)
+}
+
+priv fn subst_numbered_capture(
+    heap: Heap,
+    rep: str,
+    i: u64,
+    caps: [Value],
+    mut out: str,
+) -> Option<u64> {
+    let n = rep.len()
+    let d1 = (rep.byte(i + 1) - '0').to_u64()
+    let (cap_idx, adv): (u64, u64) = if i + 2 < n && rep.byte(i + 2) >= '0' && rep.byte(i + 2) <= '9' {
+        let two = d1 * 10 + (rep.byte(i + 2) - '0').to_u64()
+        if two >= 1 && two <= caps.len() {
+            (two, 3u64)
+        } else if d1 >= 1 && d1 <= caps.len() {
+            (d1, 2u64)
+        } else {
+            (0u64, 0u64)
+        }
+    } else if d1 >= 1 && d1 <= caps.len() {
+        (d1, 2u64)
+    } else {
+        (0u64, 0u64)
+    }
+    if adv == 0 { return .None }
+    if caps[cap_idx - 1] is .Str(csid) { out.push(heap.get_str(csid)) }
+    .Some(i + adv)
+}
+
+priv fn try_subst_dollar(
+    mut vm: Vm,
+    rep: str,
+    i: u64,
+    matched: str,
+    s_u16: Vec<u16>,
+    pos: u64,
+    tail_pos: u64,
+    caps: [Value],
+    named_caps: Value,
+    mut out: str,
+) -> Option<u64> needs { HostBridge } fails { ExecError } {
+    if rep.byte(i) != '$' || i + 1 >= rep.len() { return .None }
+    let nc = rep.byte(i + 1)
+    match nc {
+        '$' => { out.push("$"); .Some(i + 2) }
+        '&' => { out.push(matched); .Some(i + 2) }
+        '`' => { out.push(slice_u16_str(s_u16, 0, pos)); .Some(i + 2) }
+        '\'' => { out.push(slice_u16_str(s_u16, tail_pos, s_u16.len())); .Some(i + 2) }
+        '<' => subst_named_capture(mut vm, rep, i, named_caps, mut out)?
+        c if c >= '0' && c <= '9' => subst_numbered_capture(vm.heap, rep, i, caps, mut out)
+        _ => .None
+    }
+}
+
 priv fn get_substitution_regexp(
     mut vm: Vm,
     matched: str,
@@ -1859,67 +1959,9 @@ priv fn get_substitution_regexp(
     let match_u16_len = utf16_units_of_str(matched).len()
     let tail_pos = std.num.min(pos + match_u16_len, s_u16.len())
     while i < n {
-        if rep.byte(i) == '$' && i + 1 < n {
-            let nc = rep.byte(i + 1)
-            if nc == '$' {
-                out.push("$")
-                i += 2
-                continue
-            }
-            if nc == '&' {
-                out.push(matched)
-                i += 2
-                continue
-            }
-            if nc == '`' {
-                out.push(slice_u16_str(s_u16, 0, pos))
-                i += 2
-                continue
-            }
-            if nc == '\'' {
-                out.push(slice_u16_str(s_u16, tail_pos, s_u16.len()))
-                i += 2
-                continue
-            }
-            if nc == '<' && !(named_caps is .Undefined) {
-                let close_i = i + 2
-                while close_i < n && rep.byte(close_i) != '>' { close_i += 1 }
-                if close_i < n && rep.byte(close_i) == '>' {
-                    let gn_v: view str = rep[(i + 2)..close_i]
-                    let gname = gn_v.to_owned()
-                    let cap_v = get_member(mut vm, named_caps, gname)?
-                    if !(cap_v is .Undefined) {
-                        out.push(to_string_vm(mut vm, cap_v)?)
-                    }
-                    i = close_i + 1
-                    continue
-                }
-            }
-            if nc >= '0' && nc <= '9' {
-                let d1 = (nc - '0').to_u64()
-                let cap_idx: u64 = 0
-                let adv: u64 = 0
-                if i + 2 < n && rep.byte(i + 2) >= '0' && rep.byte(i + 2) <= '9' {
-                    let d2 = (rep.byte(i + 2) - '0').to_u64()
-                    let two = d1 * 10 + d2
-                    if two >= 1 && two <= caps.len() {
-                        cap_idx = two
-                        adv = 3
-                    } else if d1 >= 1 && d1 <= caps.len() {
-                        cap_idx = d1
-                        adv = 2
-                    }
-                } else if d1 >= 1 && d1 <= caps.len() {
-                    cap_idx = d1
-                    adv = 2
-                }
-                if adv > 0 {
-                    let cv = caps[cap_idx - 1]
-                    if cv is .Str(csid) { out.push(vm.heap.get_str(csid)) }
-                    i += adv
-                    continue
-                }
-            }
+        if try_subst_dollar(mut vm, rep, i, matched, s_u16, pos, tail_pos, caps, named_caps, mut out)? is .Some(next_i) {
+            i = next_i
+            continue
         }
         let dec = std.text.decode_char(rep, i)
         std.text.push_scalar(mut out, dec.c)
