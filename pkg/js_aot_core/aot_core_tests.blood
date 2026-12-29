@@ -1,0 +1,272 @@
+namespace js_aot_core
+
+// ============================================================================
+// Pure Unit Tests for js_aot_core (IR / Verify / Lower / SSA / AV / Emit)
+// Runs on BLOOD_TEST_VM=1 with zero filesystem, process, or FFI dependencies.
+// ============================================================================
+
+test "NaN-boxing roundtrips and tag disjointness" {
+    let ints: Vec<i32> = [0i32, 1i32, -1i32, 42i32, -999999i32, std.i32.MIN, std.i32.MAX]
+    for v in ints {
+        let b = box_int32(v)
+        assert is_int32(b)
+        assert !is_float64(b)
+        assert !is_object(b)
+        assert !is_bool(b)
+        assert unbox_int32(b) == v
+    }
+
+    let floats: Vec<f64> = [0.0, -0.0, 1.5, -3.141592653589793, 49999995000000.0, std.f64.INFINITY, std.f64.NEG_INFINITY]
+    for f in floats {
+        let b = box_float64(f)
+        assert is_float64(b)
+        assert !is_int32(b)
+        assert !is_object(b)
+        assert unbox_float64(b) == f
+    }
+
+    // NaN must canonicalize to CANONICAL_NAN_BITS and never forge a negative tag!
+    let nan_bits = box_float64(std.f64.NAN)
+    assert nan_bits == CANONICAL_NAN_BITS
+    assert is_float64(nan_bits)
+    assert !is_int32(nan_bits)
+    assert !is_object(nan_bits)
+
+    let obj = box_object(12345u64)
+    assert is_object(obj)
+    assert !is_int32(obj)
+    assert !is_float64(obj)
+    assert unbox_object_base(obj) == 12345u64
+
+    assert is_bool(box_bool(true))
+    assert unbox_bool(box_bool(true))
+    assert !unbox_bool(box_bool(false))
+
+    assert encode_deopt_pc(0u32) == -1i64
+    assert encode_deopt_pc(77u32) == -78i64
+    assert decode_deopt_pc(-78i64) == .Some(77u32)
+    assert decode_deopt_pc(0i64) == .None
+}
+
+test "IR verifier rejects invalid specs" {
+    let bad_name = FnSpec {
+        name: "123bad"
+        reg_count: 1u32
+        arg_count: 0u32
+        blocks: [Block { id: 0u32, ops: [], term: .Deopt { pc: 0u32 } }]
+        ic_guards: []
+        source_hash: 0u64
+        ic_profile_hash: 0u64
+    }
+    assert (try verify_fn(bad_name)) is .Err(.InvalidFunctionName { .. })
+
+    let bad_reg = FnSpec {
+        name: "oob_reg"
+        reg_count: 2u32
+        arg_count: 1u32
+        blocks: [Block { id: 0u32, ops: [.ConstI32 { dst: 5u32, val: 1i32 }], term: .Deopt { pc: 0u32 } }]
+        ic_guards: []
+        source_hash: 0u64
+        ic_profile_hash: 0u64
+    }
+    assert (try verify_fn(bad_reg)) is .Err(.RegisterOutOfBounds { reg: 5u32, .. })
+
+    let bad_target = FnSpec {
+        name: "bad_jump"
+        reg_count: 1u32
+        arg_count: 0u32
+        blocks: [Block { id: 0u32, ops: [], term: .Jump { target: 9u32 } }]
+        ic_guards: []
+        source_hash: 0u64
+        ic_profile_hash: 0u64
+    }
+    assert (try verify_fn(bad_target)) is .Err(.InvalidTargetBlock { target: 9u32, .. })
+
+    let bad_arity = FnSpec {
+        name: "bad_self"
+        reg_count: 2u32
+        arg_count: 2u32
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [.CallSelf { dst: 0u32, arg_regs: [0u32], i32_fast: true, deopt_pc: 0u32 }]
+                term: .Return { reg: 0u32, kind: .Int32 }
+            }
+        ]
+        ic_guards: []
+        source_hash: 0u64
+        ic_profile_hash: 0u64
+    }
+    assert (try verify_fn(bad_arity)) is .Err(.CallSelfArityMismatch { expected: 2u32, got: 1u32, .. })
+}
+
+test "optimizer eliminates redundant guards and box-unbox pairs" {
+    let redundant_spec = FnSpec {
+        name: "redundant_demo"
+        reg_count: 4u32
+        arg_count: 1u32
+        ic_guards: [
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+        ]
+        source_hash: 1u64
+        ic_profile_hash: 2u64
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .GuardInt32 { reg: 0u32, deopt_pc: 1u32 }
+                    .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 2u32 }
+                    .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 3u32 }
+                    .BoxInt32 { dst: 2u32, src: 1u32 }
+                    .UnboxInt32 { dst: 3u32, src: 2u32, deopt_pc: 4u32 }
+                ]
+                term: .Return { reg: 3u32, kind: .Int32 }
+            }
+        ]
+    }
+    let opt = optimize_fn(redundant_spec)
+    assert opt.stats.eliminated_guards == 2u32
+    assert opt.stats.eliminated_unboxes == 2u32
+
+    let c1 = encode_fn_canonical(redundant_spec)
+    let c2 = encode_fn_canonical(redundant_spec)
+    assert c1 == c2
+    assert !c1.is_empty()
+}
+
+test "Sprint 19T2-Fast: lower.blood lowers all 5 tools/js-bench kernels" {
+    let names: Vec<str> = ["fib-rec", "loop-arith", "prop-ic-mono", "prop-ic-poly", "typedarray-math"]
+    for name in names {
+        let mspec = lower_js_kernel_by_name(name) catch {
+            e => {
+                assert false
+                let _ = e
+                return
+            }
+        }
+        let cdylib = emit_module_cdylib_package(mspec, "t2_check") catch {
+            e => {
+                assert false
+                let _ = e
+                return
+            }
+        }
+        assert cdylib.package_manifest.contains("caps: []")
+        assert !cdylib.mod_source.contains("unsafe")
+    }
+    assert (try lower_js_kernel_by_name("no-such-kernel")) is .Err(.UnknownKernel { .. })
+}
+
+test "P04 AV range analysis pure lattice, overflow elimination & branch folding" {
+    let av_nan = av_const_f64_bits(CANONICAL_NAN_BITS)
+    assert av_nan.nan
+    assert !av_nan.int
+    assert !av_fits_safe_int53(av_nan)
+
+    let av_neg_zero = av_const_f64_bits(0x8000_0000_0000_0000u64)
+    assert av_neg_zero.nz
+    assert !av_neg_zero.nan
+    assert !av_fits_i32(av_neg_zero)
+
+    let av_pos_zero = av_const_f64_bits(0u64)
+    assert !av_pos_zero.nz
+    assert !av_pos_zero.nan
+    assert av_fits_i32(av_pos_zero)
+    assert av_fits_safe_int53(av_pos_zero)
+
+    let big_exact = av_const_f64_bits(std.f64.to_bits(9_007_199_254_740_991.0))
+    assert av_fits_safe_int53(big_exact)
+    assert !av_fits_i32(big_exact)
+    let over_safe = av_add_exact(big_exact, av_const_i32(2i32))
+    assert !av_fits_safe_int53(over_safe)
+
+    let masked = av_bit_and(av_i32_full(), av_const_i32(31i32))
+    assert av_fits_i32(masked)
+    assert av_is_non_neg_int(masked)
+    assert bound_le(masked.hi, bound_from_i64(31i64))
+
+    let shifted = av_ushr(av_i32_full(), av_const_i32(7i32))
+    assert av_is_non_neg_int(shifted)
+    assert !shifted.nan && !shifted.nz
+
+    let spec = FnSpec {
+        name: "p04_av_bounded_loop"
+        reg_count: 6u32
+        arg_count: 0u32
+        ic_guards: []
+        source_hash: 0x0401_0001u64
+        ic_profile_hash: 0x0401_0002u64
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .ConstI32 { dst: 0u32, val: 0i32 }
+                    .ConstI32 { dst: 1u32, val: 100000i32 }
+                    .ConstI32 { dst: 2u32, val: 0i32 }
+                    .ConstI32 { dst: 3u32, val: 1i32 }
+                    .ConstI32 { dst: 5u32, val: 31i32 }
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 1u32
+                ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }]
+                term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }
+            }
+            Block {
+                id: 2u32
+                ops: [
+                    .BitAnd { dst: 4u32, lhs: 0u32, rhs: 5u32 }
+                    .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }
+                    .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 10u32 }
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 3u32
+                ops: []
+                term: .Return { reg: 2u32, kind: .Int32 }
+            }
+        ]
+    }
+    let .Some(t2) = lift_fn_spec_to_t2fn(spec) else { assert false; return }
+    assert (try verify_t2fn(t2)).is_ok()
+    let av = analyze_av(t2)
+    let av_stats = apply_av_rewrites(mut t2, av)
+    assert av_stats.eliminated_ovf_checks >= 1u32
+    assert (try verify_t2fn(t2)).is_ok()
+
+    let f_fold = T2Fn {
+        name: "p04_av_fold"
+        arg_count: 0u32
+        orig_reg_count: 2u32
+        values: []
+        blocks: [
+            T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 1u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 2u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+        ]
+        entry: 0u32
+        deopt_table: []
+        osr_sites: []
+        vec_plans: []
+        source_hash: 0x0401_0003u64
+        feedback_hash: 0u64
+    }
+    let d0 = t2_add_deopt(mut f_fold, 5u32, .Eager, [], false)
+    let c10 = t2_add_val(mut f_fold, .I32, .ConstI32 { val: 10i32 }, 0u32, .None)
+    let c20 = t2_add_val(mut f_fold, .I32, .ConstI32 { val: 20i32 }, 0u32, .None)
+    let g_nn = t2_add_val(mut f_fold, .I32, .Guard { kind: .NonNaN, src: c10, deopt_id: d0, proof: .Unproved }, 1u32, .None)
+    let g_nz = t2_add_val(mut f_fold, .I32, .Guard { kind: .NonNegZero, src: c10, deopt_id: d0, proof: .Unproved }, 2u32, .None)
+    let cmp = t2_add_val(mut f_fold, .I32, .LtI32 { lhs: c10, rhs: c20 }, 3u32, .None)
+    f_fold.blocks[0].ops = [c10, c20, g_nn, g_nz, cmp]
+    f_fold.blocks[0].term = .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }
+    f_fold.blocks[1].term = .Return { val: c10, repr: .I32 }
+    f_fold.blocks[2].term = .Return { val: c20, repr: .I32 }
+    let av_f = analyze_av(f_fold)
+    let st_f = apply_av_rewrites(mut f_fold, av_f)
+    assert st_f.eliminated_av_guards == 2u32
+    assert st_f.folded_branches == 1u32
+    assert f_fold.blocks[0].term == (.Jump { target: 1u32 })
+}

@@ -4,7 +4,7 @@
 
 Our twin north stars:
 1. **Standards Conformance:** 100% TC39 Test262 across ES2025 Core, ES Modules + TLA + Import Attributes, TC39 Temporal, ECMA-402 Intl (including Intl↔Temporal), ShadowRealm, Atomics/SAB, Hashbang, and Annex B; plus W3C WebAssembly 1.0 + modern proposals + JS API.
-2. **Pure-Blood Engineering & Performance:** Strictly `caps: []`, zero `unsafe`, zero FFI across `pkg/web_js`, `pkg/wasm`, and `pkg/wasm_js`; never trap on untrusted JS/Wasm input; zero-copy `std.mem.replace` ownership lending across boundaries; competitive Tier-0 VM + opt-in Tier-2 LLVM `-O3` AOT (`pkg/js_blood_aot`).
+2. **Pure-Blood Engineering & Performance:** Strictly `caps: []`, zero `unsafe`, zero FFI across `pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, and `pkg/wasm_js`; isolated `dlopen` FFI leaf (`pkg/js_aot_dl`); never trap on untrusted JS/Wasm input; zero-copy `std.mem.replace` ownership lending across boundaries; competitive Tier-0 VM + opt-in Tier-2 LLVM `-O3` AOT (`pkg/js_blood_aot`).
 
 ---
 

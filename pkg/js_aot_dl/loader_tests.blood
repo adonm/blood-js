@@ -1,0 +1,81 @@
+namespace js_aot_dl
+
+test "load_module rejects paths containing NUL bytes with LoadError.InvalidPath" {
+    provide { Tier2Loader } {
+        let bad_path = "bad\0path.so"
+        let res = try load_module(bad_path)
+        match move res {
+            .Err(.InvalidPath { path }) => {
+                assert path == bad_path
+            }
+            .Err(.OpenFailed { .. }) => assert false
+            .Ok(m) => {
+                close_module(move m)
+                assert false
+            }
+        }
+    }
+}
+
+test "load_module returns LoadError.OpenFailed for missing or invalid .so files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Tier2Loader } {
+        let td = std.r#test.TempDir.with_prefix("js-aot-dl-test-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+
+        let missing = std.path.join(dir, "does_not_exist.so")
+        let res_missing = try load_module(missing)
+        match move res_missing {
+            .Err(.OpenFailed { path, detail }) => {
+                assert path == missing
+                assert !detail.is_empty()
+            }
+            .Err(.InvalidPath { .. }) => assert false
+            .Ok(m) => {
+                close_module(move m)
+                assert false
+            }
+        }
+
+        let invalid = std.path.join(dir, "not_a_cdylib.so")
+        let bogus: [u8] = "not-an-elf-binary"
+        std.sys.Fs.write_atomic(invalid, bogus) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let res_invalid = try load_module(invalid)
+        match move res_invalid {
+            .Err(.OpenFailed { path, detail }) => {
+                assert path == invalid
+                assert !detail.is_empty()
+            }
+            .Err(.InvalidPath { .. }) => assert false
+            .Ok(m) => {
+                close_module(move m)
+                assert false
+            }
+        }
+    }
+}
+
+test "outcome_from_rc decodes returned values, deopt PCs, and trap codes" {
+    let ret_out: Vec<u64> = [0xFFF9_0000_0000_002Au64, 0u64]
+    assert outcome_from_rc(0i64, ret_out) == (.Returned { value: 0xFFF9_0000_0000_002Au64 })
+
+    let deopt_out: Vec<u64> = [0u64, 0u64]
+    assert outcome_from_rc(-1i64, deopt_out) == (.Deopt { pc: 0u32 })
+    assert outcome_from_rc(-78i64, deopt_out) == (.Deopt { pc: 77u32 })
+    assert outcome_from_rc(0i64 - (MAX_DEOPT_PC.to_i64() + 1i64), deopt_out) == (.Deopt { pc: MAX_DEOPT_PC })
+    assert outcome_from_rc(0i64 - (MAX_DEOPT_PC.to_i64() + 2i64), deopt_out) == (.Deopt { pc: 0u32 })
+    assert outcome_from_rc(1i64, deopt_out) == (.Deopt { pc: 0u32 })
+
+    let trap_out: Vec<u64> = [0u64, 7u64]
+    assert outcome_from_rc(0i64, trap_out) == (.Trapped { trap_code: 7u32 })
+}

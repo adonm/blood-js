@@ -1,11 +1,11 @@
 # blood-js
 
-A standalone pure-Blood JavaScript engine (`pkg/web_js`), opt-in Tier-2 LLVM AOT compiler (`pkg/js_blood_aot`), WebAssembly runtime (`pkg/wasm`), and pure W3C WebAssembly↔JS bridge (`pkg/wasm_js`).
+A standalone pure-Blood JavaScript engine (`pkg/web_js`), strictly-layered opt-in Tier-2 LLVM AOT compiler (`pkg/js_aot_core`, `pkg/js_aot_dl`, `pkg/js_blood_aot`), WebAssembly runtime (`pkg/wasm`), and pure W3C WebAssembly↔JS bridge (`pkg/wasm_js`).
 
 ## Rules
 
 - **Clean-room from standards.** Implement from ECMA-262, ECMA-402, TC39 proposals, and W3C WebAssembly specs. Do not copy, translate, or link code from V8, SpiderMonkey, JavaScriptCore, QuickJS, Wasmtime, or other engines. Blood's `std` and workspace packages are fine.
-- **Pure core stays `caps: []` and zero `unsafe`.** `pkg/web_js`, `pkg/wasm`, and `pkg/wasm_js` must declare `caps: []`, contain zero `unsafe`, zero `extern`, and zero `ffi`. Only `pkg/js_blood_aot` crosses FFI (via `c/dl_loader.c`) and stays strictly opt-in.
+- **Pure core stays `caps: []` and zero `unsafe`.** `pkg/web_js`, `pkg/wasm`, `pkg/wasm_js`, and `pkg/js_aot_core` must declare `caps: []`, contain zero `unsafe`, zero `extern`, and zero `ffi`. Only the isolated `pkg/js_aot_dl` leaf crosses FFI (via `c/dl_loader.c` + `loader.blood`); `pkg/js_blood_aot` has zero FFI and stays strictly opt-in.
 - **Never trap on untrusted input.** Malformed JS, RegExp patterns, JSON, Intl tags, Temporal strings, and Wasm binaries are normal input — never panic or abort the process. Bound recursion, instruction fuel, and allocation sizes, and use checked access whenever input controls an index.
 - **Zero-copy ownership across boundaries.** Prefer `std.mem.replace` to lend `Vec<u8>` / stores / buffers in O(1) across `web_js` ↔ `wasm_js` ↔ host layers rather than cloning or copying linear memory.
 - **Keep `HostBridge` DOM-free and zero-park.** `pkg/web_js` must never import or name DOM/CSSOM/HTML/browser concepts. Host values remain opaque `Value.Host(HostKind, HostId)` and microtask kinds remain opaque `u32`. Hot host coercion and GC root collection paths must avoid allocating dummy host states or parking/swapping `Vm`.
@@ -19,7 +19,9 @@ A standalone pure-Blood JavaScript engine (`pkg/web_js`), opt-in Tier-2 LLVM AOT
 | `pkg/web_js/` | `web_js` | `[]` | ES2025+ lexer/parser/bytecode compiler, NaN-boxed Register & Stack VM, GC, builtins, Modules/TLA, Temporal, Intl (ECMA-402), ShadowRealm, Atomics/SAB, Annex B, `HostBridge`, `WasmBridge` |
 | `pkg/wasm/` | `wasm` | `[]` | WebAssembly 1.0 + SIMD128 + ref types + tail calls + extended-const + multi-memory decoder, validator, interpreter, and pure-Blood AOT emitter (`emit_blood`) |
 | `pkg/wasm_js/` | `wasm_js` | `[]` | Pure-Blood `LiveWasmBridge` connecting `web_js.WasmBridge` to `pkg/wasm` |
-| `pkg/js_blood_aot/` | `js_blood_aot` | `[.Env, .Fs, .Process]` | Opt-in Tier-2 JS/RegIR → pure safe Blood → LLVM `-O3` cached `cdylib` / static AOT compiler |
+| `pkg/js_aot_core/` | `js_aot_core` | `[]` | Pure `caps: []` Tier-2 JS/RegIR → SSA → AV/PEA/SIMD → safe Blood emitter (zero FFI, `wasm32`-ready, VM-testable) |
+| `pkg/js_aot_dl/` | `js_aot_dl` | `[]` | Minimal isolated `dlopen`/`dlsym`/`dlclose` FFI leaf (`loader.blood` + `c/dl_loader.c`, zero workspace deps) |
+| `pkg/js_blood_aot/` | `js_blood_aot` | `[.Env, .Fs, .Process]` | Opt-in Tier-2 disk-cached `cdylib` driver & live `Tier2Engine` connecting `web_js`, `js_aot_core`, and `js_aot_dl` (zero FFI) |
 | `tools/js-cli/` | `js_cli` | `[.Env, .Fs, .Stdio]` | Standalone JS Script & ES Module CLI evaluator with live WebAssembly |
 | `tools/test262/` | `test262_runner` | `[.Env, .Fs, .Process, .Stdio]` | Parallel TC39 Test262 runner (`--manifest`, `--path`, `--jobs`, `--json`) |
 | `tools/js-bench/` | `js_bench` | `[.Env, .Fs, .Process, .Stdio]` | Pure-JS core & real-world benchmarks, Tier-0/Tier-2 differential fuzzer |
@@ -30,10 +32,11 @@ A standalone pure-Blood JavaScript engine (`pkg/web_js`), opt-in Tier-2 LLVM AOT
 
 - **Inner loop (fast VM lane for pure packages):**
   - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/web_js/`
+  - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/js_aot_core/ tools/dev/`
   - `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/wasm/ pkg/wasm_js/ tools/test262/`
   - Single file or filter: `BLOOD_TEST_VM=1 ~/.blood/bin/blood --frozen test pkg/web_js/es_intl_tests.blood`
 - **Native lane (AOT & CLI):**
-  - `~/.blood/bin/blood --frozen test pkg/js_blood_aot/ tools/js-cli/`
+  - `~/.blood/bin/blood --frozen test pkg/js_aot_dl/ pkg/js_blood_aot/ tools/js-cli/`
 - **Finish gate (run once before committing):**
   - `~/.blood/bin/blood --frozen check`
   - `~/.blood/bin/blood --frozen lint`
