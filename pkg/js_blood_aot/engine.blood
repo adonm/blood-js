@@ -279,6 +279,114 @@ priv fn writeback_marshaled_objs(
     }
 }
 
+priv fn check_plan_guards(
+    vm: web_js.Vm,
+    env: web_js.EnvId,
+    expected_proto_epoch: Option<u32>,
+    builtin_method_guards: [(str, str)],
+    global_binding_guards: [(str, u64)],
+) -> bool {
+    if expected_proto_epoch is .Some(ep) && vm.heap.proto_epoch != ep {
+        return false
+    }
+    for (gname, expected_raw) in global_binding_guards {
+        let .Some(nv) = vm.read_env_var_nan(env, gname) else { return false }
+        if nv.raw != expected_raw { return false }
+    }
+    for (ctor, mname) in builtin_method_guards {
+        if !verify_builtin_proto_method(vm, ctor, mname) { return false }
+    }
+    true
+}
+
+priv fn decode_slot_ascii_str(mut vm: web_js.Vm, slots: [u64], base_off: u64) -> Option<web_js.StrId> {
+    if base_off >= slots.len { return .None }
+    let byte_len = slots[base_off]
+    let words = (byte_len + 7u64) >> 3u64
+    if base_off + 1u64 + words > slots.len { return .None }
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    for w in 0u64..words {
+        let word = slots[base_off + 1u64 + w]
+        let off = w << 3u64
+        let j = 0u64
+        while j < 8u64 && off + j < byte_len {
+            let b = ((word >> (j << 3u64)) & 0xFFu64).to_u8()
+            buf.push_byte(b)
+            j += 1u64
+        }
+    }
+    let s_res = try buf.to_str()
+    match move s_res {
+        .Ok(s) => .Some(vm.heap.alloc_str(s))
+        .Err(_) => .None
+    }
+}
+
+priv fn Tier2Engine.exec_str_transform_fn_call(
+    mut eng: Tier2Engine,
+    mut vm: web_js.Vm,
+    mut sess: web_js.RegSession,
+    entry_idx: u64,
+    callee_cid: u64,
+    dst_reg: u16,
+    arg_base: u16,
+    argc: u8,
+    recv_nan: Option<web_js.NanVal>,
+    inline_arg0: Option<web_js.NanVal>,
+    callee_env: web_js.EnvId,
+    str_param: u32,
+    ascii_flag_reg: u32,
+) needs { Tier2Loader } {
+    let reg_count = eng.fn_entries[entry_idx].plan.spec.reg_count.to_u64()
+    let mod_idx = eng.fn_entries[entry_idx].mod_idx
+    let sp = str_param.to_u64()
+    let av = if sp == 0u64 && inline_arg0 is .Some(ia0) {
+        ia0
+    } else if sp < argc.to_u64() {
+        sess.regs[sess.bp + arg_base.to_u64() + sp]
+    } else {
+        web_js.NAN_UNDEF
+    }
+    if !av.is_str() {
+        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        return
+    }
+    let sid = av.as_str()
+    let t2_regs: Vec<u64> = Vec.filled(reg_count, UNTOUCHED_REG_SENTINEL)
+    let f64_buf: Vec<f64> = []
+    let out = if vm.heap.str_ascii_len(sid) is .Some(alen) {
+        vm.heap.ensure_flat_str(sid)
+        let cap_bytes = if alen * 8u64 < 256u64 { 256u64 } else { alen * 8u64 }
+        let slot_words = 1u64 + ((cap_bytes + 7u64) >> 3u64)
+        let slots: Vec<u64> = Vec.filled(slot_words, 0u64)
+        t2_regs[ascii_flag_reg.to_u64()] = box_int32(1i32)
+        let sv = vm.heap.str_view(sid)
+        let raw: [u8] = sv
+        let r = call_module_bytes(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf, raw)
+        match r {
+            .Returned { .. } => {
+                if decode_slot_ascii_str(mut vm, slots, 0u64) is .Some(out_sid) {
+                    eng.tier2_hits += 1u64
+                    sess.complete_tier2_call(dst_reg, web_js.NanVal.from_str(out_sid))
+                    return
+                }
+                eng.deopt_count += 1u64
+                vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+                return
+            }
+            _ => r
+        }
+    } else {
+        let slots: Vec<u64> = []
+        let empty_b: Vec<u8> = []
+        t2_regs[ascii_flag_reg.to_u64()] = box_int32(0i32)
+        call_module_bytes(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf, empty_b)
+    }
+    let _ = out
+    eng.deopt_count += 1u64
+    vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+}
+
 priv fn Tier2Engine.exec_compiled_fn_call(
     mut eng: Tier2Engine,
     mut vm: web_js.Vm,
@@ -292,6 +400,35 @@ priv fn Tier2Engine.exec_compiled_fn_call(
     inline_arg0: Option<web_js.NanVal>,
     callee_env: web_js.EnvId,
 ) needs { Tier2Loader } {
+    if !check_plan_guards(
+        vm,
+        callee_env,
+        eng.fn_entries[entry_idx].plan.expected_proto_epoch,
+        eng.fn_entries[entry_idx].plan.builtin_method_guards,
+        eng.fn_entries[entry_idx].plan.global_binding_guards,
+    ) {
+        vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
+        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        return
+    }
+    if eng.fn_entries[entry_idx].plan.str_transform_param is .Some(sp) {
+        let af = eng.fn_entries[entry_idx].plan.str_transform_ascii_flag
+        eng.exec_str_transform_fn_call(
+            mut vm,
+            mut sess,
+            entry_idx,
+            callee_cid,
+            dst_reg,
+            arg_base,
+            argc,
+            recv_nan,
+            inline_arg0,
+            callee_env,
+            sp,
+            af,
+        )
+        return
+    }
     let reg_count = eng.fn_entries[entry_idx].plan.spec.reg_count.to_u64()
     let orig_regs = eng.fn_entries[entry_idx].plan.num_regs.to_u64()
     let num_params = eng.fn_entries[entry_idx].plan.num_params.to_u64()
@@ -923,6 +1060,7 @@ priv fn marshal_loop_inputs(
             if vm.heap.proto_epoch != expected_proto_epoch { return false }
             marshal_env_i32_vars(vm, sess, env_i32_vars, mut st)
         }
+        .StrTransformLoop { .. } => false
     }
 }
 
@@ -1065,6 +1203,11 @@ priv fn Tier2Engine.exec_compiled_loop(
     let reg_count = entry_view.plan.mspec.fns[0].reg_count.to_u64()
     let mod_idx = entry_view.mod_idx
     let kind = entry_view.plan.kind.clone()
+    let b_guards = entry_view.plan.builtin_method_guards.clone()
+    let g_guards = entry_view.plan.global_binding_guards.clone()
+    if !check_plan_guards(vm, sess.cur_env, .None, b_guards, g_guards) {
+        return false
+    }
 
     let st = LoopMarshalState.new(reg_count, orig_regs, sess)
     if !marshal_loop_inputs(mut vm, sess, orig_regs, kind, mut st) {
@@ -1176,7 +1319,8 @@ priv fn Tier2Engine.handle_tier2_call(
     callee_env: web_js.EnvId,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } {
     let t2_id = vm.chunk_tier2_id(callee_cid)
-    if t2_id == web_js.TIER2_NONE {
+    if t2_id == web_js.TIER2_NONE || t2_id == web_js.TIER2_LOOP_ONLY {
+        let had_loop = t2_id == web_js.TIER2_LOOP_ONLY
         // Defer non-recursive leaf promotion when an enclosing caller loop can inline it.
         if eng.should_defer_call_to_outer_loop(mut vm, mut sess, caller_cid, resume_pc, callee_cid) {
             vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
@@ -1190,7 +1334,7 @@ priv fn Tier2Engine.handle_tier2_call(
                 samples.push(sess.regs[sess.bp + arg_base.to_u64() + k])
             }
         }
-        t2_id = web_js.TIER2_INELIGIBLE
+        t2_id = if had_loop { web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE } else { web_js.TIER2_INELIGIBLE }
         if lower_live_reg_fn(vm, callee_cid, callee_env, samples) is .Some(plan) {
             if eng.load_or_compile_fn(plan.spec) is .Some((mod_idx, cache_key)) {
                 let idx = eng.fn_entries.len()
@@ -1286,7 +1430,12 @@ priv fn Tier2Engine.handle_tier2_loop(
             return
         }
     }
-    vm.set_chunk_tier2_id(cid, 0i32)
+    let cur_t2 = vm.chunk_tier2_id(cid)
+    if cur_t2 == web_js.TIER2_NONE {
+        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY)
+    } else if cur_t2 == web_js.TIER2_INELIGIBLE {
+        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE)
+    }
     let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
     if !ok {
         sess.skip_osr_key = sess_osr_key

@@ -3878,3 +3878,216 @@ test "Wave 2-2: general CFG-SSA whole-function lowering (branches, loops, float/
         }
     }
 }
+
+@tag("slow-aot")
+test "Wave 3: General SSA RemRR, comparisons, float cmp, unary ops, and -0/NaN/INT_MIN deopt parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_td = make_temp_cache_dir("w3_ssa_ops")?
+        let cache_dir = std.r#test.TempDir.path(cache_td)
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_thresholds(cache_dir, .Dev, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+
+        let workloads = [
+            // RemRR + GtRR + GeRR + StrictNeRR + PosR in hot function & loop
+            """
+            function score(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const r = i % 13;
+                    if (r >= 7 && r !== 10) s = (s + (+r)) | 0;
+                    else if (r > 2) s = (s + r * 2) | 0;
+                }
+                return s;
+            }
+            let out = 0;
+            for (let k = 0; k < 20; k++) out = (out + score(40 + k)) | 0;
+            out;
+            """,
+            // Boolean-returning predicate function (exact true/false boxing, NOT 1/0)
+            """
+            function pred(a, b) {
+                return a >= 10 && b !== 0 && a > b;
+            }
+            let s = "";
+            for (let i = 0; i < 30; i++) {
+                const r = pred(i, i % 7);
+                if (r === true) s += "T";
+                else if (r === false) s += "F";
+                else s += "X";
+            }
+            s;
+            """,
+            // Exact float64 comparisons (fractional <, <=, >, >=, ===, !==, NaN, !f64)
+            """
+            function fcmp(a, b) {
+                let r = 0;
+                if (a < b) r += 1;
+                if (a <= b) r += 2;
+                if (a > b) r += 4;
+                if (a >= b) r += 8;
+                if (a === b) r += 16;
+                if (a !== b) r += 32;
+                if (!a) r += 64;
+                return r;
+            }
+            let acc = 0;
+            for (let i = 0; i < 30; i++) {
+                acc += fcmp(1.2, 1.8) + fcmp(1.5, 1.5) + fcmp(0.0, 1.2) + fcmp(-0.0, 0.0);
+            }
+            acc + fcmp(0 / 0, 0 / 0) + fcmp(0 / 0, 1.5);
+            """,
+            // Spec-exact -0, NaN, and INT_MIN edge cases on RemRR, NegR, MulRR!
+            """
+            function remFn(a, b) { return a % b; }
+            function negFn(a) { return -a; }
+            function mulFn(a, b) { return a * b; }
+            let warm = 0;
+            for (let i = 1; i <= 25; i++) {
+                warm = (warm + remFn(i * 7, 5) + negFn(i) + mulFn(i, 3)) | 0;
+            }
+            const r_neg0 = Object.is(remFn(-4, 2), -0);
+            const r_nan = Number.isNaN(remFn(5, 0));
+            const r_min = Object.is(remFn(-2147483648, -1), -0);
+            const n_neg0 = Object.is(negFn(0), -0);
+            const n_min = negFn(-2147483648) === 2147483648;
+            const m_neg0 = Object.is(mulFn(0, -5), -0);
+            warm + ":" + r_neg0 + ":" + r_nan + ":" + r_min + ":" + n_neg0 + ":" + n_min + ":" + m_neg0;
+            """,
+        ]
+        for src in workloads {
+            let vm0 = web_js.Vm.new()
+            let .Ok(v0) = try vm0.eval_standalone(src) else { assert false; return }
+            let expect = vm0.display(v0)
+            let hits_before = eng.tier2_hits
+            let vm2 = web_js.Vm.new()
+            let .Ok(v2) = try eng.eval_js(mut vm2, src) else { assert false; return }
+            let got = vm2.display(v2)
+            assert got == expect
+            assert eng.tier2_hits > hits_before
+        }
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: General SSA Math.* builtins and monkey-patch guard parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_td = make_temp_cache_dir("w3_math_ops")?
+        let cache_dir = std.r#test.TempDir.path(cache_td)
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_thresholds(cache_dir, .Dev, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+
+        let js_math = """
+            function mathKernel(x, y) {
+                const h = Math.imul(x ^ 0x9e3779b9, 16777619);
+                const a = Math.abs(x - y);
+                const lo = Math.min(a, 50);
+                const hi = Math.max(lo, 5);
+                const c = Math.clz32(h);
+                const f = Math.floor(Math.sqrt(hi * 2.5)) + Math.ceil(y * 0.25) + Math.trunc(-3.7);
+                return (h + hi + c + f) | 0;
+            }
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                acc = (acc + mathKernel(i * 3 - 20, i)) | 0;
+            }
+            function fminmax(a, b) {
+                return Math.min(a, b) + Math.max(a, b);
+            }
+            let fwarm = 0;
+            for (let i = 0; i < 20; i++) fwarm += fminmax(i * 0.5, 3.25);
+            function fmin2(a, b) { return Math.min(a, b); }
+            for (let i = 0; i < 20; i++) fwarm += fmin2(i * 0.5, 2.5);
+            const nz_ok = Object.is(fmin2(-0.0, 0.0), -0);
+            const nan_ok = Number.isNaN(fmin2(0 / 0, 1.5));
+            acc + ":" + Math.floor(fwarm) + ":" + nz_ok + ":" + nan_ok;
+        """
+        let vm0 = web_js.Vm.new()
+        let .Ok(v0) = try vm0.eval_standalone(js_math) else { assert false; return }
+        let hits0 = eng.tier2_hits
+        let vm2 = web_js.Vm.new()
+        let .Ok(v2) = try eng.eval_js(mut vm2, js_math) else { assert false; return }
+        assert vm2.display(v2) == vm0.display(v0)
+        assert eng.tier2_hits > hits0
+
+        // Monkey-patching Math.floor after promotion must bail out cleanly to Tier-0!
+        let js_patch = """
+            function fl(x) { return Math.floor(x); }
+            let s = 0;
+            for (let i = 0; i < 20; i++) s += fl(i + 0.75);
+            Math.floor = function(v) { return 1000; };
+            s += fl(1.5);
+            s;
+        """
+        let p0 = web_js.Vm.new()
+        let .Ok(pv0) = try p0.eval_standalone(js_patch) else { assert false; return }
+        let p2 = web_js.Vm.new()
+        let .Ok(pv2) = try eng.eval_js(mut p2, js_patch) else { assert false; return }
+        assert p2.display(pv2) == p0.display(pv0)
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: charAt scan loop zero-deopt and ASCII string-transform fn (escHtml / escapeHtml)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_td = make_temp_cache_dir("w3_str_xform")?
+        let cache_dir = std.r#test.TempDir.path(cache_td)
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_thresholds(cache_dir, .Dev, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+
+        // 1. charAt heading-level scan loop: must hit Tier-2 with ZERO deopts!
+        let js_scan = """
+            function countHashes(line) {
+                let lvl = 0;
+                while (lvl < line.length && line.charAt(lvl) === "#") lvl++;
+                return lvl;
+            }
+            const big = "######################################## Title";
+            let total = 0;
+            for (let i = 0; i < 10; i++) total += countHashes(big);
+            total;
+        """
+        let s0 = web_js.Vm.new()
+        let .Ok(sv0) = try s0.eval_standalone(js_scan) else { assert false; return }
+        let hits_s = eng.tier2_hits
+        let deopts_s = eng.deopt_count
+        let s2 = web_js.Vm.new()
+        let .Ok(sv2) = try eng.eval_js(mut s2, js_scan) else { assert false; return }
+        assert s2.display(sv2) == s0.display(sv0)
+        assert eng.tier2_hits > hits_s
+        assert eng.deopt_count == deopts_s
+
+        // 2. escHtml & escapeHtml (with String(s), non-ASCII fallback, non-string fallback!)
+        let js_esc = """
+            function escHtml(s) {
+                const str = String(s);
+                let out = "";
+                for (let i = 0; i < str.length; i++) {
+                    const c = str.charAt(i);
+                    if (c === "&") out += "&amp;";
+                    else if (c === "<") out += "&lt;";
+                    else if (c === ">") out += "&gt;";
+                    else if (c === '"') out += "&quot;";
+                    else out += c;
+                }
+                return out;
+            }
+            let res = "";
+            for (let i = 0; i < 24; i++) {
+                res = escHtml('<a href="x&y">hello</a>');
+            }
+            const nonAscii = escHtml("café <3>");
+            const numArg = escHtml(12345);
+            res + "|" + nonAscii + "|" + numArg;
+        """
+        let e0 = web_js.Vm.new()
+        let .Ok(ev0) = try e0.eval_standalone(js_esc) else { assert false; return }
+        let hits_e = eng.tier2_hits
+        let e2 = web_js.Vm.new()
+        let .Ok(ev2) = try eng.eval_js(mut e2, js_esc) else { assert false; return }
+        assert e2.display(ev2) == e0.display(ev0)
+        assert eng.tier2_hits > hits_e
+    }
+}

@@ -53,6 +53,7 @@ pub struct AvOptStats {
     pub folded_branches: u32
     pub proved_safe_int53: u32
     pub fixpoint_iterations: u32
+    pub hoisted_invariants: u32 = 0u32
 }
 
 /// Per-block abstract environment and symbolic IV-vs-length facts computed by `analyze_av`.
@@ -611,6 +612,154 @@ pub fn av_ushr(a: AV, b: AV) -> AV {
     }
 }
 
+/// Sound `i32` remainder transfer function (`a % b`).
+pub fn av_rem_i32(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) {
+        return av_bottom()
+    }
+    if a.nan || b.nan {
+        return av_i32_full()
+    }
+    match (bound_as_f64(b.lo), bound_as_f64(b.hi)) {
+        (.Some(bl), .Some(bh)) => {
+            if bl >= 1.0 && bh <= I32_MAX_I64.to_f64() {
+                let max_mag = bh - 1.0
+                let lo_val = if bound_le(bound_from_i64(0i64), a.lo) && !a.nz {
+                    0.0
+                } else {
+                    -max_mag
+                }
+                let hi_val = if bound_le(a.hi, bound_from_i64(0i64)) {
+                    0.0
+                } else {
+                    max_mag
+                }
+                let hi_clamped = match bound_as_f64(a.hi) {
+                    .Some(ah) if ah >= 0.0 && ah < hi_val => ah
+                    _ => hi_val
+                }
+                if lo_val <= hi_clamped {
+                    return AV {
+                        lo: bound_finite(lo_val)
+                        hi: bound_finite(hi_clamped)
+                        int: true
+                        nan: false
+                        nz: false
+                        und: false
+                        t: false
+                        f: false
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    av_i32_full()
+}
+
+/// Sound exact `Math.abs` transfer function.
+pub fn av_abs_exact(a: AV) -> AV {
+    if av_is_bottom(a) {
+        return av_bottom()
+    }
+    if a.nan {
+        return AV { lo: bound_from_i64(0i64), hi: .PosInf, int: false, nan: true, nz: false, und: false, t: false, f: false }
+    }
+    match (bound_as_f64(a.lo), bound_as_f64(a.hi)) {
+        (.Some(al), .Some(ah)) => {
+            let lo_v = if al <= 0.0 && ah >= 0.0 {
+                0.0
+            } else {
+                std.f64.min(std.f64.abs(al), std.f64.abs(ah))
+            }
+            let hi_v = std.f64.max(std.f64.abs(al), std.f64.abs(ah))
+            AV {
+                lo: bound_finite(lo_v)
+                hi: bound_finite(hi_v)
+                int: a.int
+                nan: false
+                nz: false
+                und: false
+                t: false
+                f: false
+            }
+        }
+        _ => AV { lo: bound_from_i64(0i64), hi: .PosInf, int: false, nan: false, nz: false, und: false, t: false, f: false }
+    }
+}
+
+/// Sound exact `Math.min(a, b)` transfer function.
+pub fn av_min_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) {
+        return av_bottom()
+    }
+    let nan = a.nan || b.nan
+    let nz = a.nz || b.nz
+    AV {
+        lo: bound_min(a.lo, b.lo)
+        hi: bound_min(a.hi, b.hi)
+        int: a.int && b.int && !nan
+        nan
+        nz
+        und: false
+        t: false
+        f: false
+    }
+}
+
+/// Sound exact `Math.max(a, b)` transfer function.
+pub fn av_max_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) {
+        return av_bottom()
+    }
+    let nan = a.nan || b.nan
+    let nz = a.nz && b.nz
+    AV {
+        lo: bound_max(a.lo, b.lo)
+        hi: bound_max(a.hi, b.hi)
+        int: a.int && b.int && !nan
+        nan
+        nz
+        und: false
+        t: false
+        f: false
+    }
+}
+
+/// Sound `Math.clz32` transfer function (`[0, 32]`).
+pub fn av_clz32() -> AV {
+    AV {
+        lo: bound_from_i64(0i64)
+        hi: bound_from_i64(32i64)
+        int: true
+        nan: false
+        nz: false
+        und: false
+        t: false
+        f: false
+    }
+}
+
+/// Sound bitwise OR/XOR non-negativity transfer function.
+pub fn av_bit_nonneg(a: AV, b: AV) -> AV {
+    if av_is_non_neg_int(a) && av_is_non_neg_int(b)
+        && bound_le(a.hi, bound_from_i64(I32_MAX_I64))
+        && bound_le(b.hi, bound_from_i64(I32_MAX_I64))
+    {
+        return AV {
+            lo: bound_from_i64(0i64)
+            hi: bound_from_i64(I32_MAX_I64)
+            int: true
+            nan: false
+            nz: false
+            und: false
+            t: false
+            f: false
+        }
+    }
+    av_i32_full()
+}
+
 priv fn av_cmp_lt(a: AV, b: AV) -> AV {
     if a.nan || b.nan || av_num_empty(a) || av_num_empty(b) {
         return av_const_range_01()
@@ -787,11 +936,26 @@ priv fn eval_t2_op_av(op: T2Op, env: Map<u32, AV>, val_av: [AV]) -> AV {
         .MulF64 { lhs, rhs } => av_mul_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
         .DivF64 { lhs, rhs } => av_div_f64(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
         .BitAnd { lhs, rhs } => av_bit_and(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
-        .BitOr { .. } | .BitXor { .. } | .Shl { .. } | .Shr { .. } | .BitNot { .. } => av_i32_full()
+        .BitOr { lhs, rhs } | .BitXor { lhs, rhs } => av_bit_nonneg(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .Shl { .. } | .Shr { .. } | .BitNot { .. } | .F64ToI32Wrap { .. } => av_i32_full()
         .Ushr { lhs, rhs } => av_ushr(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .RemI32Ovf { lhs, rhs, .. } | .RemI32Unchecked { lhs, rhs } => av_rem_i32(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .RemF64 { .. } => av_f64_full()
+        .NegF64 { src } => {
+            let s = av_lookup_env(env, val_av, src)
+            AV { lo: bound_neg(s.hi), hi: bound_neg(s.lo), int: s.int, nan: s.nan, nz: true, und: false, t: false, f: false }
+        }
+        .AbsI32Ovf { src, .. } => clamp_ovf_to_i32_av(av_abs_exact(av_lookup_env(env, val_av, src)))
+        .AbsF64 { src } => av_abs_exact(av_lookup_env(env, val_av, src))
+        .FloorF64 { .. } | .CeilF64 { .. } | .TruncF64 { .. } | .SqrtF64 { .. } => av_f64_full()
+        .MinI32 { lhs, rhs } => clamp_ovf_to_i32_av(av_min_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MaxI32 { lhs, rhs } => clamp_ovf_to_i32_av(av_max_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MinF64 { lhs, rhs } => av_min_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .MaxF64 { lhs, rhs } => av_max_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .Clz32 { .. } => av_clz32()
         .LtI32 { lhs, rhs } | .LtF64 { lhs, rhs } => av_cmp_lt(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
-        .LeI32 { lhs, rhs } => av_cmp_le(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
-        .EqI32 { .. } | .NotI32 { .. } => av_const_range_01()
+        .LeI32 { lhs, rhs } | .LeF64 { lhs, rhs } => av_cmp_le(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .EqI32 { .. } | .NeI32 { .. } | .EqF64 { .. } | .NeF64 { .. } | .NotI32 { .. } | .NotF64 { .. } => av_const_range_01()
         .LoadTyped { kind, .. } => {
             match kind {
                 .F64 => av_f64_full()
@@ -839,6 +1003,26 @@ priv fn collect_thresholds(f: T2Fn) -> Vec<f64> {
         }
     }
     ts
+}
+
+priv fn refine_eq_i32(
+    f: T2Fn,
+    lhs: u32,
+    rhs: u32,
+    mut env: Map<u32, AV>,
+    val_av: [AV],
+) {
+    let l = t2_resolve_copy(f, lhs)
+    let r = t2_resolve_copy(f, rhs)
+    let lav = av_lookup_env(env, val_av, l)
+    let rav = av_lookup_env(env, val_av, r)
+    let lo = bound_max(lav.lo, rav.lo)
+    let hi = bound_min(lav.hi, rav.hi)
+    if bound_le(lo, hi) {
+        let met = AV { lo, hi, int: lav.int || rav.int, nan: false, nz: false, und: false, t: false, f: false }
+        env.insert(l, met)
+        env.insert(r, met)
+    }
 }
 
 priv fn apply_branch_refinement(
@@ -906,19 +1090,13 @@ priv fn apply_branch_refinement(
             }
         }
         .EqI32 { lhs, rhs } => {
-            if is_then {
-                let l = t2_resolve_copy(f, lhs)
-                let r = t2_resolve_copy(f, rhs)
-                let lav = av_lookup_env(env, val_av, l)
-                let rav = av_lookup_env(env, val_av, r)
-                let lo = bound_max(lav.lo, rav.lo)
-                let hi = bound_min(lav.hi, rav.hi)
-                if bound_le(lo, hi) {
-                    let met = AV { lo, hi, int: lav.int || rav.int, nan: false, nz: false, und: false, t: false, f: false }
-                    env.insert(l, met)
-                    env.insert(r, met)
-                }
-            }
+            if is_then { refine_eq_i32(f, lhs, rhs, mut env, val_av) }
+        }
+        .NeI32 { lhs, rhs } => {
+            if !is_then { refine_eq_i32(f, lhs, rhs, mut env, val_av) }
+        }
+        .NotI32 { src } => {
+            apply_branch_refinement(f, src, !is_then, mut env, mut sym_lt, val_av)
         }
         _ => {}
     }
@@ -1280,6 +1458,15 @@ pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
                         stats.eliminated_ovf_checks += 1u32
                     }
                 }
+                .RemI32Ovf { lhs, rhs, .. } => {
+                    let lav = av_lookup_block(f, b_env, av.val_av, lhs)
+                    let rav = av_lookup_block(f, b_env, av.val_av, rhs)
+                    if av_is_non_neg_int(lav) && av_fits_i32(rav) && bound_le(bound_from_i64(1i64), rav.lo) {
+                        f.values[oid.to_u64()].op = .RemI32Unchecked { lhs, rhs }
+                        f.values[oid.to_u64()].proof = .AvI32Range
+                        stats.eliminated_ovf_checks += 1u32
+                    }
+                }
                 // 2. Redundant AV guard elimination (checked against pre-op `b_env` so a guard never eliminates itself!).
                 .Guard { kind, src, .. } => {
                     let sav = av_lookup_block(f, b_env, av.val_av, src)
@@ -1394,7 +1581,86 @@ pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
         f.blocks[ph.to_u64()].ops.push(gv)
     }
 
+    stats.hoisted_invariants = hoist_loop_invariants(mut f, cfg)
     stats
+}
+
+priv fn is_pure_hoistable_t2op(op: T2Op) -> bool {
+    match op {
+        .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .Int32ToF64 { .. }
+        | .AddI32Wrap { .. }
+        | .SubI32Wrap { .. }
+        | .MulI32Wrap { .. }
+        | .AddF64 { .. }
+        | .SubF64 { .. }
+        | .MulF64 { .. }
+        | .BitAnd { .. }
+        | .BitOr { .. }
+        | .BitXor { .. }
+        | .Shl { .. }
+        | .Shr { .. }
+        | .Ushr { .. }
+        | .BitNot { .. }
+        | .NegF64 { .. }
+        | .NotF64 { .. }
+        | .AbsF64 { .. }
+        | .FloorF64 { .. }
+        | .CeilF64 { .. }
+        | .TruncF64 { .. }
+        | .SqrtF64 { .. }
+        | .MinI32 { .. }
+        | .MaxI32 { .. }
+        | .MinF64 { .. }
+        | .MaxF64 { .. }
+        | .Clz32 { .. }
+        | .F64ToI32Wrap { .. } => true
+        _ => false
+    }
+}
+
+priv fn hoist_loop_invariants(mut f: T2Fn, cfg: T2Graph) -> u32 {
+    let hoisted = 0u32
+    for hdr in cfg.loop_bodies.keys_view() {
+        let .Some(body) = cfg.loop_bodies.get_view(hdr) else { continue }
+        let .Some(ph) = find_loop_preheader(cfg, hdr, body) else { continue }
+        // Only hoist from the loop header block itself (guaranteed to execute and dominate body).
+        let hdr_u = hdr.to_u64()
+        let keep_ops: Vec<u32> = []
+        let moved_ops: Vec<u32> = []
+        let moved_set: Set<u32> = Set.new()
+        let orig_ops = f.blocks[hdr_u].ops.clone()
+        for oid in orig_ops {
+            let v = f.values[oid.to_u64()].clone()
+            if v.dead || !is_pure_hoistable_t2op(v.op) {
+                keep_ops.push(oid)
+                continue
+            }
+            let ops_inv = for op_id in t2_op_operands(v.op) {
+                let r_op = t2_resolve_copy(f, op_id)
+                if !moved_set.contains(r_op) && !is_value_loop_invariant(f, cfg, r_op, ph, body) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ops_inv {
+                moved_ops.push(oid)
+                moved_set.insert(oid)
+                hoisted += 1u32
+            } else {
+                keep_ops.push(oid)
+            }
+        }
+        if !moved_ops.is_empty() {
+            f.blocks[hdr_u].ops = keep_ops
+            for m in moved_ops {
+                f.blocks[ph.to_u64()].ops.push(m)
+            }
+        }
+    }
+    hoisted
 }
 
 priv fn try_prove_loop_bound(

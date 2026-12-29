@@ -898,6 +898,11 @@ pub struct LiveFnPlan {
     pub is_self_recursive: bool
     pub has_this_param: bool = false
     pub returns_object: bool = false
+    pub expected_proto_epoch: Option<u32> = .None
+    pub builtin_method_guards: Vec<(str, str)> = []
+    pub global_binding_guards: Vec<(str, u64)> = []
+    pub str_transform_param: Option<u32> = .None
+    pub str_transform_ascii_flag: u32 = 0u32
 }
 
 /// Kind of live OSR loop lowered directly from a `web_js.RegChunk`.
@@ -976,6 +981,14 @@ pub enum LiveLoopKind {
         live_in_regs: Vec<u32>
         live_out_regs: Vec<u32>
     }
+    StrTransformLoop {
+        str_local_reg: u32
+        out_local_reg: u32
+        ascii_flag_reg: u32
+        expected_proto_epoch: u32
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
 }
 
 /// Lowered compilation plan for a hot `web_js.RegChunk` loop (OSR).
@@ -987,6 +1000,8 @@ pub struct LiveLoopPlan {
     pub exit_pc: u64
     pub num_regs: u32
     pub kind: LiveLoopKind
+    pub builtin_method_guards: Vec<(str, str)> = []
+    pub global_binding_guards: Vec<(str, u64)> = []
 }
 
 priv fn sanitize_t2_ident(prefix: str, raw_name: str, cid: u64) -> str {
@@ -1150,9 +1165,129 @@ priv fn is_self_recursive_call_var(
 /// VecPlan vectorization -> verified `FnSpec`, with exact-PC deopt on unsupported
 /// ops/guards. Returns `.None` when the function is outside the supported subset so
 /// callers can fall back to the legacy snapshot lowerer or Tier-0.
+priv fn is_supported_t2_math_method(name: str, argc: u8) -> bool {
+    if argc == 1u8 {
+        name == "floor" || name == "ceil" || name == "trunc" || name == "abs" || name == "sqrt" || name == "clz32"
+    } else if argc == 2u8 {
+        name == "imul" || name == "min" || name == "max"
+    } else {
+        false
+    }
+}
+
+priv fn verify_unshadowed_global_binding(vm: web_js.Vm, env: web_js.EnvId, name: str) -> Option<u64> {
+    let .Some(g_nv) = vm.read_env_var_nan(vm.global_env_id(), name) else { return .None }
+    let .Some(c_nv) = vm.read_env_var_nan(env, name) else { return .None }
+    if g_nv.raw != c_nv.raw { return .None }
+    .Some(g_nv.raw)
+}
+
+priv fn is_general_ssa_core_op(op: web_js.RegOp) -> bool {
+    match op {
+        .LoadSmi(_, _)
+        | .LoadUndef(_)
+        | .LoadBool(_, _)
+        | .LoadUninit(_)
+        | .CheckInit(_)
+        | .SetResult(_)
+        | .GuardLoopHoist(_, _)
+        | .GuardVarMut(_, _, _)
+        | .AddRR(_, _, _)
+        | .AddRI(_, _, _)
+        | .AddI32RR(_, _, _)
+        | .AddI32RI(_, _, _)
+        | .MulAddI32RI(_, _, _, _)
+        | .SubRR(_, _, _)
+        | .SubRI(_, _, _)
+        | .MulRR(_, _, _)
+        | .MulRI(_, _, _)
+        | .DivRR(_, _, _)
+        | .RemRR(_, _, _)
+        | .PosR(_, _)
+        | .BitAndRR(_, _, _)
+        | .BitAndRI(_, _, _)
+        | .BitOrRR(_, _, _)
+        | .BitOrRI(_, _, _)
+        | .BitXorRR(_, _, _)
+        | .ShlRR(_, _, _)
+        | .ShrRR(_, _, _)
+        | .UshrRR(_, _, _)
+        | .UshrRI(_, _, _)
+        | .NegR(_, _)
+        | .NotR(_, _)
+        | .BitNotR(_, _)
+        | .IncR(_)
+        | .DecR(_)
+        | .LtRR(_, _, _)
+        | .LeRR(_, _, _)
+        | .GtRR(_, _, _)
+        | .GeRR(_, _, _)
+        | .StrictEqRR(_, _, _)
+        | .StrictNeRR(_, _, _)
+        | .EqRR(_, _, _)
+        | .NeRR(_, _, _) => true
+        _ => false
+    }
+}
+
+priv fn check_general_ssa_math_call(
+    vm: web_js.Vm,
+    ch: web_js.Chunk,
+    op: web_js.RegOp,
+    mut math_regs: Set<u32>,
+    mut math_method_regs: Map<u32, str>,
+    mut math_methods_used: Set<str>,
+) -> bool {
+    match op {
+        .CallMethodR(dst, recv_r, ni, _, argc, _) => {
+            let du = dst.to_u32()
+            let ru = recv_r.to_u32()
+            let ru_is_math = math_regs.contains(ru)
+            let _ = math_regs.remove(du)
+            let _ = math_method_regs.remove(du)
+            if ru_is_math && ni.to_u64() < ch.names.len() {
+                let mn = ch.names[ni.to_u64()]
+                if is_supported_t2_math_method(mn, argc) && verify_builtin_proto_method(vm, "Math", mn) {
+                    math_methods_used.insert(mn.clone())
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+            let du = dst.to_u32()
+            let ru = recv_r.to_u32()
+            let cu = callee_r.to_u32()
+            let ru_is_math = math_regs.contains(ru)
+            let cu_mn = math_method_regs.get_cloned(cu)
+            let _ = math_regs.remove(du)
+            let _ = math_method_regs.remove(du)
+            if ru_is_math {
+                if cu_mn is .Some(mn) {
+                    if is_supported_t2_math_method(mn, argc) && verify_builtin_proto_method(vm, "Math", mn) {
+                        math_methods_used.insert(mn)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
 priv fn try_lower_general_ssa_fn(
     vm: web_js.Vm,
     cid: u64,
+    callee_env: web_js.EnvId,
     arg_samples: [web_js.NanVal],
 ) -> Option<LiveFnPlan> {
     if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() {
@@ -1172,49 +1307,45 @@ priv fn try_lower_general_ssa_fn(
 
     // 1. Opcode eligibility scan (any unsupported side-effect op bails to legacy/Tier-0).
     let mutates_objects = false
+    let uses_math = false
+    let math_regs: Set<u32> = Set.new()
+    let math_method_regs: Map<u32, str> = Map.new()
+    let math_methods_used: Set<str> = Set.new()
     let ic_obj_shapes: Map<u32, u64> = Map.new()
     for pc in 0u64..n_ops {
-        let ok = match rc.ops[pc] {
-            .LoadSmi(_, _)
-            | .LoadUndef(_)
-            | .LoadNull(_)
-            | .LoadBool(_, _)
-            | .Move(_, _)
-            | .CheckInit(_)
-            | .SetResult(_)
-            | .GuardLoopHoist(_, _)
-            | .GuardVarMut(_, _, _)
-            | .AddRR(_, _, _)
-            | .AddRI(_, _, _)
-            | .AddI32RR(_, _, _)
-            | .AddI32RI(_, _, _)
-            | .MulAddI32RI(_, _, _, _)
-            | .SubRR(_, _, _)
-            | .SubRI(_, _, _)
-            | .MulRR(_, _, _)
-            | .MulRI(_, _, _)
-            | .DivRR(_, _, _)
-            | .BitAndRR(_, _, _)
-            | .BitAndRI(_, _, _)
-            | .BitOrRR(_, _, _)
-            | .BitOrRI(_, _, _)
-            | .BitXorRR(_, _, _)
-            | .ShlRR(_, _, _)
-            | .ShrRR(_, _, _)
-            | .UshrRR(_, _, _)
-            | .UshrRI(_, _, _)
-            | .NegR(_, _)
-            | .NotR(_, _)
-            | .BitNotR(_, _)
-            | .IncR(_)
-            | .DecR(_)
-            | .LtRR(_, _, _)
-            | .LeRR(_, _, _)
-            | .StrictEqRR(_, _, _)
+        let op = rc.ops[pc]
+        let ok = if is_general_ssa_core_op(op) {
+            true
+        } else {
+            match op {
+            .LoadNull(_)
             | .ReturnR(_)
             | .ReturnUndef
             | .AddReturnR(_, _)
             | .NewObjectR(_) => true,
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let sm = math_regs.contains(su)
+                let smm = math_method_regs.get_cloned(su)
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if sm { math_regs.insert(du) }
+                if smm is .Some(mn) { math_method_regs.insert(du, mn) }
+                true
+            }
+            .GetVarR(dst, ni, _) => {
+                let du = dst.to_u32()
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "Math" {
+                    math_regs.insert(du)
+                    uses_math = true
+                    true
+                } else {
+                    false
+                }
+            }
             .LoadConst(_, ci) => {
                 let cidx = ci.to_u64()
                 cidx < rc.consts.len() && (rc.consts[cidx].is_smi() || rc.consts[cidx].is_number())
@@ -1229,17 +1360,26 @@ priv fn try_lower_general_ssa_fn(
             | .IncRJump(_, t)
             | .IncRLtRIJump(_, _, t)
             | .IncRLtRRJump(_, _, t) => t.to_u64() < n_ops,
-            .GetPropR(_, obj_r, _, ic_i) => {
+            .GetPropR(dst, obj_r, ni, ic_i) => {
+                let du = dst.to_u32()
                 let ou = obj_r.to_u32()
-                let ic_u = ic_i.to_u64()
-                let ok_p = ou < orig_regs
-                    && ic_u < rc.ics.len()
-                    && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP
-                    && rc.ics[ic_u].count == 1u8
-                if ok_p && !ic_obj_shapes.contains(ou) {
-                    ic_obj_shapes.insert(ou, rc.ics[ic_u].shape0.to_u64())
+                let ou_is_math = math_regs.contains(ou)
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if ou_is_math && ni.to_u64() < ch.names.len() {
+                    math_method_regs.insert(du, ch.names[ni.to_u64()].clone())
+                    true
+                } else {
+                    let ic_u = ic_i.to_u64()
+                    let ok_p = ou < orig_regs
+                        && ic_u < rc.ics.len()
+                        && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP
+                        && rc.ics[ic_u].count == 1u8
+                    if ok_p && !ic_obj_shapes.contains(ou) {
+                        ic_obj_shapes.insert(ou, rc.ics[ic_u].shape0.to_u64())
+                    }
+                    ok_p
                 }
-                ok_p
             }
             .SetPropR(obj_r, _, _, ic_i) => {
                 let ou = obj_r.to_u32()
@@ -1254,10 +1394,25 @@ priv fn try_lower_general_ssa_fn(
                 }
                 ok_p
             }
+            .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
+                check_general_ssa_math_call(vm, ch, op, mut math_regs, mut math_method_regs, mut math_methods_used)
+            }
             _ => false,
+            }
         }
         if !ok {
             return .None
+        }
+    }
+    let builtin_method_guards: Vec<(str, str)> = []
+    let global_binding_guards: Vec<(str, u64)> = []
+    if uses_math {
+        let .Some(m_raw) = verify_unshadowed_global_binding(vm, callee_env, "Math") else {
+            return .None
+        }
+        global_binding_guards.push(("Math", m_raw))
+        for mn in math_methods_used.items_view() {
+            builtin_method_guards.push(("Math", mn.clone()))
         }
     }
 
@@ -1319,9 +1474,11 @@ priv fn try_lower_general_ssa_fn(
     let empty_env_f64: Map<u16, (u32, u32)> = Map.new()
     let (src_h, ic_h) = hash_reg_chunk_code(rc, 0u64, n_ops)
     let fn_name = sanitize_t2_ident("live_fn_", ch.name, cid)
-    let .Some(t2) = lower_reg_chunk_to_t2fn(
+    let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
         fn_name,
         rc,
+        ch.names,
+        uses_math,
         0u64,
         n_ops - 1u64,
         n_ops,
@@ -1368,6 +1525,9 @@ priv fn try_lower_general_ssa_fn(
         is_self_recursive: false
         has_this_param: false
         returns_object: false
+        expected_proto_epoch: if uses_math { .Some(vm.heap.proto_epoch) } else { .None }
+        builtin_method_guards
+        global_binding_guards
     })
 }
 
@@ -1392,7 +1552,10 @@ pub fn lower_live_reg_fn(
     if lower_live_reg_fn_impl(vm, cid, callee_env, arg_samples, false, 0u64) is .Some(plan) {
         return .Some(plan)
     }
-    try_lower_general_ssa_fn(vm, cid, arg_samples)
+    if try_lower_general_ssa_fn(vm, cid, callee_env, arg_samples) is .Some(plan) {
+        return .Some(plan)
+    }
+    try_lower_str_transform_fn(vm, cid, callee_env, arg_samples)
 }
 
 /// Lower a monomorphic class/prototype method `RegChunk` (with `this_slot`) into a Tier-2 `FnSpec`
@@ -2027,13 +2190,13 @@ priv fn reg_op_io_regs(op: web_js.RegOp, mut reads: Set<u32>, mut writes: Set<u3
         .LoadSmi(d, _) | .LoadConst(d, _) | .LoadUndef(d) | .LoadNull(d) | .LoadBool(d, _) | .GetResult(d) => {
             let _ = writes.insert(d.to_u32())
         }
-        .Move(d, s) | .NegR(d, s) | .NotR(d, s) | .BitNotR(d, s) => {
+        .Move(d, s) | .NegR(d, s) | .NotR(d, s) | .BitNotR(d, s) | .PosR(d, s) => {
             let _ = reads.insert(s.to_u32())
             let _ = writes.insert(d.to_u32())
         }
         .AddRR(d, a, b) | .AddI32RR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) | .DivRR(d, a, b) | .RemRR(d, a, b)
         | .BitAndRR(d, a, b) | .BitOrRR(d, a, b) | .BitXorRR(d, a, b) | .ShlRR(d, a, b) | .ShrRR(d, a, b) | .UshrRR(d, a, b)
-        | .LtRR(d, a, b) | .LeRR(d, a, b) | .GtRR(d, a, b) | .GeRR(d, a, b) | .StrictEqRR(d, a, b) | .StrictNeRR(d, a, b) => {
+        | .LtRR(d, a, b) | .LeRR(d, a, b) | .GtRR(d, a, b) | .GeRR(d, a, b) | .StrictEqRR(d, a, b) | .StrictNeRR(d, a, b) | .EqRR(d, a, b) | .NeRR(d, a, b) => {
             let _ = reads.insert(a.to_u32())
             let _ = reads.insert(b.to_u32())
             let _ = writes.insert(d.to_u32())
@@ -2216,57 +2379,61 @@ priv fn try_lower_general_ssa_loop(
     let env_written_names: Set<u16> = Set.new()
     let reg_from_env_name: Map<u32, u16> = Map.new()
     let f64_written_env_names: Set<u16> = Set.new()
+    let uses_math = false
+    let math_regs: Set<u32> = Set.new()
+    let math_method_regs: Map<u32, str> = Map.new()
+    let math_methods_used: Set<str> = Set.new()
     for pc in header_pc..(backedge_pc + 1u64) {
         let op = rc.ops[pc]
         reg_op_io_regs(op, mut reads, mut writes)
-        let ok = match op {
-            .LoadSmi(_, _)
-            | .LoadUndef(_)
-            | .LoadBool(_, _)
-            | .Move(_, _)
-            | .CheckInit(_)
-            | .LoadUninit(_)
-            | .SetResult(_)
-            | .GuardLoopHoist(_, _)
-            | .GuardVarMut(_, _, _)
-            | .AddRR(_, _, _)
-            | .AddRI(_, _, _)
-            | .AddI32RR(_, _, _)
-            | .AddI32RI(_, _, _)
-            | .MulAddI32RI(_, _, _, _)
-            | .SubRR(_, _, _)
-            | .SubRI(_, _, _)
-            | .MulRR(_, _, _)
-            | .MulRI(_, _, _)
-            | .DivRR(_, _, _)
-            | .BitAndRR(_, _, _)
-            | .BitAndRI(_, _, _)
-            | .BitOrRR(_, _, _)
-            | .BitOrRI(_, _, _)
-            | .BitXorRR(_, _, _)
-            | .ShlRR(_, _, _)
-            | .ShrRR(_, _, _)
-            | .UshrRR(_, _, _)
-            | .UshrRI(_, _, _)
-            | .NegR(_, _)
-            | .NotR(_, _)
-            | .BitNotR(_, _)
-            | .IncR(_)
-            | .DecR(_)
-            | .LtRR(_, _, _)
-            | .LeRR(_, _, _)
-            | .StrictEqRR(_, _, _)
-            | .NewObjectR(_)
-            | .GetPropR(_, _, _, _)
+        let ok = if is_general_ssa_core_op(op) {
+            true
+        } else {
+            match op {
+            .NewObjectR(_)
             | .SetPropR(_, _, _, _)
             | .GetElemR(_, _, _) => true
-            .GetVarR(dst, ni, _) => {
-                if !seen_env_names.contains(ni) {
-                    seen_env_names.insert(ni)
-                    env_name_ids.push(ni)
-                }
-                reg_from_env_name.insert(dst.to_u32(), ni)
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let sm = math_regs.contains(su)
+                let smm = math_method_regs.get_cloned(su)
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if sm { math_regs.insert(du) }
+                if smm is .Some(mn) { math_method_regs.insert(du, mn) }
                 true
+            }
+            .GetPropR(dst, obj_r, ni, _) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let ou_is_math = math_regs.contains(ou)
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if ou_is_math && ni.to_u64() < ch.names.len() {
+                    math_method_regs.insert(du, ch.names[ni.to_u64()].clone())
+                }
+                true
+            }
+            .GetVarR(dst, ni, _) => {
+                let du = dst.to_u32()
+                let _ = math_regs.remove(du)
+                let _ = math_method_regs.remove(du)
+                if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "Math" {
+                    math_regs.insert(du)
+                    uses_math = true
+                    true
+                } else {
+                    if !seen_env_names.contains(ni) {
+                        seen_env_names.insert(ni)
+                        env_name_ids.push(ni)
+                    }
+                    reg_from_env_name.insert(du, ni)
+                    true
+                }
+            }
+            .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
+                check_general_ssa_math_call(vm, ch, op, mut math_regs, mut math_method_regs, mut math_methods_used)
             }
             .SetVarR(ni, _, _, _) => {
                 if !seen_env_names.contains(ni) {
@@ -2301,9 +2468,21 @@ priv fn try_lower_general_ssa_loop(
                 tu >= header_pc && tu <= exit_pc
             }
             _ => false
+            }
         }
         if !ok {
             return .None
+        }
+    }
+    let builtin_method_guards: Vec<(str, str)> = []
+    let global_binding_guards: Vec<(str, u64)> = []
+    if uses_math {
+        let .Some(m_raw) = verify_unshadowed_global_binding(vm, sess.cur_env, "Math") else {
+            return .None
+        }
+        global_binding_guards.push(("Math", m_raw))
+        for mn in math_methods_used.items_view() {
+            builtin_method_guards.push(("Math", mn.clone()))
         }
     }
 
@@ -2454,9 +2633,11 @@ priv fn try_lower_general_ssa_loop(
 
     let (src_h, ic_h) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
     let fn_name = "live_ssa_loop_${cid}_${header_pc}"
-    let .Some(t2) = lower_reg_chunk_to_t2fn(
+    let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
         fn_name,
         rc,
+        ch.names,
+        uses_math,
         header_pc,
         backedge_pc,
         exit_pc,
@@ -2530,6 +2711,8 @@ priv fn try_lower_general_ssa_loop(
         exit_pc
         num_regs: orig_regs
         kind
+        builtin_method_guards
+        global_binding_guards
     })
 }
 
@@ -6599,6 +6782,9 @@ priv fn try_lower_charcode_scan_loop(
     let str_var_name = ""
     let str_regs: Set<u32> = Set.new()
     let charcode_fn_regs: Set<u32> = Set.new()
+    let charat_fn_regs: Set<u32> = Set.new()
+    let charat_byte_regs: Set<u32> = Set.new()
+    let ascii1_consts: Map<u32, i32> = Map.new()
     let math_regs: Set<u32> = Set.new()
     let imul_fn_regs: Set<u32> = Set.new()
 
@@ -6644,6 +6830,7 @@ priv fn try_lower_charcode_scan_loop(
         if fwd_tgt_opt is .Some(merge_pc) {
             let has_cold_op = false
             let has_inner_tgt = false
+            let has_char_method = false
             for k in (pc + 1u64)..merge_pc {
                 if k > pc + 1u64 && jump_targets.contains(k) {
                     has_inner_tgt = true
@@ -6652,16 +6839,24 @@ priv fn try_lower_charcode_scan_loop(
                     .MakeClosureR(_, _) | .SetPropR(_, _, _, _) | .NewObjectR(_) | .ConstructR(_, _, _, _) | .CallR(_, _, _, _) => {
                         has_cold_op = true
                     }
+                    .CallMethodR(_, _, ni, _, _, _) => {
+                        if ni.to_u64() < ch.names.len() && (ch.names[ni.to_u64()] == "charAt" || ch.names[ni.to_u64()] == "charCodeAt") {
+                            has_char_method = true
+                        }
+                    }
                     .LoadConst(_, ci) => {
                         let cidx = ci.to_u64()
                         if cidx < rc.consts.len() && rc.consts[cidx].is_str() {
-                            has_cold_op = true
+                            let s = vm.heap.get_str(rc.consts[cidx].as_str())
+                            if !(is_ascii_str(s) && s.len() <= 1u64) {
+                                has_cold_op = true
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            if has_cold_op && !has_inner_tgt {
+            if has_cold_op && !has_inner_tgt && !has_char_method {
                 reg_op_io_regs(op, mut reads, mut writes)
                 cold_deopt_end.insert(pc + 1u64, merge_pc)
                 pc = merge_pc
@@ -6739,12 +6934,18 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = charcode_fn_regs.remove(du)
                 let _ = math_regs.remove(du)
                 let _ = imul_fn_regs.remove(du)
+                let _ = charat_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du)
+                let _ = ascii1_consts.remove(du)
                 if o_str {
                     if pname == "length" {
-                        saw_charcode_op = true
+                        // ok (require an actual charCodeAt/charAt read for saw_charcode_op)
                     } else if pname == "charCodeAt" {
                         if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
                         charcode_fn_regs.insert(du)
+                    } else if pname == "charAt" {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charAt") { return .None }
+                        charat_fn_regs.insert(du)
                     } else {
                         return .None
                     }
@@ -6767,7 +6968,14 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = charcode_fn_regs.remove(du)
                 let _ = math_regs.remove(du)
                 let _ = imul_fn_regs.remove(du)
+                let c_ca = charat_fn_regs.contains(cu)
+                let _ = charat_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du)
+                let _ = ascii1_consts.remove(du)
                 if r_str && c_cc && argc == 1u8 {
+                    saw_charcode_op = true
+                } else if r_str && c_ca && argc == 1u8 {
+                    charat_byte_regs.insert(du)
                     saw_charcode_op = true
                 } else if r_m && c_im && argc == 2u8 {
                     // Math.imul(a, b)
@@ -6785,8 +6993,15 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = charcode_fn_regs.remove(du)
                 let _ = math_regs.remove(du)
                 let _ = imul_fn_regs.remove(du)
+                let _ = charat_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du)
+                let _ = ascii1_consts.remove(du)
                 if r_str && pname == "charCodeAt" && argc == 1u8 {
                     if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    saw_charcode_op = true
+                } else if r_str && pname == "charAt" && argc == 1u8 {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charAt") { return .None }
+                    charat_byte_regs.insert(du)
                     saw_charcode_op = true
                 } else if r_m && pname == "imul" && argc == 2u8 {
                     if !verify_builtin_proto_method(vm, "Math", "imul") { return .None }
@@ -6796,12 +7011,23 @@ priv fn try_lower_charcode_scan_loop(
             }
             .LoadConst(d, ci) => {
                 let cidx = ci.to_u64()
-                if cidx >= rc.consts.len() || !rc.consts[cidx].is_smi() { return .None }
+                if cidx >= rc.consts.len() { return .None }
                 let du = d.to_u32()
                 let _ = str_regs.remove(du)
                 let _ = charcode_fn_regs.remove(du)
+                let _ = charat_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du)
+                let _ = ascii1_consts.remove(du)
                 let _ = math_regs.remove(du)
                 let _ = imul_fn_regs.remove(du)
+                let cv = rc.consts[cidx]
+                if cv.is_str() {
+                    let s = vm.heap.get_str(cv.as_str())
+                    if !is_ascii_str(s) || s.len() > 1u64 { return .None }
+                    ascii1_consts.insert(du, if s.len() == 1u64 { s.byte(0u64).to_i32() } else { -1i32 })
+                } else if !cv.is_smi() {
+                    return .None
+                }
             }
             .LoadSmi(d, _)
             | .AddRR(d, _, _)
@@ -6904,6 +7130,7 @@ priv fn try_lower_charcode_scan_loop(
 
     let cur_str: Set<u32> = Set.new()
     let cur_cc: Set<u32> = Set.new()
+    let cur_ca: Set<u32> = Set.new()
     let cur_math: Set<u32> = Set.new()
     let cur_imul: Set<u32> = Set.new()
     if str_local_reg is .Some(sr) { cur_str.insert(sr) }
@@ -6975,11 +7202,14 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = cur_cc.remove(du)
                 let _ = cur_math.remove(du)
                 let _ = cur_imul.remove(du)
+                let _ = cur_ca.remove(du)
                 if o_str {
                     if pname == "length" {
                         instrs.push(.EmitOp { op: .BytesLen { dst: du } })
                     } else if pname == "charCodeAt" {
                         cur_cc.insert(du)
+                    } else if pname == "charAt" {
+                        cur_ca.insert(du)
                     }
                 } else if o_m && pname == "imul" {
                     cur_imul.insert(du)
@@ -6997,8 +7227,12 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = cur_cc.remove(du)
                 let _ = cur_math.remove(du)
                 let _ = cur_imul.remove(du)
+                let c_ca = cur_ca.contains(cu)
+                let _ = cur_ca.remove(du)
                 if r_str && c_cc {
                     instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                } else if r_str && c_ca {
+                    instrs.push(.EmitOp { op: .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() } })
                 } else if r_m && c_im {
                     instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: arg_base.to_u32(), rhs: arg_base.to_u32() + 1u32 } })
                 }
@@ -7013,8 +7247,11 @@ priv fn try_lower_charcode_scan_loop(
                 let _ = cur_cc.remove(du)
                 let _ = cur_math.remove(du)
                 let _ = cur_imul.remove(du)
+                let _ = cur_ca.remove(du)
                 if r_str && pname == "charCodeAt" {
                     instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                } else if r_str && pname == "charAt" {
+                    instrs.push(.EmitOp { op: .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() } })
                 } else if r_m && pname == "imul" {
                     instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: arg_base.to_u32(), rhs: arg_base.to_u32() + 1u32 } })
                 }
@@ -7026,8 +7263,15 @@ priv fn try_lower_charcode_scan_loop(
             }
             .LoadConst(dst, ci) => {
                 let du = dst.to_u32()
-                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
-                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: rc.consts[ci.to_u64()].as_smi() } })
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_ca.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                let cv = rc.consts[ci.to_u64()]
+                if cv.is_str() {
+                    let s = vm.heap.get_str(cv.as_str())
+                    let bv = if s.len() == 1u64 { s.byte(0u64).to_i32() } else { -1i32 }
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: bv } })
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: cv.as_smi() } })
+                }
             }
             .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => {
@@ -7907,5 +8151,596 @@ priv fn try_lower_str_concat_loop(
             live_in_regs
             live_out_regs
         }
+    })
+}
+// ============================================================================
+// General ASCII String-Transform Function & Loop Lowerer (e.g. HTML escaping)
+// ============================================================================
+
+priv fn is_native_global_fn(vm: web_js.Vm, env: web_js.EnvId, name: str) -> Option<u64> {
+    let .Some(raw) = verify_unshadowed_global_binding(vm, env, name) else { return .None }
+    let nv = web_js.NanVal { raw }
+    if !nv.is_fn() { return .None }
+    let fidx = nv.raw.to_u32().to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return .None }
+    if vm.heap.functions[fidx].native_id == 0u32 || vm.heap.functions[fidx].name != name { return .None }
+    .Some(raw)
+}
+
+/// Lower a pure single-string ASCII transform function (e.g. `escHtml` / `escapeHtml`)
+/// that iterates over an ASCII input string with `charAt`/`charCodeAt`/`length`,
+/// branches on 1-byte ASCII character comparisons, and builds an ASCII output string in `sb0`.
+priv fn try_lower_str_transform_fn(
+    vm: web_js.Vm,
+    cid: u64,
+    callee_env: web_js.EnvId,
+    arg_samples: [web_js.NanVal],
+) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() || rc.num_params != 1u64 {
+        return .None
+    }
+    if arg_samples.is_empty() || !arg_samples[0].is_str() {
+        return .None
+    }
+    let orig_regs = rc.num_regs.to_u32()
+    if orig_regs == 0u32 || orig_regs > 120u32 { return .None }
+
+    let tmp_imm0 = orig_regs
+    let tmp_cmp = orig_regs + 1u32
+    let ascii_flag_reg = orig_regs + 2u32
+    let total_regs = orig_regs + 4u32
+    if total_regs > MAX_REGS { return .None }
+
+    // Pass 1: abstractly trace registers & validate single-owner `sb0` + pure ASCII ops.
+    let str_regs: Set<u32> = Set.new()
+    str_regs.insert(0u32)
+    let str_ctor_regs: Set<u32> = Set.new()
+    let charat_fn_regs: Set<u32> = Set.new()
+    let charcode_fn_regs: Set<u32> = Set.new()
+    let charat_byte_regs: Set<u32> = Set.new()
+    let ascii_lits: Map<u32, str> = Map.new()
+    let buf_regs: Set<u32> = Set.new()
+    let out_local_reg: Option<u32> = .None
+    let saw_char_read = false
+    let saw_strbuf_append = false
+    let uses_string_ctor = false
+    let uses_charat = false
+    let uses_charcode = false
+
+    for pc in 0u64..n_ops {
+        let op = rc.ops[pc]
+        match op {
+            .LoadUninit(_) | .CheckInit(_) | .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .SetResult(_) => {}
+            .GetVarR(dst, ni, _) => {
+                let du = dst.to_u32()
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "String" {
+                    str_ctor_regs.insert(du)
+                    uses_string_ctor = true
+                } else {
+                    return .None
+                }
+            }
+            .CallR(dst, callee_r, arg_base, argc) => {
+                let du = dst.to_u32()
+                let cu = callee_r.to_u32()
+                let au = arg_base.to_u32()
+                if argc != 1u8 || !str_ctor_regs.contains(cu) || !str_regs.contains(au) {
+                    return .None
+                }
+                let _ = str_ctor_regs.remove(du); let _ = charat_fn_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du); let _ = charat_byte_regs.remove(du)
+                let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                str_regs.insert(du)
+            }
+            .CallVarR(dst, ni, arg_base, argc, _) => {
+                let du = dst.to_u32()
+                let au = arg_base.to_u32()
+                if argc != 1u8 || ni.to_u64() >= ch.names.len() || ch.names[ni.to_u64()] != "String" || !str_regs.contains(au) {
+                    return .None
+                }
+                uses_string_ctor = true
+                let _ = str_ctor_regs.remove(du); let _ = charat_fn_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du); let _ = charat_byte_regs.remove(du)
+                let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                str_regs.insert(du)
+            }
+            .LoadConst(dst, ci) => {
+                let du = dst.to_u32()
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() { return .None }
+                let cv = rc.consts[cidx]
+                if cv.is_str() {
+                    let s = vm.heap.get_str(cv.as_str())
+                    if !is_ascii_str(s) { return .None }
+                    if s.is_empty() && du < rc.num_locals.to_u32() {
+                        if out_local_reg is .Some(prev) && prev != du { return .None }
+                        out_local_reg = .Some(du)
+                        buf_regs.insert(du)
+                    } else {
+                        ascii_lits.insert(du, s)
+                    }
+                } else if !cv.is_smi() {
+                    return .None
+                }
+            }
+            .Move(dst, src) => {
+                let du = dst.to_u32()
+                let su = src.to_u32()
+                let s_str = str_regs.contains(su)
+                let s_ctor = str_ctor_regs.contains(su)
+                let s_ca = charat_fn_regs.contains(su)
+                let s_cc = charcode_fn_regs.contains(su)
+                let s_cb = charat_byte_regs.contains(su)
+                let s_lit = ascii_lits.get_cloned(su)
+                let s_buf = buf_regs.contains(su)
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if s_str { str_regs.insert(du) }
+                else if s_ctor { str_ctor_regs.insert(du) }
+                else if s_ca { charat_fn_regs.insert(du) }
+                else if s_cc { charcode_fn_regs.insert(du) }
+                else if s_cb { charat_byte_regs.insert(du) }
+                else if s_buf {
+                    if du < rc.num_locals.to_u32() {
+                        if out_local_reg is .Some(prev) && prev != du { return .None }
+                        out_local_reg = .Some(du)
+                    }
+                    buf_regs.insert(du)
+                } else if s_lit is .Some(lit) {
+                    if lit.is_empty() && du < rc.num_locals.to_u32() {
+                        if out_local_reg is .Some(prev) && prev != du { return .None }
+                        out_local_reg = .Some(du)
+                        buf_regs.insert(du)
+                    } else {
+                        ascii_lits.insert(du, lit)
+                    }
+                }
+            }
+            .GetPropR(dst, obj_r, ni, ic_i) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let ou_is_str = str_regs.contains(ou)
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if !ou_is_str || ni.to_u64() >= ch.names.len() { return .None }
+                let pn = ch.names[ni.to_u64()]
+                if pn == "length" {
+                    // ok
+                } else if pn == "charAt" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charAt") { return .None }
+                    charat_fn_regs.insert(du)
+                    uses_charat = true
+                } else if pn == "charCodeAt" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    charcode_fn_regs.insert(du)
+                    uses_charcode = true
+                } else {
+                    return .None
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let ru_is_str = str_regs.contains(ru)
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if !ru_is_str || argc != 1u8 || ni.to_u64() >= ch.names.len() { return .None }
+                let pn = ch.names[ni.to_u64()]
+                if pn == "charAt" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charAt") { return .None }
+                    charat_byte_regs.insert(du)
+                    saw_char_read = true
+                    uses_charat = true
+                } else if pn == "charCodeAt" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    saw_char_read = true
+                    uses_charcode = true
+                } else {
+                    return .None
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let ru_is_str = str_regs.contains(ru)
+                let is_ca = charat_fn_regs.contains(cu)
+                let is_cc = charcode_fn_regs.contains(cu)
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if !ru_is_str || argc != 1u8 { return .None }
+                if is_ca {
+                    charat_byte_regs.insert(du)
+                    saw_char_read = true
+                } else if is_cc {
+                    saw_char_read = true
+                } else {
+                    return .None
+                }
+            }
+            .AddRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_buf = buf_regs.contains(au)
+                let b_lit = ascii_lits.contains(bu)
+                let b_cb = charat_byte_regs.contains(bu)
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+                if a_buf && (b_lit || b_cb) {
+                    buf_regs.insert(du)
+                    saw_strbuf_append = true
+                } else if a_buf || buf_regs.contains(bu) || ascii_lits.contains(au) || b_lit || charat_byte_regs.contains(au) || b_cb {
+                    return .None
+                }
+            }
+            .StrictEqRR(dst, a, b) | .StrictNeRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                if ascii_lits.get_view(au) is .Some(la) && la.len() > 1u64 { return .None }
+                if ascii_lits.get_view(bu) is .Some(lb) && lb.len() > 1u64 { return .None }
+                if buf_regs.contains(au) || buf_regs.contains(bu) || str_regs.contains(au) || str_regs.contains(bu) {
+                    return .None
+                }
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+            }
+            .LoadSmi(d, _)
+            | .AddRI(d, _, _)
+            | .SubRR(d, _, _)
+            | .SubRI(d, _, _)
+            | .LtRR(d, _, _)
+            | .LeRR(d, _, _)
+            | .GtRR(d, _, _)
+            | .GeRR(d, _, _)
+            | .NotR(d, _) => {
+                let du = d.to_u32()
+                let _ = str_regs.remove(du); let _ = str_ctor_regs.remove(du)
+                let _ = charat_fn_regs.remove(du); let _ = charcode_fn_regs.remove(du)
+                let _ = charat_byte_regs.remove(du); let _ = ascii_lits.remove(du); let _ = buf_regs.remove(du)
+            }
+            .IncR(_) | .DecR(_) => {}
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                if t.to_u64() >= n_ops { return .None }
+            }
+            .ReturnR(r) => {
+                if !buf_regs.contains(r.to_u32()) { return .None }
+            }
+            .ReturnUndef => {
+                if pc + 1u64 != n_ops { return .None }
+            }
+            _ => return .None
+        }
+    }
+
+    if !saw_char_read || !saw_strbuf_append || out_local_reg.is_none() {
+        return .None
+    }
+
+    let builtin_method_guards: Vec<(str, str)> = []
+    let global_binding_guards: Vec<(str, u64)> = []
+    if uses_string_ctor {
+        let .Some(sraw) = is_native_global_fn(vm, callee_env, "String") else { return .None }
+        global_binding_guards.push(("String", sraw))
+    }
+    if uses_charat {
+        builtin_method_guards.push(("String", "charAt"))
+    }
+    if uses_charcode {
+        builtin_method_guards.push(("String", "charCodeAt"))
+    }
+
+    // Pass 2: emit RegInstr snapshot using `LoadCharAtByte` + `StrBuf*` + `StrBufWriteBytesToSlots`.
+    let ic_guards: Vec<IcGuard> = [IcGuard { kind: .Int32, reg: ascii_flag_reg, deopt_pc: 0u32 }]
+    let instrs: Vec<RegInstr> = [
+        .EmitOp { op: .UnboxInt32 { dst: ascii_flag_reg, src: ascii_flag_reg, deopt_pc: 0u32 } },
+        .EmitOp { op: .GuardAscii { flag_reg: ascii_flag_reg, deopt_pc: 0u32 } },
+        .EmitOp { op: .StrBufClear { buf_id: 0u32 } },
+    ]
+
+    let cur_str: Set<u32> = Set.new()
+    cur_str.insert(0u32)
+    let cur_ctor: Set<u32> = Set.new()
+    let cur_ca_fn: Set<u32> = Set.new()
+    let cur_cc_fn: Set<u32> = Set.new()
+    let cur_cb: Set<u32> = Set.new()
+    let cur_lits: Map<u32, str> = Map.new()
+    let cur_buf: Set<u32> = Set.new()
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(n_ops + 1u64)
+
+    for pc in 0u64..n_ops {
+        orig_to_snap.push(instrs.len().to_u32())
+        let pc32 = pc.to_u32()
+        match rc.ops[pc] {
+            .LoadUninit(_) | .CheckInit(_) | .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .SetResult(_) => {}
+            .GetVarR(dst, _, _) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_ca_fn.remove(du); let _ = cur_cc_fn.remove(du)
+                let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                cur_ctor.insert(du)
+            }
+            .CallR(dst, _, _, _) | .CallVarR(dst, _, _, _, _) => {
+                let du = dst.to_u32()
+                let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du); let _ = cur_cc_fn.remove(du)
+                let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                cur_str.insert(du)
+            }
+            .LoadConst(dst, ci) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                let cv = rc.consts[ci.to_u64()]
+                if cv.is_str() {
+                    let s = vm.heap.get_str(cv.as_str())
+                    if s.is_empty() && out_local_reg == .Some(du) {
+                        cur_buf.insert(du)
+                        instrs.push(.EmitOp { op: .StrBufClear { buf_id: 0u32 } })
+                    } else {
+                        cur_lits.insert(du, s)
+                    }
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: cv.as_smi() } })
+                }
+            }
+            .Move(dst, src) => {
+                let du = dst.to_u32()
+                let su = src.to_u32()
+                let s_str = cur_str.contains(su)
+                let s_ctor = cur_ctor.contains(su)
+                let s_ca = cur_ca_fn.contains(su)
+                let s_cc = cur_cc_fn.contains(su)
+                let s_cb = cur_cb.contains(su)
+                let s_lit = cur_lits.get_cloned(su)
+                let s_buf = cur_buf.contains(su)
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                if s_str { cur_str.insert(du) }
+                else if s_ctor { cur_ctor.insert(du) }
+                else if s_ca { cur_ca_fn.insert(du) }
+                else if s_cc { cur_cc_fn.insert(du) }
+                else if s_cb {
+                    cur_cb.insert(du)
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                } else if s_buf {
+                    cur_buf.insert(du)
+                } else if s_lit is .Some(lit) {
+                    if lit.is_empty() && out_local_reg == .Some(du) {
+                        cur_buf.insert(du)
+                        instrs.push(.EmitOp { op: .StrBufClear { buf_id: 0u32 } })
+                    } else {
+                        cur_lits.insert(du, lit)
+                    }
+                } else {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                }
+            }
+            .GetPropR(dst, _, ni, _) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                let pn = ch.names[ni.to_u64()]
+                if pn == "length" {
+                    instrs.push(.EmitOp { op: .BytesLen { dst: du } })
+                } else if pn == "charAt" {
+                    cur_ca_fn.insert(du)
+                } else if pn == "charCodeAt" {
+                    cur_cc_fn.insert(du)
+                }
+            }
+            .CallMethodR(dst, _, ni, arg_base, _, _) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                let pn = ch.names[ni.to_u64()]
+                if pn == "charAt" {
+                    cur_cb.insert(du)
+                    instrs.push(.EmitOp { op: .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() } })
+                } else {
+                    instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                }
+            }
+            .CallBoundR(dst, _, callee_r, arg_base, _) => {
+                let du = dst.to_u32()
+                let is_ca = cur_ca_fn.contains(callee_r.to_u32())
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                if is_ca {
+                    cur_cb.insert(du)
+                    instrs.push(.EmitOp { op: .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() } })
+                } else {
+                    instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                }
+            }
+            .AddRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_buf = cur_buf.contains(au)
+                let b_lit = cur_lits.get_cloned(bu)
+                let b_cb = cur_cb.contains(bu)
+                let _ = cur_str.remove(du); let _ = cur_ctor.remove(du); let _ = cur_ca_fn.remove(du)
+                let _ = cur_cc_fn.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                if a_buf {
+                    cur_buf.insert(du)
+                    if b_lit is .Some(lit) {
+                        instrs.push(.EmitOp { op: .StrBufPushLit { buf_id: 0u32, lit } })
+                    } else if b_cb {
+                        instrs.push(.EmitOp { op: .StrBufPushByte { buf_id: 0u32, byte_reg: bu } })
+                    }
+                } else {
+                    instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                }
+            }
+            .StrictEqRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let lhs_r = if cur_lits.get_view(au) is .Some(la) {
+                    let bv = if la.len() == 1u64 { la.byte(0u64).to_i32() } else { -1i32 }
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: bv } })
+                    tmp_imm0
+                } else { au }
+                let rhs_r = if cur_lits.get_view(bu) is .Some(lb) {
+                    let bv = if lb.len() == 1u64 { lb.byte(0u64).to_i32() } else { -1i32 }
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: bv } })
+                    tmp_imm0
+                } else { bu }
+                let _ = cur_str.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                instrs.push(.EmitOp { op: .EqI32 { dst: du, lhs: lhs_r, rhs: rhs_r } })
+            }
+            .StrictNeRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let lhs_r = if cur_lits.get_view(au) is .Some(la) {
+                    let bv = if la.len() == 1u64 { la.byte(0u64).to_i32() } else { -1i32 }
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: bv } })
+                    tmp_imm0
+                } else { au }
+                let rhs_r = if cur_lits.get_view(bu) is .Some(lb) {
+                    let bv = if lb.len() == 1u64 { lb.byte(0u64).to_i32() } else { -1i32 }
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: bv } })
+                    tmp_imm0
+                } else { bu }
+                let _ = cur_str.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                instrs.push(.EmitOp { op: .NeI32 { dst: du, lhs: lhs_r, rhs: rhs_r } })
+            }
+            .LoadSmi(dst, iv) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cb.remove(du); let _ = cur_lits.remove(du); let _ = cur_buf.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: iv } })
+            }
+            .AddRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .SubRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .SubRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .LtRR(dst, a, b) => instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .LeRR(dst, a, b) => instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .GtRR(dst, a, b) => instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() } })
+            .GeRR(dst, a, b) => instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() } })
+            .NotR(dst, src) => instrs.push(.EmitOp { op: .NotI32 { dst: dst.to_u32(), src: src.to_u32() } })
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => instrs.push(.Jump { target_pc: t })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: t })
+            .JumpIfTrue(c, t) => instrs.push(.JumpIfTrue { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: t })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .StrictEqRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: t })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfTrue { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfTrue { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: t })
+            }
+            .ReturnR(_) => {
+                instrs.push(.EmitOp { op: .StrBufWriteBytesToSlots { buf_id: 0u32, base_offset: 0u32, deopt_pc: 0u32 } })
+                instrs.push(.Return { reg: ascii_flag_reg, kind: .Int32 })
+            }
+            _ => {}
+        }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    instrs.push(.EmitOp { op: .StrBufWriteBytesToSlots { buf_id: 0u32, base_offset: 0u32, deopt_pc: 0u32 } })
+    instrs.push(.Return { reg: ascii_flag_reg, kind: .Int32 })
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("strxf_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ 0x57AF_C001u64
+    }
+    let spec_res = try lower_reg_chunk(snap)
+    let .Ok(spec) = move spec_res else { return .None }
+    if (try verify_fn(spec)).is_err() { return .None }
+
+    .Some(LiveFnPlan {
+        spec
+        cid
+        num_regs: orig_regs
+        num_params: 1u32
+        obj_param_regs: []
+        mutates_objects: false
+        is_self_recursive: false
+        has_this_param: false
+        returns_object: false
+        expected_proto_epoch: .Some(vm.heap.proto_epoch)
+        builtin_method_guards
+        global_binding_guards
+        str_transform_param: .Some(0u32)
+        str_transform_ascii_flag: ascii_flag_reg
     })
 }

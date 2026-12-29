@@ -1205,3 +1205,131 @@ test "Verify differential: analyze_av + apply_av_rewrites + plan_vectorize_t2fn 
         d.ssa_valid && d.vec_stats.vectorized_loops >= 1u32 && !d.encoded_plans.is_empty()
     }
 }
+test "Verify property: Wave-3 AV transfer functions are sound (rem_i32, abs, min/max, clz32, bit_nonneg)" {
+    verify.property(verify.TrialOptions {
+        name: "aot_av_wave3_sound"
+        seed: 0xA073_0008u64
+        trials: 300u64
+        shrink_replays: 32u64
+    }) { mut t =>
+        let a_lo = -5000i64 + t.pick(10001u64).to_i64()
+        let a_hi = a_lo + t.pick((5000i64 - a_lo + 1i64).to_u64()).to_i64()
+        let b_lo = 1i64 + t.pick(500u64).to_i64()
+        let b_hi = b_lo + t.pick((500i64 - b_lo + 1i64).to_u64()).to_i64()
+        let a = a_lo + t.pick((a_hi - a_lo + 1i64).to_u64()).to_i64()
+        let b = b_lo + t.pick((b_hi - b_lo + 1i64).to_u64()).to_i64()
+        let av_a = AV { lo: bound_from_i64(a_lo), hi: bound_from_i64(a_hi), int: true, nan: false, nz: false, und: false, t: false, f: false }
+        let av_b = AV { lo: bound_from_i64(b_lo), hi: bound_from_i64(b_hi), int: true, nan: false, nz: false, und: false, t: false, f: false }
+
+        let rem_av = av_rem_i32(av_a, av_b)
+        let rem_c = (a.to_i32() % b.to_i32()).to_f64()
+        let abs_av = av_abs_exact(av_a)
+        let abs_c = std.f64.abs(a.to_f64())
+        let min_av = av_min_exact(av_a, av_b)
+        let min_c = if a < b { a.to_f64() } else { b.to_f64() }
+        let max_av = av_max_exact(av_a, av_b)
+        let max_c = if a > b { a.to_f64() } else { b.to_f64() }
+        let clz_av = av_clz32()
+        let clz_c = std.u32.leading_zeros(a.to_i32().cast_unsigned()).to_f64()
+        let bit_av = av_bit_nonneg(av_abs_exact(av_a), av_b)
+        let bit_c = ((std.i64.abs(a).to_i32().cast_unsigned() | b.to_i32().cast_unsigned()).cast_signed()).to_f64()
+
+        bound_le(rem_av.lo, bound_finite(rem_c)) && bound_le(bound_finite(rem_c), rem_av.hi)
+            && bound_le(abs_av.lo, bound_finite(abs_c)) && bound_le(bound_finite(abs_c), abs_av.hi)
+            && bound_le(min_av.lo, bound_finite(min_c)) && bound_le(bound_finite(min_c), min_av.hi)
+            && bound_le(max_av.lo, bound_finite(max_c)) && bound_le(bound_finite(max_c), max_av.hi)
+            && bound_le(clz_av.lo, bound_finite(clz_c)) && bound_le(bound_finite(clz_c), clz_av.hi)
+            && bound_le(bit_av.lo, bound_finite(bit_c)) && bound_le(bound_finite(bit_c), bit_av.hi)
+    }
+}
+
+test "Verify property: Wave-3 AV eliminates RemI32Ovf checks and hoists pure loop invariants" {
+    let f = T2Fn {
+        name: "av_rem_licm"
+        blocks: [
+            T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 1u32, phis: [], ops: [], term: .Jump { target: 2u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 2u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 3u32, phis: [], ops: [], term: .Return { val: 0u32, repr: .I32 }, frame_state_deopt_id: .None }
+        ]
+        entry: 0u32
+        values: []
+        deopt_table: []
+        osr_sites: []
+        vec_plans: []
+        arg_count: 1u32
+        orig_reg_count: 4u32
+        source_hash: 0x3300_0001u64
+        feedback_hash: 0x3300_0002u64
+    }
+    let zero = t2_add_val(mut f, .I32, .ConstI32 { val: 0i32 }, 0u32, .None)
+    let lim = t2_add_val(mut f, .I32, .ConstI32 { val: 100i32 }, 0u32, .None)
+    let p_n = t2_add_val(mut f, .I32, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+    f.blocks[0].ops = [zero, lim, p_n]
+
+    let i_phi = t2_add_val(mut f, .I32, .Phi { inputs: [(0u32, zero)] }, 1u32, .Some(1u32))
+    let acc_phi = t2_add_val(mut f, .I32, .Phi { inputs: [(0u32, zero)] }, 1u32, .Some(2u32))
+    f.blocks[1].phis = [i_phi, acc_phi]
+    let inv_ten = t2_add_val(mut f, .I32, .ConstI32 { val: 10i32 }, 1u32, .None)
+    let inv_k = t2_add_val(mut f, .I32, .MulI32Wrap { lhs: p_n, rhs: inv_ten }, 1u32, .None)
+    let cmp = t2_add_val(mut f, .I32, .LtI32 { lhs: i_phi, rhs: lim }, 1u32, .None)
+    f.blocks[1].ops = [inv_ten, inv_k, cmp]
+    f.blocks[1].term = .Branch { cond: cmp, then_bb: 2u32, else_bb: 3u32 }
+
+    let did = t2_add_deopt(mut f, 2u32, .Eager, [], false)
+    let rem_v = t2_add_val(mut f, .I32, .RemI32Ovf { lhs: i_phi, rhs: inv_ten, deopt_id: did }, 2u32, .None)
+    let acc_next = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: acc_phi, rhs: rem_v }, 2u32, .Some(2u32))
+    let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 2u32, .None)
+    let i_next = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: i_phi, rhs: one, deopt_id: did }, 2u32, .Some(1u32))
+    f.blocks[2].ops = [rem_v, acc_next, one, i_next]
+    f.blocks[2].term = .Jump { target: 1u32 }
+    f.values[i_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, i_next)] }
+    f.values[acc_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, acc_next)] }
+    f.blocks[3].term = .Return { val: acc_phi, repr: .I32 }
+
+    assert (try verify_t2fn(f)).is_ok()
+    let av = analyze_av(f)
+    let stats = apply_av_rewrites(mut f, av)
+    assert stats.eliminated_ovf_checks >= 2u32
+    assert stats.hoisted_invariants >= 2u32
+    assert f.values[rem_v.to_u64()].op is .RemI32Unchecked { .. }
+    assert (try verify_t2fn(f)).is_ok()
+}
+test "Wave 3: lower_live_reg_fn lowers RemRR/cmp, Math.* builtins, and escHtml cleanly" {
+    let cases: Vec<(str, str, Vec<web_js.NanVal>)> = [
+        ("score", "function score(n) { let s = 0; for (let i = 0; i < n; i++) { const r = i % 13; if (r >= 7 && r !== 10) s = (s + (+r)) | 0; else if (r > 2) s = (s + r * 2) | 0; } return s; } score(20);", [web_js.NanVal.from_smi(20i32)]),
+        ("pred", "function pred(a, b) { return a >= 10 && b !== 0 && a > b; } pred(12, 3);", [web_js.NanVal.from_smi(12i32), web_js.NanVal.from_smi(3i32)]),
+        ("fcmp", "function fcmp(a, b) { let r = 0; if (a < b) r += 1; if (a <= b) r += 2; if (a > b) r += 4; if (a >= b) r += 8; if (a === b) r += 16; if (a !== b) r += 32; if (!a) r += 64; return r; } fcmp(1.2, 1.8);", [web_js.NanVal.from_f64(1.2), web_js.NanVal.from_f64(1.8)]),
+        ("fmin2", "function fmin2(a, b) { return Math.min(a, b); } fmin2(1.5, 2.5);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(2.5)]),
+        ("fminmax", "function fminmax(a, b) { return Math.min(a, b) + Math.max(a, b) + Math.abs(a - b) + Math.floor(a) + Math.ceil(b) + Math.trunc(a - b) + Math.sqrt(Math.abs(a + b)); } fminmax(1.5, 3.25);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(3.25)]),
+        ("fl", "function fl(x) { return Math.floor(x); } fl(1.75);", [web_js.NanVal.from_f64(1.75)]),
+        ("mathKernel", "function mathKernel(x, y) { const h = Math.imul(x ^ 0x9e3779b9, 16777619); const a = Math.abs(x - y); const lo = Math.min(a, 50); const hi = Math.max(lo, 5); const c = Math.clz32(h); const f = Math.floor(Math.sqrt(hi * 2.5)) + Math.ceil(y * 0.25) + Math.trunc(-3.7); return (h + hi + c + f) | 0; } mathKernel(10, 3);", [web_js.NanVal.from_smi(10i32), web_js.NanVal.from_smi(3i32)]),
+        ("escHtml", "function escHtml(s) { const str = String(s); let out = ''; for (let i = 0; i < str.length; i++) { const c = str.charAt(i); if (c === '&') out += '&amp;'; else if (c === '<') out += '&lt;'; else if (c === '>') out += '&gt;'; else if (c === '\"') out += '&quot;'; else out += c; } return out; } escHtml('<a>');", []),
+    ]
+    let failed: Vec<str> = []
+    for (label, src, raw_samples) in cases {
+        let vm = web_js.Vm.new()
+        let .Ok(_) = try vm.eval_standalone(src) else {
+            failed.push("eval:$label")
+            continue
+        }
+        let found_cid: Option<u64> = .None
+        for ci in 0u64..vm.chunks.len() {
+            if vm.chunks[ci].name == label { found_cid = .Some(ci) }
+        }
+        let .Some(cid) = found_cid else {
+            failed.push("chunk:$label")
+            continue
+        }
+        let samples: Vec<web_js.NanVal> = []
+        if label == "escHtml" {
+            samples.push(web_js.NanVal.from_str(vm.heap.alloc_str("<a>")))
+        } else {
+            for s in raw_samples { samples.push(s) }
+        }
+        if lower_live_reg_fn(vm, cid, vm.global_env_id(), samples) is .None {
+            failed.push("lower:$label")
+        }
+    }
+    assert failed.is_empty()
+}
