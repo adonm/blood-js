@@ -421,6 +421,153 @@ priv fn FuncLowerCtx.pop_n(mut ctx: FuncLowerCtx, n: u64) -> Vec<AotVal> fails {
 // Pre-scan for dominant SIMD lane flavor (`f64x2`, `f32x4`, `i32x4`, `Generic`)
 // ---------------------------------------------------------------------------
 
+priv fn aot_mem_expr(mem_idx: u32) -> str {
+    if mem_idx == 0u32 {
+        "inst.mem"
+    } else {
+        "inst.extra_mems[${mem_idx - 1u32}u64]"
+    }
+}
+
+priv fn aot_mem_max_expr(mem_idx: u32) -> str {
+    if mem_idx == 0u32 {
+        "inst.mem_max_pages"
+    } else {
+        "inst.extra_mem_max_pages[${mem_idx - 1u32}u64]"
+    }
+}
+
+priv fn build_aot_direct_call_expr(
+    mut ctx: FuncLowerCtx,
+    fidx: u32,
+    c_ft: FuncType,
+    args: [AotVal],
+    metas: [FuncMeta],
+    imported_funcs: u32,
+) -> str {
+    ctx.uses_calls = true
+    if fidx < imported_funcs {
+        ctx.uses_host = true
+        let call_args = std.bytes.Bytes.with_capacity(64)
+        call_args.push_str("host")
+        for k in 0..args.len() {
+            call_args.push_str(", ")
+            let a_expr = if c_ft.params[k].is_v128() {
+                coerce_v128_expr(args[k], .Generic)
+            } else {
+                args[k].expr.clone()
+            }
+            call_args.push_str(a_expr)
+        }
+        return "wasm_import_$fidx(${call_args.into_str_lossy()})?"
+    }
+    let c_local = (fidx - imported_funcs).to_u64()
+    let c_meta = metas[c_local]
+    let call_args = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    if c_meta.uses_inst {
+        ctx.uses_inst = true
+        call_args.push_str("mut inst")
+        first = false
+    }
+    if c_meta.uses_depth {
+        if !first { call_args.push_str(", ") }
+        call_args.push_str("depth + 1u32")
+        first = false
+    }
+    if c_meta.uses_host {
+        ctx.uses_host = true
+        if !first { call_args.push_str(", ") }
+        call_args.push_str("host")
+        first = false
+    }
+    for k in 0..args.len() {
+        if !first { call_args.push_str(", ") }
+        let a_expr = if c_ft.params[k].is_v128() {
+            coerce_v128_expr(args[k], .Generic)
+        } else {
+            args[k].expr.clone()
+        }
+        call_args.push_str(a_expr)
+        first = false
+    }
+    let qmark = if c_meta.can_trap { "?" } else { "" }
+    "wasm_fn_$c_local(${call_args.into_str_lossy()})$qmark"
+}
+
+priv fn build_aot_indirect_call_expr(
+    mut ctx: FuncLowerCtx,
+    type_idx: u32,
+    table_idx: u32,
+    elem_expr: str,
+    c_ft: FuncType,
+    args: [AotVal],
+    imported_funcs: u32,
+) -> str {
+    ctx.uses_inst = true
+    ctx.uses_calls = true
+    let call_args = std.bytes.Bytes.with_capacity(64)
+    call_args.push_str("mut inst, depth + 1u32")
+    if imported_funcs > 0u32 {
+        ctx.uses_host = true
+        call_args.push_str(", host")
+    }
+    call_args.push_str(", ${table_idx}u64, $elem_expr")
+    for k in 0..args.len() {
+        call_args.push_str(", ")
+        let a_expr = if c_ft.params[k].is_v128() {
+            coerce_v128_expr(args[k], .Generic)
+        } else {
+            args[k].expr.clone()
+        }
+        call_args.push_str(a_expr)
+    }
+    "wasm_call_indirect_t$type_idx(${call_args.into_str_lossy()})?"
+}
+
+priv fn finish_aot_call(mut ctx: FuncLowerCtx, c_ft: FuncType, call_expr: str) {
+    if c_ft.results.is_empty() {
+        ctx.emit_stmt(call_expr)
+    } else if c_ft.results.len() == 1 {
+        let rt = c_ft.results[0]
+        ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
+    } else {
+        let tid = ctx.tmp_id
+        ctx.tmp_id += 1
+        ctx.emit_stmt("let t$tid = $call_expr")
+        for k in 0..c_ft.results.len() {
+            ctx.push_val(AotVal {
+                expr: "t$tid.$k",
+                ty: c_ft.results[k],
+                flavor: .Generic,
+                mut_local: .None,
+                mut_slot: .None,
+            })
+        }
+    }
+}
+
+priv fn finish_aot_tail_call(mut ctx: FuncLowerCtx, c_ft: FuncType, call_expr: str) {
+    if c_ft.results.is_empty() {
+        ctx.emit_stmt(call_expr)
+        ctx.set_term(.Return([]))
+    } else if c_ft.results.len() == 1 {
+        ctx.set_term(.Return([call_expr.clone()]))
+    } else {
+        let tid = ctx.tmp_id
+        ctx.tmp_id += 1
+        ctx.emit_stmt("let t$tid = $call_expr")
+        let ret_exprs: Vec<str> = Vec.with_capacity(c_ft.results.len())
+        for k in 0..c_ft.results.len() {
+            ret_exprs.push("t$tid.$k")
+        }
+        ctx.set_term(.Return(move ret_exprs))
+    }
+    let top = ctx.ctrls.len() - 1
+    ctx.ctrls[top].unreachable = true
+    ctx.stack.truncate(ctx.ctrls[top].base_height)
+}
+
 priv fn classify_simd_op_flavor(op: u16) -> SimdFlavor {
     if op == OP_F64X2_SPLAT
         || op == OP_F64X2_EXTRACT_LANE
@@ -463,7 +610,7 @@ priv fn detect_func_simd_flavor(body: RawFuncBody) -> SimdFlavor {
             },
             .SimdShuffle(_) | .SimdMemLane { .. } | .V128Const(_) => seen_generic = true,
             .SimdMemLoad { op, .. } => if op != OP_V128_LOAD { seen_generic = true },
-            .Call(_) | .CallIndirect { .. } | .GlobalGet(_) | .GlobalSet(_) => (),
+            .Call(_) | .CallIndirect { .. } | .ReturnCall(_) | .ReturnCallIndirect { .. } | .GlobalGet(_) | .GlobalSet(_) => (),
             _ => (),
         }
     }
@@ -502,14 +649,14 @@ priv fn instr_touches_inst(ins: RawInstr) -> bool {
         | .MemorySize(_) | .MemoryGrow(_) | .MemoryInit { .. } | .DataDrop(_)
         | .MemoryCopy { .. } | .MemoryFill(_)
         | .SimdMemLoad { .. } | .SimdMemStore { .. } | .SimdMemLane { .. }
-        | .CallIndirect { .. } => true,
+        | .CallIndirect { .. } | .ReturnCallIndirect { .. } => true,
         _ => false,
     }
 }
 
 priv fn instr_can_trap(ins: RawInstr) -> bool {
     match ins {
-        .Unreachable | .BrTable { .. } | .CallIndirect { .. }
+        .Unreachable | .BrTable { .. } | .CallIndirect { .. } | .ReturnCallIndirect { .. }
         | .TableGet(_) | .TableSet(_) | .TableInit { .. } | .TableCopy { .. } | .TableFill(_)
         | .MemLoad { .. } | .MemStore { .. } | .MemoryInit { .. } | .MemoryCopy { .. } | .MemoryFill(_)
         | .SimdMemLoad { .. } | .SimdMemStore { .. } | .SimdMemLane { .. } => true,
@@ -555,7 +702,7 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
                 wraps = true
             }
             match ins {
-                .Call(fidx) => {
+                .Call(fidx) | .ReturnCall(fidx) => {
                     has_call = true
                     traps = true
                     if fidx < imported_funcs {
@@ -565,7 +712,7 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
                     }
                     cs.push(fidx)
                 },
-                .CallIndirect { .. } => {
+                .CallIndirect { .. } | .ReturnCallIndirect { .. } => {
                     has_call = true
                     touches = true
                     traps = true
@@ -2051,140 +2198,36 @@ priv fn lower_func_body(
             },
             .Call(fidx) => {
                 if !ctx.is_unreachable() {
-                    ctx.uses_calls = true
                     let c_ft = m.types[all_ftypes[fidx.to_u64()].to_u64()]
                     let args = ctx.pop_n(c_ft.params.len())?
-                    if fidx < imported_funcs {
-                        ctx.uses_host = true
-                        let call_args = std.bytes.Bytes.with_capacity(64)
-                        call_args.push_str("host")
-                        for k in 0..args.len() {
-                            call_args.push_str(", ")
-                            let a_expr = if c_ft.params[k].is_v128() {
-                                coerce_v128_expr(args[k], .Generic)
-                            } else {
-                                args[k].expr.clone()
-                            }
-                            call_args.push_str(a_expr)
-                        }
-                        let call_expr = "wasm_import_$fidx(${call_args.into_str_lossy()})?"
-                        if c_ft.results.is_empty() {
-                            ctx.emit_stmt(call_expr)
-                        } else if c_ft.results.len() == 1 {
-                            let rt = c_ft.results[0]
-                            ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
-                        } else {
-                            let tid = ctx.tmp_id
-                            ctx.tmp_id += 1
-                            ctx.emit_stmt("let t$tid = $call_expr")
-                            for k in 0..c_ft.results.len() {
-                                ctx.push_val(AotVal {
-                                    expr: "t$tid.$k",
-                                    ty: c_ft.results[k],
-                                    flavor: .Generic,
-                                    mut_local: .None,
-                                    mut_slot: .None,
-                                })
-                            }
-                        }
-                    } else {
-                        let c_local = (fidx - imported_funcs).to_u64()
-                        let c_meta = metas[c_local]
-                        let call_args = std.bytes.Bytes.with_capacity(64)
-                        let first = true
-                        if c_meta.uses_inst {
-                            ctx.uses_inst = true
-                            call_args.push_str("mut inst")
-                            first = false
-                        }
-                        if c_meta.uses_depth {
-                            if !first { call_args.push_str(", ") }
-                            call_args.push_str("depth + 1u32")
-                            first = false
-                        }
-                        if c_meta.uses_host {
-                            ctx.uses_host = true
-                            if !first { call_args.push_str(", ") }
-                            call_args.push_str("host")
-                            first = false
-                        }
-                        for k in 0..args.len() {
-                            if !first { call_args.push_str(", ") }
-                            let a_expr = if c_ft.params[k].is_v128() {
-                                coerce_v128_expr(args[k], .Generic)
-                            } else {
-                                args[k].expr.clone()
-                            }
-                            call_args.push_str(a_expr)
-                            first = false
-                        }
-                        let qmark = if c_meta.can_trap { "?" } else { "" }
-                        let call_expr = "wasm_fn_$c_local(${call_args.into_str_lossy()})$qmark"
-                        if c_ft.results.is_empty() {
-                            ctx.emit_stmt(call_expr)
-                        } else if c_ft.results.len() == 1 {
-                            let rt = c_ft.results[0]
-                            ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
-                        } else {
-                            let tid = ctx.tmp_id
-                            ctx.tmp_id += 1
-                            ctx.emit_stmt("let t$tid = $call_expr")
-                            for k in 0..c_ft.results.len() {
-                                ctx.push_val(AotVal {
-                                    expr: "t$tid.$k",
-                                    ty: c_ft.results[k],
-                                    flavor: .Generic,
-                                    mut_local: .None,
-                                    mut_slot: .None,
-                                })
-                            }
-                        }
-                    }
+                    let call_expr = build_aot_direct_call_expr(mut ctx, fidx, c_ft, args, metas, imported_funcs)
+                    finish_aot_call(mut ctx, c_ft, call_expr)
                 }
             },
             .CallIndirect { type_idx, table_idx } => {
                 if !ctx.is_unreachable() {
-                    ctx.uses_inst = true
-                    ctx.uses_calls = true
                     let elem_idx = ctx.pop_val()?
                     let c_ft = m.types[type_idx.to_u64()]
                     let args = ctx.pop_n(c_ft.params.len())?
-                    let call_args = std.bytes.Bytes.with_capacity(64)
-                    call_args.push_str("mut inst, depth + 1u32")
-                    if imported_funcs > 0u32 {
-                        ctx.uses_host = true
-                        call_args.push_str(", host")
-                    }
-                    call_args.push_str(", ${table_idx}u64, ${elem_idx.expr}")
-                    for k in 0..args.len() {
-                        call_args.push_str(", ")
-                        let a_expr = if c_ft.params[k].is_v128() {
-                            coerce_v128_expr(args[k], .Generic)
-                        } else {
-                            args[k].expr.clone()
-                        }
-                        call_args.push_str(a_expr)
-                    }
-                    let call_expr = "wasm_call_indirect_t$type_idx(${call_args.into_str_lossy()})?"
-                    if c_ft.results.is_empty() {
-                        ctx.emit_stmt(call_expr)
-                    } else if c_ft.results.len() == 1 {
-                        let rt = c_ft.results[0]
-                        ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
-                    } else {
-                        let tid = ctx.tmp_id
-                        ctx.tmp_id += 1
-                        ctx.emit_stmt("let t$tid = $call_expr")
-                        for k in 0..c_ft.results.len() {
-                            ctx.push_val(AotVal {
-                                expr: "t$tid.$k",
-                                ty: c_ft.results[k],
-                                flavor: .Generic,
-                                mut_local: .None,
-                                mut_slot: .None,
-                            })
-                        }
-                    }
+                    let call_expr = build_aot_indirect_call_expr(mut ctx, type_idx, table_idx, elem_idx.expr, c_ft, args, imported_funcs)
+                    finish_aot_call(mut ctx, c_ft, call_expr)
+                }
+            },
+            .ReturnCall(fidx) => {
+                if !ctx.is_unreachable() {
+                    let c_ft = m.types[all_ftypes[fidx.to_u64()].to_u64()]
+                    let args = ctx.pop_n(c_ft.params.len())?
+                    let call_expr = build_aot_direct_call_expr(mut ctx, fidx, c_ft, args, metas, imported_funcs)
+                    finish_aot_tail_call(mut ctx, c_ft, call_expr)
+                }
+            },
+            .ReturnCallIndirect { type_idx, table_idx } => {
+                if !ctx.is_unreachable() {
+                    let elem_idx = ctx.pop_val()?
+                    let c_ft = m.types[type_idx.to_u64()]
+                    let args = ctx.pop_n(c_ft.params.len())?
+                    let call_expr = build_aot_indirect_call_expr(mut ctx, type_idx, table_idx, elem_idx.expr, c_ft, args, imported_funcs)
+                    finish_aot_tail_call(mut ctx, c_ft, call_expr)
                 }
             },
             .RefNull(rt) => {
@@ -2381,7 +2424,8 @@ priv fn lower_func_body(
                         OP_I64_LOAD32_U => ("wasm_load_i64_32u", ValType.I64),
                         _ => fail .Validate("AOT lower: unsupported mem load $op"),
                     }
-                    ctx.push_val(move ctx.fresh_tmp(rty, .Generic, "$fn_name(inst.mem, ${addr.expr}, ${arg.offset}u32)?"))
+                    let mexpr = aot_mem_expr(arg.mem_idx)
+                    ctx.push_val(move ctx.fresh_tmp(rty, .Generic, "$fn_name($mexpr, ${addr.expr}, ${arg.offset}u32)?"))
                 }
             },
             .MemStore { op, arg } => {
@@ -2401,47 +2445,64 @@ priv fn lower_func_body(
                         OP_I64_STORE32 => "wasm_store_i64_32",
                         _ => fail .Validate("AOT lower: unsupported mem store $op"),
                     }
-                    ctx.emit_stmt("$fn_name(mut inst.mem, ${addr.expr}, ${arg.offset}u32, ${val.expr})?")
+                    let mexpr = aot_mem_expr(arg.mem_idx)
+                    ctx.emit_stmt("$fn_name(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${val.expr})?")
                 }
             },
-            .MemorySize(_) => {
+            .MemorySize(midx) => {
                 if !ctx.is_unreachable() {
                     ctx.uses_inst = true
-                    ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(inst.mem.len() / 65536u64).to_u32().cast_signed()"))
+                    let mexpr = aot_mem_expr(midx)
+                    ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "($mexpr.len() / 65536u64).to_u32().cast_signed()"))
                 }
             },
-            .MemoryGrow(_) => {
+            .MemoryGrow(midx) => {
                 if !ctx.is_unreachable() {
                     ctx.uses_inst = true
                     let delta = ctx.pop_val()?
-                    ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_mem_grow(mut inst.mem, inst.mem_max_pages, ${delta.expr})"))
+                    let mexpr = aot_mem_expr(midx)
+                    let max_expr = aot_mem_max_expr(midx)
+                    ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_mem_grow(mut $mexpr, $max_expr, ${delta.expr})"))
                 }
             },
-            .MemoryCopy { .. } => {
+            .MemoryCopy { dst: dst_m, src: src_m } => {
                 if !ctx.is_unreachable() {
                     ctx.uses_inst = true
                     let n = ctx.pop_val()?
                     let src = ctx.pop_val()?
                     let dst = ctx.pop_val()?
-                    ctx.emit_stmt("wasm_mem_copy(mut inst.mem, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    if dst_m == src_m {
+                        let mexpr = aot_mem_expr(dst_m)
+                        ctx.emit_stmt("wasm_mem_copy(mut $mexpr, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    } else if dst_m == 0u32 {
+                        let sexpr = aot_mem_expr(src_m)
+                        ctx.emit_stmt("wasm_mem_copy_cross(mut inst.mem, $sexpr, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    } else if src_m == 0u32 {
+                        let dexpr = aot_mem_expr(dst_m)
+                        ctx.emit_stmt("wasm_mem_copy_cross(mut $dexpr, inst.mem, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    } else {
+                        ctx.emit_stmt("wasm_mem_copy_extra(mut inst.extra_mems, ${dst_m - 1u32}u64, ${src_m - 1u32}u64, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    }
                 }
             },
-            .MemoryFill(_) => {
+            .MemoryFill(midx) => {
                 if !ctx.is_unreachable() {
                     ctx.uses_inst = true
                     let n = ctx.pop_val()?
                     let val = ctx.pop_val()?
                     let dst = ctx.pop_val()?
-                    ctx.emit_stmt("wasm_mem_fill(mut inst.mem, ${dst.expr}, ${val.expr}, ${n.expr})?")
+                    let mexpr = aot_mem_expr(midx)
+                    ctx.emit_stmt("wasm_mem_fill(mut $mexpr, ${dst.expr}, ${val.expr}, ${n.expr})?")
                 }
             },
-            .MemoryInit { data_idx, .. } => {
+            .MemoryInit { data_idx, mem_idx } => {
                 if !ctx.is_unreachable() {
                     ctx.uses_inst = true
                     let n = ctx.pop_val()?
                     let src = ctx.pop_val()?
                     let dst = ctx.pop_val()?
-                    ctx.emit_stmt("wasm_mem_init(mut inst.mem, inst.data_segments, inst.dropped_datas, ${data_idx}u64, ${dst.expr}, ${src.expr}, ${n.expr})?")
+                    let mexpr = aot_mem_expr(mem_idx)
+                    ctx.emit_stmt("wasm_mem_init(mut $mexpr, inst.data_segments, inst.dropped_datas, ${data_idx}u64, ${dst.expr}, ${src.expr}, ${n.expr})?")
                 }
             },
             .DataDrop(didx) => {
@@ -2501,12 +2562,13 @@ priv fn lower_func_body(
                     ctx.uses_inst = true
                     ctx.simd_op_count += 1
                     let addr = ctx.pop_val()?
+                    let mexpr = aot_mem_expr(arg.mem_idx)
                     if op == OP_V128_LOAD {
                         match ctx.dom_simd_flavor {
-                            .F64x2 => ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "wasm_load_f64x2(inst.mem, ${addr.expr}, ${arg.offset}u32)?")),
-                            .F32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "wasm_load_f32x4(inst.mem, ${addr.expr}, ${arg.offset}u32)?")),
-                            .I32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_load_i32x4(inst.mem, ${addr.expr}, ${arg.offset}u32)?")),
-                            .Generic => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_v128(inst.mem, ${addr.expr}, ${arg.offset}u32)?")),
+                            .F64x2 => ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "wasm_load_f64x2($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+                            .F32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "wasm_load_f32x4($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+                            .I32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_load_i32x4($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+                            .Generic => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_v128($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
                         }
                     } else {
                         let fn_name = match op {
@@ -2524,7 +2586,7 @@ priv fn lower_func_body(
                             OP_V128_LOAD32X2_U => "wasm_load_v128_32x2_u",
                             _ => fail .Validate("AOT lower: unsupported SIMD load $op"),
                         }
-                        ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "$fn_name(inst.mem, ${addr.expr}, ${arg.offset}u32)?"))
+                        ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "$fn_name($mexpr, ${addr.expr}, ${arg.offset}u32)?"))
                     }
                 }
             },
@@ -2534,11 +2596,12 @@ priv fn lower_func_body(
                     ctx.simd_op_count += 1
                     let v = ctx.pop_val()?
                     let addr = ctx.pop_val()?
+                    let mexpr = aot_mem_expr(arg.mem_idx)
                     match v.flavor {
-                        .F64x2 => ctx.emit_stmt("wasm_store_f64x2(mut inst.mem, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
-                        .F32x4 => ctx.emit_stmt("wasm_store_f32x4(mut inst.mem, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
-                        .I32x4 => ctx.emit_stmt("wasm_store_i32x4(mut inst.mem, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
-                        .Generic => ctx.emit_stmt("wasm_store_v128(mut inst.mem, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+                        .F64x2 => ctx.emit_stmt("wasm_store_f64x2(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+                        .F32x4 => ctx.emit_stmt("wasm_store_f32x4(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+                        .I32x4 => ctx.emit_stmt("wasm_store_i32x4(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+                        .Generic => ctx.emit_stmt("wasm_store_v128(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
                     }
                 }
             },
@@ -2548,15 +2611,16 @@ priv fn lower_func_body(
                     ctx.simd_op_count += 1
                     let v = coerce_v128_expr(ctx.pop_val()?, .Generic)
                     let addr = ctx.pop_val()?
+                    let mexpr = aot_mem_expr(arg.mem_idx)
                     match op {
-                        OP_V128_LOAD8_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane8(inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
-                        OP_V128_LOAD16_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane16(inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
-                        OP_V128_LOAD32_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane32(inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
-                        OP_V128_LOAD64_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane64(inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
-                        OP_V128_STORE8_LANE => ctx.emit_stmt("wasm_store_lane8(mut inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
-                        OP_V128_STORE16_LANE => ctx.emit_stmt("wasm_store_lane16(mut inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
-                        OP_V128_STORE32_LANE => ctx.emit_stmt("wasm_store_lane32(mut inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
-                        OP_V128_STORE64_LANE => ctx.emit_stmt("wasm_store_lane64(mut inst.mem, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+                        OP_V128_LOAD8_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane8($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+                        OP_V128_LOAD16_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane16($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+                        OP_V128_LOAD32_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane32($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+                        OP_V128_LOAD64_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane64($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+                        OP_V128_STORE8_LANE => ctx.emit_stmt("wasm_store_lane8(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+                        OP_V128_STORE16_LANE => ctx.emit_stmt("wasm_store_lane16(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+                        OP_V128_STORE32_LANE => ctx.emit_stmt("wasm_store_lane32(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+                        OP_V128_STORE64_LANE => ctx.emit_stmt("wasm_store_lane64(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
                         _ => fail .Validate("AOT lower: unsupported SIMD mem lane op $op"),
                     }
                 }
@@ -3116,6 +3180,7 @@ priv fn format_ret_type(results: [ValType]) -> str {
     }
 }
 
+@overflow(wrap)
 priv fn eval_init_expr_to_scalar(expr: InitExpr, g_scalars: [u64]) -> u64 {
     match expr {
         .I32Const(v) => v.cast_unsigned().to_u64(),
@@ -3126,6 +3191,52 @@ priv fn eval_init_expr_to_scalar(expr: InitExpr, g_scalars: [u64]) -> u64 {
         .RefNull(_) => REF_NULL,
         .RefFunc(fidx) => fidx.to_u64(),
         .GlobalGet(gidx) => g_scalars[gidx.to_u64()],
+        .Extended(ops) => {
+            let stack: Vec<u64> = []
+            for op in ops {
+                match op {
+                    .I32Const(v) => stack.push(v.cast_unsigned().to_u64()),
+                    .I64Const(v) => stack.push(v.cast_unsigned()),
+                    .F32Const(bits) => stack.push(bits.to_u64()),
+                    .F64Const(bits) => stack.push(bits),
+                    .V128Const(_) => stack.push(0),
+                    .RefNull(_) => stack.push(REF_NULL),
+                    .RefFunc(fidx) => stack.push(fidx.to_u64()),
+                    .GlobalGet(gidx) => stack.push(g_scalars[gidx.to_u64()]),
+                    .I32Add => {
+                        let b = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        let a = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        stack.push((a + b).to_u64())
+                    },
+                    .I32Sub => {
+                        let b = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        let a = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        stack.push((a - b).to_u64())
+                    },
+                    .I32Mul => {
+                        let b = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        let a = (stack.pop() catch { NotFound => 0u64 }).to_u32()
+                        stack.push((a * b).to_u64())
+                    },
+                    .I64Add => {
+                        let b = stack.pop() catch { NotFound => 0u64 }
+                        let a = stack.pop() catch { NotFound => 0u64 }
+                        stack.push(a + b)
+                    },
+                    .I64Sub => {
+                        let b = stack.pop() catch { NotFound => 0u64 }
+                        let a = stack.pop() catch { NotFound => 0u64 }
+                        stack.push(a - b)
+                    },
+                    .I64Mul => {
+                        let b = stack.pop() catch { NotFound => 0u64 }
+                        let a = stack.pop() catch { NotFound => 0u64 }
+                        stack.push(a * b)
+                    },
+                }
+            }
+            if stack.is_empty() { 0u64 } else { stack[stack.len() - 1] }
+        },
     }
 }
 
@@ -3133,6 +3244,17 @@ priv fn eval_init_expr_to_v128(expr: InitExpr, g_v128s: [V128]) -> V128 {
     match expr {
         .V128Const(v) => v,
         .GlobalGet(gidx) => g_v128s[gidx.to_u64()],
+        .Extended(ops) => {
+            if ops.len() == 1 {
+                match ops[0] {
+                    .V128Const(v) => v,
+                    .GlobalGet(gidx) => g_v128s[gidx.to_u64()],
+                    _ => V128.zero(),
+                }
+            } else {
+                V128.zero()
+            }
+        },
         _ => V128.zero(),
     }
 }
@@ -3169,8 +3291,11 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     // 1. Emit every local Wasm function as `priv fn wasm_fn_<i>(...)`
     for i in 0..m.codes.len() {
         for ins in m.codes[i].instrs {
-            if ins is .CallIndirect { type_idx, .. } {
-                used_indirect_types.insert(type_idx, true)
+            match ins {
+                .CallIndirect { type_idx, .. } | .ReturnCallIndirect { type_idx, .. } => {
+                    used_indirect_types.insert(type_idx, true)
+                },
+                _ => (),
             }
         }
         let fctx = lower_func_body(m, i, metas, all_ftypes, all_globals, imported_funcs)?
@@ -3413,6 +3538,7 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     let construct_host_name = if start_needs_host { "host" } else { "_host" }
     let new_fails = if new_can_trap { " fails { WasmTrap }" } else { "" }
     inst_buf.push_str("priv fn wasm_construct_$inst_name(${construct_host_name}: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>) -> $inst_name$new_fails {\n")
+    let has_extra_mems = m.memories.len() > 1
     if m.memories.is_empty() {
         inst_buf.push_str("    let mem: Vec<u8> = []\n")
         inst_buf.push_str("    let mem_max_pages: Option<u32> = .None\n")
@@ -3423,6 +3549,19 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
         match mt.limits.max {
             .None => inst_buf.push_str("    let mem_max_pages: Option<u32> = .None\n"),
             .Some(mx) => inst_buf.push_str("    let mem_max_pages: Option<u32> = .Some(${mx}u32)\n"),
+        }
+    }
+    if has_extra_mems {
+        inst_buf.push_str("    let extra_mems: Vec<Vec<u8>> = []\n")
+        inst_buf.push_str("    let extra_mem_max_pages: Vec<Option<u32>> = []\n")
+        for mi in 1..m.memories.len() {
+            let mt = m.memories[mi]
+            let init_bytes = mt.limits.min.to_u64() * WASM_PAGE_SIZE
+            inst_buf.push_str("    extra_mems.push(Vec.zeroed_u8(${init_bytes}u64))\n")
+            match mt.limits.max {
+                .None => inst_buf.push_str("    extra_mem_max_pages.push(.None)\n"),
+                .Some(mx) => inst_buf.push_str("    extra_mem_max_pages.push(.Some(${mx}u32))\n"),
+            }
         }
     }
 
@@ -3474,11 +3613,12 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
         }
         inst_buf.push_str("]\n")
         match seg.mode {
-            .Active { offset, .. } => {
+            .Active { mem_idx, offset } => {
                 let off_u64 = eval_init_expr_to_scalar(offset, g_scalars) & 0xFFFF_FFFFu64
-                inst_buf.push_str("    if ${off_u64}u64 + dseg_$di.len() > mem.len() { fail .OutOfBoundsMemory }\n")
+                let target_mem = if mem_idx == 0u32 { "mem" } else { "extra_mems[${mem_idx - 1u32}u64]" }
+                inst_buf.push_str("    if ${off_u64}u64 + dseg_$di.len() > $target_mem.len() { fail .OutOfBoundsMemory }\n")
                 if !seg.bytes.is_empty() {
-                    inst_buf.push_str("    mem.copy_from_slice(${off_u64}u64, dseg_$di, 0u64, dseg_$di.len())\n")
+                    inst_buf.push_str("    $target_mem.copy_from_slice(${off_u64}u64, dseg_$di, 0u64, dseg_$di.len())\n")
                 }
                 inst_buf.push_str("    data_segments.push([])\n")
                 inst_buf.push_str("    dropped_datas.push(true)\n")
@@ -3525,6 +3665,10 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     inst_buf.push_str("    let inst = $inst_name {\n")
     inst_buf.push_str("        mem: move mem,\n")
     inst_buf.push_str("        mem_max_pages,\n")
+    if has_extra_mems {
+        inst_buf.push_str("        extra_mems: move extra_mems,\n")
+        inst_buf.push_str("        extra_mem_max_pages: move extra_mem_max_pages,\n")
+    }
     inst_buf.push_str("        globals_s: move globals_s,\n")
     inst_buf.push_str("        globals_v: move globals_v,\n")
     inst_buf.push_str("        tables: move tables,\n")
@@ -3824,6 +3968,10 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     out.push_str("pub struct $inst_name {\n")
     out.push_str("    pub mem: Vec<u8>\n")
     out.push_str("    pub mem_max_pages: Option<u32>\n")
+    if has_extra_mems {
+        out.push_str("    pub extra_mems: Vec<Vec<u8>>\n")
+        out.push_str("    pub extra_mem_max_pages: Vec<Option<u32>>\n")
+    }
     out.push_str("    pub globals_s: Vec<u64>\n")
     out.push_str("    pub globals_v: Vec<WasmV128>\n")
     out.push_str("    pub tables: Vec<Vec<u64>>\n")

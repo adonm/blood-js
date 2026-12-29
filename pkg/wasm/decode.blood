@@ -290,40 +290,68 @@ priv fn Reader.read_block_type(mut r: Reader, data: [u8]) -> BlockType fails { E
 
 priv fn Reader.read_memarg(mut r: Reader, data: [u8]) -> MemArg fails { Error } {
     let raw_align = r.read_varuint32(data)?
+    if raw_align >= 128 {
+        fail .Decode("invalid memarg alignment flags: $raw_align")
+    }
     let align: u32 = raw_align
     let mem_idx: u32 = 0
-    if raw_align >= 64 {
-        align = raw_align - 64
+    if (raw_align & 0x40) != 0 {
+        align = raw_align & 0x3F
         mem_idx = r.read_varuint32(data)?
     }
     let offset = r.read_varuint32(data)?
     MemArg { align, offset, mem_idx }
 }
 
-priv fn Reader.read_init_expr(mut r: Reader, data: [u8]) -> InitExpr fails { Error } {
-    let op = r.read_u8(data)?
-    let expr = match op {
-        0x41 => InitExpr.I32Const(r.read_varint32(data)?),
-        0x42 => InitExpr.I64Const(r.read_varint64(data)?),
-        0x43 => InitExpr.F32Const(r.read_u32_le(data)?),
-        0x44 => InitExpr.F64Const(r.read_u64_le(data)?),
-        0x23 => InitExpr.GlobalGet(r.read_varuint32(data)?),
-        0xD0 => InitExpr.RefNull(r.read_reftype(data)?),
-        0xD2 => InitExpr.RefFunc(r.read_varuint32(data)?),
+priv fn Reader.read_const_instr(mut r: Reader, data: [u8], op: u8) -> ConstInstr fails { Error } {
+    match op {
+        0x41 => .I32Const(r.read_varint32(data)?),
+        0x42 => .I64Const(r.read_varint64(data)?),
+        0x43 => .F32Const(r.read_u32_le(data)?),
+        0x44 => .F64Const(r.read_u64_le(data)?),
+        0x23 => .GlobalGet(r.read_varuint32(data)?),
+        0x6A => .I32Add,
+        0x6B => .I32Sub,
+        0x6C => .I32Mul,
+        0x7C => .I64Add,
+        0x7D => .I64Sub,
+        0x7E => .I64Mul,
+        0xD0 => .RefNull(r.read_reftype(data)?),
+        0xD2 => .RefFunc(r.read_varuint32(data)?),
         0xFD => {
             let sub = r.read_varuint32(data)?
             if sub != 12 {
                 fail .Decode("unsupported SIMD opcode in constant expression: $sub")
             }
-            InitExpr.V128Const(r.read_v128(data)?)
+            .V128Const(r.read_v128(data)?)
         },
         _ => fail .Decode("unsupported opcode in constant expression: $op"),
     }
-    let end_op = r.read_u8(data)?
-    if end_op != 0x0B {
-        fail .Decode("constant expression missing end (0x0B)")
+}
+
+priv fn Reader.read_init_expr(mut r: Reader, data: [u8]) -> InitExpr fails { Error } {
+    let ops: Vec<ConstInstr> = []
+    while true {
+        let op = r.read_u8(data)?
+        if op == 0x0B {
+            break
+        }
+        ops.push(r.read_const_instr(data, op)?)
     }
-    expr
+    if ops.len() == 1 {
+        match ops[0] {
+            .I32Const(v) => return .I32Const(v),
+            .I64Const(v) => return .I64Const(v),
+            .F32Const(bits) => return .F32Const(bits),
+            .F64Const(bits) => return .F64Const(bits),
+            .V128Const(v) => return .V128Const(v),
+            .RefNull(rt) => return .RefNull(rt),
+            .RefFunc(fidx) => return .RefFunc(fidx),
+            .GlobalGet(gidx) => return .GlobalGet(gidx),
+            _ => (),
+        }
+    }
+    .Extended(move ops)
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +565,12 @@ priv fn Reader.read_instr(mut r: Reader, data: [u8]) -> RawInstr fails { Error }
             let type_idx = r.read_varuint32(data)?
             let table_idx = r.read_varuint32(data)?
             .CallIndirect { type_idx, table_idx }
+        },
+        0x12 => .ReturnCall(r.read_varuint32(data)?),
+        0x13 => {
+            let type_idx = r.read_varuint32(data)?
+            let table_idx = r.read_varuint32(data)?
+            .ReturnCallIndirect { type_idx, table_idx }
         },
         0x1A => .Drop,
         0x1B => .Select,

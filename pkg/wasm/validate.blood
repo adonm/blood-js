@@ -206,6 +206,70 @@ priv fn validate_limits(lim: Limits, max_bound: u32) fails { Error } {
     }
 }
 
+priv fn pop_const_val(mut stack: Vec<ValType>, want: ValType) fails { Error } {
+    let got = stack.pop() catch { NotFound => fail .Validate("constant expression stack underflow") }
+    if got != want {
+        fail .Validate("constant expression type mismatch: expected $want, got $got")
+    }
+}
+
+priv fn validate_const_global_get(
+    gidx: u32,
+    imported_global_count: u32,
+    all_globals: [GlobalType],
+) -> ValType fails { Error } {
+    if gidx >= imported_global_count {
+        fail .Validate("global.get in constant expression must reference an imported global")
+    }
+    let gt = all_globals[gidx.to_u64()]
+    if gt.mutable {
+        fail .Validate("global.get in constant expression must reference an immutable global")
+    }
+    gt.val_type
+}
+
+priv fn validate_extended_init_expr(
+    ops: [ConstInstr],
+    imported_global_count: u32,
+    all_globals: [GlobalType],
+    func_count: u32,
+) -> ValType fails { Error } {
+    let stack: Vec<ValType> = []
+    for op in ops {
+        match op {
+            .I32Const(_) => stack.push(.I32),
+            .I64Const(_) => stack.push(.I64),
+            .F32Const(_) => stack.push(.F32),
+            .F64Const(_) => stack.push(.F64),
+            .V128Const(_) => stack.push(.V128),
+            .RefNull(rt) => stack.push(rt),
+            .RefFunc(fidx) => {
+                if fidx >= func_count {
+                    fail .Validate("ref.func index out of bounds in constant expression")
+                }
+                stack.push(.FuncRef)
+            },
+            .GlobalGet(gidx) => {
+                stack.push(validate_const_global_get(gidx, imported_global_count, all_globals)?)
+            },
+            .I32Add | .I32Sub | .I32Mul => {
+                pop_const_val(mut stack, .I32)?
+                pop_const_val(mut stack, .I32)?
+                stack.push(.I32)
+            },
+            .I64Add | .I64Sub | .I64Mul => {
+                pop_const_val(mut stack, .I64)?
+                pop_const_val(mut stack, .I64)?
+                stack.push(.I64)
+            },
+        }
+    }
+    if stack.len() != 1 {
+        fail .Validate("constant expression must produce exactly 1 value")
+    }
+    stack[0]
+}
+
 priv fn validate_init_expr(
     expr: InitExpr,
     expected: ValType,
@@ -226,16 +290,8 @@ priv fn validate_init_expr(
             }
             ValType.FuncRef
         },
-        .GlobalGet(gidx) => {
-            if gidx >= imported_global_count {
-                fail .Validate("global.get in constant expression must reference an imported global")
-            }
-            let gt = all_globals[gidx.to_u64()]
-            if gt.mutable {
-                fail .Validate("global.get in constant expression must reference an immutable global")
-            }
-            gt.val_type
-        },
+        .GlobalGet(gidx) => validate_const_global_get(gidx, imported_global_count, all_globals)?,
+        .Extended(ops) => validate_extended_init_expr(ops, imported_global_count, all_globals, func_count)?,
     }
     if actual != expected {
         fail .Validate("constant expression type mismatch: expected $expected, got $actual")
@@ -617,6 +673,8 @@ priv fn fuse_compiled_code(
             || ins.op == OP_UNREACHABLE
             || ins.op == OP_CALL
             || ins.op == OP_CALL_INDIRECT
+            || ins.op == OP_RETURN_CALL
+            || ins.op == OP_RETURN_CALL_INDIRECT
         {
             if next_i <= n { leaders[next_i] = true }
         }
@@ -711,9 +769,11 @@ priv fn fuse_compiled_code(
                 match fused_load_kind(code[i + 1u64].op) {
                     .Some(subkind) => {
                         let lin = code[i + 1u64]
-                        let packed_a = ((subkind << 8u16) | (lin.a & 0xFFu16))
-                        out.push(Instr { op: OP_FUSED_LOAD_LOCAL, a: packed_a, b: ins.b, imm: lin.b.to_u64() })
-                        consumed = 2u64
+                        if lin.a < 256u16 {
+                            let packed_a = ((subkind << 8u16) | (lin.a & 0xFFu16))
+                            out.push(Instr { op: OP_FUSED_LOAD_LOCAL, a: packed_a, b: ins.b, imm: lin.b.to_u64() })
+                            consumed = 2u64
+                        }
                     }
                     .None => ()
                 }
@@ -776,12 +836,24 @@ priv fn fuse_compiled_code(
     (out, br_tables)
 }
 
+priv fn mark_declared_in_init_expr(mut declared: Vec<bool>, expr: InitExpr) {
+    match expr {
+        .RefFunc(fidx) => declared[fidx.to_u64()] = true,
+        .Extended(ops) => {
+            for op in ops {
+                if op is .RefFunc(fidx) {
+                    declared[fidx.to_u64()] = true
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
 priv fn collect_declared_funcs(m: Module, total_funcs: u32) -> Vec<bool> {
     let declared = Vec.filled(total_funcs.to_u64(), false)
     for g in m.globals {
-        if g.init is .RefFunc(fidx) {
-            declared[fidx.to_u64()] = true
-        }
+        mark_declared_in_init_expr(mut declared, g.init)
     }
     for exp in m.exports {
         if exp.kind is .Func {
@@ -790,9 +862,7 @@ priv fn collect_declared_funcs(m: Module, total_funcs: u32) -> Vec<bool> {
     }
     for seg in m.elems {
         for item in seg.items {
-            if item is .RefFunc(fidx) {
-                declared[fidx.to_u64()] = true
-            }
+            mark_declared_in_init_expr(mut declared, item)
         }
     }
     declared
@@ -1266,6 +1336,37 @@ priv fn validate_and_compile_func(
                 ctx.push_vals(cft.results)
                 ctx.emit(Instr.with_ab(OP_CALL_INDIRECT, table_idx.to_u16(), call_type_idx))
             },
+            .ReturnCall(fidx) => {
+                if fidx.to_u64() >= all_func_types.len() {
+                    fail .Validate("return_call function index out of bounds: $fidx")
+                }
+                let cft = types[all_func_types[fidx.to_u64()].to_u64()]
+                if cft.results != ctx.ctrl_stack[0].end_types {
+                    fail .Validate("return_call result type mismatch")
+                }
+                ctx.pop_vals(cft.params)?
+                ctx.emit(Instr.with_b(OP_RETURN_CALL, fidx))
+                ctx.mark_unreachable()
+            },
+            .ReturnCallIndirect { type_idx: call_type_idx, table_idx } => {
+                if table_idx.to_u64() >= all_tables.len() {
+                    fail .Validate("return_call_indirect table index out of bounds: $table_idx")
+                }
+                if !(all_tables[table_idx.to_u64()].elem_type is .FuncRef) {
+                    fail .Validate("return_call_indirect requires funcref table")
+                }
+                if call_type_idx.to_u64() >= types.len() {
+                    fail .Validate("return_call_indirect type index out of bounds: $call_type_idx")
+                }
+                let cft = types[call_type_idx.to_u64()]
+                if cft.results != ctx.ctrl_stack[0].end_types {
+                    fail .Validate("return_call_indirect result type mismatch")
+                }
+                ctx.pop_val(.I32)?
+                ctx.pop_vals(cft.params)?
+                ctx.emit(Instr.with_ab(OP_RETURN_CALL_INDIRECT, table_idx.to_u16(), call_type_idx))
+                ctx.mark_unreachable()
+            },
             .RefNull(rt) => {
                 ctx.push_val(.Known(rt))
                 ctx.emit(Instr.with_imm(OP_CONST_S, REF_NULL))
@@ -1598,8 +1699,7 @@ priv fn validate_and_compile_func(
                 if !is_store {
                     ctx.push_val(.Known(.V128))
                 }
-                let packed_a = lane.to_u16() | (arg.mem_idx.to_u16() << 8)
-                ctx.emit(Instr.with_ab(op, packed_a, arg.offset))
+                ctx.emit(Instr { op, a: lane.to_u16(), b: arg.offset, imm: arg.mem_idx.to_u64() })
             },
             .SimdShuffle(mask) => {
                 let bs = mask.to_bytes()
@@ -1741,10 +1841,6 @@ pub fn validate(move m: Module) -> CompiledModule fails { Error } {
     for mt in m.memories {
         validate_limits(mt.limits, WASM_MAX_PAGES)?
         all_mems.push(mt)
-    }
-
-    if all_mems.len() > 1 {
-        fail .Validate("multiple memories not permitted in WebAssembly 1.0")
     }
 
     let total_funcs = all_func_types.len().to_u32()
