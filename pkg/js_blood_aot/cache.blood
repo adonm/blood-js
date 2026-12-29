@@ -5,16 +5,16 @@ namespace js_blood_aot
 // ============================================================================
 
 /// Compiler ABI & codegen version salt folded into every content-addressed cache key.
-pub const TIER2_CACHE_VERSION: str = "blood-0.0.25-tier2-v4"
+pub const TIER2_CACHE_VERSION: str = "blood-0.0.26-tier2-v4"
 
 /// Fixed package name used inside the persistent pre-warmed Tier-2 workspace so
-/// `package.blood` stays immutable and the Blood daemon reuses its full std-store cache.
+/// `package.blood` stays immutable and Blood reuses its full std-store cache.
 pub const PERSISTENT_T2_PKG_NAME: str = "t2_jit"
 
 /// Optimization tier for Tier-2 Blood -> LLVM compilation.
 @derive(Copy, Eq, Show)
 pub enum OptTier {
-    /// Ultra-fast dev tier (`--dev`, ~150 ms cold with pre-warmed persistent DB + daemon).
+    /// Ultra-fast dev tier (`--dev`, fast cold compiles with pre-warmed persistent DB).
     Dev
     /// Fast background tier (`--release --opt 1 --lto off`, ~210 ms cold).
     Fast
@@ -30,8 +30,6 @@ pub struct CacheConfig {
     pub verify_check_and_lint: bool = false
     /// Reuse a persistent `$cache_dir/blood-db` + `$cache_dir/t2-workspace` across compiles.
     pub use_persistent_db: bool = true
-    /// Opt into `BLOOD_DAEMON=1` resident compiler daemon for sub-250ms compiles.
-    pub use_daemon: bool = true
     pub blood_bin: str = "blood"
 }
 
@@ -180,13 +178,12 @@ priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs
 }
 
 /// Build an isolated child process environment for compiling generated Blood packages
-/// using a dedicated Tier-2 `BLOOD_DB` (and optional `BLOOD_DAEMON=1`) without
-/// interfering with any outer workspace `BLOOD_DB`.
-priv fn build_child_env(store_dir: str, use_daemon: bool) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+/// using a dedicated Tier-2 `BLOOD_DB` without interfering with any outer workspace `BLOOD_DB`.
+priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
     let env_map: Map<str, str> = Map.new()
     for pair in std.sys.Env.vars() {
         let k = pair.0
-        if k == "BLOOD_DB" || k == "BLOOD_DAEMON" {
+        if k == "BLOOD_DB" {
             continue
         }
         env_map.insert(k.clone(), pair.1.clone())
@@ -218,9 +215,6 @@ priv fn build_child_env(store_dir: str, use_daemon: bool) -> (Vec<str>, str) nee
     }
     env_map.insert("PATH", path_val.clone())
     env_map.insert("BLOOD_DB", store_dir.clone())
-    if use_daemon {
-        env_map.insert("BLOOD_DAEMON", "1")
-    }
 
     let out: Vec<str> = []
     for k in env_map.keys_view() {
@@ -236,9 +230,8 @@ priv fn run_blood(
     args: Vec<str>,
     cwd: str,
     store_dir: str,
-    use_daemon: bool,
 ) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
-    let env_res = build_child_env(store_dir, use_daemon)
+    let env_res = build_child_env(store_dir)
     let resolved = resolve_blood_bin(blood_bin, env_res.1)
     let cmd = std.sys.Command {
         program: resolved
@@ -309,9 +302,9 @@ priv fn persistent_db_dir(cache_dir: str) -> str {
     std.path.join(cache_dir, "blood-db")
 }
 
-/// Pre-warm the persistent Tier-2 compiler cache DB (`$cache_dir/blood-db`) and resident
-/// Blood daemon (`BLOOD_DAEMON=1`) once at startup so subsequent cold JS compiles drop
-/// from ~754 ms down to ~150-230 ms. Returns warm-up duration in nanoseconds.
+/// Pre-warm the persistent Tier-2 compiler cache DB (`$cache_dir/blood-db`) once at
+/// startup so subsequent cold JS compiles reuse the warmed store. Returns warm-up duration
+/// in nanoseconds.
 pub fn prewarm_tier2_cache(
     config: CacheConfig,
 ) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
@@ -426,32 +419,12 @@ pub fn js_entry_bytes(
     args.push("cdylib")
     args.push("-o")
     args.push(tmp_so.clone())
-    let bld = run_blood(config.blood_bin, args, ws_dir, db_dir, config.use_daemon)?
+    let bld = run_blood(config.blood_bin, args, ws_dir, db_dir)?
     if exit_code_of(bld.status) != 0u8 {
         fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
     }
     let t1 = std.perf.now_ns()
     if t1 >= t0 { t1 - t0 } else { 0u64 }
-}
-
-/// Best-effort shutdown of the resident Blood daemon bound to `$cache_dir/blood-db`.
-/// Returns `true` if `blood daemon stop` exited with status 0.
-pub fn stop_tier2_daemon(config: CacheConfig) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let ws_dir = persistent_ws_dir(config.cache_dir)
-    let db_dir = persistent_db_dir(config.cache_dir)
-    if !is_dir_safe(ws_dir) || !is_dir_safe(db_dir) {
-        return false
-    }
-    try {
-        let out = run_blood(config.blood_bin, ["daemon", "stop"], ws_dir, db_dir, false)?
-        exit_code_of(out.status) == 0u8
-    } catch {
-        CompileError.IoFailed { .. }
-        | CompileError.VerifyFailed { .. }
-        | CompileError.CheckFailed { .. }
-        | CompileError.LintFailed { .. }
-        | CompileError.BuildFailed { .. } => false
-    }
 }
 
 priv fn check_disk_cache_hit(target_so: str) -> bool needs { std.sys.Fs } {
@@ -510,16 +483,15 @@ priv fn compile_emitted_cdylib(
 
     let check_passed = false
     let lint_passed = false
-    let use_daemon = config.use_daemon && config.use_persistent_db
 
     if config.verify_check_and_lint {
-        let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir, use_daemon)?
+        let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir)?
         if exit_code_of(chk.status) != 0u8 {
             fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
         }
         check_passed = true
 
-        let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir, use_daemon)?
+        let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir)?
         if exit_code_of(lnt.status) != 0u8 {
             fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
         }
@@ -555,7 +527,7 @@ priv fn compile_emitted_cdylib(
     build_args.push("-o")
     build_args.push(tmp_so.clone())
 
-    let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir, use_daemon)?
+    let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir)?
     if exit_code_of(bld.status) != 0u8 {
         let _ = cleanup_file(tmp_so)
         fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
@@ -713,11 +685,11 @@ Package {
     write_text_file(std.path.join(dir, "package.blood"), manifest)?
     write_text_file(std.path.join(dir, "mod.blood"), aot.blood_source)?
 
-    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir, false)?
+    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir)?
     if exit_code_of(chk.status) != 0u8 {
         fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
     }
-    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir, false)?
+    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir)?
     if exit_code_of(lnt.status) != 0u8 {
         fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
     }

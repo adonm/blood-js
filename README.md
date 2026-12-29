@@ -87,7 +87,7 @@ let value = vm.eval_standalone("1 + 2")?
 
 ## Verification
 
-Use Blood v0.0.25, Clang 16+, and bandage v0.2.1 on `PATH`.
+Use Blood v0.0.26, Clang 16+, and bandage v0.2.1 on `PATH`.
 
 ```sh
 export BLOOD_JOBS=2 BLOOD_THREADS=2

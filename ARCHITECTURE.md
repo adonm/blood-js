@@ -48,7 +48,7 @@ The VM owns a FIFO microtask queue (`enqueue_microtask`, promise jobs, `queueMic
 2. **Typed CFG-SSA IR:** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `verify.blood` validates it.
 3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (SIMD loop/SLP vectorization with alias guards and scalar fallback), plus optimization stats in `emit_blood.blood`.
 4. **Blood emitter:** emits a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
-5. **Cache and driver:** `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace/daemon when available; writes `.so`/`.dylib`/static artifacts. `engine.blood` implements `Tier2Engine` bridging the live register VM to compiled functions through the loader, tracking `tier2_hits`, `tier2_compiles`, and deopts. `Tier2Loader` (`loader.blood`) loads artifacts via `c/dl_loader.c`; `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
+5. **Cache and driver:** `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace when available; writes `.so`/`.dylib`/static artifacts. `engine.blood` implements `Tier2Engine` bridging the live register VM to compiled functions through the loader, tracking `tier2_hits`, `tier2_compiles`, and deopts. `Tier2Loader` (`loader.blood`) loads artifacts via `c/dl_loader.c`; `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
 
 The FFI boundary is opt-in: consumers declare `caps: [.Env, .Fs, .Process]` and `allow_ffi: true`; pure consumers never link `js_blood_aot` or `libdl`.
 
@@ -77,7 +77,7 @@ Keeping the shim in Vixen preserves its purity (`caps: []`) and keeps `web_js` i
 
 - **Fast/VM lane:** `BLOOD_TEST_VM=1 blood test --all-reaching --skip-tag slow-aot pkg/web_js` opts the pure engine suite into Blood's VM test runner, with Blood's native fallback for long-running cases.
 - **Native lane:** `dev verify` runs `pkg/wasm` and tool tests. Blood uses native execution by default and routes tape-backed property tests to the VM. This lane skips the `slow-aot` Wasm emission tests and live Tier-2 benchmark fuzzer.
-- **AOT lane:** `pkg/js_blood_aot` (27 tests, including daemon/cache/prewarm and compiled-cdylib execution) requires `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
+- **AOT lane:** `pkg/js_blood_aot` (27 tests, including cache/prewarm and compiled-cdylib execution) requires `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job. The AOT job also runs the two `slow-aot` Wasm tests.
 - **Bench/fuzz:** `js_bench` covers 12 core JS workloads, 8 real-world workloads, differential fuzzing (Tier-0 vs live Tier-2 vs optional Node), and comparative engine runs without any DOM workloads.
 
 ## Test262
