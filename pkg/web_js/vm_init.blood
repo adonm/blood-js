@@ -1,0 +1,1529 @@
+namespace web_js
+
+// =========================================================================
+// VM & Isolated Realm Intrinsic / Prototype Bootstrap
+// =========================================================================
+
+pub fn bind_native_prop(mut heap: Heap, obj: ObjId, name: str, native_id: u32) {
+    let fid = heap.alloc_native_fn_meta(native_id, name, 0, false)
+    heap.bind_builtin_prop(obj, name, .Function(fid), 13u8)
+}
+
+pub fn bind_native_global(mut heap: Heap, env: EnvId, name: str, native_id: u32) -> FnId {
+    let fid = heap.alloc_native_fn(native_id, name)
+    heap.env_define(env, name, .Function(fid))
+    fid
+}
+
+pub fn bind_native_global_meta(
+    mut heap: Heap,
+    env: EnvId,
+    name: str,
+    native_id: u32,
+    arity: u32,
+    is_constructor: bool,
+) -> FnId {
+    let fid = heap.alloc_native_fn_meta(native_id, name, arity, is_constructor)
+    heap.env_define(env, name, .Function(fid))
+    fid
+}
+
+pub fn init_error_subclass(
+    mut heap: Heap,
+    env: EnvId,
+    kind: str,
+    native_id: u32,
+    proto: ObjId,
+) -> FnId {
+    let ctor = bind_native_global_meta(mut heap, env, kind, native_id, 1, true)
+    let props = heap.ensure_fn_props(ctor)
+    heap.bind_builtin_prop(props, "prototype", .Object(proto), 8u8)
+    heap.bind_builtin_prop(proto, "constructor", .Function(ctor), 13u8)
+    let ks = heap.alloc_str(kind)
+    let em = heap.alloc_str("")
+    heap.bind_builtin_prop(proto, "name", .Str(ks), 13u8)
+    heap.bind_builtin_prop(proto, "message", .Str(em), 13u8)
+    ctor
+}
+
+pub fn Vm.new() -> Vm {
+    let heap = Heap.new()
+    heap.building_builtins = true
+    let global_env = heap.alloc_env_with_cap(.None, 256)
+
+    // 1. Root prototypes: Object.prototype ([[Prototype]] = null) & Function.prototype ([[Prototype]] = Object.prototype)
+    let object_proto = heap.alloc_object_with_proto(.None)
+    heap.default_object_proto = .Some(object_proto)
+
+    let function_proto = heap.alloc_object_with_proto(.Some(object_proto))
+    heap.default_fn_proto = .Some(function_proto)
+    let async_function_proto = heap.alloc_object_with_proto(.Some(function_proto))
+    let async_fn_ctor = heap.alloc_native_fn_meta(NAT_ASYNC_FUNCTION_CTOR, "AsyncFunction", 1, true)
+    let async_fn_props = heap.ensure_fn_props(async_fn_ctor)
+    heap.set_prop(async_fn_props, "prototype", .Object(async_function_proto))
+    heap.set_prop_meta(async_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(async_function_proto, "constructor", .Function(async_fn_ctor))
+    heap.set_prop_meta(async_function_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+
+    let function_proto_fn = heap.alloc_native_fn_meta(NAT_FUNCTION_PROTO_FN, "", 0, false)
+    let fp_name_sid = heap.alloc_str("")
+    heap.set_prop(function_proto, "length", .Number(0.0))
+    heap.set_prop_meta(function_proto, "length", PropMeta { writable: false, enumerable: false, configurable: true })
+    heap.set_prop(function_proto, "name", .Str(fp_name_sid))
+    heap.set_prop_meta(function_proto, "name", PropMeta { writable: false, enumerable: false, configurable: true })
+    heap.functions[function_proto_fn.raw.to_u64()].props = .Some(function_proto)
+
+    // 2. Well-known Symbols
+    let sym_iterator = heap.alloc_symbol(.Some("Symbol.iterator"))
+    let sym_to_string_tag = heap.alloc_symbol(.Some("Symbol.toStringTag"))
+    let sym_to_primitive = heap.alloc_symbol(.Some("Symbol.toPrimitive"))
+    let sym_species = heap.alloc_symbol(.Some("Symbol.species"))
+    let sym_has_instance = heap.alloc_symbol(.Some("Symbol.hasInstance"))
+    let sym_unscopables = heap.alloc_symbol(.Some("Symbol.unscopables"))
+    let sym_async_iterator = heap.alloc_symbol(.Some("Symbol.asyncIterator"))
+    let sym_match = heap.alloc_symbol(.Some("Symbol.match"))
+    let sym_match_all = heap.alloc_symbol(.Some("Symbol.matchAll"))
+    let sym_replace = heap.alloc_symbol(.Some("Symbol.replace"))
+    let sym_search = heap.alloc_symbol(.Some("Symbol.search"))
+    let sym_split = heap.alloc_symbol(.Some("Symbol.split"))
+    let sym_is_concat_spreadable = heap.alloc_symbol(.Some("Symbol.isConcatSpreadable"))
+    let sym_dispose = heap.alloc_symbol(.Some("Symbol.dispose"))
+    let sym_async_dispose = heap.alloc_symbol(.Some("Symbol.asyncDispose"))
+    set_to_string_tag(mut heap, async_function_proto, sym_to_string_tag, "AsyncFunction")
+    let igp = init_iter_gen_protos(mut heap, global_env, function_proto, sym_iterator, sym_async_iterator, sym_to_string_tag, sym_dispose, sym_async_dispose)
+
+    // 3. Allocate all built-in objects & prototypes (all inherit from Object.prototype!)
+    let global_obj = heap.alloc_object()
+    let console_obj = heap.alloc_object()
+    let math_obj = heap.alloc_object()
+    let reflect_obj = heap.alloc_object()
+    let json_obj = heap.alloc_object()
+
+    let array_proto = heap.alloc_object()
+    let string_proto = heap.alloc_object()
+    heap.mark_obj_proto(string_proto)
+    heap.mark_obj_proto(array_proto)
+    let number_proto = heap.alloc_object()
+    let boolean_proto = heap.alloc_object()
+    let symbol_proto = heap.alloc_object()
+    let bigint_proto = heap.alloc_object()
+    let regexp_proto = heap.alloc_object()
+    let map_proto = heap.alloc_object()
+    let set_proto = heap.alloc_object()
+    heap.mark_obj_proto(map_proto)
+    heap.mark_obj_proto(set_proto)
+    heap.mark_obj_proto(regexp_proto)
+    let weak_map_proto = heap.alloc_object()
+    let weak_set_proto = heap.alloc_object()
+    let promise_proto = heap.alloc_object()
+    let array_buffer_proto = heap.alloc_object()
+    let data_view_proto = heap.alloc_object()
+    let typed_array_proto = heap.alloc_object()
+    let int8_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let uint8_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let uint8_clamped_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let int16_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let uint16_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let int32_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let uint32_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let float16_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let float32_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let float64_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let bigint64_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+    let biguint64_array_proto = heap.alloc_object_with_proto(.Some(typed_array_proto))
+
+    let error_proto = heap.alloc_object()
+    let type_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let syntax_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let range_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let reference_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let uri_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let eval_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let aggregate_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    let date_proto = heap.alloc_object()
+
+    heap.err_proto = .Some(error_proto)
+    heap.type_err_proto = .Some(type_error_proto)
+    heap.syntax_err_proto = .Some(syntax_error_proto)
+    heap.range_err_proto = .Some(range_error_proto)
+    heap.ref_err_proto = .Some(reference_error_proto)
+    heap.uri_err_proto = .Some(uri_error_proto)
+    heap.eval_err_proto = .Some(eval_error_proto)
+    heap.agg_err_proto = .Some(aggregate_error_proto)
+
+    // 4. Symbol.toStringTag labels
+    set_to_string_tag(mut heap, global_obj, sym_to_string_tag, "global")
+    set_to_string_tag(mut heap, math_obj, sym_to_string_tag, "Math")
+    set_to_string_tag(mut heap, json_obj, sym_to_string_tag, "JSON")
+    set_to_string_tag(mut heap, reflect_obj, sym_to_string_tag, "Reflect")
+    set_to_string_tag(mut heap, symbol_proto, sym_to_string_tag, "Symbol")
+    set_to_string_tag(mut heap, bigint_proto, sym_to_string_tag, "BigInt")
+    set_to_string_tag(mut heap, map_proto, sym_to_string_tag, "Map")
+    set_to_string_tag(mut heap, set_proto, sym_to_string_tag, "Set")
+    set_to_string_tag(mut heap, weak_map_proto, sym_to_string_tag, "WeakMap")
+    set_to_string_tag(mut heap, weak_set_proto, sym_to_string_tag, "WeakSet")
+    set_to_string_tag(mut heap, array_buffer_proto, sym_to_string_tag, "ArrayBuffer")
+    set_to_string_tag(mut heap, data_view_proto, sym_to_string_tag, "DataView")
+    set_to_string_tag(mut heap, promise_proto, sym_to_string_tag, "Promise")
+
+    // 5. Console
+    bind_builtin_method(mut heap, console_obj, "log", NAT_CONSOLE_LOG, 0)
+
+    // 6. Math (non-writable/non-configurable constants, non-enumerable methods)
+    bind_builtin_const(mut heap, math_obj, "PI", .Number(std.f64.PI))
+    bind_builtin_const(mut heap, math_obj, "E", .Number(std.f64.E))
+    bind_builtin_const(mut heap, math_obj, "SQRT2", .Number(1.4142135623730951))
+    bind_builtin_const(mut heap, math_obj, "SQRT1_2", .Number(0.7071067811865476))
+    bind_builtin_const(mut heap, math_obj, "LN2", .Number(0.6931471805599453))
+    bind_builtin_const(mut heap, math_obj, "LN10", .Number(2.302585092994046))
+    bind_builtin_const(mut heap, math_obj, "LOG2E", .Number(1.4426950408889634))
+    bind_builtin_const(mut heap, math_obj, "LOG10E", .Number(0.4342944819032518))
+    bind_builtin_method(mut heap, math_obj, "floor", NAT_MATH_FLOOR, 1)
+    bind_builtin_method(mut heap, math_obj, "ceil", NAT_MATH_CEIL, 1)
+    bind_builtin_method(mut heap, math_obj, "round", NAT_MATH_ROUND, 1)
+    bind_builtin_method(mut heap, math_obj, "trunc", NAT_MATH_TRUNC, 1)
+    bind_builtin_method(mut heap, math_obj, "abs", NAT_MATH_ABS, 1)
+    bind_builtin_method(mut heap, math_obj, "min", NAT_MATH_MIN, 2)
+    bind_builtin_method(mut heap, math_obj, "max", NAT_MATH_MAX, 2)
+    bind_builtin_method(mut heap, math_obj, "sqrt", NAT_MATH_SQRT, 1)
+    bind_builtin_method(mut heap, math_obj, "pow", NAT_MATH_POW, 2)
+    bind_builtin_method(mut heap, math_obj, "sign", NAT_MATH_SIGN, 1)
+    bind_builtin_method(mut heap, math_obj, "sin", NAT_MATH_SIN, 1)
+    bind_builtin_method(mut heap, math_obj, "cos", NAT_MATH_COS, 1)
+    bind_builtin_method(mut heap, math_obj, "tan", NAT_MATH_TAN, 1)
+    bind_builtin_method(mut heap, math_obj, "acos", NAT_MATH_ACOS, 1)
+    bind_builtin_method(mut heap, math_obj, "acosh", NAT_MATH_ACOSH, 1)
+    bind_builtin_method(mut heap, math_obj, "asin", NAT_MATH_ASIN, 1)
+    bind_builtin_method(mut heap, math_obj, "asinh", NAT_MATH_ASINH, 1)
+    bind_builtin_method(mut heap, math_obj, "atan", NAT_MATH_ATAN, 1)
+    bind_builtin_method(mut heap, math_obj, "atan2", NAT_MATH_ATAN2, 2)
+    bind_builtin_method(mut heap, math_obj, "atanh", NAT_MATH_ATANH, 1)
+    bind_builtin_method(mut heap, math_obj, "cbrt", NAT_MATH_CBRT, 1)
+    bind_builtin_method(mut heap, math_obj, "clz32", NAT_MATH_CLZ32, 1)
+    bind_builtin_method(mut heap, math_obj, "cosh", NAT_MATH_COSH, 1)
+    bind_builtin_method(mut heap, math_obj, "exp", NAT_MATH_EXP, 1)
+    bind_builtin_method(mut heap, math_obj, "expm1", NAT_MATH_EXPM1, 1)
+    bind_builtin_method(mut heap, math_obj, "fround", NAT_MATH_FROUND, 1)
+    bind_builtin_method(mut heap, math_obj, "f16round", NAT_MATH_F16ROUND, 1)
+    bind_builtin_method(mut heap, math_obj, "hypot", NAT_MATH_HYPOT, 2)
+    bind_builtin_method(mut heap, math_obj, "imul", NAT_MATH_IMUL, 2)
+    bind_builtin_method(mut heap, math_obj, "log", NAT_MATH_LOG, 1)
+    bind_builtin_method(mut heap, math_obj, "log1p", NAT_MATH_LOG1P, 1)
+    bind_builtin_method(mut heap, math_obj, "log2", NAT_MATH_LOG2, 1)
+    bind_builtin_method(mut heap, math_obj, "log10", NAT_MATH_LOG10, 1)
+    bind_builtin_method(mut heap, math_obj, "random", NAT_MATH_RANDOM, 0)
+    bind_builtin_method(mut heap, math_obj, "sinh", NAT_MATH_SINH, 1)
+    bind_builtin_method(mut heap, math_obj, "tanh", NAT_MATH_TANH, 1)
+    bind_builtin_method(mut heap, math_obj, "sumPrecise", NAT_MATH_SUM_PRECISE, 1)
+
+    // 7. Function & Function.prototype
+    let fn_ctor = bind_native_global_meta(mut heap, global_env, "Function", NAT_FUNCTION_CTOR, 1, true)
+    heap.functions[async_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    heap.functions[igp.generator_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    heap.functions[igp.async_generator_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    let fn_ctor_props = heap.ensure_fn_props(fn_ctor)
+    heap.set_prop(fn_ctor_props, "prototype", .Function(function_proto_fn))
+    heap.set_prop_meta(fn_ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(function_proto, "constructor", .Function(fn_ctor))
+    heap.set_prop_meta(function_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, function_proto, "call", NAT_FN_PROTO_CALL, 1)
+    bind_builtin_method(mut heap, function_proto, "apply", NAT_FN_PROTO_APPLY, 2)
+    bind_builtin_method(mut heap, function_proto, "bind", NAT_FN_PROTO_BIND, 1)
+    bind_builtin_method(mut heap, function_proto, "toString", NAT_FN_PROTO_TO_STRING, 0)
+    let has_inst_fn = heap.alloc_native_fn_meta(NAT_FN_HAS_INSTANCE, "[Symbol.hasInstance]", 1, false)
+    heap.set_prop(function_proto, "\0sym:${sym_has_instance.raw}", .Function(has_inst_fn))
+    heap.set_prop_meta(function_proto, "\0sym:${sym_has_instance.raw}", PropMeta { writable: false, enumerable: false, configurable: false })
+    let throw_te_fn = make_throw_type_error_fn(mut heap, function_proto, .None)
+    heap_define_accessor(mut heap, function_proto, "caller", .Getter, .Function(throw_te_fn), false)
+    heap_define_accessor(mut heap, function_proto, "caller", .Setter, .Function(throw_te_fn), false)
+    heap_define_accessor(mut heap, function_proto, "arguments", .Getter, .Function(throw_te_fn), false)
+    heap_define_accessor(mut heap, function_proto, "arguments", .Setter, .Function(throw_te_fn), false)
+
+    // 8. Object & Object.prototype
+    let object_ctor = bind_native_global_meta(mut heap, global_env, "Object", NAT_OBJECT_CTOR, 1, true)
+    let object_obj = heap.ensure_fn_props(object_ctor)
+    bind_builtin_method(mut heap, object_obj, "keys", NAT_OBJECT_KEYS, 1)
+    bind_builtin_method(mut heap, object_obj, "values", NAT_OBJECT_VALUES, 1)
+    bind_builtin_method(mut heap, object_obj, "entries", NAT_OBJECT_ENTRIES, 1)
+    bind_builtin_method(mut heap, object_obj, "assign", NAT_OBJECT_ASSIGN, 2)
+    bind_builtin_method(mut heap, object_obj, "create", NAT_OBJECT_CREATE, 2)
+    bind_builtin_method(mut heap, object_obj, "getPrototypeOf", NAT_OBJECT_GET_PROTO, 1)
+    bind_builtin_method(mut heap, object_obj, "setPrototypeOf", NAT_OBJECT_SET_PROTO, 2)
+    bind_builtin_method(mut heap, object_obj, "defineProperty", NAT_OBJECT_DEFINE_PROPERTY, 3)
+    bind_builtin_method(mut heap, object_obj, "defineProperties", NAT_OBJECT_DEFINE_PROPERTIES, 2)
+    bind_builtin_method(mut heap, object_obj, "getOwnPropertyDescriptor", NAT_OBJECT_GET_OWN_PROP_DESC, 2)
+    bind_builtin_method(mut heap, object_obj, "getOwnPropertyDescriptors", NAT_OBJECT_GET_OWN_PROP_DESCS, 1)
+    bind_builtin_method(mut heap, object_obj, "getOwnPropertyNames", NAT_OBJECT_GET_OWN_PROP_NAMES, 1)
+    bind_builtin_method(mut heap, object_obj, "getOwnPropertySymbols", NAT_OBJECT_GET_OWN_PROP_SYMS, 1)
+    bind_builtin_method(mut heap, object_obj, "hasOwn", NAT_OBJECT_HAS_OWN, 2)
+    bind_builtin_method(mut heap, object_obj, "fromEntries", NAT_OBJECT_FROM_ENTRIES, 1)
+    bind_builtin_method(mut heap, object_obj, "is", NAT_OBJECT_IS, 2)
+    bind_builtin_method(mut heap, object_obj, "isExtensible", NAT_OBJECT_IS_EXTENSIBLE, 1)
+    bind_builtin_method(mut heap, object_obj, "preventExtensions", NAT_OBJECT_PREVENT_EXTENSIONS, 1)
+    bind_builtin_method(mut heap, object_obj, "freeze", NAT_OBJECT_FREEZE, 1)
+    bind_builtin_method(mut heap, object_obj, "seal", NAT_OBJECT_SEAL, 1)
+    bind_builtin_method(mut heap, object_obj, "isFrozen", NAT_OBJECT_IS_FROZEN, 1)
+    bind_builtin_method(mut heap, object_obj, "isSealed", NAT_OBJECT_IS_SEALED, 1)
+    bind_builtin_method(mut heap, object_obj, "groupBy", NAT_OBJ_GROUP_BY, 2)
+    heap.set_prop(object_obj, "prototype", .Object(object_proto))
+    heap.set_prop_meta(object_obj, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+
+    heap.set_prop(object_proto, "constructor", .Function(object_ctor))
+    heap.set_prop_meta(object_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, object_proto, "toString", NAT_OBJECT_PROTO_TO_STRING, 0)
+    bind_builtin_method(mut heap, object_proto, "toLocaleString", NAT_OBJ_TO_LOCALE_STRING, 0)
+    bind_builtin_method(mut heap, object_proto, "valueOf", NAT_OBJECT_PROTO_VALUE_OF, 0)
+    bind_builtin_method(mut heap, object_proto, "hasOwnProperty", NAT_OBJECT_PROTO_HAS_OWN, 1)
+    bind_builtin_method(mut heap, object_proto, "isPrototypeOf", NAT_OBJECT_PROTO_IS_PROTO_OF, 1)
+    bind_builtin_method(mut heap, object_proto, "propertyIsEnumerable", NAT_OBJECT_PROTO_PROP_IS_ENUM, 1)
+    bind_builtin_method(mut heap, object_proto, "__defineGetter__", NAT_OBJ_DEFINE_GETTER, 2)
+    bind_builtin_method(mut heap, object_proto, "__defineSetter__", NAT_OBJ_DEFINE_SETTER, 2)
+    bind_builtin_method(mut heap, object_proto, "__lookupGetter__", NAT_OBJ_LOOKUP_GETTER, 1)
+    bind_builtin_method(mut heap, object_proto, "__lookupSetter__", NAT_OBJ_LOOKUP_SETTER, 1)
+    let proto_get_fn = heap.alloc_native_fn_meta(NAT_OBJ_PROTO_GET, "get __proto__", 0, false)
+    let proto_set_fn = heap.alloc_native_fn_meta(NAT_OBJ_PROTO_SET, "set __proto__", 1, false)
+    heap_define_accessor(mut heap, object_proto, "__proto__", .Getter, .Function(proto_get_fn), false)
+    heap_define_accessor(mut heap, object_proto, "__proto__", .Setter, .Function(proto_set_fn), false)
+
+    // 9. Array & Array.prototype
+    let array_ctor = bind_native_global_meta(mut heap, global_env, "Array", NAT_ARRAY_CTOR, 1, true)
+    let array_obj = heap.ensure_fn_props(array_ctor)
+    bind_builtin_method(mut heap, array_obj, "isArray", NAT_ARRAY_IS_ARRAY, 1)
+    bind_builtin_method(mut heap, array_obj, "from", NAT_ARRAY_FROM, 1)
+    bind_builtin_method(mut heap, array_obj, "fromAsync", NAT_ARRAY_FROM_ASYNC, 1)
+    bind_builtin_method(mut heap, array_obj, "of", NAT_ARRAY_OF, 0)
+    bind_species_getter(mut heap, array_obj, sym_species)
+    heap.set_prop(array_obj, "prototype", .Object(array_proto))
+    heap.set_prop_meta(array_obj, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(array_proto, "constructor", .Function(array_ctor))
+    heap.set_prop_meta(array_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(array_proto, "length", .Number(0.0))
+    heap.set_prop_meta(array_proto, "length", PropMeta { writable: true, enumerable: false, configurable: false })
+    bind_builtin_method(mut heap, array_proto, "push", NAT_ARRAY_PUSH, 1)
+    bind_builtin_method(mut heap, array_proto, "pop", NAT_ARRAY_POP, 0)
+    bind_builtin_method(mut heap, array_proto, "shift", NAT_ARRAY_SHIFT, 0)
+    bind_builtin_method(mut heap, array_proto, "unshift", NAT_ARRAY_UNSHIFT, 1)
+    bind_builtin_method(mut heap, array_proto, "slice", NAT_ARRAY_SLICE, 2)
+    bind_builtin_method(mut heap, array_proto, "splice", NAT_ARRAY_SPLICE, 2)
+    bind_builtin_method(mut heap, array_proto, "concat", NAT_ARRAY_CONCAT, 1)
+    bind_builtin_method(mut heap, array_proto, "join", NAT_ARRAY_JOIN, 1)
+    bind_builtin_method(mut heap, array_proto, "reverse", NAT_ARRAY_REVERSE, 0)
+    bind_builtin_method(mut heap, array_proto, "indexOf", NAT_ARRAY_INDEX_OF, 1)
+    bind_builtin_method(mut heap, array_proto, "lastIndexOf", NAT_ARRAY_LAST_INDEX_OF, 1)
+    bind_builtin_method(mut heap, array_proto, "includes", NAT_ARRAY_INCLUDES, 1)
+    bind_builtin_method(mut heap, array_proto, "map", NAT_ARRAY_MAP, 1)
+    bind_builtin_method(mut heap, array_proto, "filter", NAT_ARRAY_FILTER, 1)
+    bind_builtin_method(mut heap, array_proto, "reduce", NAT_ARRAY_REDUCE, 1)
+    bind_builtin_method(mut heap, array_proto, "reduceRight", NAT_ARRAY_REDUCE_RIGHT, 1)
+    bind_builtin_method(mut heap, array_proto, "forEach", NAT_ARRAY_FOR_EACH, 1)
+    bind_builtin_method(mut heap, array_proto, "find", NAT_ARRAY_FIND, 1)
+    bind_builtin_method(mut heap, array_proto, "findIndex", NAT_ARRAY_FIND_INDEX, 1)
+    bind_builtin_method(mut heap, array_proto, "some", NAT_ARRAY_SOME, 1)
+    bind_builtin_method(mut heap, array_proto, "every", NAT_ARRAY_EVERY, 1)
+    bind_builtin_method(mut heap, array_proto, "flat", NAT_ARRAY_FLAT, 0)
+    bind_builtin_method(mut heap, array_proto, "flatMap", NAT_ARRAY_FLAT_MAP, 1)
+    bind_builtin_method(mut heap, array_proto, "sort", NAT_ARRAY_SORT, 1)
+    bind_builtin_method(mut heap, array_proto, "fill", NAT_ARRAY_FILL, 1)
+    bind_builtin_method(mut heap, array_proto, "keys", NAT_ARRAY_KEYS, 0)
+    bind_builtin_method(mut heap, array_proto, "values", NAT_ARRAY_VALUES, 0)
+    bind_builtin_method(mut heap, array_proto, "entries", NAT_ARRAY_ENTRIES, 0)
+    bind_builtin_method(mut heap, array_proto, "toString", NAT_ARRAY_TO_STRING, 0)
+    bind_builtin_method(mut heap, array_proto, "toLocaleString", NAT_ARRAY_TO_LOCALE_STRING, 0)
+    bind_builtin_method(mut heap, array_proto, "at", NAT_ARRAY_AT, 1)
+    bind_builtin_method(mut heap, array_proto, "copyWithin", NAT_ARRAY_COPY_WITHIN, 2)
+    bind_builtin_method(mut heap, array_proto, "findLast", NAT_ARRAY_FIND_LAST, 1)
+    bind_builtin_method(mut heap, array_proto, "findLastIndex", NAT_ARRAY_FIND_LAST_INDEX, 1)
+    bind_builtin_method(mut heap, array_proto, "toReversed", NAT_ARRAY_TO_REVERSED, 0)
+    bind_builtin_method(mut heap, array_proto, "toSorted", NAT_ARRAY_TO_SORTED, 1)
+    bind_builtin_method(mut heap, array_proto, "toSpliced", NAT_ARRAY_TO_SPLICED, 2)
+    bind_builtin_method(mut heap, array_proto, "with", NAT_ARRAY_WITH, 2)
+    let arr_unscopables = heap.alloc_object_with_proto(.None)
+    for uk in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
+        heap.set_prop(arr_unscopables, uk, .Bool(true))
+    }
+    heap.set_prop(array_proto, "\0sym:${sym_unscopables.raw}", .Object(arr_unscopables))
+    heap.set_prop_meta(array_proto, "\0sym:${sym_unscopables.raw}", PropMeta { writable: false, enumerable: false, configurable: true })
+    let arr_vals_fn = heap.get_own_prop(array_proto, "values") ?? .Undefined
+    heap.set_prop(array_proto, "\0sym:${sym_iterator.raw}", arr_vals_fn)
+    heap.set_prop_meta(array_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    // 10. JSON & Reflect
+    bind_builtin_method(mut heap, json_obj, "stringify", NAT_JSON_STRINGIFY, 3)
+    bind_builtin_method(mut heap, json_obj, "parse", NAT_JSON_PARSE, 2)
+    bind_builtin_method(mut heap, json_obj, "rawJSON", NAT_JSON_RAW_JSON, 1)
+    bind_builtin_method(mut heap, json_obj, "isRawJSON", NAT_JSON_IS_RAW_JSON, 1)
+
+    bind_builtin_method(mut heap, reflect_obj, "construct", NAT_REFLECT_CONSTRUCT, 2)
+    bind_builtin_method(mut heap, reflect_obj, "apply", NAT_REFLECT_APPLY, 3)
+    bind_builtin_method(mut heap, reflect_obj, "get", NAT_REFLECT_GET, 2)
+    bind_builtin_method(mut heap, reflect_obj, "set", NAT_REFLECT_SET, 3)
+    bind_builtin_method(mut heap, reflect_obj, "has", NAT_REFLECT_HAS, 2)
+    bind_builtin_method(mut heap, reflect_obj, "deleteProperty", NAT_REFLECT_DELETE, 2)
+    bind_builtin_method(mut heap, reflect_obj, "defineProperty", NAT_REFLECT_DEFINE_PROP, 3)
+    bind_builtin_method(mut heap, reflect_obj, "getOwnPropertyDescriptor", NAT_REFLECT_GET_DESC, 2)
+    bind_builtin_method(mut heap, reflect_obj, "getPrototypeOf", NAT_REFLECT_GET_PROTO, 1)
+    bind_builtin_method(mut heap, reflect_obj, "setPrototypeOf", NAT_REFLECT_SET_PROTO, 2)
+    bind_builtin_method(mut heap, reflect_obj, "isExtensible", NAT_REFLECT_IS_EXT, 1)
+    bind_builtin_method(mut heap, reflect_obj, "preventExtensions", NAT_REFLECT_PREVENT_EXT, 1)
+    bind_builtin_method(mut heap, reflect_obj, "ownKeys", NAT_REFLECT_OWN_KEYS, 1)
+
+    // 11. Date Prototype
+    bind_builtin_method(mut heap, date_proto, "getTime", NAT_DATE_GET_TIME, 0)
+    bind_builtin_method(mut heap, date_proto, "valueOf", NAT_DATE_GET_TIME, 0)
+    bind_builtin_method(mut heap, date_proto, "toISOString", NAT_DATE_TO_ISO_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toString", NAT_DATE_TO_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toDateString", NAT_DATE_TO_DATE_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toTimeString", NAT_DATE_TO_TIME_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toUTCString", NAT_DATE_TO_UTC_STRING, 0)
+    let date_utc_str_fn = heap.get_own_prop(date_proto, "toUTCString") ?? .Undefined
+    heap.set_prop(date_proto, "toGMTString", date_utc_str_fn)
+    heap.set_prop_meta(date_proto, "toGMTString", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, date_proto, "toJSON", NAT_DATE_TO_JSON, 1)
+    bind_builtin_method(mut heap, date_proto, "toLocaleString", NAT_DATE_TO_LOCALE_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toLocaleDateString", NAT_DATE_TO_LOCALE_DATE_STRING, 0)
+    bind_builtin_method(mut heap, date_proto, "toLocaleTimeString", NAT_DATE_TO_LOCALE_TIME_STRING, 0)
+    let date_prim_fn = heap.alloc_native_fn_meta(NAT_DATE_TO_PRIMITIVE, "[Symbol.toPrimitive]", 1, false)
+    heap.set_prop(date_proto, "\0sym:${sym_to_primitive.raw}", .Function(date_prim_fn))
+    heap.set_prop_meta(date_proto, "\0sym:${sym_to_primitive.raw}", PropMeta { writable: false, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, date_proto, "getTimezoneOffset", NAT_DATE_GET_TZ_OFFSET, 0)
+    bind_builtin_method(mut heap, date_proto, "getFullYear", NAT_DATE_GET_UTC_FULL_YEAR, 0)
+    bind_builtin_method(mut heap, date_proto, "getMonth", NAT_DATE_GET_UTC_MONTH, 0)
+    bind_builtin_method(mut heap, date_proto, "getDate", NAT_DATE_GET_UTC_DATE, 0)
+    bind_builtin_method(mut heap, date_proto, "getDay", NAT_DATE_GET_DAY, 0)
+    bind_builtin_method(mut heap, date_proto, "getHours", NAT_DATE_GET_UTC_HOURS, 0)
+    bind_builtin_method(mut heap, date_proto, "getMinutes", NAT_DATE_GET_UTC_MINUTES, 0)
+    bind_builtin_method(mut heap, date_proto, "getSeconds", NAT_DATE_GET_UTC_SECONDS, 0)
+    bind_builtin_method(mut heap, date_proto, "getMilliseconds", NAT_DATE_GET_UTC_MS, 0)
+    bind_builtin_method(mut heap, date_proto, "getYear", NAT_DATE_GET_YEAR, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCFullYear", NAT_DATE_GET_UTC_FULL_YEAR, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCMonth", NAT_DATE_GET_UTC_MONTH, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCDate", NAT_DATE_GET_UTC_DATE, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCDay", NAT_DATE_GET_DAY, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCHours", NAT_DATE_GET_UTC_HOURS, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCMinutes", NAT_DATE_GET_UTC_MINUTES, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCSeconds", NAT_DATE_GET_UTC_SECONDS, 0)
+    bind_builtin_method(mut heap, date_proto, "getUTCMilliseconds", NAT_DATE_GET_UTC_MS, 0)
+    bind_builtin_method(mut heap, date_proto, "setTime", NAT_DATE_SET_TIME, 1)
+    bind_builtin_method(mut heap, date_proto, "setMilliseconds", NAT_DATE_SET_MS, 1)
+    bind_builtin_method(mut heap, date_proto, "setUTCMilliseconds", NAT_DATE_SET_MS, 1)
+    bind_builtin_method(mut heap, date_proto, "setSeconds", NAT_DATE_SET_SEC, 2)
+    bind_builtin_method(mut heap, date_proto, "setUTCSeconds", NAT_DATE_SET_SEC, 2)
+    bind_builtin_method(mut heap, date_proto, "setMinutes", NAT_DATE_SET_MIN, 3)
+    bind_builtin_method(mut heap, date_proto, "setUTCMinutes", NAT_DATE_SET_MIN, 3)
+    bind_builtin_method(mut heap, date_proto, "setHours", NAT_DATE_SET_HOURS, 4)
+    bind_builtin_method(mut heap, date_proto, "setUTCHours", NAT_DATE_SET_HOURS, 4)
+    bind_builtin_method(mut heap, date_proto, "setDate", NAT_DATE_SET_DATE, 1)
+    bind_builtin_method(mut heap, date_proto, "setUTCDate", NAT_DATE_SET_DATE, 1)
+    bind_builtin_method(mut heap, date_proto, "setMonth", NAT_DATE_SET_MONTH, 2)
+    bind_builtin_method(mut heap, date_proto, "setUTCMonth", NAT_DATE_SET_MONTH, 2)
+    bind_builtin_method(mut heap, date_proto, "setFullYear", NAT_DATE_SET_FULL_YEAR, 3)
+    bind_builtin_method(mut heap, date_proto, "setUTCFullYear", NAT_DATE_SET_FULL_YEAR, 3)
+    bind_builtin_method(mut heap, date_proto, "setYear", NAT_DATE_SET_YEAR, 1)
+
+
+    // 12. Global values & functions
+    heap.env_define(global_env, "globalThis", .Object(global_obj))
+    heap.env_define(global_env, "console", .Object(console_obj))
+    heap.env_define(global_env, "Math", .Object(math_obj))
+    heap.env_define(global_env, "Reflect", .Object(reflect_obj))
+    heap.env_define(global_env, "JSON", .Object(json_obj))
+    heap.env_define(global_env, "NaN", .Number(std.f64.NAN))
+    heap.set_prop_meta(global_obj, "NaN", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.env_define(global_env, "Infinity", .Number(std.f64.INFINITY))
+    heap.set_prop_meta(global_obj, "Infinity", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.env_define(global_env, "undefined", .Undefined)
+    heap.set_prop_meta(global_obj, "undefined", PropMeta { writable: false, enumerable: false, configurable: false })
+
+    let _ = bind_native_global_meta(mut heap, global_env, "eval", NAT_EVAL, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "__vixen_eval_script", NAT_EVAL_SCRIPT, 1, false)
+    let parse_int_fn = bind_native_global_meta(mut heap, global_env, "parseInt", NAT_PARSE_INT, 2, false)
+    let parse_float_fn = bind_native_global_meta(mut heap, global_env, "parseFloat", NAT_PARSE_FLOAT, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "isNaN", NAT_IS_NAN, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "isFinite", NAT_IS_FINITE, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "encodeURI", NAT_ENCODE_URI, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "decodeURI", NAT_DECODE_URI, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "encodeURIComponent", NAT_ENCODE_URI_COMP, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "decodeURIComponent", NAT_DECODE_URI_COMP, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "escape", NAT_ESCAPE, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "unescape", NAT_UNESCAPE, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "queueMicrotask", NAT_QUEUE_MICROTASK, 1, false)
+
+    // 13. Number & Number.prototype
+    let num_ctor = bind_native_global_meta(mut heap, global_env, "Number", NAT_NUMBER, 1, true)
+    let num_props = heap.ensure_fn_props(num_ctor)
+    heap.set_prop(num_props, "prototype", .Object(number_proto))
+    heap.set_prop_meta(num_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    bind_builtin_const(mut heap, num_props, "MAX_VALUE", .Number(1.7976931348623157e308))
+    bind_builtin_const(mut heap, num_props, "MIN_VALUE", .Number(5e-324))
+    bind_builtin_const(mut heap, num_props, "MAX_SAFE_INTEGER", .Number(9007199254740991.0))
+    bind_builtin_const(mut heap, num_props, "MIN_SAFE_INTEGER", .Number(-9007199254740991.0))
+    bind_builtin_const(mut heap, num_props, "EPSILON", .Number(std.f64.EPSILON))
+    bind_builtin_const(mut heap, num_props, "NaN", .Number(std.f64.NAN))
+    bind_builtin_const(mut heap, num_props, "POSITIVE_INFINITY", .Number(std.f64.INFINITY))
+    bind_builtin_const(mut heap, num_props, "NEGATIVE_INFINITY", .Number(std.f64.NEG_INFINITY))
+    bind_builtin_method(mut heap, num_props, "isNaN", NAT_NUMBER_IS_NAN, 1)
+    bind_builtin_method(mut heap, num_props, "isFinite", NAT_NUMBER_IS_FINITE, 1)
+    bind_builtin_method(mut heap, num_props, "isInteger", NAT_NUMBER_IS_INTEGER, 1)
+    bind_builtin_method(mut heap, num_props, "isSafeInteger", NAT_NUM_IS_SAFE_INTEGER, 1)
+    heap.set_prop(num_props, "parseInt", .Function(parse_int_fn))
+    heap.set_prop_meta(num_props, "parseInt", PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(num_props, "parseFloat", .Function(parse_float_fn))
+    heap.set_prop_meta(num_props, "parseFloat", PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(number_proto, "\0prim", .Number(0.0))
+    heap.set_prop(number_proto, "constructor", .Function(num_ctor))
+    heap.set_prop_meta(number_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, number_proto, "toFixed", NAT_NUM_TO_FIXED, 1)
+    bind_builtin_method(mut heap, number_proto, "toExponential", NAT_NUM_TO_EXPONENTIAL, 1)
+    bind_builtin_method(mut heap, number_proto, "toPrecision", NAT_NUM_TO_PRECISION, 1)
+    bind_builtin_method(mut heap, number_proto, "toString", NAT_NUM_TO_STRING, 1)
+    intl_bind_dispatch_method(mut heap, number_proto, "toLocaleString", 0, INTL_OP_NUM_TO_LOCALE_STRING)
+    bind_builtin_method(mut heap, number_proto, "valueOf", NAT_NUM_VALUE_OF, 0)
+
+    // 14. String & String.prototype
+    let str_ctor = bind_native_global_meta(mut heap, global_env, "String", NAT_STRING, 1, true)
+    let str_props = heap.ensure_fn_props(str_ctor)
+    heap.set_prop(str_props, "prototype", .Object(string_proto))
+    heap.set_prop_meta(str_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    bind_builtin_method(mut heap, str_props, "fromCharCode", NAT_STRING_FROM_CHAR_CODE, 1)
+    bind_builtin_method(mut heap, str_props, "fromCodePoint", NAT_STRING_FROM_CODE_POINT, 1)
+    bind_builtin_method(mut heap, str_props, "raw", NAT_STR_RAW, 1)
+    let empty_str_sid = heap.alloc_str("")
+    heap.set_prop(string_proto, "\0prim", .Str(empty_str_sid))
+    heap.set_prop(string_proto, "length", .Number(0.0))
+    heap.set_prop_meta(string_proto, "length", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(string_proto, "constructor", .Function(str_ctor))
+    heap.set_prop_meta(string_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, string_proto, "normalize", NAT_STR_NORMALIZE, 0)
+    bind_builtin_method(mut heap, string_proto, "slice", NAT_STR_SLICE, 2)
+    bind_builtin_method(mut heap, string_proto, "substring", NAT_STR_SUBSTRING, 2)
+    bind_builtin_method(mut heap, string_proto, "indexOf", NAT_STR_INDEX_OF, 1)
+    bind_builtin_method(mut heap, string_proto, "lastIndexOf", NAT_STR_LAST_INDEX_OF, 1)
+    bind_builtin_method(mut heap, string_proto, "includes", NAT_STR_INCLUDES, 1)
+    bind_builtin_method(mut heap, string_proto, "startsWith", NAT_STR_STARTS_WITH, 1)
+    bind_builtin_method(mut heap, string_proto, "endsWith", NAT_STR_ENDS_WITH, 1)
+    bind_builtin_method(mut heap, string_proto, "split", NAT_STR_SPLIT, 2)
+    bind_builtin_method(mut heap, string_proto, "trim", NAT_STR_TRIM, 0)
+    bind_builtin_method(mut heap, string_proto, "trimStart", NAT_STR_TRIM_START, 0)
+    bind_builtin_method(mut heap, string_proto, "trimEnd", NAT_STR_TRIM_END, 0)
+    bind_builtin_method(mut heap, string_proto, "toLowerCase", NAT_STR_TO_LOWER, 0)
+    bind_builtin_method(mut heap, string_proto, "toUpperCase", NAT_STR_TO_UPPER, 0)
+    intl_bind_dispatch_method(mut heap, string_proto, "toLocaleLowerCase", 0, INTL_OP_STR_TO_LOCALE_LOWER)
+    intl_bind_dispatch_method(mut heap, string_proto, "toLocaleUpperCase", 0, INTL_OP_STR_TO_LOCALE_UPPER)
+    bind_builtin_method(mut heap, string_proto, "replace", NAT_STR_REPLACE, 2)
+    bind_builtin_method(mut heap, string_proto, "replaceAll", NAT_STR_REPLACE_ALL, 2)
+    bind_builtin_method(mut heap, string_proto, "charAt", NAT_STR_CHAR_AT, 1)
+    bind_builtin_method(mut heap, string_proto, "charCodeAt", NAT_STR_CHAR_CODE_AT, 1)
+    bind_builtin_method(mut heap, string_proto, "codePointAt", NAT_STR_CODE_POINT_AT, 1)
+    bind_builtin_method(mut heap, string_proto, "repeat", NAT_STR_REPEAT, 1)
+    bind_builtin_method(mut heap, string_proto, "padStart", NAT_STR_PAD_START, 1)
+    bind_builtin_method(mut heap, string_proto, "padEnd", NAT_STR_PAD_END, 1)
+    bind_builtin_method(mut heap, string_proto, "match", NAT_STR_MATCH, 1)
+    bind_builtin_method(mut heap, string_proto, "search", NAT_STR_SEARCH, 1)
+    bind_builtin_method(mut heap, string_proto, "concat", NAT_STR_CONCAT, 1)
+    bind_builtin_method(mut heap, string_proto, "toString", NAT_STR_TO_STRING, 0)
+    bind_builtin_method(mut heap, string_proto, "valueOf", NAT_STR_VALUE_OF, 0)
+    bind_builtin_method(mut heap, string_proto, "at", NAT_STR_AT, 1)
+    bind_builtin_method(mut heap, string_proto, "isWellFormed", NAT_STR_IS_WELL_FORMED, 0)
+    bind_builtin_method(mut heap, string_proto, "toWellFormed", NAT_STR_TO_WELL_FORMED, 0)
+    bind_builtin_method(mut heap, string_proto, "matchAll", NAT_STR_MATCH_ALL, 1)
+    bind_builtin_method(mut heap, string_proto, "localeCompare", NAT_STR_LOCALE_COMPARE, 1)
+    bind_builtin_method(mut heap, string_proto, "substr", NAT_STR_SUBSTR, 2)
+    let trim_start_fn = heap.get_own_prop(string_proto, "trimStart") ?? .Undefined
+    heap.set_prop(string_proto, "trimLeft", trim_start_fn)
+    heap.set_prop_meta(string_proto, "trimLeft", PropMeta { writable: true, enumerable: false, configurable: true })
+    let trim_end_fn = heap.get_own_prop(string_proto, "trimEnd") ?? .Undefined
+    heap.set_prop(string_proto, "trimRight", trim_end_fn)
+    heap.set_prop_meta(string_proto, "trimRight", PropMeta { writable: true, enumerable: false, configurable: true })
+    let str_iter_fn = heap.alloc_native_fn_meta(NAT_STR_ITERATOR, "[Symbol.iterator]", 0, false)
+    heap.set_prop(string_proto, "\0sym:${sym_iterator.raw}", .Function(str_iter_fn))
+    heap.set_prop_meta(string_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    // 15. Boolean & Boolean.prototype
+    let bool_ctor = bind_native_global_meta(mut heap, global_env, "Boolean", NAT_BOOLEAN, 1, true)
+    let bool_props = heap.ensure_fn_props(bool_ctor)
+    heap.set_prop(bool_props, "prototype", .Object(boolean_proto))
+    heap.set_prop_meta(bool_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(boolean_proto, "\0prim", .Bool(false))
+    heap.set_prop(boolean_proto, "constructor", .Function(bool_ctor))
+    heap.set_prop_meta(boolean_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, boolean_proto, "toString", NAT_BOOL_TO_STRING, 0)
+    bind_builtin_method(mut heap, boolean_proto, "valueOf", NAT_BOOL_VALUE_OF, 0)
+
+    // 16. BigInt & BigInt.prototype
+    let bi_ctor = bind_native_global_meta(mut heap, global_env, "BigInt", NAT_BIGINT_CTOR, 1, true)
+    let bi_props = heap.ensure_fn_props(bi_ctor)
+    bind_builtin_method(mut heap, bi_props, "asIntN", NAT_BIGINT_AS_INT_N, 2)
+    bind_builtin_method(mut heap, bi_props, "asUintN", NAT_BIGINT_AS_UINT_N, 2)
+    heap.set_prop(bi_props, "prototype", .Object(bigint_proto))
+    heap.set_prop_meta(bi_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(bigint_proto, "constructor", .Function(bi_ctor))
+    heap.set_prop_meta(bigint_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, bigint_proto, "toString", NAT_BIGINT_TO_STRING, 0)
+    bind_builtin_method(mut heap, bigint_proto, "toLocaleString", NAT_BIGINT_TO_LOCALE_STRING, 0)
+    bind_builtin_method(mut heap, bigint_proto, "valueOf", NAT_BIGINT_VALUE_OF, 0)
+
+    // 17. Proxy & Proxy.revocable
+    let proxy_ctor = bind_native_global_meta(mut heap, global_env, "Proxy", NAT_PROXY_CTOR, 2, true)
+    let proxy_props = heap.ensure_fn_props(proxy_ctor)
+    bind_builtin_method(mut heap, proxy_props, "revocable", NAT_PROXY_REVOCABLE, 2)
+
+    // 18. Promise & Promise.prototype
+    let promise_ctor = bind_native_global_meta(mut heap, global_env, "Promise", NAT_PROMISE_CTOR, 1, true)
+    let promise_props = heap.ensure_fn_props(promise_ctor)
+    bind_builtin_method(mut heap, promise_props, "resolve", NAT_PROMISE_RESOLVE_STATIC, 1)
+    bind_builtin_method(mut heap, promise_props, "reject", NAT_PROMISE_REJECT_STATIC, 1)
+    bind_builtin_method(mut heap, promise_props, "all", NAT_PROMISE_ALL, 1)
+    bind_builtin_method(mut heap, promise_props, "allSettled", NAT_PROMISE_ALL_SETTLED, 1)
+    bind_builtin_method(mut heap, promise_props, "allKeyed", NAT_PROMISE_ALL_KEYED, 1)
+    bind_builtin_method(mut heap, promise_props, "allSettledKeyed", NAT_PROMISE_ALL_SETTLED_KEYED, 1)
+    bind_builtin_method(mut heap, promise_props, "race", NAT_PROMISE_RACE, 1)
+    bind_builtin_method(mut heap, promise_props, "any", NAT_PROMISE_ANY, 1)
+    bind_builtin_method(mut heap, promise_props, "withResolvers", NAT_PROMISE_WITH_RESOLVERS, 0)
+    bind_builtin_method(mut heap, promise_props, "try", NAT_PROMISE_TRY, 1)
+    bind_species_getter(mut heap, promise_props, sym_species)
+    heap.set_prop(promise_props, "prototype", .Object(promise_proto))
+    heap.set_prop_meta(promise_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(promise_proto, "constructor", .Function(promise_ctor))
+    heap.set_prop_meta(promise_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, promise_proto, "then", NAT_PROMISE_THEN, 2)
+    bind_builtin_method(mut heap, promise_proto, "catch", NAT_PROMISE_CATCH, 1)
+    bind_builtin_method(mut heap, promise_proto, "finally", NAT_PROMISE_FINALLY, 1)
+
+    // 19. RegExp / Map / Set / WeakMap / WeakSet / Generator prototypes
+    let re_ctor = bind_native_global_meta(mut heap, global_env, "RegExp", NAT_REGEXP_CTOR, 2, true)
+    let re_props = heap.ensure_fn_props(re_ctor)
+    bind_species_getter(mut heap, re_props, sym_species)
+    bind_builtin_method(mut heap, re_props, "escape", NAT_REGEXP_ESCAPE, 1)
+    heap.set_prop(re_props, "prototype", .Object(regexp_proto))
+    heap.set_prop_meta(re_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(regexp_proto, "constructor", .Function(re_ctor))
+    heap.set_prop_meta(regexp_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, regexp_proto, "test", NAT_REGEXP_TEST, 1)
+    bind_builtin_method(mut heap, regexp_proto, "exec", NAT_REGEXP_EXEC, 1)
+    bind_builtin_method(mut heap, regexp_proto, "toString", NAT_REGEXP_TO_STRING, 0)
+    bind_builtin_getter(mut heap, regexp_proto, "source", NAT_RE_SOURCE_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "flags", NAT_RE_FLAGS_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "global", NAT_RE_GLOBAL_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "ignoreCase", NAT_RE_IGNORE_CASE_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "multiline", NAT_RE_MULTILINE_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "dotAll", NAT_RE_DOT_ALL_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "unicode", NAT_RE_UNICODE_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "unicodeSets", NAT_RE_UNICODE_SETS_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "sticky", NAT_RE_STICKY_GET)
+    bind_builtin_getter(mut heap, regexp_proto, "hasIndices", NAT_RE_HAS_INDICES_GET)
+    let re_match_fn = heap.alloc_native_fn_meta(NAT_RE_SYM_MATCH, "[Symbol.match]", 1, false)
+    heap.set_prop(regexp_proto, "\0sym:${sym_match.raw}", .Function(re_match_fn))
+    heap.set_prop_meta(regexp_proto, "\0sym:${sym_match.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let re_replace_fn = heap.alloc_native_fn_meta(NAT_RE_SYM_REPLACE, "[Symbol.replace]", 2, false)
+    heap.set_prop(regexp_proto, "\0sym:${sym_replace.raw}", .Function(re_replace_fn))
+    heap.set_prop_meta(regexp_proto, "\0sym:${sym_replace.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let re_search_fn = heap.alloc_native_fn_meta(NAT_RE_SYM_SEARCH, "[Symbol.search]", 1, false)
+    heap.set_prop(regexp_proto, "\0sym:${sym_search.raw}", .Function(re_search_fn))
+    heap.set_prop_meta(regexp_proto, "\0sym:${sym_search.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let re_split_fn = heap.alloc_native_fn_meta(NAT_RE_SYM_SPLIT, "[Symbol.split]", 2, false)
+    heap.set_prop(regexp_proto, "\0sym:${sym_split.raw}", .Function(re_split_fn))
+    heap.set_prop_meta(regexp_proto, "\0sym:${sym_split.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let re_match_all_fn = heap.alloc_native_fn_meta(NAT_RE_SYM_MATCH_ALL, "[Symbol.matchAll]", 1, false)
+    heap.set_prop(regexp_proto, "\0sym:${sym_match_all.raw}", .Function(re_match_all_fn))
+    heap.set_prop_meta(regexp_proto, "\0sym:${sym_match_all.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let map_ctor = bind_native_global_meta(mut heap, global_env, "Map", NAT_MAP_CTOR, 0, true)
+    let map_props = heap.ensure_fn_props(map_ctor)
+    bind_species_getter(mut heap, map_props, sym_species)
+    bind_builtin_method(mut heap, map_props, "groupBy", NAT_MAP_GROUP_BY, 2)
+    heap.set_prop(map_props, "prototype", .Object(map_proto))
+    heap.set_prop_meta(map_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(map_proto, "constructor", .Function(map_ctor))
+    heap.set_prop_meta(map_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, map_proto, "get", NAT_MAP_GET, 1)
+    bind_builtin_method(mut heap, map_proto, "set", NAT_MAP_SET, 2)
+    bind_builtin_method(mut heap, map_proto, "has", NAT_MAP_HAS, 1)
+    bind_builtin_method(mut heap, map_proto, "delete", NAT_MAP_DELETE, 1)
+    bind_builtin_method(mut heap, map_proto, "clear", NAT_MAP_CLEAR, 0)
+    bind_builtin_method(mut heap, map_proto, "forEach", NAT_MAP_FOR_EACH, 1)
+    bind_builtin_method(mut heap, map_proto, "keys", NAT_MAP_KEYS, 0)
+    bind_builtin_method(mut heap, map_proto, "values", NAT_MAP_VALUES, 0)
+    bind_builtin_method(mut heap, map_proto, "entries", NAT_MAP_ENTRIES, 0)
+    bind_builtin_method(mut heap, map_proto, "getOrInsert", NAT_MAP_GET_OR_INSERT, 2)
+    bind_builtin_method(mut heap, map_proto, "getOrInsertComputed", NAT_MAP_GET_OR_INSERT_COMPUTED, 2)
+    bind_builtin_getter(mut heap, map_proto, "size", NAT_MAP_SIZE_GET)
+    let map_ent_fn = heap.get_own_prop(map_proto, "entries") ?? .Undefined
+    heap.set_prop(map_proto, "\0sym:${sym_iterator.raw}", map_ent_fn)
+    heap.set_prop_meta(map_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let set_ctor = bind_native_global_meta(mut heap, global_env, "Set", NAT_SET_CTOR, 0, true)
+    let set_props = heap.ensure_fn_props(set_ctor)
+    bind_species_getter(mut heap, set_props, sym_species)
+    heap.set_prop(set_props, "prototype", .Object(set_proto))
+    heap.set_prop_meta(set_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(set_proto, "constructor", .Function(set_ctor))
+    heap.set_prop_meta(set_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, set_proto, "add", NAT_SET_ADD, 1)
+    bind_builtin_method(mut heap, set_proto, "has", NAT_SET_HAS, 1)
+    bind_builtin_method(mut heap, set_proto, "delete", NAT_SET_DELETE, 1)
+    bind_builtin_method(mut heap, set_proto, "clear", NAT_SET_CLEAR, 0)
+    bind_builtin_method(mut heap, set_proto, "forEach", NAT_SET_FOR_EACH, 1)
+    bind_builtin_method(mut heap, set_proto, "values", NAT_SET_VALUES, 0)
+    let set_vals_fn = heap.get_own_prop(set_proto, "values") ?? .Undefined
+    heap.set_prop(set_proto, "keys", set_vals_fn)
+    heap.set_prop_meta(set_proto, "keys", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, set_proto, "entries", NAT_SET_ENTRIES, 0)
+    bind_builtin_getter(mut heap, set_proto, "size", NAT_SET_SIZE_GET)
+    bind_builtin_method(mut heap, set_proto, "union", NAT_SET_UNION, 1)
+    bind_builtin_method(mut heap, set_proto, "intersection", NAT_SET_INTERSECTION, 1)
+    bind_builtin_method(mut heap, set_proto, "difference", NAT_SET_DIFFERENCE, 1)
+    bind_builtin_method(mut heap, set_proto, "symmetricDifference", NAT_SET_SYM_DIFF, 1)
+    bind_builtin_method(mut heap, set_proto, "isSubsetOf", NAT_SET_IS_SUBSET, 1)
+    bind_builtin_method(mut heap, set_proto, "isSupersetOf", NAT_SET_IS_SUPERSET, 1)
+    bind_builtin_method(mut heap, set_proto, "isDisjointFrom", NAT_SET_IS_DISJOINT, 1)
+    heap.set_prop(set_proto, "\0sym:${sym_iterator.raw}", set_vals_fn)
+    heap.set_prop_meta(set_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let wm_ctor = bind_native_global_meta(mut heap, global_env, "WeakMap", NAT_WEAK_MAP_CTOR, 0, true)
+    let wm_props = heap.ensure_fn_props(wm_ctor)
+    heap.set_prop(wm_props, "prototype", .Object(weak_map_proto))
+    heap.set_prop_meta(wm_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(weak_map_proto, "constructor", .Function(wm_ctor))
+    heap.set_prop_meta(weak_map_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, weak_map_proto, "get", NAT_WMAP_GET, 1)
+    bind_builtin_method(mut heap, weak_map_proto, "set", NAT_WMAP_SET, 2)
+    bind_builtin_method(mut heap, weak_map_proto, "has", NAT_WMAP_HAS, 1)
+    bind_builtin_method(mut heap, weak_map_proto, "delete", NAT_WMAP_DELETE, 1)
+    bind_builtin_method(mut heap, weak_map_proto, "getOrInsert", NAT_WMAP_GET_OR_INSERT, 2)
+    bind_builtin_method(mut heap, weak_map_proto, "getOrInsertComputed", NAT_WMAP_GET_OR_INSERT_COMPUTED, 2)
+
+    let ws_ctor = bind_native_global_meta(mut heap, global_env, "WeakSet", NAT_WEAK_SET_CTOR, 0, true)
+    let ws_props = heap.ensure_fn_props(ws_ctor)
+    heap.set_prop(ws_props, "prototype", .Object(weak_set_proto))
+    heap.set_prop_meta(ws_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(weak_set_proto, "constructor", .Function(ws_ctor))
+    heap.set_prop_meta(weak_set_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, weak_set_proto, "add", NAT_WSET_ADD, 1)
+    bind_builtin_method(mut heap, weak_set_proto, "has", NAT_WSET_HAS, 1)
+    bind_builtin_method(mut heap, weak_set_proto, "delete", NAT_WSET_DELETE, 1)
+
+    // 20. Intl (Pure ES ECMA-402)
+    let intl_obj = heap.alloc_object()
+    let intl_dtf_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, intl_obj, sym_to_string_tag, "Intl")
+    set_to_string_tag(mut heap, intl_dtf_proto, sym_to_string_tag, "Intl.DateTimeFormat")
+    heap.set_prop(intl_obj, "\0intl_dtf_proto", .Object(intl_dtf_proto))
+    init_intl_ext_builtins(mut heap, intl_obj, sym_to_string_tag, sym_iterator, igp.iterator_proto)
+    heap.env_define(global_env, "Intl", .Object(intl_obj))
+
+    // 21. Error Hierarchy (Error, TypeError, SyntaxError, RangeError, ReferenceError, URIError, EvalError, AggregateError)
+    bind_builtin_method(mut heap, error_proto, "toString", NAT_ERROR_TO_STRING, 0)
+    let err_stack_get = heap.alloc_native_fn_meta(NAT_ERROR_STACK_GET, "get stack", 0, false)
+    let err_stack_set = heap.alloc_native_fn_meta(NAT_ERROR_STACK_SET, "set stack", 1, false)
+    heap_define_accessor(mut heap, error_proto, "stack", .Getter, .Function(err_stack_get), false)
+    heap_define_accessor(mut heap, error_proto, "stack", .Setter, .Function(err_stack_set), false)
+    let err_ctor = init_error_subclass(mut heap, global_env, "Error", NAT_ERROR_CTOR, error_proto)
+    let err_ctor_props = heap.ensure_fn_props(err_ctor)
+    bind_builtin_method(mut heap, err_ctor_props, "isError", NAT_ERROR_IS_ERROR, 1)
+    bind_builtin_method(mut heap, err_ctor_props, "captureStackTrace", NAT_ERROR_CAPTURE_STACK_TRACE, 2)
+    heap.set_prop(err_ctor_props, "stackTraceLimit", .Number(10.0))
+    heap.set_prop_meta(err_ctor_props, "stackTraceLimit", PropMeta { writable: true, enumerable: false, configurable: true })
+    let call_site_proto = init_call_site_proto(mut heap, object_proto)
+    let te_ctor = init_error_subclass(mut heap, global_env, "TypeError", NAT_TYPE_ERROR_CTOR, type_error_proto)
+    let se_ctor = init_error_subclass(mut heap, global_env, "SyntaxError", NAT_SYNTAX_ERROR_CTOR, syntax_error_proto)
+    let re_ctor = init_error_subclass(mut heap, global_env, "RangeError", NAT_RANGE_ERROR_CTOR, range_error_proto)
+    let rfe_ctor = init_error_subclass(mut heap, global_env, "ReferenceError", NAT_REF_ERROR_CTOR, reference_error_proto)
+    let ue_ctor = init_error_subclass(mut heap, global_env, "URIError", NAT_URI_ERROR_CTOR, uri_error_proto)
+    let ee_ctor = init_error_subclass(mut heap, global_env, "EvalError", NAT_EVAL_ERROR_CTOR, eval_error_proto)
+    let agg_ctor = init_error_subclass(mut heap, global_env, "AggregateError", NAT_AGG_ERROR_CTOR, aggregate_error_proto)
+    heap.functions[agg_ctor.raw.to_u64()].arity = .Some(2)
+    let agg_props = heap.ensure_fn_props(agg_ctor)
+    heap.set_prop(agg_props, "length", .Number(2.0))
+    for sub_ec in [te_ctor, se_ctor, re_ctor, rfe_ctor, ue_ctor, ee_ctor, agg_ctor] {
+        heap.functions[sub_ec.raw.to_u64()].fn_proto_override = .Some(.Function(err_ctor))
+    }
+    let erm_w4 = init_erm_protos(
+        mut heap,
+        global_env,
+        error_proto,
+        err_ctor,
+        sym_to_string_tag,
+        sym_dispose,
+        sym_async_dispose,
+    )
+    init_wasm_builtins(mut heap, global_env, error_proto, err_ctor, sym_to_string_tag)
+
+    // 22. Date
+    let date_ctor = bind_native_global_meta(mut heap, global_env, "Date", NAT_DATE_CTOR, 7, true)
+    let date_props = heap.ensure_fn_props(date_ctor)
+    bind_builtin_method(mut heap, date_props, "now", NAT_DATE_NOW, 0)
+    bind_builtin_method(mut heap, date_props, "parse", NAT_DATE_PARSE, 1)
+    bind_builtin_method(mut heap, date_props, "UTC", NAT_DATE_UTC, 7)
+    heap.set_prop(date_props, "prototype", .Object(date_proto))
+    heap.set_prop_meta(date_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(date_proto, "constructor", .Function(date_ctor))
+    heap.set_prop_meta(date_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    // 23. Symbol & Symbol.prototype
+    let sym_ctor = bind_native_global_meta(mut heap, global_env, "Symbol", NAT_SYMBOL_CTOR, 0, true)
+    let sym_props = heap.ensure_fn_props(sym_ctor)
+    bind_builtin_const(mut heap, sym_props, "iterator", .Symbol(sym_iterator))
+    bind_builtin_const(mut heap, sym_props, "toStringTag", .Symbol(sym_to_string_tag))
+    bind_builtin_const(mut heap, sym_props, "toPrimitive", .Symbol(sym_to_primitive))
+    bind_builtin_const(mut heap, sym_props, "species", .Symbol(sym_species))
+    bind_builtin_const(mut heap, sym_props, "hasInstance", .Symbol(sym_has_instance))
+    bind_builtin_const(mut heap, sym_props, "unscopables", .Symbol(sym_unscopables))
+    bind_builtin_const(mut heap, sym_props, "asyncIterator", .Symbol(sym_async_iterator))
+    bind_builtin_const(mut heap, sym_props, "match", .Symbol(sym_match))
+    bind_builtin_const(mut heap, sym_props, "matchAll", .Symbol(sym_match_all))
+    bind_builtin_const(mut heap, sym_props, "replace", .Symbol(sym_replace))
+    bind_builtin_const(mut heap, sym_props, "search", .Symbol(sym_search))
+    bind_builtin_const(mut heap, sym_props, "split", .Symbol(sym_split))
+    bind_builtin_const(mut heap, sym_props, "isConcatSpreadable", .Symbol(sym_is_concat_spreadable))
+    bind_builtin_const(mut heap, sym_props, "dispose", .Symbol(sym_dispose))
+    bind_builtin_const(mut heap, sym_props, "asyncDispose", .Symbol(sym_async_dispose))
+    bind_builtin_method(mut heap, sym_props, "for", NAT_SYMBOL_FOR, 1)
+    bind_builtin_method(mut heap, sym_props, "keyFor", NAT_SYMBOL_KEY_FOR, 1)
+    heap.set_prop(sym_props, "prototype", .Object(symbol_proto))
+    heap.set_prop_meta(sym_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(symbol_proto, "constructor", .Function(sym_ctor))
+    heap.set_prop_meta(symbol_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, symbol_proto, "toString", NAT_SYM_TO_STRING, 0)
+    bind_builtin_method(mut heap, symbol_proto, "valueOf", NAT_SYM_VALUE_OF, 0)
+    bind_builtin_getter(mut heap, symbol_proto, "description", NAT_SYM_DESC_GET)
+    let sym_prim_fn = heap.alloc_native_fn_meta(NAT_SYM_VALUE_OF, "[Symbol.toPrimitive]", 1, false)
+    heap.set_prop(symbol_proto, "\0sym:${sym_to_primitive.raw}", .Function(sym_prim_fn))
+    heap.set_prop_meta(symbol_proto, "\0sym:${sym_to_primitive.raw}", PropMeta { writable: false, enumerable: false, configurable: true })
+
+    // 24. ArrayBuffer, DataView, & Full %TypedArray% Hierarchy
+    let ab_ctor = bind_native_global_meta(mut heap, global_env, "ArrayBuffer", NAT_ARRAY_BUFFER_CTOR, 1, true)
+    let ab_props = heap.ensure_fn_props(ab_ctor)
+    bind_species_getter(mut heap, ab_props, sym_species)
+    bind_builtin_method(mut heap, ab_props, "isView", NAT_AB_IS_VIEW, 1)
+    heap.set_prop(ab_props, "prototype", .Object(array_buffer_proto))
+    heap.set_prop_meta(ab_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(array_buffer_proto, "constructor", .Function(ab_ctor))
+    heap.set_prop_meta(array_buffer_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, array_buffer_proto, "slice", NAT_AB_SLICE, 2)
+    bind_builtin_method(mut heap, array_buffer_proto, "sliceToImmutable", NAT_AB_SLICE_IMMUTABLE, 2)
+    bind_builtin_method(mut heap, array_buffer_proto, "resize", NAT_AB_RESIZE, 1)
+    bind_builtin_method(mut heap, array_buffer_proto, "transfer", NAT_AB_TRANSFER, 0)
+    bind_builtin_method(mut heap, array_buffer_proto, "transferToFixedLength", NAT_AB_TRANSFER_FIXED, 0)
+    bind_builtin_method(mut heap, array_buffer_proto, "transferToImmutable", NAT_AB_TRANSFER_IMMUTABLE, 0)
+    bind_builtin_getter(mut heap, array_buffer_proto, "byteLength", NAT_AB_BYTE_LENGTH_GET)
+    bind_builtin_getter(mut heap, array_buffer_proto, "maxByteLength", NAT_AB_MAX_BYTE_LEN_GET)
+    bind_builtin_getter(mut heap, array_buffer_proto, "resizable", NAT_AB_RESIZABLE_GET)
+    bind_builtin_getter(mut heap, array_buffer_proto, "detached", NAT_AB_DETACHED_GET)
+    bind_builtin_getter(mut heap, array_buffer_proto, "immutable", NAT_AB_IMMUTABLE_GET)
+
+    let dv_ctor = bind_native_global_meta(mut heap, global_env, "DataView", NAT_DV_CTOR, 1, true)
+    let dv_props = heap.ensure_fn_props(dv_ctor)
+    heap.set_prop(dv_props, "prototype", .Object(data_view_proto))
+    heap.set_prop_meta(dv_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(data_view_proto, "constructor", .Function(dv_ctor))
+    heap.set_prop_meta(data_view_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_getter(mut heap, data_view_proto, "buffer", NAT_DV_BUFFER_GET)
+    bind_builtin_getter(mut heap, data_view_proto, "byteLength", NAT_DV_BYTE_LEN_GET)
+    bind_builtin_getter(mut heap, data_view_proto, "byteOffset", NAT_DV_BYTE_OFF_GET)
+    bind_builtin_method(mut heap, data_view_proto, "getInt8", NAT_DV_GET_I8, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getUint8", NAT_DV_GET_U8, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getInt16", NAT_DV_GET_I16, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getUint16", NAT_DV_GET_U16, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getInt32", NAT_DV_GET_I32, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getUint32", NAT_DV_GET_U32, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getFloat16", NAT_DV_GET_F16, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getFloat32", NAT_DV_GET_F32, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getFloat64", NAT_DV_GET_F64, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getBigInt64", NAT_DV_GET_BI64, 1)
+    bind_builtin_method(mut heap, data_view_proto, "getBigUint64", NAT_DV_GET_BU64, 1)
+    bind_builtin_method(mut heap, data_view_proto, "setInt8", NAT_DV_SET_I8, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setUint8", NAT_DV_SET_U8, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setInt16", NAT_DV_SET_I16, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setUint16", NAT_DV_SET_U16, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setInt32", NAT_DV_SET_I32, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setUint32", NAT_DV_SET_U32, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setFloat16", NAT_DV_SET_F16, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setFloat32", NAT_DV_SET_F32, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setFloat64", NAT_DV_SET_F64, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setBigInt64", NAT_DV_SET_BI64, 2)
+    bind_builtin_method(mut heap, data_view_proto, "setBigUint64", NAT_DV_SET_BU64, 2)
+
+    let typed_array_ctor = heap.alloc_native_fn_meta(NAT_TA_BASE_CTOR, "TypedArray", 0, true)
+    let ta_ctor_props = heap.ensure_fn_props(typed_array_ctor)
+    bind_builtin_method(mut heap, ta_ctor_props, "from", NAT_TA_FROM, 1)
+    bind_builtin_method(mut heap, ta_ctor_props, "of", NAT_TA_OF, 0)
+    bind_species_getter(mut heap, ta_ctor_props, sym_species)
+    heap.set_prop(ta_ctor_props, "prototype", .Object(typed_array_proto))
+    heap.set_prop_meta(ta_ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+
+    heap.set_prop(typed_array_proto, "constructor", .Function(typed_array_ctor))
+    heap.set_prop_meta(typed_array_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_getter(mut heap, typed_array_proto, "byteLength", NAT_TA_BYTE_LENGTH_GET)
+    bind_builtin_getter(mut heap, typed_array_proto, "byteOffset", NAT_TA_BYTE_OFFSET_GET)
+    bind_builtin_getter(mut heap, typed_array_proto, "length", NAT_TA_LENGTH_GET)
+    bind_builtin_getter(mut heap, typed_array_proto, "buffer", NAT_TA_BUFFER_GET)
+    let ta_tag_get = heap.alloc_native_fn_meta(NAT_TA_TO_STRING_TAG_GET, "get [Symbol.toStringTag]", 0, false)
+    heap_define_accessor(mut heap, typed_array_proto, "\0sym:${sym_to_string_tag.raw}", .Getter, .Function(ta_tag_get), false)
+    bind_builtin_method(mut heap, typed_array_proto, "at", NAT_TA_AT, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "copyWithin", NAT_TA_COPY_WITHIN, 2)
+    bind_builtin_method(mut heap, typed_array_proto, "entries", NAT_TA_ENTRIES, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "every", NAT_TA_EVERY, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "fill", NAT_TA_FILL, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "filter", NAT_TA_FILTER, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "find", NAT_TA_FIND, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "findIndex", NAT_TA_FIND_INDEX, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "findLast", NAT_TA_FIND_LAST, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "findLastIndex", NAT_TA_FIND_LAST_INDEX, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "forEach", NAT_TA_FOR_EACH, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "includes", NAT_TA_INCLUDES, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "indexOf", NAT_TA_INDEX_OF, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "join", NAT_TA_JOIN, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "keys", NAT_TA_KEYS, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "lastIndexOf", NAT_TA_LAST_INDEX_OF, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "map", NAT_TA_MAP, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "reduce", NAT_TA_REDUCE, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "reduceRight", NAT_TA_REDUCE_RIGHT, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "reverse", NAT_TA_REVERSE, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "set", NAT_TA_SET, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "slice", NAT_TA_SLICE, 2)
+    bind_builtin_method(mut heap, typed_array_proto, "some", NAT_TA_SOME, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "sort", NAT_TA_SORT, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "subarray", NAT_TA_SUBARRAY, 2)
+    bind_builtin_method(mut heap, typed_array_proto, "toLocaleString", NAT_TA_TO_LOCALE_STRING, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "toReversed", NAT_TA_TO_REVERSED, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "toSorted", NAT_TA_TO_SORTED, 1)
+    bind_builtin_method(mut heap, typed_array_proto, "values", NAT_TA_VALUES, 0)
+    bind_builtin_method(mut heap, typed_array_proto, "with", NAT_TA_WITH, 2)
+    let arr_to_str_fn = heap.get_own_prop(array_proto, "toString") ?? .Undefined
+    heap.set_prop(typed_array_proto, "toString", arr_to_str_fn)
+    heap.set_prop_meta(typed_array_proto, "toString", PropMeta { writable: true, enumerable: false, configurable: true })
+    let ta_vals_fn = heap.get_own_prop(typed_array_proto, "values") ?? .Undefined
+    heap.set_prop(typed_array_proto, "\0sym:${sym_iterator.raw}", ta_vals_fn)
+    heap.set_prop_meta(typed_array_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let ta_specs: Vec<(str, u32, f64, ObjId)> = [
+        ("Int8Array", NAT_TA_CTOR_INT8, 1.0, int8_array_proto),
+        ("Uint8Array", NAT_TA_CTOR_UINT8, 1.0, uint8_array_proto),
+        ("Uint8ClampedArray", NAT_TA_CTOR_UINT8_CLAMPED, 1.0, uint8_clamped_array_proto),
+        ("Int16Array", NAT_TA_CTOR_INT16, 2.0, int16_array_proto),
+        ("Uint16Array", NAT_TA_CTOR_UINT16, 2.0, uint16_array_proto),
+        ("Int32Array", NAT_TA_CTOR_INT32, 4.0, int32_array_proto),
+        ("Uint32Array", NAT_TA_CTOR_UINT32, 4.0, uint32_array_proto),
+        ("Float16Array", NAT_TA_CTOR_FLOAT16, 2.0, float16_array_proto),
+        ("Float32Array", NAT_TA_CTOR_FLOAT32, 4.0, float32_array_proto),
+        ("Float64Array", NAT_TA_CTOR_FLOAT64, 8.0, float64_array_proto),
+        ("BigInt64Array", NAT_TA_CTOR_BIGINT64, 8.0, bigint64_array_proto),
+        ("BigUint64Array", NAT_TA_CTOR_BIGUINT64, 8.0, biguint64_array_proto),
+    ]
+    for (tnm, tnat, bpe, tproto) in ta_specs {
+        let tctor = bind_native_global_meta(mut heap, global_env, tnm, tnat, 3, true)
+        heap.functions[tctor.raw.to_u64()].fn_proto_override = .Some(.Function(typed_array_ctor))
+        let tprops = heap.ensure_fn_props(tctor)
+        heap.set_proto(tprops, .Some(ta_ctor_props))
+        bind_builtin_const(mut heap, tprops, "BYTES_PER_ELEMENT", .Number(bpe))
+        heap.bind_builtin_prop(tprops, "prototype", .Object(tproto), 8u8)
+        heap.bind_builtin_prop(tproto, "constructor", .Function(tctor), 13u8)
+        bind_builtin_const(mut heap, tproto, "BYTES_PER_ELEMENT", .Number(bpe))
+        if tnm == "Uint8Array" {
+            bind_builtin_method(mut heap, tprops, "fromBase64", NAT_U8_FROM_BASE64, 1)
+            bind_builtin_method(mut heap, tprops, "fromHex", NAT_U8_FROM_HEX, 1)
+            bind_builtin_method(mut heap, tproto, "toBase64", NAT_U8_TO_BASE64, 0)
+            bind_builtin_method(mut heap, tproto, "toHex", NAT_U8_TO_HEX, 0)
+            bind_builtin_method(mut heap, tproto, "setFromBase64", NAT_U8_SET_FROM_BASE64, 1)
+            bind_builtin_method(mut heap, tproto, "setFromHex", NAT_U8_SET_FROM_HEX, 1)
+        }
+    }
+
+    init_annex_b_builtins(mut heap, global_env, string_proto, regexp_proto)
+    init_atomics_builtins(mut heap, global_env, global_obj, sym_to_string_tag, sym_species)
+    init_shadow_realm_builtins(mut heap, global_env, global_obj, object_proto, sym_to_string_tag)
+    init_temporal_builtins(mut heap, global_env, date_proto, sym_to_string_tag)
+
+    // 25. Mark all built-in global bindings non-enumerable (and NaN/Infinity/undefined non-writable/non-configurable)
+    let ge_idx = global_env.raw.to_u64()
+    if ge_idx < heap.envs.len() {
+        let gpm = match heap.take_obj_prop_meta_map(global_obj) {
+            .Some(existing) => existing
+            .None => heap.new_prop_meta_map(256)
+        }
+        let non_enum = PropMeta { writable: true, enumerable: false, configurable: true }
+        let immut_ne = PropMeta { writable: false, enumerable: false, configurable: false }
+        for k in heap.envs[ge_idx].bindings.keys_view() {
+            if k == "NaN" || k == "Infinity" || k == "undefined" {
+                gpm.insert(k.clone(), immut_ne)
+            } else {
+                gpm.insert(k.clone(), non_enum)
+            }
+        }
+        heap.set_obj_prop_meta_map(global_obj, move gpm)
+    }
+
+    heap.building_builtins = false
+    heap.objects[array_proto.raw.to_u64()].is_exotic = true
+    heap.objects[object_proto.raw.to_u64()].is_exotic = true
+    let regexp_result_shape = heap.alloc_shared_shape(["index", "input", "groups"])
+    let global_lex_env = heap.alloc_env(.Some(global_env))
+
+    Vm {
+        heap
+        has_host: false
+        has_lazy_globals: false
+        has_exotic_arrays: false
+        ast: AstArena {}
+        global_env
+        global_lex_env
+        global_obj
+        console_obj
+        math_obj
+        object_obj
+        object_proto
+        function_proto
+        function_proto_fn
+        throw_type_error_fn: throw_te_fn
+        async_function_proto
+        generator_fn_ctor: igp.generator_fn_ctor
+        generator_function_proto: igp.generator_function_proto
+        async_generator_fn_ctor: igp.async_generator_fn_ctor
+        async_generator_function_proto: igp.async_generator_function_proto
+        array_obj
+        array_proto
+        string_proto
+        number_proto
+        boolean_proto
+        symbol_proto
+        bigint_proto
+        regexp_proto
+        map_proto
+        set_proto
+        weak_map_proto
+        weak_set_proto
+        promise_ctor
+        promise_proto
+        species_key: "\0sym:${sym_species.raw}"
+        array_buffer_proto
+        data_view_proto
+        typed_array_ctor
+        typed_array_proto
+        int8_array_proto
+        uint8_array_proto
+        uint8_clamped_array_proto
+        int16_array_proto
+        uint16_array_proto
+        int32_array_proto
+        uint32_array_proto
+        float16_array_proto
+        float32_array_proto
+        float64_array_proto
+        bigint64_array_proto
+        biguint64_array_proto
+        generator_proto: igp.generator_proto
+        async_generator_proto: igp.async_generator_proto
+        iterator_ctor: igp.iterator_ctor
+        iterator_proto: igp.iterator_proto
+        wrap_for_valid_iter_proto: igp.wrap_for_valid_iter_proto
+        iterator_helper_proto: igp.iterator_helper_proto
+        async_iterator_proto: igp.async_iterator_proto
+        async_from_sync_iter_proto: igp.async_from_sync_iter_proto
+        array_iter_proto: igp.array_iter_proto
+        map_iter_proto: igp.map_iter_proto
+        set_iter_proto: igp.set_iter_proto
+        string_iter_proto: igp.string_iter_proto
+        regexp_string_iter_proto: igp.regexp_string_iter_proto
+        regexp_result_shape
+        reflect_obj
+        json_obj
+        error_ctor: err_ctor
+        error_proto
+        call_site_proto
+        type_error_proto
+        syntax_error_proto
+        range_error_proto
+        reference_error_proto
+        uri_error_proto
+        eval_error_proto
+        aggregate_error_proto
+        suppressed_error_proto: erm_w4.suppressed_error_proto
+        disposable_stack_proto: erm_w4.disposable_stack_proto
+        async_disposable_stack_proto: erm_w4.async_disposable_stack_proto
+        weak_ref_proto: erm_w4.weak_ref_proto
+        finalization_registry_proto: erm_w4.finalization_registry_proto
+        date_proto
+        intl_obj
+        intl_dtf_proto
+        sym_iterator
+        sym_to_string_tag
+        sym_to_primitive
+        sym_species
+        sym_has_instance
+        sym_unscopables
+        sym_async_iterator
+        sym_match
+        sym_match_all
+        sym_replace
+        sym_search
+        sym_split
+        sym_is_concat_spreadable
+        sym_dispose
+        sym_async_dispose
+        can_block: true
+        annex_b: true
+    }
+}
+
+priv fn augment_realm_string_builtin(mut vm: Vm, goid: ObjId, r_obj_proto: ObjId, r_fn_proto: Option<ObjId>) {
+    let r_str_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    vm.heap.set_prop(r_str_proto, "\0prim", .Str(vm.heap.alloc_str("")))
+    let sp_idx = vm.string_proto.raw.to_u64()
+    if sp_idx < vm.heap.objects.len() && vm.heap.objects[sp_idx].alive {
+        for sk in vm.heap.object_keys(vm.string_proto) {
+            if sk.starts_with("\0") { continue }
+            if vm.heap.get_own_prop(vm.string_proto, sk) is .Some(sv) {
+                vm.heap.set_prop(r_str_proto, sk, sv)
+                if vm.heap.get_prop_meta(vm.string_proto, sk) is .Some(sm) {
+                    vm.heap.set_prop_meta(r_str_proto, sk, sm)
+                }
+            }
+        }
+    }
+    let r_str_ctor = vm.heap.alloc_bound_native_fn(NAT_STRING, "String", .Some(.Object(goid)))
+    vm.heap.functions[r_str_ctor.raw.to_u64()].is_constructor = true
+    vm.heap.functions[r_str_ctor.raw.to_u64()].arity = .Some(1)
+    if r_fn_proto is .Some(rfp) {
+        vm.heap.functions[r_str_ctor.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
+    }
+    let r_str_props = vm.heap.ensure_fn_props(r_str_ctor)
+    vm.heap.set_prop(r_str_props, "prototype", .Object(r_str_proto))
+    vm.heap.set_prop_meta(r_str_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    bind_builtin_method(mut vm.heap, r_str_props, "fromCharCode", NAT_STRING_FROM_CHAR_CODE, 1)
+    bind_builtin_method(mut vm.heap, r_str_props, "fromCodePoint", NAT_STRING_FROM_CODE_POINT, 1)
+    bind_builtin_method(mut vm.heap, r_str_props, "raw", NAT_STR_RAW, 1)
+    vm.heap.set_prop(r_str_proto, "constructor", .Function(r_str_ctor))
+    vm.heap.set_prop_meta(r_str_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    let str_methods: Vec<(str, u32, u32)> = [
+        ("toString", NAT_STR_TO_STRING, 0),
+        ("valueOf", NAT_STR_VALUE_OF, 0),
+    ]
+    for (mname, mnat, marity) in str_methods {
+        let mfid = vm.heap.alloc_bound_native_fn(mnat, mname, .Some(.Object(goid)))
+        vm.heap.functions[mfid.raw.to_u64()].arity = .Some(marity)
+        if r_fn_proto is .Some(rfp) {
+            vm.heap.functions[mfid.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
+        }
+        vm.heap.set_prop(r_str_proto, mname, .Function(mfid))
+        vm.heap.set_prop_meta(r_str_proto, mname, PropMeta { writable: true, enumerable: false, configurable: true })
+    }
+    vm.heap.set_prop(goid, "String", .Function(r_str_ctor))
+}
+pub fn augment_isolated_realm(mut vm: Vm, goid: ObjId) {
+    if !vm.realm_envs.contains(goid.raw) { return }
+    if vm.heap.get_own_prop(goid, "Object") is .Some(.Function(r_obj_ctor)) {
+        vm.heap.functions[r_obj_ctor.raw.to_u64()].bound_data = .Some(.Object(goid))
+    }
+    if vm.heap.get_own_prop(goid, "Array") is .Some(.Function(r_arr_ctor)) {
+        vm.heap.functions[r_arr_ctor.raw.to_u64()].bound_data = .Some(.Object(goid))
+    }
+    let r_obj_proto: ObjId = match realm_intrinsic_proto_val(vm, .Some(goid), "Object", .Object(vm.object_proto)) {
+        .Object(p) => p
+        _ => vm.object_proto
+    }
+    let r_fn_proto: Option<ObjId> = match realm_intrinsic_proto_val(vm, .Some(goid), "Function", .Object(vm.function_proto)) {
+        .Object(p) => .Some(p)
+        _ => .None
+    }
+    if r_fn_proto is .Some(rfp) {
+        let fn_methods: Vec<(str, u32, u32)> = [
+            ("apply", NAT_FN_PROTO_APPLY, 2),
+            ("call", NAT_FN_PROTO_CALL, 1),
+            ("bind", NAT_FN_PROTO_BIND, 1),
+            ("toString", NAT_FN_PROTO_TO_STRING, 0),
+        ]
+        for (mname, mnat, marity) in fn_methods {
+            let mfid = vm.heap.alloc_bound_native_fn(mnat, mname, .Some(.Object(goid)))
+            vm.heap.functions[mfid.raw.to_u64()].arity = .Some(marity)
+            vm.heap.functions[mfid.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
+            vm.heap.set_prop(rfp, mname, .Function(mfid))
+            vm.heap.set_prop_meta(rfp, mname, PropMeta { writable: true, enumerable: false, configurable: true })
+        }
+    }
+    // Distinct per-realm eval bound to goid using full NAT_EVAL
+    let r_eval = vm.heap.alloc_bound_native_fn(NAT_EVAL, "eval", .Some(.Object(goid)))
+    vm.heap.functions[r_eval.raw.to_u64()].arity = .Some(1)
+    if r_fn_proto is .Some(rfp) {
+        vm.heap.functions[r_eval.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
+    }
+    vm.heap.set_prop(goid, "eval", .Function(r_eval))
+
+    augment_realm_string_builtin(mut vm, goid, r_obj_proto, r_fn_proto)
+
+    // Distinct per-realm BigInt.prototype
+    if vm.heap.get_own_prop(goid, "BigInt") is .Some(.Function(r_bi_ctor)) {
+        let r_bi_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+        vm.heap.set_prop(r_bi_proto, "constructor", .Function(r_bi_ctor))
+        vm.heap.set_prop_meta(r_bi_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+        bind_builtin_method(mut vm.heap, r_bi_proto, "toString", NAT_BIGINT_TO_STRING, 0)
+        bind_builtin_method(mut vm.heap, r_bi_proto, "toLocaleString", NAT_BIGINT_TO_LOCALE_STRING, 0)
+        bind_builtin_method(mut vm.heap, r_bi_proto, "valueOf", NAT_BIGINT_VALUE_OF, 0)
+        set_to_string_tag(mut vm.heap, r_bi_proto, vm.sym_to_string_tag, "BigInt")
+        let r_bi_props = vm.heap.ensure_fn_props(r_bi_ctor)
+        vm.heap.set_prop(r_bi_props, "prototype", .Object(r_bi_proto))
+        vm.heap.set_prop_meta(r_bi_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+        bind_builtin_method(mut vm.heap, r_bi_props, "asIntN", NAT_BIGINT_AS_INT_N, 2)
+        bind_builtin_method(mut vm.heap, r_bi_props, "asUintN", NAT_BIGINT_AS_UINT_N, 2)
+    }
+
+    // Distinct per-realm Symbol constructor, Symbol.prototype, Symbol.for, Symbol.keyFor
+    let r_sym_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_sym_ctor = vm.heap.alloc_bound_native_fn(NAT_SYMBOL_CTOR, "Symbol", .Some(.Object(goid)))
+    vm.heap.functions[r_sym_ctor.raw.to_u64()].arity = .Some(0)
+    let r_sym_props = vm.heap.ensure_fn_props(r_sym_ctor)
+    vm.heap.set_prop(r_sym_props, "prototype", .Object(r_sym_proto))
+    vm.heap.set_prop_meta(r_sym_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_sym_proto, "constructor", .Function(r_sym_ctor))
+    vm.heap.set_prop_meta(r_sym_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    let r_sym_for = vm.heap.alloc_bound_native_fn(NAT_SYMBOL_FOR, "for", .Some(.Object(goid)))
+    vm.heap.functions[r_sym_for.raw.to_u64()].arity = .Some(1)
+    vm.heap.set_prop(r_sym_props, "for", .Function(r_sym_for))
+    vm.heap.set_prop_meta(r_sym_props, "for", PropMeta { writable: true, enumerable: false, configurable: true })
+    let r_sym_key_for = vm.heap.alloc_bound_native_fn(NAT_SYMBOL_KEY_FOR, "keyFor", .Some(.Object(goid)))
+    vm.heap.functions[r_sym_key_for.raw.to_u64()].arity = .Some(1)
+    vm.heap.set_prop(r_sym_props, "keyFor", .Function(r_sym_key_for))
+    vm.heap.set_prop_meta(r_sym_props, "keyFor", PropMeta { writable: true, enumerable: false, configurable: true })
+    if vm.heap.env_get(vm.global_env, "Symbol") is .Some(.Function(main_sym_ctor)) {
+        if vm.heap.functions[main_sym_ctor.raw.to_u64()].props is .Some(ms_props) {
+            for wk in [
+                "iterator", "asyncIterator", "toStringTag", "species", "hasInstance",
+                "isConcatSpreadable", "toPrimitive", "unscopables", "match", "matchAll",
+                "replace", "search", "split", "dispose", "asyncDispose",
+            ] {
+                if vm.heap.get_own_prop(ms_props, wk) is .Some(sv) {
+                    vm.heap.set_prop(r_sym_props, wk, sv)
+                    vm.heap.set_prop_meta(r_sym_props, wk, PropMeta { writable: false, enumerable: false, configurable: false })
+                }
+            }
+        }
+    }
+    vm.heap.set_prop(goid, "Symbol", .Function(r_sym_ctor))
+
+    // Distinct per-realm TypedArray prototypes and constructors (including BigInt64Array / BigUint64Array)
+    let r_ta_proto = vm.heap.alloc_object_with_proto(.Some(vm.typed_array_proto))
+    let r_ta_specs: Vec<(str, u32, f64)> = [
+        ("Int8Array", NAT_TA_CTOR_INT8, 1.0),
+        ("Uint8Array", NAT_TA_CTOR_UINT8, 1.0),
+        ("Uint8ClampedArray", NAT_TA_CTOR_UINT8_CLAMPED, 1.0),
+        ("Int16Array", NAT_TA_CTOR_INT16, 2.0),
+        ("Uint16Array", NAT_TA_CTOR_UINT16, 2.0),
+        ("Int32Array", NAT_TA_CTOR_INT32, 4.0),
+        ("Uint32Array", NAT_TA_CTOR_UINT32, 4.0),
+        ("Float16Array", NAT_TA_CTOR_FLOAT16, 2.0),
+        ("Float32Array", NAT_TA_CTOR_FLOAT32, 4.0),
+        ("Float64Array", NAT_TA_CTOR_FLOAT64, 8.0),
+        ("BigInt64Array", NAT_TA_CTOR_BIGINT64, 8.0),
+        ("BigUint64Array", NAT_TA_CTOR_BIGUINT64, 8.0),
+    ]
+    for (tnm, tnat, bpe) in r_ta_specs {
+        let tproto = vm.heap.alloc_object_with_proto(.Some(r_ta_proto))
+        let tctor = vm.heap.alloc_bound_native_fn(tnat, tnm, .Some(.Object(goid)))
+        vm.heap.functions[tctor.raw.to_u64()].is_constructor = true
+        vm.heap.functions[tctor.raw.to_u64()].arity = .Some(3)
+        let tprops = vm.heap.ensure_fn_props(tctor)
+        bind_builtin_const(mut vm.heap, tprops, "BYTES_PER_ELEMENT", .Number(bpe))
+        vm.heap.set_prop(tprops, "prototype", .Object(tproto))
+        vm.heap.set_prop_meta(tprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+        vm.heap.set_prop(tproto, "constructor", .Function(tctor))
+        vm.heap.set_prop_meta(tproto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+        bind_builtin_const(mut vm.heap, tproto, "BYTES_PER_ELEMENT", .Number(bpe))
+        vm.heap.set_prop(goid, tnm, .Function(tctor))
+    }
+    init_realm_atomics_builtins(mut vm, goid, r_obj_proto, r_fn_proto)
+    init_realm_intl_builtins(mut vm, goid, r_obj_proto, r_fn_proto, vm.iterator_proto)
+    install_realm_shadow_realm(mut vm, goid)
+}
+
+priv struct IterGenProtos {
+    generator_fn_ctor: FnId
+    generator_function_proto: ObjId
+    async_generator_fn_ctor: FnId
+    async_generator_function_proto: ObjId
+    iterator_ctor: FnId
+    iterator_proto: ObjId
+    wrap_for_valid_iter_proto: ObjId
+    iterator_helper_proto: ObjId
+    async_iterator_proto: ObjId
+    async_from_sync_iter_proto: ObjId
+    generator_proto: ObjId
+    async_generator_proto: ObjId
+    array_iter_proto: ObjId
+    map_iter_proto: ObjId
+    set_iter_proto: ObjId
+    string_iter_proto: ObjId
+    regexp_string_iter_proto: ObjId
+}
+
+priv fn init_iter_gen_protos(
+    mut heap: Heap,
+    global_env: EnvId,
+    function_proto: ObjId,
+    sym_iterator: SymId,
+    sym_async_iterator: SymId,
+    sym_to_string_tag: SymId,
+    sym_dispose: SymId,
+    sym_async_dispose: SymId,
+) -> IterGenProtos {
+    let iterator_proto = heap.alloc_object()
+    let wrap_for_valid_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let iterator_helper_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let async_iterator_proto = heap.alloc_object()
+    let async_from_sync_iter_proto = heap.alloc_object_with_proto(.Some(async_iterator_proto))
+    let generator_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let async_generator_proto = heap.alloc_object_with_proto(.Some(async_iterator_proto))
+    let array_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let map_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let set_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let string_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    let regexp_string_iter_proto = heap.alloc_object_with_proto(.Some(iterator_proto))
+    heap.gen_proto = .Some(generator_proto)
+    heap.async_gen_proto = .Some(async_generator_proto)
+
+    set_to_string_tag(mut heap, generator_proto, sym_to_string_tag, "Generator")
+    set_to_string_tag(mut heap, async_generator_proto, sym_to_string_tag, "AsyncGenerator")
+    set_to_string_tag(mut heap, iterator_helper_proto, sym_to_string_tag, "Iterator Helper")
+    set_to_string_tag(mut heap, array_iter_proto, sym_to_string_tag, "Array Iterator")
+    set_to_string_tag(mut heap, map_iter_proto, sym_to_string_tag, "Map Iterator")
+    set_to_string_tag(mut heap, set_iter_proto, sym_to_string_tag, "Set Iterator")
+    set_to_string_tag(mut heap, string_iter_proto, sym_to_string_tag, "String Iterator")
+    set_to_string_tag(mut heap, regexp_string_iter_proto, sym_to_string_tag, "RegExp String Iterator")
+
+    let iterator_ctor = bind_native_global_meta(mut heap, global_env, "Iterator", NAT_ITERATOR_CTOR, 0, true)
+    let iter_ctor_props = heap.ensure_fn_props(iterator_ctor)
+    heap.set_prop(iter_ctor_props, "prototype", .Object(iterator_proto))
+    heap.set_prop_meta(iter_ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    bind_builtin_method(mut heap, iter_ctor_props, "from", NAT_ITER_FROM, 1)
+    bind_builtin_method(mut heap, iter_ctor_props, "concat", NAT_ITER_CONCAT, 0)
+    bind_builtin_method(mut heap, iter_ctor_props, "zip", NAT_ITER_ZIP, 1)
+    bind_builtin_method(mut heap, iter_ctor_props, "zipKeyed", NAT_ITER_ZIP_KEYED, 1)
+
+    // ES2025 Iterator.prototype.constructor & [Symbol.toStringTag] accessors
+    let ip_ctor_get = heap.alloc_native_fn_meta(NAT_ITER_PROTO_CTOR_GET, "get constructor", 0, false)
+    let ip_ctor_set = heap.alloc_native_fn_meta(NAT_ITER_PROTO_CTOR_SET, "set constructor", 1, false)
+    heap_define_accessor(mut heap, iterator_proto, "constructor", .Getter, .Function(ip_ctor_get), false)
+    heap_define_accessor(mut heap, iterator_proto, "constructor", .Setter, .Function(ip_ctor_set), false)
+    let tag_key = "\0sym:${sym_to_string_tag.raw}"
+    let ip_tag_get = heap.alloc_native_fn_meta(NAT_ITER_PROTO_TAG_GET, "get [Symbol.toStringTag]", 0, false)
+    let ip_tag_set = heap.alloc_native_fn_meta(NAT_ITER_PROTO_TAG_SET, "set [Symbol.toStringTag]", 1, false)
+    heap_define_accessor(mut heap, iterator_proto, tag_key, .Getter, .Function(ip_tag_get), false)
+    heap_define_accessor(mut heap, iterator_proto, tag_key, .Setter, .Function(ip_tag_set), false)
+
+    bind_builtin_method(mut heap, iterator_proto, "map", NAT_ITER_MAP, 1)
+    bind_builtin_method(mut heap, iterator_proto, "filter", NAT_ITER_FILTER, 1)
+    bind_builtin_method(mut heap, iterator_proto, "take", NAT_ITER_TAKE, 1)
+    bind_builtin_method(mut heap, iterator_proto, "drop", NAT_ITER_DROP, 1)
+    bind_builtin_method(mut heap, iterator_proto, "flatMap", NAT_ITER_FLAT_MAP, 1)
+    bind_builtin_method(mut heap, iterator_proto, "reduce", NAT_ITER_REDUCE, 1)
+    bind_builtin_method(mut heap, iterator_proto, "toArray", NAT_ITER_TO_ARRAY, 0)
+    bind_builtin_method(mut heap, iterator_proto, "forEach", NAT_ITER_FOR_EACH, 1)
+    bind_builtin_method(mut heap, iterator_proto, "some", NAT_ITER_SOME, 1)
+    bind_builtin_method(mut heap, iterator_proto, "every", NAT_ITER_EVERY, 1)
+    bind_builtin_method(mut heap, iterator_proto, "find", NAT_ITER_FIND, 1)
+    bind_builtin_method(mut heap, iterator_proto, "includes", NAT_ITER_INCLUDES, 1)
+    bind_builtin_method(mut heap, iterator_proto, "join", NAT_ITER_JOIN, 1)
+    bind_builtin_method(mut heap, iterator_proto, "chunks", NAT_ITER_CHUNKS, 1)
+    bind_builtin_method(mut heap, iterator_proto, "windows", NAT_ITER_WINDOWS, 1)
+
+    bind_builtin_method(mut heap, wrap_for_valid_iter_proto, "next", NAT_WRAP_ITER_NEXT, 0)
+    bind_builtin_method(mut heap, wrap_for_valid_iter_proto, "return", NAT_WRAP_ITER_RETURN, 0)
+    bind_builtin_method(mut heap, iterator_helper_proto, "next", NAT_ITER_HELPER_NEXT, 0)
+    bind_builtin_method(mut heap, iterator_helper_proto, "return", NAT_ITER_HELPER_RETURN, 0)
+
+    let generator_function_proto = heap.alloc_object_with_proto(.Some(function_proto))
+    let generator_fn_ctor = heap.alloc_native_fn_meta(NAT_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", 1, true)
+    let gen_fn_props = heap.ensure_fn_props(generator_fn_ctor)
+    heap.set_prop(gen_fn_props, "prototype", .Object(generator_function_proto))
+    heap.set_prop_meta(gen_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(generator_function_proto, "constructor", .Function(generator_fn_ctor))
+    heap.set_prop_meta(generator_function_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    set_to_string_tag(mut heap, generator_function_proto, sym_to_string_tag, "GeneratorFunction")
+
+    let async_generator_function_proto = heap.alloc_object_with_proto(.Some(function_proto))
+    let async_generator_fn_ctor = heap.alloc_native_fn_meta(NAT_ASYNC_GENERATOR_FUNCTION_CTOR, "AsyncGeneratorFunction", 1, true)
+    let agen_fn_props = heap.ensure_fn_props(async_generator_fn_ctor)
+    heap.set_prop(agen_fn_props, "prototype", .Object(async_generator_function_proto))
+    heap.set_prop_meta(agen_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(async_generator_function_proto, "constructor", .Function(async_generator_fn_ctor))
+    heap.set_prop_meta(async_generator_function_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    set_to_string_tag(mut heap, async_generator_function_proto, sym_to_string_tag, "AsyncGeneratorFunction")
+
+    let iter_self_fn = heap.alloc_native_fn_meta(NAT_ITER_SELF, "[Symbol.iterator]", 0, false)
+    heap.set_prop(iterator_proto, "\0sym:${sym_iterator.raw}", .Function(iter_self_fn))
+    heap.set_prop_meta(iterator_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let iter_dispose_fn = heap.alloc_native_fn_meta(NAT_ITER_DISPOSE, "[Symbol.dispose]", 0, false)
+    heap.set_prop(iterator_proto, "\0sym:${sym_dispose.raw}", .Function(iter_dispose_fn))
+    heap.set_prop_meta(iterator_proto, "\0sym:${sym_dispose.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let async_iter_self_fn = heap.alloc_native_fn_meta(NAT_ITER_SELF, "[Symbol.asyncIterator]", 0, false)
+    heap.set_prop(async_iterator_proto, "\0sym:${sym_async_iterator.raw}", .Function(async_iter_self_fn))
+    heap.set_prop_meta(async_iterator_proto, "\0sym:${sym_async_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+    let async_iter_dispose_fn = heap.alloc_native_fn_meta(NAT_ASYNC_ITER_DISPOSE, "[Symbol.asyncDispose]", 0, false)
+    heap.set_prop(async_iterator_proto, "\0sym:${sym_async_dispose.raw}", .Function(async_iter_dispose_fn))
+    heap.set_prop_meta(async_iterator_proto, "\0sym:${sym_async_dispose.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    bind_builtin_method(mut heap, async_from_sync_iter_proto, "next", NAT_ASYNC_FROM_SYNC_NEXT, 1)
+    bind_builtin_method(mut heap, async_from_sync_iter_proto, "return", NAT_ASYNC_FROM_SYNC_RETURN, 1)
+    bind_builtin_method(mut heap, async_from_sync_iter_proto, "throw", NAT_ASYNC_FROM_SYNC_THROW, 1)
+
+    bind_builtin_method(mut heap, array_iter_proto, "next", NAT_ARRAY_ITER_NEXT, 0)
+    bind_builtin_method(mut heap, map_iter_proto, "next", NAT_MAP_ITER_NEXT, 0)
+    bind_builtin_method(mut heap, set_iter_proto, "next", NAT_SET_ITER_NEXT, 0)
+    bind_builtin_method(mut heap, string_iter_proto, "next", NAT_STRING_ITER_NEXT, 0)
+    bind_builtin_method(mut heap, regexp_string_iter_proto, "next", NAT_REGEXP_STRING_ITER_NEXT, 0)
+
+    heap.set_prop(generator_function_proto, "prototype", .Object(generator_proto))
+    heap.set_prop_meta(generator_function_proto, "prototype", PropMeta { writable: false, enumerable: false, configurable: true })
+    heap.set_prop(generator_proto, "constructor", .Object(generator_function_proto))
+    heap.set_prop_meta(generator_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, generator_proto, "next", NAT_GEN_NEXT, 1)
+    bind_builtin_method(mut heap, generator_proto, "return", NAT_GEN_RETURN, 1)
+    bind_builtin_method(mut heap, generator_proto, "throw", NAT_GEN_THROW, 1)
+
+    heap.set_prop(async_generator_function_proto, "prototype", .Object(async_generator_proto))
+    heap.set_prop_meta(async_generator_function_proto, "prototype", PropMeta { writable: false, enumerable: false, configurable: true })
+    heap.set_prop(async_generator_proto, "constructor", .Object(async_generator_function_proto))
+    heap.set_prop_meta(async_generator_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, async_generator_proto, "next", NAT_ASYNC_GEN_NEXT, 1)
+    bind_builtin_method(mut heap, async_generator_proto, "return", NAT_ASYNC_GEN_RETURN, 1)
+    bind_builtin_method(mut heap, async_generator_proto, "throw", NAT_ASYNC_GEN_THROW, 1)
+
+    IterGenProtos {
+        generator_fn_ctor
+        generator_function_proto
+        async_generator_fn_ctor
+        async_generator_function_proto
+        iterator_ctor
+        iterator_proto
+        wrap_for_valid_iter_proto
+        iterator_helper_proto
+        async_iterator_proto
+        async_from_sync_iter_proto
+        generator_proto
+        async_generator_proto
+        array_iter_proto
+        map_iter_proto
+        set_iter_proto
+        string_iter_proto
+        regexp_string_iter_proto
+    }
+}
+
+priv fn alloc_obj_with_val_proto(mut vm: Vm, proto_val: Value, fallback: ObjId) -> ObjId {
+    match proto_val {
+        .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
+        .Proxy(ppid) => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.objects[o.raw.to_u64()].proto_proxy = .Some(ppid)
+            o
+        }
+        _ => vm.heap.alloc_object_with_proto(.Some(fallback))
+    }
+}
+
+@derive(Copy)
+priv struct ErmW4Protos {
+    suppressed_error_proto: ObjId
+    disposable_stack_proto: ObjId
+    async_disposable_stack_proto: ObjId
+    weak_ref_proto: ObjId
+    finalization_registry_proto: ObjId
+}
+
+priv fn make_throw_type_error_fn(mut heap: Heap, fn_proto: ObjId, realm_global: Option<ObjId>) -> FnId {
+    let fid = match realm_global {
+        .Some(goid) => heap.alloc_bound_native_fn(NAT_THROW_TYPE_ERROR, "", .Some(.Object(goid)))
+        .None => heap.alloc_native_fn_meta(NAT_THROW_TYPE_ERROR, "", 0, false)
+    }
+    let idx = fid.raw.to_u64()
+    heap.functions[idx].is_constructor = false
+    heap.functions[idx].arity = .Some(0)
+    let pid = heap.ensure_fn_props(fid)
+    heap.set_proto(pid, .Some(fn_proto))
+    heap.set_prop_meta(pid, "length", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop_meta(pid, "name", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.objects[pid.raw.to_u64()].extensible = false
+    fid
+}
+
+priv fn init_erm_protos(
+    mut heap: Heap,
+    global_env: EnvId,
+    error_proto: ObjId,
+    err_ctor: FnId,
+    sym_to_string_tag: SymId,
+    sym_dispose: SymId,
+    sym_async_dispose: SymId,
+) -> ErmW4Protos {
+    let suppressed_error_proto = heap.alloc_object_with_proto(.Some(error_proto))
+    heap.suppressed_err_proto = .Some(suppressed_error_proto)
+    let supp_ctor = init_error_subclass(mut heap, global_env, "SuppressedError", NAT_SUPPRESSED_ERROR_CTOR, suppressed_error_proto)
+    heap.functions[supp_ctor.raw.to_u64()].arity = .Some(3)
+    heap.functions[supp_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(err_ctor))
+    let supp_props = heap.ensure_fn_props(supp_ctor)
+    heap.set_prop(supp_props, "length", .Number(3.0))
+
+    let disposable_stack_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, disposable_stack_proto, sym_to_string_tag, "DisposableStack")
+    let ds_ctor = bind_native_global_meta(mut heap, global_env, "DisposableStack", NAT_DISP_STACK_CTOR, 0, true)
+    let ds_props = heap.ensure_fn_props(ds_ctor)
+    heap.set_prop(ds_props, "prototype", .Object(disposable_stack_proto))
+    heap.set_prop_meta(ds_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(disposable_stack_proto, "constructor", .Function(ds_ctor))
+    heap.set_prop_meta(disposable_stack_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_getter(mut heap, disposable_stack_proto, "disposed", NAT_DISP_STACK_DISPOSED_GET)
+    bind_builtin_method(mut heap, disposable_stack_proto, "use", NAT_DISP_STACK_USE, 1)
+    bind_builtin_method(mut heap, disposable_stack_proto, "adopt", NAT_DISP_STACK_ADOPT, 2)
+    bind_builtin_method(mut heap, disposable_stack_proto, "defer", NAT_DISP_STACK_DEFER, 1)
+    bind_builtin_method(mut heap, disposable_stack_proto, "move", NAT_DISP_STACK_MOVE, 0)
+    bind_builtin_method(mut heap, disposable_stack_proto, "dispose", NAT_DISP_STACK_DISPOSE, 0)
+    let disp_fn = heap.get_own_prop(disposable_stack_proto, "dispose") ?? .Undefined
+    heap.set_prop(disposable_stack_proto, "\0sym:${sym_dispose.raw}", disp_fn)
+    heap.set_prop_meta(disposable_stack_proto, "\0sym:${sym_dispose.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let async_disposable_stack_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, async_disposable_stack_proto, sym_to_string_tag, "AsyncDisposableStack")
+    let ads_ctor = bind_native_global_meta(mut heap, global_env, "AsyncDisposableStack", NAT_ADISP_STACK_CTOR, 0, true)
+    let ads_props = heap.ensure_fn_props(ads_ctor)
+    heap.set_prop(ads_props, "prototype", .Object(async_disposable_stack_proto))
+    heap.set_prop_meta(ads_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(async_disposable_stack_proto, "constructor", .Function(ads_ctor))
+    heap.set_prop_meta(async_disposable_stack_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_getter(mut heap, async_disposable_stack_proto, "disposed", NAT_ADISP_STACK_DISPOSED_GET)
+    bind_builtin_method(mut heap, async_disposable_stack_proto, "use", NAT_ADISP_STACK_USE, 1)
+    bind_builtin_method(mut heap, async_disposable_stack_proto, "adopt", NAT_ADISP_STACK_ADOPT, 2)
+    bind_builtin_method(mut heap, async_disposable_stack_proto, "defer", NAT_ADISP_STACK_DEFER, 1)
+    bind_builtin_method(mut heap, async_disposable_stack_proto, "move", NAT_ADISP_STACK_MOVE, 0)
+    bind_builtin_method(mut heap, async_disposable_stack_proto, "disposeAsync", NAT_ADISP_STACK_DISPOSE_ASYNC, 0)
+    let adisp_fn = heap.get_own_prop(async_disposable_stack_proto, "disposeAsync") ?? .Undefined
+    heap.set_prop(async_disposable_stack_proto, "\0sym:${sym_async_dispose.raw}", adisp_fn)
+    heap.set_prop_meta(async_disposable_stack_proto, "\0sym:${sym_async_dispose.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    let weak_ref_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, weak_ref_proto, sym_to_string_tag, "WeakRef")
+    let wr_ctor = bind_native_global_meta(mut heap, global_env, "WeakRef", NAT_WEAK_REF_CTOR, 1, true)
+    let wr_props = heap.ensure_fn_props(wr_ctor)
+    heap.set_prop(wr_props, "prototype", .Object(weak_ref_proto))
+    heap.set_prop_meta(wr_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(weak_ref_proto, "constructor", .Function(wr_ctor))
+    heap.set_prop_meta(weak_ref_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, weak_ref_proto, "deref", NAT_WEAK_REF_DEREF, 0)
+
+    let finalization_registry_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, finalization_registry_proto, sym_to_string_tag, "FinalizationRegistry")
+    let fr_ctor = bind_native_global_meta(mut heap, global_env, "FinalizationRegistry", NAT_FIN_REG_CTOR, 1, true)
+    let fr_props = heap.ensure_fn_props(fr_ctor)
+    heap.set_prop(fr_props, "prototype", .Object(finalization_registry_proto))
+    heap.set_prop_meta(fr_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(finalization_registry_proto, "constructor", .Function(fr_ctor))
+    heap.set_prop_meta(finalization_registry_proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    bind_builtin_method(mut heap, finalization_registry_proto, "register", NAT_FIN_REG_REGISTER, 2)
+    bind_builtin_method(mut heap, finalization_registry_proto, "unregister", NAT_FIN_REG_UNREGISTER, 1)
+
+    ErmW4Protos {
+        suppressed_error_proto
+        disposable_stack_proto
+        async_disposable_stack_proto
+        weak_ref_proto
+        finalization_registry_proto
+    }
+}
