@@ -143,6 +143,39 @@ priv fn intl_attach_realm_ctor_meta(
     }
 }
 
+priv fn intl_wire_ctor_in_realm(
+    mut heap: Heap,
+    intl_obj: ObjId,
+    sym_to_string_tag: SymId,
+    ctor: FnId,
+    name: str,
+    tag: str,
+    has_supported_locales: bool,
+    proto_slot: str,
+    obj_proto: Option<ObjId>,
+    fn_proto: Option<ObjId>,
+    realm_goid: Option<ObjId>,
+) -> ObjId {
+    let proto = match obj_proto {
+        .Some(op) => heap.alloc_object_with_proto(.Some(op))
+        .None => heap.alloc_object()
+    }
+    set_to_string_tag(mut heap, proto, sym_to_string_tag, tag)
+    let ctor_props = heap.ensure_fn_props(ctor)
+    heap.set_prop(ctor_props, "prototype", .Object(proto))
+    heap.set_prop_meta(ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    if has_supported_locales {
+        bind_builtin_method(mut heap, ctor_props, "supportedLocalesOf", NAT_INTL_SUPPORTED_LOCALES_OF, 1)
+    }
+    heap.set_prop(proto, "constructor", .Function(ctor))
+    heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(intl_obj, name, .Function(ctor))
+    heap.set_prop_meta(intl_obj, name, PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(intl_obj, proto_slot, .Object(proto))
+    intl_attach_realm_ctor_meta(mut heap, ctor, proto, name, fn_proto, realm_goid)
+    proto
+}
+
 priv fn intl_register_dispatch_ctor_in_realm(
     mut heap: Heap,
     intl_obj: ObjId,
@@ -158,25 +191,11 @@ priv fn intl_register_dispatch_ctor_in_realm(
     fn_proto: Option<ObjId>,
     realm_goid: Option<ObjId>,
 ) -> ObjId {
-    let proto = match obj_proto {
-        .Some(op) => heap.alloc_object_with_proto(.Some(op))
-        .None => heap.alloc_object()
-    }
-    set_to_string_tag(mut heap, proto, sym_to_string_tag, tag)
     let ctor = intl_alloc_dispatch_fn(mut heap, name, arity, true, require_new, ctor_op)
-    let ctor_props = heap.ensure_fn_props(ctor)
-    heap.set_prop(ctor_props, "prototype", .Object(proto))
-    heap.set_prop_meta(ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
-    if has_supported_locales {
-        bind_builtin_method(mut heap, ctor_props, "supportedLocalesOf", NAT_INTL_SUPPORTED_LOCALES_OF, 1)
-    }
-    heap.set_prop(proto, "constructor", .Function(ctor))
-    heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
-    heap.set_prop(intl_obj, name, .Function(ctor))
-    heap.set_prop_meta(intl_obj, name, PropMeta { writable: true, enumerable: false, configurable: true })
-    heap.set_prop(intl_obj, proto_slot, .Object(proto))
-    intl_attach_realm_ctor_meta(mut heap, ctor, proto, name, fn_proto, realm_goid)
-    proto
+    intl_wire_ctor_in_realm(
+        mut heap, intl_obj, sym_to_string_tag, ctor, name, tag,
+        has_supported_locales, proto_slot, obj_proto, fn_proto, realm_goid,
+    )
 }
 
 // =========================================================================
@@ -198,28 +217,14 @@ priv fn intl_register_ctor_in_realm(
     fn_proto: Option<ObjId>,
     realm_goid: Option<ObjId>,
 ) -> ObjId {
-    let proto = match obj_proto {
-        .Some(op) => heap.alloc_object_with_proto(.Some(op))
-        .None => heap.alloc_object()
-    }
-    set_to_string_tag(mut heap, proto, sym_to_string_tag, tag)
     let ctor = heap.alloc_native_fn_meta(ctor_id, name, arity, true)
     if require_new {
         heap.functions[ctor.raw.to_u64()].is_class_ctor = true
     }
-    let ctor_props = heap.ensure_fn_props(ctor)
-    heap.set_prop(ctor_props, "prototype", .Object(proto))
-    heap.set_prop_meta(ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
-    if has_supported_locales {
-        bind_builtin_method(mut heap, ctor_props, "supportedLocalesOf", NAT_INTL_SUPPORTED_LOCALES_OF, 1)
-    }
-    heap.set_prop(proto, "constructor", .Function(ctor))
-    heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
-    heap.set_prop(intl_obj, name, .Function(ctor))
-    heap.set_prop_meta(intl_obj, name, PropMeta { writable: true, enumerable: false, configurable: true })
-    heap.set_prop(intl_obj, proto_slot, .Object(proto))
-    intl_attach_realm_ctor_meta(mut heap, ctor, proto, name, fn_proto, realm_goid)
-    proto
+    intl_wire_ctor_in_realm(
+        mut heap, intl_obj, sym_to_string_tag, ctor, name, tag,
+        has_supported_locales, proto_slot, obj_proto, fn_proto, realm_goid,
+    )
 }
 
 priv fn init_intl_ext_builtins(
@@ -861,6 +866,78 @@ priv fn intl_validate_locale_matcher(
     opts: Option<Value>,
 ) needs { HostBridge } fails { ExecError } {
     let _ = intl_get_enum_opt(mut vm, opts, "localeMatcher", ["lookup", "best fit"], "best fit")?
+}
+
+priv fn intl_get_opt_numsys(
+    mut vm: Vm,
+    opts: Option<Value>,
+) -> Option<str> needs { HostBridge } fails { ExecError } {
+    let .Some(o) = opts else { return .None }
+    let nv = get_member(mut vm, o, "numberingSystem")?
+    if nv is .Undefined { return .None }
+    let nstr = to_string_vm(mut vm, nv)?
+    let nlow = intl_to_ascii_lower(nstr)
+    if !bcp47_is_valid_u_type(nlow) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid numberingSystem: $nstr"))
+    }
+    .Some(nlow)
+}
+
+priv fn intl_resolve_locale_numsys(
+    mut vm: Vm,
+    opts: Option<Value>,
+    base_locale: str,
+    parsed: ParsedBcp47,
+) -> (str, str) needs { HostBridge } fails { ExecError } {
+    intl_validate_locale_matcher(mut vm, opts)?
+    let opt_ns = intl_get_opt_numsys(mut vm, opts)?
+    let (ns, ns_ext) = intl_resolve_ext_key(
+        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), "latn", "nu",
+    )
+    let locale = if ns_ext.is_empty() { base_locale.clone() } else { "$base_locale-u-$ns_ext" }
+    (locale, ns)
+}
+
+priv struct IntlDigitOpts {
+    min_int: u64
+    min_f_opt: Option<u64>
+    max_f_opt: Option<u64>
+    min_s_opt: Option<u64>
+    max_s_opt: Option<u64>
+    rounding_inc: u64
+    rounding_mode: str
+    rounding_prio: str
+    trailing_zero: str
+}
+
+priv fn intl_parse_digit_opts(
+    mut vm: Vm,
+    opts: Option<Value>,
+) -> IntlDigitOpts needs { HostBridge } fails { ExecError } {
+    let min_int = intl_get_opt_int(mut vm, opts, "minimumIntegerDigits", 1, 21)? ?? 1u64
+    let min_f_opt = intl_get_opt_int(mut vm, opts, "minimumFractionDigits", 0, 100)?
+    let max_f_opt = intl_get_opt_int(mut vm, opts, "maximumFractionDigits", 0, 100)?
+    let min_s_opt = intl_get_opt_int(mut vm, opts, "minimumSignificantDigits", 1, 21)?
+    let max_s_opt = intl_get_opt_int(mut vm, opts, "maximumSignificantDigits", 1, 21)?
+    let rounding_inc = nf_parse_rounding_increment(mut vm, opts)?
+    let rounding_mode = intl_get_enum_opt(
+        mut vm, opts, "roundingMode",
+        ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"],
+        "halfExpand",
+    )?
+    let rounding_prio = intl_get_enum_opt(mut vm, opts, "roundingPriority", ["auto", "morePrecision", "lessPrecision"], "auto")?
+    let trailing_zero = intl_get_enum_opt(mut vm, opts, "trailingZeroDisplay", ["auto", "stripIfInteger"], "auto")?
+    IntlDigitOpts {
+        min_int: min_int
+        min_f_opt: min_f_opt
+        max_f_opt: max_f_opt
+        min_s_opt: min_s_opt
+        max_s_opt: max_s_opt
+        rounding_inc: rounding_inc
+        rounding_mode: rounding_mode
+        rounding_prio: rounding_prio
+        trailing_zero: trailing_zero
+    }
 }
 
 priv fn intl_make_parts_array(mut vm: Vm, parts: Vec<(str, str)>) -> Value {
@@ -2398,26 +2475,26 @@ priv fn nf_currency_symbol_for_locale(locale: str, code: str, display: str) -> s
     nf_currency_symbol(code, display)
 }
 
-priv fn nf_unit_format_locale(locale: str, lang: str, unit: str, display: str, is_one: bool) -> (str, str, str, str) {
-    if unit == "kilometer-per-hour" {
-        if lang == "de" {
-            if display == "long" { return ("", "", " ", "Kilometer pro Stunde") }
+priv fn nf_unit_format_locale(cfg: NfConfig, is_one: bool) -> (str, str, str, str) {
+    if cfg.unit == "kilometer-per-hour" {
+        if cfg.lang == "de" {
+            if cfg.unit_display == "long" { return ("", "", " ", "Kilometer pro Stunde") }
             return ("", "", " ", "km/h")
         }
-        if lang == "ja" {
-            if display == "long" { return ("時速", " ", " ", "キロメートル") }
+        if cfg.lang == "ja" {
+            if cfg.unit_display == "long" { return ("時速", " ", " ", "キロメートル") }
             return ("", "", " ", "km/h")
         }
-        if lang == "ko" {
-            if display == "long" { return ("시속", " ", "", "킬로미터") }
+        if cfg.lang == "ko" {
+            if cfg.unit_display == "long" { return ("시속", " ", "", "킬로미터") }
             return ("", "", "", "km/h")
         }
-        if locale.starts_with("zh-TW") || locale.starts_with("zh-Hant") {
-            if display == "long" { return ("每小時", " ", " ", "公里") }
+        if cfg.locale.starts_with("zh-TW") || cfg.locale.starts_with("zh-Hant") {
+            if cfg.unit_display == "long" { return ("每小時", " ", " ", "公里") }
             return ("", "", " ", "公里/小時")
         }
     }
-    let (lbl, sp) = nf_unit_label(unit, display, is_one)
+    let (lbl, sp) = nf_unit_label(cfg.unit, cfg.unit_display, is_one)
     ("", "", if sp { " " } else { "" }, lbl)
 }
 
@@ -3242,7 +3319,7 @@ priv fn nf_format_dec_parts(cfg: NfConfig, d_in: NfDec) -> Vec<(str, str)> {
     let u_suf = ""
     if cfg.style == "unit" {
         let is_one_unit = pre_int == "1" && pre_frac.is_empty()
-        let (up, ups, uss, us) = nf_unit_format_locale(cfg.locale, cfg.lang, cfg.unit, cfg.unit_display, is_one_unit)
+        let (up, ups, uss, us) = nf_unit_format_locale(cfg, is_one_unit)
         u_pref = up
         u_pref_sep = ups
         u_suf_sep = uss
@@ -3373,27 +3450,7 @@ priv fn construct_intl_nf(
     let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
     let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
     let opts = intl_opts_from_args(mut vm, args, "Intl.NumberFormat")?
-    intl_validate_locale_matcher(mut vm, opts)?
-    let opt_ns: Option<str> = match opts {
-        .Some(o) => {
-            let nv = get_member(mut vm, o, "numberingSystem")?
-            if nv is .Undefined {
-                .None
-            } else {
-                let nstr = to_string_vm(mut vm, nv)?
-                let nlow = intl_to_ascii_lower(nstr)
-                if !bcp47_is_valid_u_type(nlow) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid numberingSystem: $nstr"))
-                }
-                .Some(nlow)
-            }
-        }
-        .None => .None
-    }
-    let (ns, ns_ext) = intl_resolve_ext_key(
-        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), "latn", "nu",
-    )
-    let locale = if ns_ext.is_empty() { base_locale.clone() } else { "$base_locale-u-$ns_ext" }
+    let (locale, ns) = intl_resolve_locale_numsys(mut vm, opts, base_locale, parsed)?
     let style = intl_get_enum_opt(mut vm, opts, "style", ["decimal", "currency", "percent", "unit"], "decimal")?
     let currency = ""
     let currency_display = "symbol"
@@ -3434,26 +3491,14 @@ priv fn construct_intl_nf(
     }
     let notation = intl_get_enum_opt(mut vm, opts, "notation", ["standard", "scientific", "engineering", "compact"], "standard")?
 
-    let min_int = intl_get_opt_int(mut vm, opts, "minimumIntegerDigits", 1, 21)? ?? 1u64
-    let min_f_opt = intl_get_opt_int(mut vm, opts, "minimumFractionDigits", 0, 100)?
-    let max_f_opt = intl_get_opt_int(mut vm, opts, "maximumFractionDigits", 0, 100)?
-    let min_s_opt = intl_get_opt_int(mut vm, opts, "minimumSignificantDigits", 1, 21)?
-    let max_s_opt = intl_get_opt_int(mut vm, opts, "maximumSignificantDigits", 1, 21)?
-    let rounding_inc = nf_parse_rounding_increment(mut vm, opts)?
-    let rounding_mode = intl_get_enum_opt(
-        mut vm, opts, "roundingMode",
-        ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"],
-        "halfExpand",
-    )?
-    let rounding_prio = intl_get_enum_opt(mut vm, opts, "roundingPriority", ["auto", "morePrecision", "lessPrecision"], "auto")?
-    let trailing_zero = intl_get_enum_opt(mut vm, opts, "trailingZeroDisplay", ["auto", "stripIfInteger"], "auto")?
+    let d_opts = intl_parse_digit_opts(mut vm, opts)?
 
     let compact_display = intl_get_enum_opt(mut vm, opts, "compactDisplay", ["short", "long"], "short")?
     let use_grouping = nf_parse_use_grouping(mut vm, opts, notation)?
     let sign_display = intl_get_enum_opt(mut vm, opts, "signDisplay", ["auto", "never", "always", "exceptZero", "negative"], "auto")?
 
-    let has_sig = min_s_opt.is_some() || max_s_opt.is_some()
-    let has_frac_opt = min_f_opt.is_some() || max_f_opt.is_some()
+    let has_sig = d_opts.min_s_opt.is_some() || d_opts.max_s_opt.is_some()
+    let has_frac_opt = d_opts.min_f_opt.is_some() || d_opts.max_f_opt.is_some()
     let def_min_f: u64 = if style == "currency" && notation == "standard" { nf_currency_digits(currency) } else { 0u64 }
     let def_max_f: u64 = if style == "currency" && notation == "standard" {
         nf_currency_digits(currency)
@@ -3462,19 +3507,19 @@ priv fn construct_intl_nf(
     } else {
         3u64
     }
-    let min_sig = min_s_opt ?? 1u64
-    let max_sig = max_s_opt ?? 21u64
+    let min_sig = d_opts.min_s_opt ?? 1u64
+    let max_sig = d_opts.max_s_opt ?? 21u64
     if has_sig && max_sig < min_sig {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maximumSignificantDigits value is out of range"))
     }
-    let max_frac = match max_f_opt {
+    let max_frac = match d_opts.max_f_opt {
         .Some(v) => v
         .None => {
-            let mf0 = min_f_opt ?? def_min_f
+            let mf0 = d_opts.min_f_opt ?? def_min_f
             if mf0 > def_max_f { mf0 } else { def_max_f }
         }
     }
-    let min_frac = match min_f_opt {
+    let min_frac = match d_opts.min_f_opt {
         .Some(v) => v
         .None => if def_min_f < max_frac { def_min_f } else { max_frac }
     }
@@ -3482,15 +3527,15 @@ priv fn construct_intl_nf(
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maximumFractionDigits value is out of range"))
     }
     let use_sig = has_sig
-    let use_frac = has_frac_opt || !has_sig || rounding_prio != "auto"
-    if has_sig && !has_frac_opt && rounding_prio == "auto" {
+    let use_frac = has_frac_opt || !has_sig || d_opts.rounding_prio != "auto"
+    if has_sig && !has_frac_opt && d_opts.rounding_prio == "auto" {
         use_frac = false
     }
     if !has_sig && !has_frac_opt && notation == "compact" {
         use_frac = true
     }
-    if rounding_inc != 1u64 {
-        if use_sig || rounding_prio != "auto" {
+    if d_opts.rounding_inc != 1u64 {
+        if use_sig || d_opts.rounding_prio != "auto" {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "roundingIncrement cannot be used with significant digits or roundingPriority"))
         }
         if min_frac != max_frac {
@@ -3508,7 +3553,7 @@ priv fn construct_intl_nf(
     intl_set_str(mut vm, oid, "\0nf_unit", unit)
     intl_set_str(mut vm, oid, "\0nf_unit_display", unit_display)
     intl_set_str(mut vm, oid, "\0nf_use_grouping", use_grouping)
-    vm.heap.set_prop(oid, "\0nf_min_int", .Number(min_int.to_f64()))
+    vm.heap.set_prop(oid, "\0nf_min_int", .Number(d_opts.min_int.to_f64()))
     vm.heap.set_prop(oid, "\0nf_min_frac", .Number(min_frac.to_f64()))
     vm.heap.set_prop(oid, "\0nf_max_frac", .Number(max_frac.to_f64()))
     vm.heap.set_prop(oid, "\0nf_has_frac", .Bool(use_frac))
@@ -3519,10 +3564,10 @@ priv fn construct_intl_nf(
     intl_set_str(mut vm, oid, "\0nf_sign_display", sign_display)
     intl_set_str(mut vm, oid, "\0nf_notation", notation)
     intl_set_str(mut vm, oid, "\0nf_compact_display", compact_display)
-    vm.heap.set_prop(oid, "\0nf_round_inc", .Number(rounding_inc.to_f64()))
-    intl_set_str(mut vm, oid, "\0nf_round_mode", rounding_mode)
-    intl_set_str(mut vm, oid, "\0nf_round_prio", rounding_prio)
-    intl_set_str(mut vm, oid, "\0nf_trailing_zero", trailing_zero)
+    vm.heap.set_prop(oid, "\0nf_round_inc", .Number(d_opts.rounding_inc.to_f64()))
+    intl_set_str(mut vm, oid, "\0nf_round_mode", d_opts.rounding_mode)
+    intl_set_str(mut vm, oid, "\0nf_round_prio", d_opts.rounding_prio)
+    intl_set_str(mut vm, oid, "\0nf_trailing_zero", d_opts.trailing_zero)
     intl_maybe_attach_legacy(mut vm, fid, receiver, "\0intl_nf_proto", oid, is_construct)?
 }
 
@@ -3820,11 +3865,33 @@ priv fn col_compare_primary(a: Vec<ColCharKey>, b: Vec<ColCharKey>, numeric: boo
     0
 }
 
-priv fn col_preprocess_str(s: str, collation: str, usage: str, locale: str) -> str {
+priv struct ColConfig {
+    sensitivity: str
+    ignore_punct: bool
+    numeric: bool
+    case_first: str
+    collation: str
+    usage: str
+    locale: str
+}
+
+priv fn col_read_config(vm: Vm, oid: ObjId) -> ColConfig {
+    ColConfig {
+        sensitivity: intl_get_str_prop(vm, oid, "\0col_sensitivity", "variant")
+        ignore_punct: intl_get_bool_prop(vm, oid, "\0col_ignore_punct", false)
+        numeric: intl_get_bool_prop(vm, oid, "\0col_numeric", false)
+        case_first: intl_get_str_prop(vm, oid, "\0col_case_first", "false")
+        collation: intl_get_str_prop(vm, oid, "\0col_collation", "default")
+        usage: intl_get_str_prop(vm, oid, "\0col_usage", "sort")
+        locale: intl_get_str_prop(vm, oid, "\0col_locale", "en")
+    }
+}
+
+priv fn col_preprocess_str(s: str, cfg: ColConfig) -> str {
     let out = canonical_nfd_key(s)
     out = out.replace("\u{1D15E}", "\u{1D157}\u{1D165}")
     out = out.replace("\u{2F82B}", "\u{5317}")
-    if collation == "phonebk" || (usage == "search" && locale.starts_with("de")) {
+    if cfg.collation == "phonebk" || (cfg.usage == "search" && cfg.locale.starts_with("de")) {
         out = out.replace("a\u{0308}", "ae")
         out = out.replace("A\u{0308}", "AE")
         out = out.replace("o\u{0308}", "oe")
@@ -3838,28 +3905,22 @@ priv fn col_preprocess_str(s: str, collation: str, usage: str, locale: str) -> s
 priv fn col_compare_strings_ex(
     a_str: str,
     b_str: str,
-    sensitivity: str,
-    ignore_punct: bool,
-    numeric: bool,
-    case_first: str,
-    collation: str,
-    usage: str,
-    locale: str,
+    cfg: ColConfig,
 ) -> i32 {
-    if usage == "search" && locale.starts_with("de") {
-        let a_nfd = col_preprocess_str(a_str, collation, usage, locale)
-        let b_nfd = col_preprocess_str(b_str, collation, usage, locale)
+    if cfg.usage == "search" && cfg.locale.starts_with("de") {
+        let a_nfd = col_preprocess_str(a_str, cfg)
+        let b_nfd = col_preprocess_str(b_str, cfg)
         if a_nfd == b_nfd && a_str != b_str {
             if a_str.contains("\u{00C4}") || a_str.contains("\u{00E4}") { return 1 }
             if b_str.contains("\u{00C4}") || b_str.contains("\u{00E4}") { return -1 }
         }
     }
-    let a = col_decode_keys(col_preprocess_str(a_str, collation, usage, locale), ignore_punct)
-    let b = col_decode_keys(col_preprocess_str(b_str, collation, usage, locale), ignore_punct)
-    let p = col_compare_primary(a, b, numeric)
+    let a = col_decode_keys(col_preprocess_str(a_str, cfg), cfg.ignore_punct)
+    let b = col_decode_keys(col_preprocess_str(b_str, cfg), cfg.ignore_punct)
+    let p = col_compare_primary(a, b, cfg.numeric)
     if p != 0 { return p }
-    let check_accent = sensitivity == "accent" || sensitivity == "variant"
-    let check_case = sensitivity == "case" || sensitivity == "variant"
+    let check_accent = cfg.sensitivity == "accent" || cfg.sensitivity == "variant"
+    let check_case = cfg.sensitivity == "case" || cfg.sensitivity == "variant"
     let min_len = if a.len() < b.len() { a.len() } else { b.len() }
     if check_accent {
         for i in 0..min_len {
@@ -3868,7 +3929,7 @@ priv fn col_compare_strings_ex(
         }
     }
     if check_case {
-        let upper_first = case_first == "upper"
+        let upper_first = cfg.case_first == "upper"
         for i in 0..min_len {
             if a[i].is_upper != b[i].is_upper {
                 if upper_first {
@@ -4030,14 +4091,8 @@ priv fn dispatch_intl_collator(
         let oid = intl_brand_check(mut vm, bound, "\0col_locale", "Intl.Collator.prototype.compare")?
         let a_s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
         let b_s = if args.len() < 2 { "undefined" } else { to_string_vm(mut vm, args[1])? }
-        let sens = intl_get_str_prop(vm, oid, "\0col_sensitivity", "variant")
-        let ign = intl_get_bool_prop(vm, oid, "\0col_ignore_punct", false)
-        let num = intl_get_bool_prop(vm, oid, "\0col_numeric", false)
-        let kf = intl_get_str_prop(vm, oid, "\0col_case_first", "false")
-        let co = intl_get_str_prop(vm, oid, "\0col_collation", "default")
-        let usg = intl_get_str_prop(vm, oid, "\0col_usage", "sort")
-        let loc = intl_get_str_prop(vm, oid, "\0col_locale", "en")
-        let cmp = col_compare_strings_ex(a_s, b_s, sens, ign, num, kf, co, usg, loc)
+        let cfg = col_read_config(vm, oid)
+        let cmp = col_compare_strings_ex(a_s, b_s, cfg)
         return .Number(cmp.to_f64())
     }
     let oid = intl_brand_check(mut vm, receiver, "\0col_locale", "Intl.Collator.prototype.resolvedOptions")?
@@ -4202,28 +4257,16 @@ priv fn construct_intl_pr(
         let pr_type = intl_get_enum_opt(mut vm, opts, "type", ["cardinal", "ordinal"], "cardinal")?
         let notation = intl_get_enum_opt(mut vm, opts, "notation", ["standard", "scientific", "engineering", "compact"], "standard")?
         let compact_display = intl_get_enum_opt(mut vm, opts, "compactDisplay", ["short", "long"], "short")?
-        let min_int = intl_get_opt_int(mut vm, opts, "minimumIntegerDigits", 1, 21)? ?? 1u64
-        let min_f_opt = intl_get_opt_int(mut vm, opts, "minimumFractionDigits", 0, 100)?
-        let max_f_opt = intl_get_opt_int(mut vm, opts, "maximumFractionDigits", 0, 100)?
-        let min_s_opt = intl_get_opt_int(mut vm, opts, "minimumSignificantDigits", 1, 21)?
-        let max_s_opt = intl_get_opt_int(mut vm, opts, "maximumSignificantDigits", 1, 21)?
-        let rounding_inc = nf_parse_rounding_increment(mut vm, opts)?
-        let rounding_mode = intl_get_enum_opt(
-            mut vm, opts, "roundingMode",
-            ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"],
-            "halfExpand",
-        )?
-        let rounding_prio = intl_get_enum_opt(mut vm, opts, "roundingPriority", ["auto", "morePrecision", "lessPrecision"], "auto")?
-        let trailing_zero = intl_get_enum_opt(mut vm, opts, "trailingZeroDisplay", ["auto", "stripIfInteger"], "auto")?
-        let min_frac = min_f_opt ?? 0u64
+        let d_opts = intl_parse_digit_opts(mut vm, opts)?
+        let min_frac = d_opts.min_f_opt ?? 0u64
         let def_max = if min_frac > 3u64 { min_frac } else { 3u64 }
-        let max_frac = max_f_opt ?? def_max
+        let max_frac = d_opts.max_f_opt ?? def_max
         if max_frac < min_frac {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maximumFractionDigits value is out of range"))
         }
-        let has_sig = min_s_opt.is_some() || max_s_opt.is_some()
-        let min_sig = min_s_opt ?? 1u64
-        let max_sig = max_s_opt ?? 21u64
+        let has_sig = d_opts.min_s_opt.is_some() || d_opts.max_s_opt.is_some()
+        let min_sig = d_opts.min_s_opt ?? 1u64
+        let max_sig = d_opts.max_s_opt ?? 21u64
         if has_sig && max_sig < min_sig {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maximumSignificantDigits value is out of range"))
         }
@@ -4232,17 +4275,17 @@ priv fn construct_intl_pr(
         intl_set_str(mut vm, oid, "\0pr_type", pr_type)
         intl_set_str(mut vm, oid, "\0pr_notation", notation)
         intl_set_str(mut vm, oid, "\0pr_compact_display", compact_display)
-        vm.heap.set_prop(oid, "\0pr_min_int", .Number(min_int.to_f64()))
+        vm.heap.set_prop(oid, "\0pr_min_int", .Number(d_opts.min_int.to_f64()))
         vm.heap.set_prop(oid, "\0pr_min_frac", .Number(min_frac.to_f64()))
         vm.heap.set_prop(oid, "\0pr_max_frac", .Number(max_frac.to_f64()))
-        vm.heap.set_prop(oid, "\0pr_has_frac", .Bool(min_f_opt.is_some() || max_f_opt.is_some() || !has_sig || rounding_prio != "auto"))
+        vm.heap.set_prop(oid, "\0pr_has_frac", .Bool(d_opts.min_f_opt.is_some() || d_opts.max_f_opt.is_some() || !has_sig || d_opts.rounding_prio != "auto"))
         vm.heap.set_prop(oid, "\0pr_has_sig", .Bool(has_sig))
         vm.heap.set_prop(oid, "\0pr_min_sig", .Number(min_sig.to_f64()))
         vm.heap.set_prop(oid, "\0pr_max_sig", .Number(max_sig.to_f64()))
-        vm.heap.set_prop(oid, "\0pr_round_inc", .Number(rounding_inc.to_f64()))
-        intl_set_str(mut vm, oid, "\0pr_round_mode", rounding_mode)
-        intl_set_str(mut vm, oid, "\0pr_round_prio", rounding_prio)
-        intl_set_str(mut vm, oid, "\0pr_trailing_zero", trailing_zero)
+        vm.heap.set_prop(oid, "\0pr_round_inc", .Number(d_opts.rounding_inc.to_f64()))
+        intl_set_str(mut vm, oid, "\0pr_round_mode", d_opts.rounding_mode)
+        intl_set_str(mut vm, oid, "\0pr_round_prio", d_opts.rounding_prio)
+        intl_set_str(mut vm, oid, "\0pr_trailing_zero", d_opts.trailing_zero)
     .Object(oid)
 }
 
@@ -4515,46 +4558,50 @@ priv fn rtf_unit_label(lang: str, unit: str, style: str, is_one: bool, pl_cat: s
     (if is_one { unit.clone() } else { "${unit}s" }, true)
 }
 
+priv struct RtfConfig {
+    lang: str
+    ns: str
+    style: str
+    numeric: str
+}
+
 priv fn rtf_format_parts(
-    lang: str,
-    ns: str,
-    style: str,
-    numeric: str,
+    cfg: RtfConfig,
     val: f64,
     unit: str,
 ) -> Vec<(str, str, Option<str>)> {
-    if numeric == "auto" {
-        if rtf_auto_phrase(unit, val, style) is .Some(phrase) {
+    if cfg.numeric == "auto" {
+        if rtf_auto_phrase(unit, val, cfg.style) is .Some(phrase) {
             return [("literal", phrase, .None)]
         }
     }
     let is_neg = val < 0.0 || (val == 0.0 && (1.0 / val) < 0.0)
     let abs_v = std.f64.abs(val)
-    let (group_sep, dec_sep, _) = nf_locale_seps(lang)
-    let use_grp = if lang == "pl" { "min2" } else { "auto" }
+    let (group_sep, dec_sep, _) = nf_locale_seps(cfg.lang)
+    let use_grp = if cfg.lang == "pl" { "min2" } else { "auto" }
     let (ri, rf) = nf_round_decimal_digits_ex(abs_v, is_neg, 3u64, "halfExpand", 1u64)
     let tf = nf_trim_frac(rf, 0u64)
     let num_parts: Vec<(str, str)> = []
     nf_emit_core_rounded(ri, tf, 1u64, group_sep, dec_sep, use_grp, mut num_parts)
     let pl_i = std.text.parse_u64(ri) catch { std.Malformed | std.Overflow => 0u64 }
     let pl_cat = pr_select_slavic(pl_i, tf.len(), true)
-    let (u_lbl, u_space) = rtf_unit_label(lang, unit, style, abs_v == 1.0, pl_cat)
+    let (u_lbl, u_space) = rtf_unit_label(cfg.lang, unit, cfg.style, abs_v == 1.0, pl_cat)
     let gap = if u_space { " " } else { "" }
     let out: Vec<(str, str, Option<str>)> = []
     if !is_neg {
-        let prefix = if lang == "pl" { "za " } else { "in " }
+        let prefix = if cfg.lang == "pl" { "za " } else { "in " }
         out.push(("literal", prefix, .None))
         for np in num_parts {
-            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, ns) } else { np.1.clone() }
+            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, cfg.ns) } else { np.1.clone() }
             out.push((np.0.clone(), v, .Some(unit.clone())))
         }
         out.push(("literal", "$gap$u_lbl", .None))
     } else {
         for np in num_parts {
-            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, ns) } else { np.1.clone() }
+            let v = if np.0 == "integer" || np.0 == "fraction" { intl_transliterate_digits(np.1, cfg.ns) } else { np.1.clone() }
             out.push((np.0.clone(), v, .Some(unit.clone())))
         }
-        let suffix = if lang == "pl" { "$gap$u_lbl temu" } else { "$gap$u_lbl ago" }
+        let suffix = if cfg.lang == "pl" { "$gap$u_lbl temu" } else { "$gap$u_lbl ago" }
         out.push(("literal", suffix, .None))
     }
     out
@@ -4570,27 +4617,7 @@ priv fn construct_intl_rtf(
     let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
     let opts = intl_opts_from_args(mut vm, args, "Intl.RelativeTimeFormat")?
     // Exact ECMA-402 option order: localeMatcher, numberingSystem, style, numeric
-    intl_validate_locale_matcher(mut vm, opts)?
-    let opt_ns: Option<str> = match opts {
-        .Some(o) => {
-            let nv = get_member(mut vm, o, "numberingSystem")?
-            if nv is .Undefined {
-                .None
-            } else {
-                let nstr = to_string_vm(mut vm, nv)?
-                let nlow = intl_to_ascii_lower(nstr)
-                if !bcp47_is_valid_u_type(nlow) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid numberingSystem: $nstr"))
-                }
-                .Some(nlow)
-            }
-        }
-        .None => .None
-    }
-    let (ns, ns_ext) = intl_resolve_ext_key(
-        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), "latn", "nu",
-    )
-    let locale = if ns_ext.is_empty() { base_locale.clone() } else { "$base_locale-u-$ns_ext" }
+    let (locale, ns) = intl_resolve_locale_numsys(mut vm, opts, base_locale, parsed)?
     let style = intl_get_enum_opt(mut vm, opts, "style", ["long", "short", "narrow"], "long")?
     let numeric = intl_get_enum_opt(mut vm, opts, "numeric", ["always", "auto"], "always")?
     intl_set_str(mut vm, oid, "\0rtf_locale", locale)
@@ -4624,7 +4651,8 @@ priv fn dispatch_intl_rtf(
         let .Some(unit) = rtf_canonical_unit(unit_raw) else {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid unit argument for format(): $unit_raw"))
         }
-        let parts = rtf_format_parts(lang, ns, style, numeric, num, unit)
+        let cfg = RtfConfig { lang: lang, ns: ns, style: style, numeric: numeric }
+        let parts = rtf_format_parts(cfg, num, unit)
         if native_id == NAT_INTL_RTF_FORMAT {
             let text = ""
             for p in parts { text.push(p.1) }
@@ -5650,11 +5678,15 @@ priv fn df_format_subsec_decimal(vals: Vec<f64>, idx: u64, frac_digits: Option<u
     parts
 }
 
+priv struct DfUnitFmt {
+    lang: str
+    ns: str
+    unit: str
+    u_style: str
+}
+
 priv fn df_format_unit_parts(
-    lang: str,
-    ns: str,
-    unit: str,
-    u_style: str,
+    fmt: DfUnitFmt,
     val: f64,
     show_sign: bool,
     force_neg_zero: bool,
@@ -5662,17 +5694,17 @@ priv fn df_format_unit_parts(
     let eff_val = if force_neg_zero && val == 0.0 { -0.0 } else { val }
     let sign_disp = if show_sign { "auto" } else { "never" }
     let cfg = NfConfig {
-        locale: lang.clone()
-        lang: lang.clone()
-        ns: ns.clone()
-        style: if u_style == "numeric" || u_style == "2-digit" { "decimal" } else { "unit" }
+        locale: fmt.lang.clone()
+        lang: fmt.lang.clone()
+        ns: fmt.ns.clone()
+        style: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "decimal" } else { "unit" }
         currency: ""
         currency_display: "symbol"
         currency_sign: "standard"
-        unit: df_unit_singular(unit)
-        unit_display: if u_style == "numeric" || u_style == "2-digit" { "short" } else { u_style.clone() }
-        use_grouping: if u_style == "numeric" || u_style == "2-digit" { "false" } else { "auto" }
-        min_int: if u_style == "2-digit" { 2u64 } else { 1u64 }
+        unit: df_unit_singular(fmt.unit)
+        unit_display: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "short" } else { fmt.u_style.clone() }
+        use_grouping: if fmt.u_style == "numeric" || fmt.u_style == "2-digit" { "false" } else { "auto" }
+        min_int: if fmt.u_style == "2-digit" { 2u64 } else { 1u64 }
         min_frac: 0u64
         max_frac: 0u64
         has_frac: true
@@ -5692,7 +5724,7 @@ priv fn df_format_unit_parts(
     let out: Vec<(str, str)> = Vec.with_capacity(raw_parts.len())
     for p in raw_parts {
         let v = if p.0 == "integer" || p.0 == "fraction" {
-            intl_transliterate_digits(p.1, ns)
+            intl_transliterate_digits(p.1, fmt.ns)
         } else {
             p.1
         }
@@ -5772,7 +5804,10 @@ priv fn df_partition_pattern(
                     dec_p
                 }
             } else {
-                df_format_unit_parts(lang, ns, u, eff_u_style, val, show_sign, force_neg_zero)
+                df_format_unit_parts(
+                    DfUnitFmt { lang: lang.clone(), ns: ns.clone(), unit: u.clone(), u_style: eff_u_style },
+                    val, show_sign, force_neg_zero,
+                )
             }
             if !need_sep {
                 let grp: Vec<(str, str, Option<str>)> = []
@@ -5829,27 +5864,7 @@ priv fn construct_intl_df(
     let locales_arg = if args.is_empty() { Value.Undefined } else { args[0] }
     let (base_locale, parsed) = intl_resolve_requested_locale(mut vm, locales_arg)?
     let opts = intl_strict_opts_from_args(mut vm, args, "Intl.DurationFormat")?
-    intl_validate_locale_matcher(mut vm, opts)?
-    let opt_ns: Option<str> = match opts {
-        .Some(o) => {
-            let ns_v = get_member(mut vm, o, "numberingSystem")?
-            if ns_v is .Undefined {
-                .None
-            } else {
-                let s = to_string_vm(mut vm, ns_v)?
-                let slow = intl_to_ascii_lower(s)
-                if !bcp47_is_valid_u_type(slow) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid numberingSystem: $s"))
-                }
-                .Some(slow)
-            }
-        }
-        .None => .None
-    }
-    let (ns, ns_ext) = intl_resolve_ext_key(
-        bcp47_get_u_keyword(parsed, "nu"), opt_ns, intl_supported_numsys(), "latn", "nu",
-    )
-    let loc_str = if ns_ext.is_empty() { base_locale.clone() } else { "$base_locale-u-$ns_ext" }
+    let (loc_str, ns) = intl_resolve_locale_numsys(mut vm, opts, base_locale, parsed)?
     let style = intl_get_enum_opt(mut vm, opts, "style", ["long", "short", "narrow", "digital"], "short")?
     intl_set_str(mut vm, oid, "\0df_locale", loc_str)
     intl_set_str(mut vm, oid, "\0df_lang", parsed.language)
@@ -6977,6 +6992,69 @@ priv fn dtf_adjust_config_for_temporal(
     eff
 }
 
+priv fn dtf_check_temporal_calendar(
+    mut vm: Vm,
+    tcal: str,
+    cfg_cal: str,
+    allow_iso: bool,
+) fails { ExecError } {
+    if tcal != cfg_cal && !(allow_iso && tcal == "iso8601") {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs $cfg_cal"))
+    }
+}
+
+priv fn dtf_format_temporal_date_parts(
+    mut vm: Vm,
+    cfg: DtfConfig,
+    kind: str,
+    d: TDate,
+    tcal: str,
+    allow_iso: bool,
+) -> (DtfConfig, Vec<(str, str)>) fails { ExecError } {
+    dtf_check_temporal_calendar(mut vm, tcal, cfg.calendar, allow_iso)?
+    let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
+    let day_num = t_iso_date_to_days(d.year, d.month, d.day)
+    let dp = DateParts {
+        year: d.year, month0: d.month - 1, day: d.day,
+        hour: 0, min: 0, sec: 0, msec: 0,
+        weekday: dtf_temporal_weekday_0sun(day_num),
+    }
+    let parts: Vec<(str, str)> = []
+    dtf_format_date_parts(eff, dp, day_num, mut parts)
+    (eff, parts)
+}
+
+priv fn dtf_format_temporal_dt_parts(
+    eff: DtfConfig,
+    dt: TDateTime,
+) -> Vec<(str, str)> {
+    let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
+    let dp = DateParts {
+        year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
+        hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
+        weekday: dtf_temporal_weekday_0sun(day_num),
+    }
+    let parts: Vec<(str, str)> = []
+    dtf_format_date_parts(eff, dp, day_num, mut parts)
+    dtf_format_time_parts(eff, dp, mut parts)
+    parts
+}
+
+priv fn dtf_format_temporal_instant_parts(
+    mut eff: DtfConfig,
+    ns: std.bigint.BigInt,
+    tz: str,
+    override_tz: bool,
+) -> Vec<(str, str)> {
+    let off_ns = t_tz_offset_ns_at(tz, ns)
+    if override_tz {
+        eff.tz = dtf_tz_display_canon(tz)
+    }
+    eff.tz_off = off_ns / 60_000_000_000
+    let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off_ns)))
+    dtf_format_temporal_dt_parts(eff, dt)
+}
+
 priv fn dtf_format_temporal_parts(
     mut vm: Vm,
     cfg: DtfConfig,
@@ -6985,19 +7063,7 @@ priv fn dtf_format_temporal_parts(
 ) -> (DtfConfig, Vec<(str, str)>) fails { ExecError } {
     if kind == "PlainDate" {
         let (d, tcal) = t_read_plain_date(mut vm, val)?
-        if tcal != "iso8601" && tcal != cfg.calendar {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
-        }
-        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
-        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
-        let dp = DateParts {
-            year: d.year, month0: d.month - 1, day: d.day,
-            hour: 0, min: 0, sec: 0, msec: 0,
-            weekday: dtf_temporal_weekday_0sun(day_num),
-        }
-        let parts: Vec<(str, str)> = []
-        dtf_format_date_parts(eff, dp, day_num, mut parts)
-        return (eff, parts)
+        return dtf_format_temporal_date_parts(mut vm, cfg, kind, d, tcal, true)?
     }
     if kind == "PlainTime" {
         let t = t_read_plain_time(mut vm, val)?
@@ -7013,89 +7079,31 @@ priv fn dtf_format_temporal_parts(
     }
     if kind == "PlainDateTime" {
         let (dt, tcal) = t_read_plain_dt(mut vm, val)?
-        if tcal != "iso8601" && tcal != cfg.calendar {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
-        }
+        dtf_check_temporal_calendar(mut vm, tcal, cfg.calendar, true)?
         let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
-        let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
-        let dp = DateParts {
-            year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
-            hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
-            weekday: dtf_temporal_weekday_0sun(day_num),
-        }
-        let parts: Vec<(str, str)> = []
-        dtf_format_date_parts(eff, dp, day_num, mut parts)
-        dtf_format_time_parts(eff, dp, mut parts)
+        let parts = dtf_format_temporal_dt_parts(eff, dt)
         return (eff, parts)
     }
     if kind == "PlainYearMonth" {
         let (d, tcal) = t_read_plain_ym(mut vm, val)?
-        if tcal != cfg.calendar {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
-        }
-        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
-        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
-        let dp = DateParts {
-            year: d.year, month0: d.month - 1, day: d.day,
-            hour: 0, min: 0, sec: 0, msec: 0,
-            weekday: dtf_temporal_weekday_0sun(day_num),
-        }
-        let parts: Vec<(str, str)> = []
-        dtf_format_date_parts(eff, dp, day_num, mut parts)
-        return (eff, parts)
+        return dtf_format_temporal_date_parts(mut vm, cfg, kind, d, tcal, false)?
     }
     if kind == "PlainMonthDay" {
         let (d, tcal) = t_read_plain_md(mut vm, val)?
-        if tcal != cfg.calendar {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
-        }
-        let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
-        let day_num = t_iso_date_to_days(d.year, d.month, d.day)
-        let dp = DateParts {
-            year: d.year, month0: d.month - 1, day: d.day,
-            hour: 0, min: 0, sec: 0, msec: 0,
-            weekday: dtf_temporal_weekday_0sun(day_num),
-        }
-        let parts: Vec<(str, str)> = []
-        dtf_format_date_parts(eff, dp, day_num, mut parts)
-        return (eff, parts)
+        return dtf_format_temporal_date_parts(mut vm, cfg, kind, d, tcal, false)?
     }
     if kind == "Instant" {
         let ns = t_read_instant(mut vm, val)?
         let eff = dtf_adjust_config_for_temporal(mut vm, cfg, kind)?
-        let off_ns = t_tz_offset_ns_at(eff.tz, ns)
-        eff.tz_off = off_ns / 60_000_000_000
-        let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off_ns)))
-        let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
-        let dp = DateParts {
-            year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
-            hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
-            weekday: dtf_temporal_weekday_0sun(day_num),
-        }
-        let parts: Vec<(str, str)> = []
-        dtf_format_date_parts(eff, dp, day_num, mut parts)
-        dtf_format_time_parts(eff, dp, mut parts)
+        let tz = eff.tz.clone()
+        let parts = dtf_format_temporal_instant_parts(mut eff, ns, tz, false)
         return (eff, parts)
     }
     // ZonedDateTime (only reachable via ZonedDateTime.prototype.toLocaleString)
     let (ns, ztz, tcal) = t_read_zdt(mut vm, val)?
-    if tcal != "iso8601" && tcal != cfg.calendar {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Calendar mismatch: $tcal vs ${cfg.calendar}"))
-    }
+    dtf_check_temporal_calendar(mut vm, tcal, cfg.calendar, true)?
     let eff = dtf_adjust_config_for_temporal(mut vm, cfg, "ZonedDateTime")?
-    let off_ns = t_tz_offset_ns_at(ztz, ns)
-    eff.tz = dtf_tz_display_canon(ztz)
-    eff.tz_off = off_ns / 60_000_000_000
-    let dt = t_epoch_ns_to_dt(ns.add(std.bigint.BigInt.from_i64(off_ns)))
-    let day_num = t_iso_date_to_days(dt.date.year, dt.date.month, dt.date.day)
-    let dp = DateParts {
-        year: dt.date.year, month0: dt.date.month - 1, day: dt.date.day,
-        hour: dt.time.hour, min: dt.time.minute, sec: dt.time.second, msec: dt.time.ms,
-        weekday: dtf_temporal_weekday_0sun(day_num),
-    }
-    let parts: Vec<(str, str)> = []
-    dtf_format_date_parts(eff, dp, day_num, mut parts)
-    dtf_format_time_parts(eff, dp, mut parts)
+    let parts = dtf_format_temporal_instant_parts(mut eff, ns, ztz, true)
     (eff, parts)
 }
 
@@ -7202,22 +7210,7 @@ priv fn construct_intl_dtf_internal(
         }
         .None => .None
     }
-    let opt_ns: Option<str> = match opts {
-        .Some(o) => {
-            let nv = get_member(mut vm, o, "numberingSystem")?
-            if nv is .Undefined {
-                .None
-            } else {
-                let nstr = to_string_vm(mut vm, nv)?
-                let nlow = intl_to_ascii_lower(nstr)
-                if !bcp47_is_valid_u_type(nlow) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid numberingSystem: $nstr"))
-                }
-                .Some(nlow)
-            }
-        }
-        .None => .None
-    }
+    let opt_ns = intl_get_opt_numsys(mut vm, opts)?
     let hour12_opt: Option<bool> = match opts {
         .Some(o) => {
             let hv = get_member(mut vm, o, "hour12")?
@@ -7695,14 +7688,8 @@ priv fn intl_str_locale_compare(
     if args.len() >= 3 { col_args.push(args[2]) }
     let col_val = construct_intl_collator(mut vm, col_args, .Undefined)?
     let .Object(oid) = col_val else { return .Number(0.0) }
-    let sens = intl_get_str_prop(vm, oid, "\0col_sensitivity", "variant")
-    let ign = intl_get_bool_prop(vm, oid, "\0col_ignore_punct", false)
-    let num = intl_get_bool_prop(vm, oid, "\0col_numeric", false)
-    let kf = intl_get_str_prop(vm, oid, "\0col_case_first", "false")
-    let co = intl_get_str_prop(vm, oid, "\0col_collation", "default")
-    let usg = intl_get_str_prop(vm, oid, "\0col_usage", "sort")
-    let loc = intl_get_str_prop(vm, oid, "\0col_locale", "en")
-    let cmp = col_compare_strings_ex(s, that, sens, ign, num, kf, co, usg, loc)
+    let cfg = col_read_config(vm, oid)
+    let cmp = col_compare_strings_ex(s, that, cfg)
     .Number(cmp.to_f64())
 }
 
