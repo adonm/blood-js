@@ -1,0 +1,2374 @@
+namespace wasm
+
+priv struct AotCtrlFrame {
+    priv kind: CtrlKind
+    priv start_types: Vec<ValType>
+    priv end_types: Vec<ValType>
+    priv base_height: u64
+    priv target_bb: u32
+    priv exit_bb: u32
+    priv else_bb: Option<u32>
+    priv saw_else: bool
+    priv entry_slots: Vec<str>
+    priv exit_slots: Vec<str>
+    priv unreachable: bool
+}
+
+priv fn AotCtrlFrame.label_types(f: AotCtrlFrame) -> [ValType] {
+    if f.kind is .Loop { f.start_types } else { f.end_types }
+}
+
+priv fn AotCtrlFrame.label_slots(f: AotCtrlFrame) -> [str] {
+    if f.kind is .Loop { f.entry_slots } else { f.exit_slots }
+}
+
+priv struct FuncLowerCtx {
+    priv blocks: Vec<AotBlock>
+    priv cur_bb: u32
+    priv stack: Vec<AotVal>
+    priv ctrls: Vec<AotCtrlFrame>
+    priv local_types: Vec<ValType>
+    priv local_flavors: Vec<SimdFlavor>
+    priv dom_simd_flavor: SimdFlavor
+    priv tmp_id: u32
+    priv slot_decls: Vec<(str, ValType, SimdFlavor)>
+    priv slot_declared: Map<str, bool>
+    priv simd_op_count: u32
+    priv uses_inst: bool
+    priv uses_calls: bool
+    priv uses_host: bool
+}
+
+priv fn FuncLowerCtx.new(
+    move local_types: Vec<ValType>,
+    move local_flavors: Vec<SimdFlavor>,
+    dom_simd_flavor: SimdFlavor,
+) -> FuncLowerCtx {
+    let entry = AotBlock { id: 0, stmts: [], term: .Unset }
+    FuncLowerCtx {
+        blocks: [move entry],
+        cur_bb: 0,
+        stack: [],
+        ctrls: [],
+        local_types: move local_types,
+        local_flavors: move local_flavors,
+        dom_simd_flavor,
+        tmp_id: 0,
+        slot_decls: [],
+        slot_declared: Map.new(),
+        simd_op_count: 0,
+        uses_inst: false,
+        uses_calls: false,
+        uses_host: false,
+    }
+}
+
+priv fn FuncLowerCtx.new_block(mut ctx: FuncLowerCtx) -> u32 {
+    let id = ctx.blocks.len().to_u32()
+    ctx.blocks.push(AotBlock { id, stmts: [], term: .Unset })
+    id
+}
+
+priv fn FuncLowerCtx.is_unreachable(ctx: FuncLowerCtx) -> bool {
+    if ctx.ctrls.is_empty() {
+        false
+    } else {
+        ctx.ctrls[ctx.ctrls.len() - 1].unreachable
+    }
+}
+
+priv fn FuncLowerCtx.emit_stmt(mut ctx: FuncLowerCtx, stmt: str) {
+    if !ctx.is_unreachable() {
+        ctx.blocks[ctx.cur_bb.to_u64()].stmts.push(stmt.clone())
+    }
+}
+
+priv fn FuncLowerCtx.set_term(mut ctx: FuncLowerCtx, move term: AotTerm) {
+    if ctx.blocks[ctx.cur_bb.to_u64()].term is .Unset {
+        ctx.blocks[ctx.cur_bb.to_u64()].term = move term
+    }
+}
+
+priv fn FuncLowerCtx.fresh_tmp(mut ctx: FuncLowerCtx, ty: ValType, flavor: SimdFlavor, rhs: str) -> AotVal {
+    let id = ctx.tmp_id
+    ctx.tmp_id += 1
+    let name = "t$id"
+    let bt = valtype_blood_name(ty, flavor)
+    ctx.emit_stmt("let $name: $bt = $rhs")
+    AotVal { expr: move name, ty, flavor, mut_local: .None, mut_slot: .None }
+}
+
+priv fn FuncLowerCtx.alloc_slot(mut ctx: FuncLowerCtx, depth: u64, ty: ValType, flavor: SimdFlavor) -> str {
+    let suf = valtype_slot_suffix(ty, flavor)
+    let name = "s${depth}_$suf"
+    if !ctx.slot_declared.contains_str(name) {
+        ctx.slot_declared.insert(name.clone(), true)
+        ctx.slot_decls.push((name.clone(), ty, flavor))
+    }
+    name
+}
+
+priv fn FuncLowerCtx.alloc_block_slots(mut ctx: FuncLowerCtx, base_h: u64, types: [ValType]) -> Vec<str> {
+    let slots: Vec<str> = []
+    for k in 0..types.len() {
+        let f = if types[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+        slots.push(ctx.alloc_slot(base_h + k, types[k], f))
+    }
+    slots
+}
+
+priv fn FuncLowerCtx.push_slot_vals(mut ctx: FuncLowerCtx, slots: [str], types: [ValType]) {
+    for k in 0..types.len() {
+        let f = if types[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+        ctx.push_val(AotVal {
+            expr: slots[k].clone(),
+            ty: types[k],
+            flavor: f,
+            mut_local: .None,
+            mut_slot: .Some(slots[k].clone()),
+        })
+    }
+}
+
+priv fn FuncLowerCtx.spill_local_refs(mut ctx: FuncLowerCtx, local_idx: u32) {
+    for i in 0..ctx.stack.len() {
+        if ctx.stack[i].mut_local == .Some(local_idx) {
+            let id = ctx.tmp_id
+            ctx.tmp_id += 1
+            let name = "t$id"
+            let bt = valtype_blood_name(ctx.stack[i].ty, ctx.stack[i].flavor)
+            let expr = ctx.stack[i].expr.clone()
+            ctx.emit_stmt("let $name: $bt = $expr")
+            ctx.stack[i].expr = move name
+            ctx.stack[i].mut_local = .None
+        }
+    }
+}
+
+priv fn FuncLowerCtx.spill_slot_refs(mut ctx: FuncLowerCtx, slot_name: str) {
+    for i in 0..ctx.stack.len() {
+        if ctx.stack[i].mut_slot == .Some(slot_name.clone()) {
+            let id = ctx.tmp_id
+            ctx.tmp_id += 1
+            let name = "t$id"
+            let bt = valtype_blood_name(ctx.stack[i].ty, ctx.stack[i].flavor)
+            let expr = ctx.stack[i].expr.clone()
+            ctx.emit_stmt("let $name: $bt = $expr")
+            ctx.stack[i].expr = move name
+            ctx.stack[i].mut_slot = .None
+        }
+    }
+}
+
+priv fn FuncLowerCtx.spill_all_muts(mut ctx: FuncLowerCtx) {
+    for i in 0..ctx.stack.len() {
+        if ctx.stack[i].mut_local is .Some(_) || ctx.stack[i].mut_slot is .Some(_) {
+            let id = ctx.tmp_id
+            ctx.tmp_id += 1
+            let name = "t$id"
+            let bt = valtype_blood_name(ctx.stack[i].ty, ctx.stack[i].flavor)
+            let expr = ctx.stack[i].expr.clone()
+            ctx.emit_stmt("let $name: $bt = $expr")
+            ctx.stack[i].expr = move name
+            ctx.stack[i].mut_local = .None
+            ctx.stack[i].mut_slot = .None
+        }
+    }
+}
+
+priv fn FuncLowerCtx.push_val(mut ctx: FuncLowerCtx, move v: AotVal) {
+    ctx.stack.push(move v)
+}
+
+priv fn FuncLowerCtx.pop_val(mut ctx: FuncLowerCtx) -> AotVal fails { Error } {
+    let top_h = if ctx.ctrls.is_empty() { 0 } else { ctx.ctrls[ctx.ctrls.len() - 1].base_height }
+    if ctx.stack.len() <= top_h {
+        if ctx.is_unreachable() {
+            return AotVal { expr: "0i32", ty: .I32, flavor: .Generic, mut_local: .None, mut_slot: .None }
+        }
+        fail .Validate("AOT lower: operand stack underflow")
+    }
+    ctx.stack.pop() catch { NotFound => fail .Validate("AOT lower: operand stack underflow") }
+}
+
+priv fn coerce_v128_expr(v: AotVal, want: SimdFlavor) -> str {
+    if v.flavor == want {
+        return v.expr.clone()
+    }
+    let as_generic = match v.flavor {
+        .Generic => v.expr.clone(),
+        .F64x2 => "wasm_v128_from_f64x2(${v.expr})",
+        .F32x4 => "wasm_v128_from_f32x4(${v.expr})",
+        .I32x4 => "wasm_v128_from_i32x4(${v.expr})",
+    }
+    match want {
+        .Generic => as_generic,
+        .F64x2 => "wasm_v128_to_f64x2($as_generic)",
+        .F32x4 => "wasm_v128_to_f32x4($as_generic)",
+        .I32x4 => "wasm_v128_to_i32x4($as_generic)",
+    }
+}
+
+priv fn FuncLowerCtx.copy_vals_to_slots(
+    mut ctx: FuncLowerCtx,
+    vals: [AotVal],
+    slots: [str],
+    types: [ValType],
+) {
+    let n = vals.len()
+    if n == 0 {
+        return
+    }
+    let staged: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let want_f = if types[i].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+        let raw_expr = if types[i].is_v128() { coerce_v128_expr(vals[i], want_f) } else { vals[i].expr.clone() }
+        if n > 1 {
+            let t = ctx.fresh_tmp(types[i], want_f, raw_expr)
+            staged.push(t.expr)
+        } else {
+            staged.push(move raw_expr)
+        }
+    }
+    for i in 0..n {
+        ctx.spill_slot_refs(slots[i])
+        if staged[i] != slots[i] {
+            ctx.emit_stmt("${slots[i]} = ${staged[i]}")
+        }
+    }
+}
+
+priv fn FuncLowerCtx.peek_top_n(ctx: FuncLowerCtx, n: u64) -> Vec<AotVal> {
+    let out: Vec<AotVal> = Vec.with_capacity(n)
+    if n == 0 || ctx.stack.len() < n {
+        return out
+    }
+    let start = ctx.stack.len() - n
+    for i in start..ctx.stack.len() {
+        out.push(AotVal {
+            expr: ctx.stack[i].expr.clone(),
+            ty: ctx.stack[i].ty,
+            flavor: ctx.stack[i].flavor,
+            mut_local: ctx.stack[i].mut_local,
+            mut_slot: ctx.stack[i].mut_slot.clone(),
+        })
+    }
+    out
+}
+
+priv fn FuncLowerCtx.pop_n(mut ctx: FuncLowerCtx, n: u64) -> Vec<AotVal> fails { Error } {
+    let rev: Vec<AotVal> = Vec.with_capacity(n)
+    for _ in 0..n {
+        rev.push(ctx.pop_val()?)
+    }
+    let out: Vec<AotVal> = Vec.with_capacity(n)
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(AotVal {
+            expr: rev[i].expr.clone(),
+            ty: rev[i].ty,
+            flavor: rev[i].flavor,
+            mut_local: rev[i].mut_local,
+            mut_slot: rev[i].mut_slot.clone(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pre-scan for dominant SIMD lane flavor (`f64x2`, `f32x4`, `i32x4`, `Generic`)
+// ---------------------------------------------------------------------------
+
+priv fn aot_mem_expr(mem_idx: u32) -> str {
+    if mem_idx == 0u32 {
+        "inst.mem"
+    } else {
+        "inst.extra_mems[${mem_idx - 1u32}u64]"
+    }
+}
+
+priv fn aot_mem_max_expr(mem_idx: u32) -> str {
+    if mem_idx == 0u32 {
+        "inst.mem_max_pages"
+    } else {
+        "inst.extra_mem_max_pages[${mem_idx - 1u32}u64]"
+    }
+}
+
+priv fn build_aot_direct_call_expr(
+    mut ctx: FuncLowerCtx,
+    fidx: u32,
+    c_ft: FuncType,
+    args: [AotVal],
+    metas: [FuncMeta],
+    imported_funcs: u32,
+) -> str {
+    ctx.uses_calls = true
+    if fidx < imported_funcs {
+        ctx.uses_host = true
+        let call_args = std.bytes.Bytes.with_capacity(64)
+        call_args.push_str("host")
+        for k in 0..args.len() {
+            call_args.push_str(", ")
+            let a_expr = if c_ft.params[k].is_v128() {
+                coerce_v128_expr(args[k], .Generic)
+            } else {
+                args[k].expr.clone()
+            }
+            call_args.push_str(a_expr)
+        }
+        return "wasm_import_$fidx(${call_args.into_str_lossy()})?"
+    }
+    let c_local = (fidx - imported_funcs).to_u64()
+    let c_meta = metas[c_local]
+    let call_args = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    if c_meta.uses_inst {
+        ctx.uses_inst = true
+        call_args.push_str("mut inst")
+        first = false
+    }
+    if c_meta.uses_depth {
+        if !first { call_args.push_str(", ") }
+        call_args.push_str("depth + 1u32")
+        first = false
+    }
+    if c_meta.uses_host {
+        ctx.uses_host = true
+        if !first { call_args.push_str(", ") }
+        call_args.push_str("host")
+        first = false
+    }
+    for k in 0..args.len() {
+        if !first { call_args.push_str(", ") }
+        let a_expr = if c_ft.params[k].is_v128() {
+            coerce_v128_expr(args[k], .Generic)
+        } else {
+            args[k].expr.clone()
+        }
+        call_args.push_str(a_expr)
+        first = false
+    }
+    let qmark = if c_meta.can_trap { "?" } else { "" }
+    "wasm_fn_$c_local(${call_args.into_str_lossy()})$qmark"
+}
+
+priv fn build_aot_indirect_call_expr(
+    mut ctx: FuncLowerCtx,
+    type_idx: u32,
+    table_idx: u32,
+    elem_expr: str,
+    c_ft: FuncType,
+    args: [AotVal],
+    imported_funcs: u32,
+) -> str {
+    ctx.uses_inst = true
+    ctx.uses_calls = true
+    let call_args = std.bytes.Bytes.with_capacity(64)
+    call_args.push_str("mut inst, depth + 1u32")
+    if imported_funcs > 0u32 {
+        ctx.uses_host = true
+        call_args.push_str(", host")
+    }
+    call_args.push_str(", ${table_idx}u64, $elem_expr")
+    for k in 0..args.len() {
+        call_args.push_str(", ")
+        let a_expr = if c_ft.params[k].is_v128() {
+            coerce_v128_expr(args[k], .Generic)
+        } else {
+            args[k].expr.clone()
+        }
+        call_args.push_str(a_expr)
+    }
+    "wasm_call_indirect_t$type_idx(${call_args.into_str_lossy()})?"
+}
+
+priv fn finish_aot_call(mut ctx: FuncLowerCtx, c_ft: FuncType, call_expr: str) {
+    if c_ft.results.is_empty() {
+        ctx.emit_stmt(call_expr)
+    } else if c_ft.results.len() == 1 {
+        let rt = c_ft.results[0]
+        ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
+    } else {
+        let tid = ctx.tmp_id
+        ctx.tmp_id += 1
+        ctx.emit_stmt("let t$tid = $call_expr")
+        for k in 0..c_ft.results.len() {
+            ctx.push_val(AotVal {
+                expr: "t$tid.$k",
+                ty: c_ft.results[k],
+                flavor: .Generic,
+                mut_local: .None,
+                mut_slot: .None,
+            })
+        }
+    }
+}
+
+priv fn finish_aot_tail_call(mut ctx: FuncLowerCtx, c_ft: FuncType, call_expr: str) {
+    if c_ft.results.is_empty() {
+        ctx.emit_stmt(call_expr)
+        ctx.set_term(.Return([]))
+    } else if c_ft.results.len() == 1 {
+        ctx.set_term(.Return([call_expr.clone()]))
+    } else {
+        let tid = ctx.tmp_id
+        ctx.tmp_id += 1
+        ctx.emit_stmt("let t$tid = $call_expr")
+        let ret_exprs: Vec<str> = Vec.with_capacity(c_ft.results.len())
+        for k in 0..c_ft.results.len() {
+            ret_exprs.push("t$tid.$k")
+        }
+        ctx.set_term(.Return(move ret_exprs))
+    }
+    let top = ctx.ctrls.len() - 1
+    ctx.ctrls[top].unreachable = true
+    ctx.stack.truncate(ctx.ctrls[top].base_height)
+}
+
+priv fn classify_simd_op_flavor(op: u16) -> SimdFlavor {
+    if op == OP_F64X2_SPLAT
+        || op == OP_F64X2_EXTRACT_LANE
+        || op == OP_F64X2_REPLACE_LANE
+        || (op >= OP_F64X2_ABS && op <= OP_F64X2_GE)
+    {
+        return .F64x2
+    }
+    if op == OP_F32X4_SPLAT
+        || op == OP_F32X4_EXTRACT_LANE
+        || op == OP_F32X4_REPLACE_LANE
+        || (op >= OP_F32X4_ABS && op <= OP_F32X4_GE)
+    {
+        return .F32x4
+    }
+    if op == OP_I32X4_SPLAT
+        || op == OP_I32X4_EXTRACT_LANE
+        || op == OP_I32X4_REPLACE_LANE
+        || (op >= OP_I32X4_ABS && op <= OP_I32X4_GT_S)
+    {
+        return .I32x4
+    }
+    .Generic
+}
+
+priv fn detect_func_simd_flavor(body: RawFuncBody) -> SimdFlavor {
+    let seen_f64x2 = false
+    let seen_f32x4 = false
+    let seen_i32x4 = false
+    let seen_generic = false
+    for ins in body.instrs {
+        match ins {
+            .SimdOp(op) | .SimdLane { op, .. } => {
+                match classify_simd_op_flavor(op) {
+                    .F64x2 => seen_f64x2 = true,
+                    .F32x4 => seen_f32x4 = true,
+                    .I32x4 => seen_i32x4 = true,
+                    .Generic => seen_generic = true,
+                }
+            },
+            .SimdShuffle(_) | .SimdMemLane { .. } | .V128Const(_) => seen_generic = true,
+            .SimdMemLoad { op, .. } => if op != OP_V128_LOAD { seen_generic = true },
+            .Call(_) | .CallIndirect { .. } | .ReturnCall(_) | .ReturnCallIndirect { .. } | .GlobalGet(_) | .GlobalSet(_) => (),
+            _ => (),
+        }
+    }
+    if seen_generic {
+        return .Generic
+    }
+    let count: u32 = (if seen_f64x2 { 1 } else { 0 })
+        + (if seen_f32x4 { 1 } else { 0 })
+        + (if seen_i32x4 { 1 } else { 0 })
+    if count != 1 {
+        return .Generic
+    }
+    if seen_f64x2 { .F64x2 } else if seen_f32x4 { .F32x4 } else { .I32x4 }
+}
+
+// ---------------------------------------------------------------------------
+// Module signature & pure/stateful analysis
+// ---------------------------------------------------------------------------
+
+
+priv fn resolve_block_types(bt: BlockType, types: [FuncType]) -> (Vec<ValType>, Vec<ValType>) fails { Error } {
+    match bt {
+        .Empty => ([], []),
+        .Val(t) => ([], [t]),
+        .TypeIdx(idx) => {
+            if idx.to_u64() >= types.len() {
+                fail .Validate("AOT lower: block type index out of bounds")
+            }
+            let ft = types[idx.to_u64()]
+            let ps: Vec<ValType> = []
+            let rs: Vec<ValType> = []
+            for p in ft.params { ps.push(p) }
+            for r in ft.results { rs.push(r) }
+            (move ps, move rs)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lowering `RawInstr` -> Typed Basic-Block CFG (`AotBlock`)
+// ---------------------------------------------------------------------------
+
+priv fn lower_numeric_op(mut ctx: FuncLowerCtx, op: u16) fails { Error } {
+    if ctx.is_unreachable() {
+        return
+    }
+    match op {
+        // Unary i32 -> i32
+        OP_I32_EQZ => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == 0i32 { 1i32 } else { 0i32 }")
+            ctx.push_val(move v)
+        },
+        OP_I32_CLZ => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "${a.expr}.cast_unsigned().leading_zeros().to_i32()")
+            ctx.push_val(move v)
+        },
+        OP_I32_CTZ => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "${a.expr}.cast_unsigned().trailing_zeros().to_i32()")
+            ctx.push_val(move v)
+        },
+        OP_I32_POPCNT => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "${a.expr}.cast_unsigned().popcount().to_i32()")
+            ctx.push_val(move v)
+        },
+        OP_I32_EXTEND8_S => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() & 0xFFu32).to_u8().to_i8().to_i32()")
+            ctx.push_val(move v)
+        },
+        OP_I32_EXTEND16_S => {
+            let a = ctx.pop_val()?
+            let v = ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() & 0xFFFFu32).to_u16().to_i16().to_i32()")
+            ctx.push_val(move v)
+        },
+
+        // Binary i32, i32 -> i32
+        OP_I32_EQ => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_NE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} != ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_LT_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} < ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_LT_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() < ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_GT_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} > ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_GT_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() > ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_LE_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} <= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_LE_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() <= ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_GE_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} >= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_GE_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() >= ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I32_ADD => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr} + ${b.expr}"))
+        },
+        OP_I32_SUB => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr} - ${b.expr}"))
+        },
+        OP_I32_MUL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr} * ${b.expr}"))
+        },
+        OP_I32_DIV_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_i32_div_s(${a.expr}, ${b.expr})?"))
+        },
+        OP_I32_DIV_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_i32_div_u(${a.expr}, ${b.expr})?"))
+        },
+        OP_I32_REM_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_i32_rem_s(${a.expr}, ${b.expr})?"))
+        },
+        OP_I32_REM_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_i32_rem_u(${a.expr}, ${b.expr})?"))
+        },
+        OP_I32_AND => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() & ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I32_OR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() | ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I32_XOR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() ^ ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I32_SHL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() << (${b.expr}.cast_unsigned() & 31u32)).cast_signed()"))
+        },
+        OP_I32_SHR_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr} >> (${b.expr} & 31i32)"))
+        },
+        OP_I32_SHR_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() >> (${b.expr}.cast_unsigned() & 31u32)).cast_signed()"))
+        },
+        OP_I32_ROTL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr}.cast_unsigned().rotate_left(${b.expr}.cast_unsigned() & 31u32).cast_signed()"))
+        },
+        OP_I32_ROTR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr}.cast_unsigned().rotate_right(${b.expr}.cast_unsigned() & 31u32).cast_signed()"))
+        },
+
+        // i64 ops
+        OP_I64_EQZ => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == 0i64 { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_EQ => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_NE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} != ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_LT_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} < ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_LT_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() < ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_GT_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} > ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_GT_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() > ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_LE_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} <= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_LE_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() <= ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_GE_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} >= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_GE_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr}.cast_unsigned() >= ${b.expr}.cast_unsigned() { 1i32 } else { 0i32 }"))
+        },
+        OP_I64_CLZ => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().leading_zeros().to_i64()"))
+        },
+        OP_I64_CTZ => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().trailing_zeros().to_i64()"))
+        },
+        OP_I64_POPCNT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().popcount().to_i64()"))
+        },
+        OP_I64_ADD => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr} + ${b.expr}"))
+        },
+        OP_I64_SUB => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr} - ${b.expr}"))
+        },
+        OP_I64_MUL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr} * ${b.expr}"))
+        },
+        OP_I64_DIV_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_i64_div_s(${a.expr}, ${b.expr})?"))
+        },
+        OP_I64_DIV_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_i64_div_u(${a.expr}, ${b.expr})?"))
+        },
+        OP_I64_REM_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_i64_rem_s(${a.expr}, ${b.expr})?"))
+        },
+        OP_I64_REM_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_i64_rem_u(${a.expr}, ${b.expr})?"))
+        },
+        OP_I64_AND => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() & ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I64_OR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() | ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I64_XOR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() ^ ${b.expr}.cast_unsigned()).cast_signed()"))
+        },
+        OP_I64_SHL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() << (${b.expr}.cast_unsigned() & 63u64)).cast_signed()"))
+        },
+        OP_I64_SHR_S => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr} >> (${b.expr} & 63i64)"))
+        },
+        OP_I64_SHR_U => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() >> (${b.expr}.cast_unsigned() & 63u64)).cast_signed()"))
+        },
+        OP_I64_ROTL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().rotate_left(${b.expr}.cast_unsigned() & 63u64).cast_signed()"))
+        },
+        OP_I64_ROTR => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().rotate_right(${b.expr}.cast_unsigned() & 63u64).cast_signed()"))
+        },
+        OP_I64_EXTEND8_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() & 0xFFu64).to_u8().to_i8().to_i64()"))
+        },
+        OP_I64_EXTEND16_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() & 0xFFFFu64).to_u16().to_i16().to_i64()"))
+        },
+        OP_I64_EXTEND32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "(${a.expr}.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()"))
+        },
+
+        // f32 ops
+        OP_F32_EQ => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_NE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} != ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_LT => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} < ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_GT => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} > ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_LE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} <= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_GE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} >= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F32_ABS => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.from_bits(${a.expr}.to_bits() & 0x7FFF_FFFFu32)"))
+        },
+        OP_F32_NEG => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.from_bits(${a.expr}.to_bits() ^ 0x8000_0000u32)"))
+        },
+        OP_F32_CEIL => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.ceil()"))
+        },
+        OP_F32_FLOOR => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.floor()"))
+        },
+        OP_F32_TRUNC => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.trunc()"))
+        },
+        OP_F32_NEAREST => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.round_ties_even()"))
+        },
+        OP_F32_SQRT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.sqrt()"))
+        },
+        OP_F32_ADD => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr} + ${b.expr}"))
+        },
+        OP_F32_SUB => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr} - ${b.expr}"))
+        },
+        OP_F32_MUL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr} * ${b.expr}"))
+        },
+        OP_F32_DIV => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr} / ${b.expr}"))
+        },
+        OP_F32_MIN => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.minimum(${a.expr}, ${b.expr})"))
+        },
+        OP_F32_MAX => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.maximum(${a.expr}, ${b.expr})"))
+        },
+        OP_F32_COPYSIGN => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.from_bits((${a.expr}.to_bits() & 0x7FFF_FFFFu32) | (${b.expr}.to_bits() & 0x8000_0000u32))"))
+        },
+
+        // f64 ops
+        OP_F64_EQ => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_NE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} != ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_LT => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} < ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_GT => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} > ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_LE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} <= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_GE => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} >= ${b.expr} { 1i32 } else { 0i32 }"))
+        },
+        OP_F64_ABS => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.from_bits(${a.expr}.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64)"))
+        },
+        OP_F64_NEG => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.from_bits(${a.expr}.to_bits() ^ 0x8000_0000_0000_0000u64)"))
+        },
+        OP_F64_CEIL => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.ceil()"))
+        },
+        OP_F64_FLOOR => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.floor()"))
+        },
+        OP_F64_TRUNC => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.trunc()"))
+        },
+        OP_F64_NEAREST => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.round_ties_even()"))
+        },
+        OP_F64_SQRT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.sqrt()"))
+        },
+        OP_F64_ADD => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr} + ${b.expr}"))
+        },
+        OP_F64_SUB => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr} - ${b.expr}"))
+        },
+        OP_F64_MUL => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr} * ${b.expr}"))
+        },
+        OP_F64_DIV => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr} / ${b.expr}"))
+        },
+        OP_F64_MIN => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.minimum(${a.expr}, ${b.expr})"))
+        },
+        OP_F64_MAX => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.maximum(${a.expr}, ${b.expr})"))
+        },
+        OP_F64_COPYSIGN => {
+            let b = ctx.pop_val()?; let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.from_bits((${a.expr}.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64) | (${b.expr}.to_bits() & 0x8000_0000_0000_0000u64))"))
+        },
+
+        // Conversions & truncations
+        OP_I32_WRAP_I64 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "(${a.expr}.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()"))
+        },
+        OP_I32_TRUNC_F32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_trunc_f32_s_i32(${a.expr})?"))
+        },
+        OP_I32_TRUNC_F32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_trunc_f32_u_i32(${a.expr})?"))
+        },
+        OP_I32_TRUNC_F64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_trunc_f64_s_i32(${a.expr})?"))
+        },
+        OP_I32_TRUNC_F64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_trunc_f64_u_i32(${a.expr})?"))
+        },
+        OP_I64_EXTEND_I32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.to_i64()"))
+        },
+        OP_I64_EXTEND_I32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.cast_unsigned().to_u64().cast_signed()"))
+        },
+        OP_I64_TRUNC_F32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_f32_s_i64(${a.expr})?"))
+        },
+        OP_I64_TRUNC_F32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_f32_u_i64(${a.expr})?"))
+        },
+        OP_I64_TRUNC_F64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_f64_s_i64(${a.expr})?"))
+        },
+        OP_I64_TRUNC_F64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_f64_u_i64(${a.expr})?"))
+        },
+        OP_F32_CONVERT_I32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.to_f32()"))
+        },
+        OP_F32_CONVERT_I32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.cast_unsigned().to_f32()"))
+        },
+        OP_F32_CONVERT_I64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.to_f32()"))
+        },
+        OP_F32_CONVERT_I64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.cast_unsigned().to_f32()"))
+        },
+        OP_F32_DEMOTE_F64 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "${a.expr}.to_f32()"))
+        },
+        OP_F64_CONVERT_I32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.to_f64()"))
+        },
+        OP_F64_CONVERT_I32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.cast_unsigned().to_f64()"))
+        },
+        OP_F64_CONVERT_I64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.to_f64()"))
+        },
+        OP_F64_CONVERT_I64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.cast_unsigned().to_f64()"))
+        },
+        OP_F64_PROMOTE_F32 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "${a.expr}.to_f64()"))
+        },
+        OP_I32_REINTERPRET_F32 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "${a.expr}.to_bits().cast_signed()"))
+        },
+        OP_I64_REINTERPRET_F64 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "${a.expr}.to_bits().cast_signed()"))
+        },
+        OP_F32_REINTERPRET_I32 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.from_bits(${a.expr}.cast_unsigned())"))
+        },
+        OP_F64_REINTERPRET_I64 => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.from_bits(${a.expr}.cast_unsigned())"))
+        },
+        OP_I32_TRUNC_SAT_F32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.f32.to_i32_sat(${a.expr})"))
+        },
+        OP_I32_TRUNC_SAT_F32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.f32.to_u32_sat(${a.expr}).cast_signed()"))
+        },
+        OP_I32_TRUNC_SAT_F64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.f64.to_i32_sat(${a.expr})"))
+        },
+        OP_I32_TRUNC_SAT_F64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.f64.to_u32_sat(${a.expr}).cast_signed()"))
+        },
+        OP_I64_TRUNC_SAT_F32_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_sat_f32_s_i64(${a.expr})"))
+        },
+        OP_I64_TRUNC_SAT_F32_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_sat_f32_u_i64(${a.expr})"))
+        },
+        OP_I64_TRUNC_SAT_F64_S => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_sat_f64_s_i64(${a.expr})"))
+        },
+        OP_I64_TRUNC_SAT_F64_U => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_trunc_sat_f64_u_i64(${a.expr})"))
+        },
+        _ => fail .Validate("AOT lower: unsupported numeric opcode $op"),
+    }
+}
+
+priv fn lower_simd_op(mut ctx: FuncLowerCtx, op: u16) fails { Error } {
+    if ctx.is_unreachable() {
+        return
+    }
+    ctx.simd_op_count += 1
+    match op {
+        // Native `std.simd.f64x2` fast paths
+        OP_F64X2_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.splat(${a.expr})"))
+        },
+        OP_F64X2_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.add($a, $b)"))
+        },
+        OP_F64X2_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.sub($a, $b)"))
+        },
+        OP_F64X2_MUL => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.mul($a, $b)"))
+        },
+        OP_F64X2_DIV => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.div($a, $b)"))
+        },
+        OP_F64X2_SQRT => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "std.simd.f64x2.sqrt($a)"))
+        },
+        OP_F64X2_ABS => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo & 0x7FFF_FFFF_FFFF_FFFFu64, hi: $a.hi & 0x7FFF_FFFF_FFFF_FFFFu64 }"))
+        },
+        OP_F64X2_NEG => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo ^ 0x8000_0000_0000_0000u64, hi: $a.hi ^ 0x8000_0000_0000_0000u64 }"))
+        },
+        OP_F64X2_MIN => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "wasm_simd_f64x2_min($a, $b)"))
+        },
+        OP_F64X2_MAX => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "wasm_simd_f64x2_max($a, $b)"))
+        },
+        OP_F64X2_EQ | OP_F64X2_NE | OP_F64X2_LT | OP_F64X2_GT | OP_F64X2_LE | OP_F64X2_GE => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F64x2)
+            let cmp = match op {
+                OP_F64X2_EQ => "==",
+                OP_F64X2_NE => "!=",
+                OP_F64X2_LT => "<",
+                OP_F64X2_GT => ">",
+                OP_F64X2_LE => "<=",
+                _ => ">=",
+            }
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: if std.simd.f64x2.lane($a, 0u64) $cmp std.simd.f64x2.lane($b, 0u64) { std.u64.MAX } else { 0u64 }, hi: if std.simd.f64x2.lane($a, 1u64) $cmp std.simd.f64x2.lane($b, 1u64) { std.u64.MAX } else { 0u64 } }"))
+        },
+
+        // Native `std.simd.f32x4` fast paths
+        OP_F32X4_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.splat(${a.expr})"))
+        },
+        OP_F32X4_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.add($a, $b)"))
+        },
+        OP_F32X4_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.sub($a, $b)"))
+        },
+        OP_F32X4_MUL => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.mul($a, $b)"))
+        },
+        OP_F32X4_DIV => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.div($a, $b)"))
+        },
+        OP_F32X4_SQRT => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.f32x4.sqrt($a)"))
+        },
+        OP_F32X4_ABS => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo & 0x7FFF_FFFF_7FFF_FFFFu64, hi: $a.hi & 0x7FFF_FFFF_7FFF_FFFFu64 }"))
+        },
+        OP_F32X4_NEG => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo ^ 0x8000_0000_8000_0000u64, hi: $a.hi ^ 0x8000_0000_8000_0000u64 }"))
+        },
+        OP_F32X4_MIN => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "wasm_simd_f32x4_min($a, $b)"))
+        },
+        OP_F32X4_MAX => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "wasm_simd_f32x4_max($a, $b)"))
+        },
+        OP_F32X4_EQ | OP_F32X4_NE | OP_F32X4_LT | OP_F32X4_GT | OP_F32X4_LE | OP_F32X4_GE => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            let cmp = match op {
+                OP_F32X4_EQ => "==",
+                OP_F32X4_NE => "!=",
+                OP_F32X4_LT => "<",
+                OP_F32X4_GT => ">",
+                OP_F32X4_LE => "<=",
+                _ => ">=",
+            }
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.select($a $cmp $b, std.simd.i32x4.splat(-1i32), std.simd.i32x4.splat(0i32))"))
+        },
+        OP_F32X4_CONVERT_I32X4_S => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.i32x4.to_f32($a)"))
+        },
+        OP_F32X4_CONVERT_I32X4_U => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "std.simd.u32x4.to_f32(wasm_v128_to_u32x4($a))"))
+        },
+        OP_I32X4_TRUNC_SAT_F32X4_S => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_trunc_sat_f32x4_s($a)"))
+        },
+        OP_I32X4_TRUNC_SAT_F32X4_U => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .F32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_trunc_sat_f32x4_u($a)"))
+        },
+
+        // Native `std.simd.i32x4` fast paths
+        OP_I32X4_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.splat(${a.expr})"))
+        },
+        OP_I32X4_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.wrapping_add($a, $b)"))
+        },
+        OP_I32X4_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.wrapping_sub($a, $b)"))
+        },
+        OP_I32X4_MUL => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_mul($a, $b)"))
+        },
+        OP_I32X4_ABS => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_abs($a)"))
+        },
+        OP_I32X4_NEG => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.wrapping_sub(std.simd.i32x4.splat(0i32), $a)"))
+        },
+        OP_I32X4_MIN_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.min($a, $b)"))
+        },
+        OP_I32X4_MAX_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.max($a, $b)"))
+        },
+        OP_I32X4_MIN_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u32x4(std.simd.u32x4.min(wasm_v128_to_u32x4($a), wasm_v128_to_u32x4($b)))"))
+        },
+        OP_I32X4_MAX_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u32x4(std.simd.u32x4.max(wasm_v128_to_u32x4($a), wasm_v128_to_u32x4($b)))"))
+        },
+        OP_I32X4_EQ | OP_I32X4_NE | OP_I32X4_LT_S | OP_I32X4_GT_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            let cmp = match op {
+                OP_I32X4_EQ => "==",
+                OP_I32X4_NE => "!=",
+                OP_I32X4_LT_S => "<",
+                _ => ">",
+            }
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "std.simd.i32x4.select($a $cmp $b, std.simd.i32x4.splat(-1i32), std.simd.i32x4.splat(0i32))"))
+        },
+        OP_I32X4_ALL_TRUE => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if std.simd.boolx4.all($a != std.simd.i32x4.splat(0i32)) { 1i32 } else { 0i32 }"))
+        },
+        OP_I32X4_BITMASK => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.simd.boolx4.bitmask($a < std.simd.i32x4.splat(0i32)).cast_signed()"))
+        },
+        OP_I32X4_SHL => {
+            let s = ctx.pop_val()?
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_shl($a, ${s.expr})"))
+        },
+        OP_I32X4_SHR_S => {
+            let s = ctx.pop_val()?
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_shr_s($a, ${s.expr})"))
+        },
+        OP_I32X4_SHR_U => {
+            let s = ctx.pop_val()?
+            let a = coerce_v128_expr(ctx.pop_val()?, .I32x4)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_simd_i32x4_shr_u($a, ${s.expr})"))
+        },
+
+        // i8x16, i16x8, i64x2, bitwise v128
+        OP_I8X16_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.splat((${a.expr}.cast_unsigned() & 0xFFu32).to_u8()))"))
+        },
+        OP_I16X8_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i16x8(std.simd.i16x8.splat((${a.expr}.cast_unsigned() & 0xFFFFu32).to_u16().to_i16()))"))
+        },
+        OP_I64X2_SPLAT => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: ${a.expr}.cast_unsigned(), hi: ${a.expr}.cast_unsigned() }"))
+        },
+        OP_V128_NOT => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo ^ std.u64.MAX, hi: $a.hi ^ std.u64.MAX }"))
+        },
+        OP_V128_AND => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo & $b.lo, hi: $a.hi & $b.hi }"))
+        },
+        OP_V128_ANDNOT => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo & ($b.lo ^ std.u64.MAX), hi: $a.hi & ($b.hi ^ std.u64.MAX) }"))
+        },
+        OP_V128_OR => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo | $b.lo, hi: $a.hi | $b.hi }"))
+        },
+        OP_V128_XOR => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo ^ $b.lo, hi: $a.hi ^ $b.hi }"))
+        },
+        OP_V128_BITSELECT => {
+            let c = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_bitselect($a, $b, $c)"))
+        },
+        OP_V128_ANY_TRUE => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ($a.lo | $a.hi) != 0u64 { 1i32 } else { 0i32 }"))
+        },
+        OP_I8X16_SWIZZLE => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.swizzle(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.wrapping_add(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.wrapping_sub(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_ADD_SAT_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i8x16(std.simd.i8x16.sat_add(wasm_v128_to_i8x16($a), wasm_v128_to_i8x16($b)))"))
+        },
+        OP_I8X16_ADD_SAT_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.sat_add(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_SUB_SAT_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i8x16(std.simd.i8x16.sat_sub(wasm_v128_to_i8x16($a), wasm_v128_to_i8x16($b)))"))
+        },
+        OP_I8X16_SUB_SAT_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.sat_sub(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_MIN_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i8x16(std.simd.i8x16.min(wasm_v128_to_i8x16($a), wasm_v128_to_i8x16($b)))"))
+        },
+        OP_I8X16_MIN_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.min(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_MAX_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i8x16(std.simd.i8x16.max(wasm_v128_to_i8x16($a), wasm_v128_to_i8x16($b)))"))
+        },
+        OP_I8X16_MAX_U => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.max(wasm_v128_to_u8x16($a), wasm_v128_to_u8x16($b)))"))
+        },
+        OP_I8X16_EQ => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_i8x16_eq($a, $b)"))
+        },
+        OP_I8X16_NE => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_i8x16_ne($a, $b)"))
+        },
+        OP_I8X16_ALL_TRUE => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if std.simd.boolx16.all(wasm_v128_to_u8x16($a) != std.simd.u8x16.splat(0u8)) { 1i32 } else { 0i32 }"))
+        },
+        OP_I8X16_BITMASK => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.simd.boolx16.bitmask(wasm_v128_to_i8x16($a) < std.simd.i8x16.splat(0i8)).cast_signed()"))
+        },
+        OP_I8X16_NEG => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_u8x16(std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0u8), wasm_v128_to_u8x16($a)))"))
+        },
+        OP_I16X8_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i16x8(std.simd.i16x8.wrapping_add(wasm_v128_to_i16x8($a), wasm_v128_to_i16x8($b)))"))
+        },
+        OP_I16X8_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i16x8(std.simd.i16x8.wrapping_sub(wasm_v128_to_i16x8($a), wasm_v128_to_i16x8($b)))"))
+        },
+        OP_I16X8_MIN_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i16x8(std.simd.i16x8.min(wasm_v128_to_i16x8($a), wasm_v128_to_i16x8($b)))"))
+        },
+        OP_I16X8_MAX_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_from_i16x8(std.simd.i16x8.max(wasm_v128_to_i16x8($a), wasm_v128_to_i16x8($b)))"))
+        },
+        OP_I16X8_MUL => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_i16x8_mul($a, $b)"))
+        },
+        OP_I32X4_DOT_I16X8_S => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_i32x4_dot_i16x8_s($a, $b)"))
+        },
+        OP_I64X2_ADD => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo + $b.lo, hi: $a.hi + $b.hi }"))
+        },
+        OP_I64X2_SUB => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo - $b.lo, hi: $a.hi - $b.hi }"))
+        },
+        OP_I64X2_MUL => {
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: $a.lo * $b.lo, hi: $a.hi * $b.hi }"))
+        },
+        OP_I64X2_NEG => {
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "WasmV128 { lo: 0u64 - $a.lo, hi: 0u64 - $a.hi }"))
+        },
+        _ => fail .Validate("AOT lower: unsupported SIMD opcode $op"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function body lowering to SSA-like Blood basic blocks (`FuncLowerCtx`)
+// ---------------------------------------------------------------------------
+
+priv fn copy_strs(ss: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ss.len())
+    for s in ss {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn FuncLowerCtx.mark_cur_unreachable(mut ctx: FuncLowerCtx) {
+    let top = ctx.ctrls.len() - 1
+    ctx.ctrls[top].unreachable = true
+    ctx.stack.truncate(ctx.ctrls[top].base_height)
+}
+
+priv fn init_func_lower_ctx(m: Module, local_func_idx: u64) -> FuncLowerCtx {
+    let type_idx = m.funcs[local_func_idx]
+    let ft = m.types[type_idx.to_u64()]
+    let body = m.codes[local_func_idx]
+    let dom_flavor = detect_func_simd_flavor(body)
+
+    let local_types: Vec<ValType> = []
+    let local_flavors: Vec<SimdFlavor> = []
+    for p in ft.params {
+        local_types.push(p)
+        local_flavors.push(SimdFlavor.Generic)
+    }
+    for decl in body.locals {
+        for _ in 0..decl.0 {
+            local_types.push(decl.1)
+            local_flavors.push(if decl.1.is_v128() { dom_flavor } else { SimdFlavor.Generic })
+        }
+    }
+
+    let ctx = FuncLowerCtx.new(move local_types, move local_flavors, dom_flavor)
+    let exit_bb = ctx.new_block()
+    let fn_results: Vec<ValType> = []
+    let fn_exit_slots: Vec<str> = []
+    for i in 0..ft.results.len() {
+        let rt = ft.results[i]
+        fn_results.push(rt)
+        let f = if rt.is_v128() { dom_flavor } else { SimdFlavor.Generic }
+        fn_exit_slots.push(ctx.alloc_slot(i, rt, f))
+    }
+    ctx.ctrls.push(AotCtrlFrame {
+        kind: .Func,
+        start_types: [],
+        end_types: move fn_results,
+        base_height: 0,
+        target_bb: exit_bb,
+        exit_bb,
+        else_bb: .None,
+        saw_else: false,
+        entry_slots: [],
+        exit_slots: move fn_exit_slots,
+        unreachable: false,
+    })
+    ctx
+}
+
+priv fn lower_block_open(mut ctx: FuncLowerCtx, bt: BlockType, types: [FuncType]) fails { Error } {
+    let (st, et) = resolve_block_types(bt, types)?
+    let b_exit = ctx.new_block()
+    let was_unreach = ctx.is_unreachable()
+    let base_h = if was_unreach { ctx.stack.len() } else { ctx.stack.len() - st.len() }
+    let exit_slots = ctx.alloc_block_slots(base_h, et)
+    ctx.ctrls.push(AotCtrlFrame {
+        kind: .Block,
+        start_types: move st,
+        end_types: move et,
+        base_height: base_h,
+        target_bb: b_exit,
+        exit_bb: b_exit,
+        else_bb: .None,
+        saw_else: false,
+        entry_slots: [],
+        exit_slots: move exit_slots,
+        unreachable: was_unreach,
+    })
+}
+
+priv fn lower_loop_open(mut ctx: FuncLowerCtx, bt: BlockType, types: [FuncType]) fails { Error } {
+    let (st, et) = resolve_block_types(bt, types)?
+    let loop_bb = ctx.new_block()
+    let l_exit = ctx.new_block()
+    let was_unreach = ctx.is_unreachable()
+    let base_h = if was_unreach { ctx.stack.len() } else { ctx.stack.len() - st.len() }
+    let entry_slots = ctx.alloc_block_slots(base_h, st)
+    let exit_slots = ctx.alloc_block_slots(base_h, et)
+    if !was_unreach {
+        ctx.spill_all_muts()
+        let args = ctx.pop_n(st.len())?
+        ctx.copy_vals_to_slots(args, entry_slots, st)
+        ctx.set_term(.Jump(loop_bb))
+        ctx.cur_bb = loop_bb
+        ctx.push_slot_vals(entry_slots, st)
+    }
+    ctx.ctrls.push(AotCtrlFrame {
+        kind: .Loop,
+        start_types: move st,
+        end_types: move et,
+        base_height: base_h,
+        target_bb: loop_bb,
+        exit_bb: l_exit,
+        else_bb: .None,
+        saw_else: false,
+        entry_slots: move entry_slots,
+        exit_slots: move exit_slots,
+        unreachable: was_unreach,
+    })
+}
+
+priv fn lower_if_open(mut ctx: FuncLowerCtx, bt: BlockType, types: [FuncType]) fails { Error } {
+    let (st, et) = resolve_block_types(bt, types)?
+    let then_bb = ctx.new_block()
+    let else_bb = ctx.new_block()
+    let if_exit = ctx.new_block()
+    let was_unreach = ctx.is_unreachable()
+    let cond_expr = if was_unreach {
+        "0i32"
+    } else {
+        let c = ctx.pop_val()?
+        c.expr
+    }
+    let base_h = if was_unreach { ctx.stack.len() } else { ctx.stack.len() - st.len() }
+    let entry_slots = ctx.alloc_block_slots(base_h, st)
+    let exit_slots = ctx.alloc_block_slots(base_h, et)
+    if !was_unreach {
+        ctx.spill_all_muts()
+        let args = ctx.pop_n(st.len())?
+        ctx.copy_vals_to_slots(args, entry_slots, st)
+        ctx.set_term(.CondJump { cond: "$cond_expr != 0i32", then_bb, else_bb })
+        ctx.cur_bb = then_bb
+        ctx.push_slot_vals(entry_slots, st)
+    }
+    ctx.ctrls.push(AotCtrlFrame {
+        kind: .If,
+        start_types: move st,
+        end_types: move et,
+        base_height: base_h,
+        target_bb: if_exit,
+        exit_bb: if_exit,
+        else_bb: .Some(else_bb),
+        saw_else: false,
+        entry_slots: move entry_slots,
+        exit_slots: move exit_slots,
+        unreachable: was_unreach,
+    })
+}
+
+priv fn lower_else_op(mut ctx: FuncLowerCtx) fails { Error } {
+    let top_idx = ctx.ctrls.len() - 1
+    let parent_unreach = if top_idx > 0 { ctx.ctrls[top_idx - 1].unreachable } else { false }
+    if !ctx.ctrls[top_idx].unreachable {
+        let et_len = ctx.ctrls[top_idx].end_types.len()
+        let vals = ctx.pop_n(et_len)?
+        let exit_slots = copy_strs(ctx.ctrls[top_idx].exit_slots)
+        let end_types = copy_valtypes(ctx.ctrls[top_idx].end_types)
+        ctx.copy_vals_to_slots(vals, exit_slots, end_types)
+        let xbb = ctx.ctrls[top_idx].exit_bb
+        ctx.set_term(.Jump(xbb))
+    }
+    ctx.ctrls[top_idx].saw_else = true
+    ctx.ctrls[top_idx].unreachable = parent_unreach
+    ctx.stack.truncate(ctx.ctrls[top_idx].base_height)
+    if !parent_unreach {
+        if ctx.ctrls[top_idx].else_bb is .Some(ebb) {
+            ctx.cur_bb = ebb
+        }
+        let st_len = ctx.ctrls[top_idx].start_types.len()
+        for k in 0..st_len {
+            let ty = ctx.ctrls[top_idx].start_types[k]
+            let slot = ctx.ctrls[top_idx].entry_slots[k].clone()
+            let f = if ty.is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+            ctx.push_val(AotVal {
+                expr: slot.clone(),
+                ty,
+                flavor: f,
+                mut_local: .None,
+                mut_slot: .Some(move slot),
+            })
+        }
+    }
+}
+
+priv fn lower_end_op(mut ctx: FuncLowerCtx) fails { Error } {
+    let frame = ctx.ctrls.pop() catch { NotFound => fail .Validate("AOT lower: extra End") }
+    let parent_unreach = if ctx.ctrls.is_empty() { false } else { ctx.ctrls[ctx.ctrls.len() - 1].unreachable }
+    if !frame.unreachable {
+        let vals = ctx.pop_n(frame.end_types.len())?
+        ctx.copy_vals_to_slots(vals, frame.exit_slots, frame.end_types)
+        ctx.set_term(.Jump(frame.exit_bb))
+    }
+    if frame.kind is .If && !frame.saw_else && !parent_unreach {
+        if frame.else_bb is .Some(ebb) {
+            ctx.cur_bb = ebb
+            if !frame.start_types.is_empty() {
+                let pass_vals: Vec<AotVal> = []
+                for k in 0..frame.start_types.len() {
+                    let f = if frame.start_types[k].is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+                    pass_vals.push(AotVal {
+                        expr: frame.entry_slots[k].clone(),
+                        ty: frame.start_types[k],
+                        flavor: f,
+                        mut_local: .None,
+                        mut_slot: .Some(frame.entry_slots[k].clone()),
+                    })
+                }
+                ctx.copy_vals_to_slots(pass_vals, frame.exit_slots, frame.end_types)
+            }
+            ctx.set_term(.Jump(frame.exit_bb))
+        }
+    }
+    ctx.stack.truncate(frame.base_height)
+    if frame.kind is .Func {
+        ctx.cur_bb = frame.exit_bb
+        let ret_exprs: Vec<str> = []
+        for k in 0..frame.end_types.len() {
+            let slot = frame.exit_slots[k].clone()
+            if frame.end_types[k].is_v128() {
+                let av = AotVal { expr: slot, ty: .V128, flavor: ctx.dom_simd_flavor, mut_local: .None, mut_slot: .None }
+                ret_exprs.push(coerce_v128_expr(av, .Generic))
+            } else {
+                ret_exprs.push(move slot)
+            }
+        }
+        ctx.set_term(.Return(move ret_exprs))
+    } else if !parent_unreach {
+        ctx.cur_bb = frame.exit_bb
+        for k in 0..frame.end_types.len() {
+            let ty = frame.end_types[k]
+            let slot = frame.exit_slots[k].clone()
+            let f = if ty.is_v128() { ctx.dom_simd_flavor } else { SimdFlavor.Generic }
+            ctx.push_val(AotVal {
+                expr: slot.clone(),
+                ty,
+                flavor: f,
+                mut_local: .None,
+                mut_slot: .Some(move slot),
+            })
+        }
+    }
+}
+
+priv fn lower_structured_ctrl(mut ctx: FuncLowerCtx, ins: RawInstr, types: [FuncType]) fails { Error } {
+    match ins {
+        .Block(bt) => lower_block_open(mut ctx, bt, types)?,
+        .Loop(bt) => lower_loop_open(mut ctx, bt, types)?,
+        .If(bt) => lower_if_open(mut ctx, bt, types)?,
+        .Else => lower_else_op(mut ctx)?,
+        .End => lower_end_op(mut ctx)?,
+        _ => (),
+    }
+}
+
+priv fn lower_branch_target_bb(mut ctx: FuncLowerCtx, depth: u32) -> u32 {
+    let tidx = ctx.ctrls.len() - 1 - depth.to_u64()
+    let ltypes = copy_valtypes(ctx.ctrls[tidx].label_types())
+    let lslots = copy_strs(ctx.ctrls[tidx].label_slots())
+    let tbb = ctx.ctrls[tidx].target_bb
+    if ltypes.is_empty() {
+        return tbb
+    }
+    let tramp = ctx.new_block()
+    let vals = ctx.peek_top_n(ltypes.len())
+    ctx.cur_bb = tramp
+    ctx.copy_vals_to_slots(vals, lslots, ltypes)
+    ctx.set_term(.Jump(tbb))
+    tramp
+}
+
+priv fn lower_br_op(mut ctx: FuncLowerCtx, depth: u32) {
+    let target_idx = ctx.ctrls.len() - 1 - depth.to_u64()
+    let ltypes = copy_valtypes(ctx.ctrls[target_idx].label_types())
+    let lslots = copy_strs(ctx.ctrls[target_idx].label_slots())
+    let tbb = ctx.ctrls[target_idx].target_bb
+    let vals = ctx.peek_top_n(ltypes.len())
+    ctx.copy_vals_to_slots(vals, lslots, ltypes)
+    ctx.set_term(.Jump(tbb))
+    ctx.mark_cur_unreachable()
+}
+
+priv fn lower_br_if_op(mut ctx: FuncLowerCtx, depth: u32) fails { Error } {
+    let cond = ctx.pop_val()?
+    let orig_bb = ctx.cur_bb
+    let cont_bb = ctx.new_block()
+    let then_bb = lower_branch_target_bb(mut ctx, depth)
+    ctx.cur_bb = orig_bb
+    ctx.set_term(.CondJump { cond: "${cond.expr} != 0i32", then_bb, else_bb: cont_bb })
+    ctx.cur_bb = cont_bb
+}
+
+priv fn lower_br_table_op(mut ctx: FuncLowerCtx, targets: [u32], default: u32) fails { Error } {
+    let idx_val = ctx.pop_val()?
+    let orig_bb = ctx.cur_bb
+    let sw_targets: Vec<u32> = Vec.with_capacity(targets.len())
+    for d in targets {
+        sw_targets.push(lower_branch_target_bb(mut ctx, d))
+    }
+    let def_bb = lower_branch_target_bb(mut ctx, default)
+    ctx.cur_bb = orig_bb
+    ctx.set_term(.Switch {
+        index: idx_val.expr,
+        targets: move sw_targets,
+        default_bb: def_bb,
+    })
+    ctx.mark_cur_unreachable()
+}
+
+priv fn lower_return_op(mut ctx: FuncLowerCtx) {
+    let rlen = ctx.ctrls[0].end_types.len()
+    let vals = ctx.peek_top_n(rlen)
+    let ret_exprs: Vec<str> = []
+    for k in 0..rlen {
+        if ctx.ctrls[0].end_types[k].is_v128() {
+            ret_exprs.push(coerce_v128_expr(vals[k], .Generic))
+        } else {
+            ret_exprs.push(vals[k].expr.clone())
+        }
+    }
+    ctx.set_term(.Return(move ret_exprs))
+    ctx.mark_cur_unreachable()
+}
+
+priv fn lower_call_instr(
+    mut ctx: FuncLowerCtx,
+    ins: RawInstr,
+    types: [FuncType],
+    metas: [FuncMeta],
+    all_ftypes: [u32],
+    imported_funcs: u32,
+) fails { Error } {
+    match ins {
+        .Call(fidx) => {
+            let c_ft = types[all_ftypes[fidx.to_u64()].to_u64()]
+            let args = ctx.pop_n(c_ft.params.len())?
+            let call_expr = build_aot_direct_call_expr(mut ctx, fidx, c_ft, args, metas, imported_funcs)
+            finish_aot_call(mut ctx, c_ft, call_expr)
+        },
+        .CallIndirect { type_idx, table_idx } => {
+            let elem_idx = ctx.pop_val()?
+            let c_ft = types[type_idx.to_u64()]
+            let args = ctx.pop_n(c_ft.params.len())?
+            let call_expr = build_aot_indirect_call_expr(mut ctx, type_idx, table_idx, elem_idx.expr, c_ft, args, imported_funcs)
+            finish_aot_call(mut ctx, c_ft, call_expr)
+        },
+        .ReturnCall(fidx) => {
+            let c_ft = types[all_ftypes[fidx.to_u64()].to_u64()]
+            let args = ctx.pop_n(c_ft.params.len())?
+            let call_expr = build_aot_direct_call_expr(mut ctx, fidx, c_ft, args, metas, imported_funcs)
+            finish_aot_tail_call(mut ctx, c_ft, call_expr)
+        },
+        .ReturnCallIndirect { type_idx, table_idx } => {
+            let elem_idx = ctx.pop_val()?
+            let c_ft = types[type_idx.to_u64()]
+            let args = ctx.pop_n(c_ft.params.len())?
+            let call_expr = build_aot_indirect_call_expr(mut ctx, type_idx, table_idx, elem_idx.expr, c_ft, args, imported_funcs)
+            finish_aot_tail_call(mut ctx, c_ft, call_expr)
+        },
+        _ => (),
+    }
+}
+
+priv fn lower_select_op(mut ctx: FuncLowerCtx) fails { Error } {
+    let c = ctx.pop_val()?
+    let b = ctx.pop_val()?
+    let a = ctx.pop_val()?
+    if a.ty.is_v128() {
+        let wf = if a.flavor == b.flavor { a.flavor } else { SimdFlavor.Generic }
+        let ae = coerce_v128_expr(a, wf)
+        let be = coerce_v128_expr(b, wf)
+        ctx.push_val(move ctx.fresh_tmp(.V128, wf, "if ${c.expr} != 0i32 { $ae } else { $be }"))
+    } else {
+        ctx.push_val(move ctx.fresh_tmp(a.ty, .Generic, "if ${c.expr} != 0i32 { ${a.expr} } else { ${b.expr} }"))
+    }
+}
+
+priv fn lower_global_get(mut ctx: FuncLowerCtx, gidx: u32, all_globals: [GlobalType]) {
+    ctx.uses_inst = true
+    let gty = all_globals[gidx.to_u64()].val_type
+    let rhs = match gty {
+        .I32 => "(inst.globals_s[${gidx}u64] & 0xFFFF_FFFFu64).to_u32().cast_signed()",
+        .I64 => "inst.globals_s[${gidx}u64].cast_signed()",
+        .F32 => "std.f32.from_bits((inst.globals_s[${gidx}u64] & 0xFFFF_FFFFu64).to_u32())",
+        .F64 => "std.f64.from_bits(inst.globals_s[${gidx}u64])",
+        .V128 => "inst.globals_v[${gidx}u64]",
+        .FuncRef | .ExternRef => "inst.globals_s[${gidx}u64]",
+    }
+    ctx.push_val(move ctx.fresh_tmp(gty, .Generic, rhs))
+}
+
+priv fn lower_global_set(mut ctx: FuncLowerCtx, gidx: u32, all_globals: [GlobalType]) fails { Error } {
+    ctx.uses_inst = true
+    let v = ctx.pop_val()?
+    let gty = all_globals[gidx.to_u64()].val_type
+    match gty {
+        .I32 => ctx.emit_stmt("inst.globals_s[${gidx}u64] = ${v.expr}.cast_unsigned().to_u64()"),
+        .I64 => ctx.emit_stmt("inst.globals_s[${gidx}u64] = ${v.expr}.cast_unsigned()"),
+        .F32 => ctx.emit_stmt("inst.globals_s[${gidx}u64] = ${v.expr}.to_bits().to_u64()"),
+        .F64 => ctx.emit_stmt("inst.globals_s[${gidx}u64] = ${v.expr}.to_bits()"),
+        .V128 => {
+            let ge = coerce_v128_expr(v, .Generic)
+            ctx.emit_stmt("inst.globals_v[${gidx}u64] = $ge")
+        },
+        .FuncRef | .ExternRef => ctx.emit_stmt("inst.globals_s[${gidx}u64] = ${v.expr}"),
+    }
+}
+
+priv fn lower_var_ref_instr(
+    mut ctx: FuncLowerCtx,
+    ins: RawInstr,
+    all_globals: [GlobalType],
+) fails { Error } {
+    match ins {
+        .RefNull(rt) => {
+            ctx.push_val(AotVal { expr: "0xFFFF_FFFF_FFFF_FFFFu64", ty: rt, flavor: .Generic, mut_local: .None, mut_slot: .None })
+        },
+        .RefIsNull => {
+            let a = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "if ${a.expr} == 0xFFFF_FFFF_FFFF_FFFFu64 { 1i32 } else { 0i32 }"))
+        },
+        .RefFunc(fidx) => {
+            ctx.push_val(AotVal { expr: "${fidx}u64", ty: .FuncRef, flavor: .Generic, mut_local: .None, mut_slot: .None })
+        },
+        .Drop => {
+            let v = ctx.pop_val()?
+            if v.mut_local is .None && v.mut_slot is .None && v.expr.starts_with("t") {
+                ctx.emit_stmt("let _ = ${v.expr}")
+            }
+        },
+        .Select | .TypedSelect(_) => lower_select_op(mut ctx)?,
+        .LocalGet(idx) => {
+            let ty = ctx.local_types[idx.to_u64()]
+            let fl = ctx.local_flavors[idx.to_u64()]
+            ctx.push_val(AotVal { expr: "l$idx", ty, flavor: fl, mut_local: .Some(idx), mut_slot: .None })
+        },
+        .LocalSet(idx) => {
+            let v = ctx.pop_val()?
+            ctx.spill_local_refs(idx)
+            let fl = ctx.local_flavors[idx.to_u64()]
+            let rhs = if v.ty.is_v128() { coerce_v128_expr(v, fl) } else { v.expr }
+            ctx.emit_stmt("l$idx = $rhs")
+        },
+        .LocalTee(idx) => {
+            let v = ctx.pop_val()?
+            ctx.spill_local_refs(idx)
+            let ty = ctx.local_types[idx.to_u64()]
+            let fl = ctx.local_flavors[idx.to_u64()]
+            let rhs = if ty.is_v128() { coerce_v128_expr(v, fl) } else { v.expr }
+            ctx.emit_stmt("l$idx = $rhs")
+            ctx.push_val(AotVal { expr: "l$idx", ty, flavor: fl, mut_local: .Some(idx), mut_slot: .None })
+        },
+        .GlobalGet(gidx) => lower_global_get(mut ctx, gidx, all_globals),
+        .GlobalSet(gidx) => lower_global_set(mut ctx, gidx, all_globals)?,
+        _ => (),
+    }
+}
+
+priv fn lower_table_instr(mut ctx: FuncLowerCtx, ins: RawInstr) fails { Error } {
+    ctx.uses_inst = true
+    match ins {
+        .TableGet(tidx) => {
+            let i = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.FuncRef, .Generic, "wasm_table_get(inst.tables[${tidx}u64], ${i.expr})?"))
+        },
+        .TableSet(tidx) => {
+            let val = ctx.pop_val()?
+            let i = ctx.pop_val()?
+            ctx.emit_stmt("wasm_table_set(mut inst.tables[${tidx}u64], ${i.expr}, ${val.expr})?")
+        },
+        .TableSize(tidx) => {
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "inst.tables[${tidx}u64].len().to_u32().cast_signed()"))
+        },
+        .TableGrow(tidx) => {
+            let delta = ctx.pop_val()?
+            let init = ctx.pop_val()?
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_table_grow(mut inst.tables[${tidx}u64], inst.table_maxs[${tidx}u64], ${init.expr}, ${delta.expr})"))
+        },
+        .TableFill(tidx) => {
+            let n = ctx.pop_val()?
+            let val = ctx.pop_val()?
+            let dst = ctx.pop_val()?
+            ctx.emit_stmt("wasm_table_fill(mut inst.tables[${tidx}u64], ${dst.expr}, ${val.expr}, ${n.expr})?")
+        },
+        .TableCopy { dst, src } => {
+            let n = ctx.pop_val()?
+            let s = ctx.pop_val()?
+            let d = ctx.pop_val()?
+            ctx.emit_stmt("wasm_table_copy(mut inst.tables, ${dst}u64, ${src}u64, ${d.expr}, ${s.expr}, ${n.expr})?")
+        },
+        .TableInit { elem_idx, table_idx } => {
+            let n = ctx.pop_val()?
+            let s = ctx.pop_val()?
+            let d = ctx.pop_val()?
+            ctx.emit_stmt("wasm_table_init(mut inst.tables[${table_idx}u64], inst.elem_segments, inst.dropped_elems, ${elem_idx}u64, ${d.expr}, ${s.expr}, ${n.expr})?")
+        },
+        .ElemDrop(eidx) => {
+            ctx.emit_stmt("inst.dropped_elems[${eidx}u64] = true")
+        },
+        _ => (),
+    }
+}
+
+priv fn aot_mem_load_fn(op: u16) -> (str, ValType) fails { Error } {
+    match op {
+        OP_I32_LOAD => ("wasm_load_i32", ValType.I32),
+        OP_I64_LOAD => ("wasm_load_i64", ValType.I64),
+        OP_F32_LOAD => ("wasm_load_f32", ValType.F32),
+        OP_F64_LOAD => ("wasm_load_f64", ValType.F64),
+        OP_I32_LOAD8_S => ("wasm_load_i32_8s", ValType.I32),
+        OP_I32_LOAD8_U => ("wasm_load_i32_8u", ValType.I32),
+        OP_I32_LOAD16_S => ("wasm_load_i32_16s", ValType.I32),
+        OP_I32_LOAD16_U => ("wasm_load_i32_16u", ValType.I32),
+        OP_I64_LOAD8_S => ("wasm_load_i64_8s", ValType.I64),
+        OP_I64_LOAD8_U => ("wasm_load_i64_8u", ValType.I64),
+        OP_I64_LOAD16_S => ("wasm_load_i64_16s", ValType.I64),
+        OP_I64_LOAD16_U => ("wasm_load_i64_16u", ValType.I64),
+        OP_I64_LOAD32_S => ("wasm_load_i64_32s", ValType.I64),
+        OP_I64_LOAD32_U => ("wasm_load_i64_32u", ValType.I64),
+        _ => fail .Validate("AOT lower: unsupported mem load $op"),
+    }
+}
+
+priv fn aot_mem_store_fn(op: u16) -> str fails { Error } {
+    match op {
+        OP_I32_STORE => "wasm_store_i32",
+        OP_I64_STORE => "wasm_store_i64",
+        OP_F32_STORE => "wasm_store_f32",
+        OP_F64_STORE => "wasm_store_f64",
+        OP_I32_STORE8 => "wasm_store_i32_8",
+        OP_I32_STORE16 => "wasm_store_i32_16",
+        OP_I64_STORE8 => "wasm_store_i64_8",
+        OP_I64_STORE16 => "wasm_store_i64_16",
+        OP_I64_STORE32 => "wasm_store_i64_32",
+        _ => fail .Validate("AOT lower: unsupported mem store $op"),
+    }
+}
+
+priv fn lower_memory_copy(mut ctx: FuncLowerCtx, dst_m: u32, src_m: u32) fails { Error } {
+    let n = ctx.pop_val()?
+    let src = ctx.pop_val()?
+    let dst = ctx.pop_val()?
+    if dst_m == src_m {
+        let mexpr = aot_mem_expr(dst_m)
+        ctx.emit_stmt("wasm_mem_copy(mut $mexpr, ${dst.expr}, ${src.expr}, ${n.expr})?")
+    } else if dst_m == 0u32 {
+        let sexpr = aot_mem_expr(src_m)
+        ctx.emit_stmt("wasm_mem_copy_cross(mut inst.mem, $sexpr, ${dst.expr}, ${src.expr}, ${n.expr})?")
+    } else if src_m == 0u32 {
+        let dexpr = aot_mem_expr(dst_m)
+        ctx.emit_stmt("wasm_mem_copy_cross(mut $dexpr, inst.mem, ${dst.expr}, ${src.expr}, ${n.expr})?")
+    } else {
+        ctx.emit_stmt("wasm_mem_copy_extra(mut inst.extra_mems, ${dst_m - 1u32}u64, ${src_m - 1u32}u64, ${dst.expr}, ${src.expr}, ${n.expr})?")
+    }
+}
+
+priv fn lower_mem_instr(mut ctx: FuncLowerCtx, ins: RawInstr) fails { Error } {
+    ctx.uses_inst = true
+    match ins {
+        .MemLoad { op, arg } => {
+            let addr = ctx.pop_val()?
+            let (fn_name, rty) = aot_mem_load_fn(op)?
+            let mexpr = aot_mem_expr(arg.mem_idx)
+            ctx.push_val(move ctx.fresh_tmp(rty, .Generic, "$fn_name($mexpr, ${addr.expr}, ${arg.offset}u32)?"))
+        },
+        .MemStore { op, arg } => {
+            let val = ctx.pop_val()?
+            let addr = ctx.pop_val()?
+            let fn_name = aot_mem_store_fn(op)?
+            let mexpr = aot_mem_expr(arg.mem_idx)
+            ctx.emit_stmt("$fn_name(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${val.expr})?")
+        },
+        .MemorySize(midx) => {
+            let mexpr = aot_mem_expr(midx)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "($mexpr.len() / 65536u64).to_u32().cast_signed()"))
+        },
+        .MemoryGrow(midx) => {
+            let delta = ctx.pop_val()?
+            let mexpr = aot_mem_expr(midx)
+            let max_expr = aot_mem_max_expr(midx)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_mem_grow(mut $mexpr, $max_expr, ${delta.expr})"))
+        },
+        .MemoryCopy { dst, src } => lower_memory_copy(mut ctx, dst, src)?,
+        .MemoryFill(midx) => {
+            let n = ctx.pop_val()?
+            let val = ctx.pop_val()?
+            let dst = ctx.pop_val()?
+            let mexpr = aot_mem_expr(midx)
+            ctx.emit_stmt("wasm_mem_fill(mut $mexpr, ${dst.expr}, ${val.expr}, ${n.expr})?")
+        },
+        .MemoryInit { data_idx, mem_idx } => {
+            let n = ctx.pop_val()?
+            let src = ctx.pop_val()?
+            let dst = ctx.pop_val()?
+            let mexpr = aot_mem_expr(mem_idx)
+            ctx.emit_stmt("wasm_mem_init(mut $mexpr, inst.data_segments, inst.dropped_datas, ${data_idx}u64, ${dst.expr}, ${src.expr}, ${n.expr})?")
+        },
+        .DataDrop(didx) => {
+            ctx.emit_stmt("inst.dropped_datas[${didx}u64] = true")
+        },
+        _ => (),
+    }
+}
+
+priv fn lower_simd_mem_load(mut ctx: FuncLowerCtx, op: u16, arg: MemArg) fails { Error } {
+    ctx.uses_inst = true
+    ctx.simd_op_count += 1
+    let addr = ctx.pop_val()?
+    let mexpr = aot_mem_expr(arg.mem_idx)
+    if op == OP_V128_LOAD {
+        match ctx.dom_simd_flavor {
+            .F64x2 => ctx.push_val(move ctx.fresh_tmp(.V128, .F64x2, "wasm_load_f64x2($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+            .F32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .F32x4, "wasm_load_f32x4($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+            .I32x4 => ctx.push_val(move ctx.fresh_tmp(.V128, .I32x4, "wasm_load_i32x4($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+            .Generic => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_v128($mexpr, ${addr.expr}, ${arg.offset}u32)?")),
+        }
+        return
+    }
+    let fn_name = match op {
+        OP_V128_LOAD8_SPLAT => "wasm_load_v128_splat8",
+        OP_V128_LOAD16_SPLAT => "wasm_load_v128_splat16",
+        OP_V128_LOAD32_SPLAT => "wasm_load_v128_splat32",
+        OP_V128_LOAD64_SPLAT => "wasm_load_v128_splat64",
+        OP_V128_LOAD32_ZERO => "wasm_load_v128_zero32",
+        OP_V128_LOAD64_ZERO => "wasm_load_v128_zero64",
+        OP_V128_LOAD8X8_S => "wasm_load_v128_8x8_s",
+        OP_V128_LOAD8X8_U => "wasm_load_v128_8x8_u",
+        OP_V128_LOAD16X4_S => "wasm_load_v128_16x4_s",
+        OP_V128_LOAD16X4_U => "wasm_load_v128_16x4_u",
+        OP_V128_LOAD32X2_S => "wasm_load_v128_32x2_s",
+        OP_V128_LOAD32X2_U => "wasm_load_v128_32x2_u",
+        _ => fail .Validate("AOT lower: unsupported SIMD load $op"),
+    }
+    ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "$fn_name($mexpr, ${addr.expr}, ${arg.offset}u32)?"))
+}
+
+priv fn lower_simd_mem_store(mut ctx: FuncLowerCtx, arg: MemArg) fails { Error } {
+    ctx.uses_inst = true
+    ctx.simd_op_count += 1
+    let v = ctx.pop_val()?
+    let addr = ctx.pop_val()?
+    let mexpr = aot_mem_expr(arg.mem_idx)
+    match v.flavor {
+        .F64x2 => ctx.emit_stmt("wasm_store_f64x2(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+        .F32x4 => ctx.emit_stmt("wasm_store_f32x4(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+        .I32x4 => ctx.emit_stmt("wasm_store_i32x4(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+        .Generic => ctx.emit_stmt("wasm_store_v128(mut $mexpr, ${addr.expr}, ${arg.offset}u32, ${v.expr})?"),
+    }
+}
+
+priv fn lower_simd_mem_lane(mut ctx: FuncLowerCtx, op: u16, arg: MemArg, lane: u8) fails { Error } {
+    ctx.uses_inst = true
+    ctx.simd_op_count += 1
+    let v = coerce_v128_expr(ctx.pop_val()?, .Generic)
+    let addr = ctx.pop_val()?
+    let mexpr = aot_mem_expr(arg.mem_idx)
+    match op {
+        OP_V128_LOAD8_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane8($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+        OP_V128_LOAD16_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane16($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+        OP_V128_LOAD32_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane32($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+        OP_V128_LOAD64_LANE => ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_load_lane64($mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?")),
+        OP_V128_STORE8_LANE => ctx.emit_stmt("wasm_store_lane8(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+        OP_V128_STORE16_LANE => ctx.emit_stmt("wasm_store_lane16(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+        OP_V128_STORE32_LANE => ctx.emit_stmt("wasm_store_lane32(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+        OP_V128_STORE64_LANE => ctx.emit_stmt("wasm_store_lane64(mut $mexpr, ${addr.expr}, ${arg.offset}u32, $v, ${lane}u32)?"),
+        _ => fail .Validate("AOT lower: unsupported SIMD mem lane op $op"),
+    }
+}
+
+priv fn lower_simd_lane(mut ctx: FuncLowerCtx, op: u16, lane: u8) fails { Error } {
+    ctx.simd_op_count += 1
+    match op {
+        OP_F64X2_EXTRACT_LANE => {
+            let v = ctx.pop_val()?
+            if v.flavor is .F64x2 {
+                ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.simd.f64x2.lane(${v.expr}, ${lane}u64)"))
+            } else {
+                let g = coerce_v128_expr(v, .Generic)
+                ctx.push_val(move ctx.fresh_tmp(.F64, .Generic, "std.f64.from_bits(wasm_v128_u64_lane($g, ${lane}u32))"))
+            }
+        },
+        OP_F64X2_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u64($g, ${lane}u32, ${x.expr}.to_bits())"))
+        },
+        OP_F32X4_EXTRACT_LANE => {
+            let v = ctx.pop_val()?
+            if v.flavor is .F32x4 {
+                ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.simd.f32x4.lane(${v.expr}, ${lane}u64)"))
+            } else {
+                let g = coerce_v128_expr(v, .Generic)
+                ctx.push_val(move ctx.fresh_tmp(.F32, .Generic, "std.f32.from_bits(wasm_v128_u32_lane($g, ${lane}u32))"))
+            }
+        },
+        OP_F32X4_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u32($g, ${lane}u32, ${x.expr}.to_bits())"))
+        },
+        OP_I32X4_EXTRACT_LANE => {
+            let v = ctx.pop_val()?
+            if v.flavor is .I32x4 {
+                ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "std.simd.i32x4.lane(${v.expr}, ${lane}u64)"))
+            } else {
+                let g = coerce_v128_expr(v, .Generic)
+                ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_v128_u32_lane($g, ${lane}u32).cast_signed()"))
+            }
+        },
+        OP_I32X4_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u32($g, ${lane}u32, ${x.expr}.cast_unsigned())"))
+        },
+        OP_I64X2_EXTRACT_LANE => {
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I64, .Generic, "wasm_v128_u64_lane($g, ${lane}u32).cast_signed()"))
+        },
+        OP_I64X2_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u64($g, ${lane}u32, ${x.expr}.cast_unsigned())"))
+        },
+        OP_I16X8_EXTRACT_LANE_S => {
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_v128_u16_lane($g, ${lane}u32).to_i16().to_i32()"))
+        },
+        OP_I16X8_EXTRACT_LANE_U => {
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_v128_u16_lane($g, ${lane}u32).to_u32().cast_signed()"))
+        },
+        OP_I16X8_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u16($g, ${lane}u32, (${x.expr}.cast_unsigned() & 0xFFFFu32).to_u16())"))
+        },
+        OP_I8X16_EXTRACT_LANE_S => {
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_v128_u8_lane($g, ${lane}u32).to_i8().to_i32()"))
+        },
+        OP_I8X16_EXTRACT_LANE_U => {
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.I32, .Generic, "wasm_v128_u8_lane($g, ${lane}u32).to_u32().cast_signed()"))
+        },
+        OP_I8X16_REPLACE_LANE => {
+            let x = ctx.pop_val()?
+            let g = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_v128_replace_u8($g, ${lane}u32, (${x.expr}.cast_unsigned() & 0xFFu32).to_u8())"))
+        },
+        _ => fail .Validate("AOT lower: unsupported SIMD lane op $op"),
+    }
+}
+
+priv fn lower_reachable_instr(
+    mut ctx: FuncLowerCtx,
+    ins: RawInstr,
+    types: [FuncType],
+    metas: [FuncMeta],
+    all_ftypes: [u32],
+    all_globals: [GlobalType],
+    imported_funcs: u32,
+) fails { Error } {
+    match ins {
+        .Nop => (),
+        .Unreachable => {
+            ctx.set_term(.Trap("Unreachable"))
+            ctx.mark_cur_unreachable()
+        },
+        .Br(depth) => lower_br_op(mut ctx, depth),
+        .BrIf(depth) => lower_br_if_op(mut ctx, depth)?,
+        .BrTable { targets, default } => lower_br_table_op(mut ctx, targets, default)?,
+        .Return => lower_return_op(mut ctx),
+        .Call(_) | .CallIndirect { .. } | .ReturnCall(_) | .ReturnCallIndirect { .. } => {
+            lower_call_instr(mut ctx, ins, types, metas, all_ftypes, imported_funcs)?
+        },
+        .RefNull(_)
+        | .RefIsNull
+        | .RefFunc(_)
+        | .Drop
+        | .Select
+        | .TypedSelect(_)
+        | .LocalGet(_)
+        | .LocalSet(_)
+        | .LocalTee(_)
+        | .GlobalGet(_)
+        | .GlobalSet(_) => lower_var_ref_instr(mut ctx, ins, all_globals)?,
+        .TableGet(_)
+        | .TableSet(_)
+        | .TableSize(_)
+        | .TableGrow(_)
+        | .TableFill(_)
+        | .TableCopy { .. }
+        | .TableInit { .. }
+        | .ElemDrop(_) => lower_table_instr(mut ctx, ins)?,
+        .MemLoad { .. }
+        | .MemStore { .. }
+        | .MemorySize(_)
+        | .MemoryGrow(_)
+        | .MemoryCopy { .. }
+        | .MemoryFill(_)
+        | .MemoryInit { .. }
+        | .DataDrop(_) => lower_mem_instr(mut ctx, ins)?,
+        .I32Const(v) => {
+            ctx.push_val(AotVal { expr: fmt_i32_lit(v), ty: .I32, flavor: .Generic, mut_local: .None, mut_slot: .None })
+        },
+        .I64Const(v) => {
+            ctx.push_val(AotVal { expr: fmt_i64_lit(v), ty: .I64, flavor: .Generic, mut_local: .None, mut_slot: .None })
+        },
+        .F32Const(bits) => {
+            ctx.push_val(AotVal {
+                expr: "std.f32.from_bits(${fmt_u32_hex(bits)})",
+                ty: .F32,
+                flavor: .Generic,
+                mut_local: .None,
+                mut_slot: .None,
+            })
+        },
+        .F64Const(bits) => {
+            ctx.push_val(AotVal {
+                expr: "std.f64.from_bits(${fmt_u64_hex(bits)})",
+                ty: .F64,
+                flavor: .Generic,
+                mut_local: .None,
+                mut_slot: .None,
+            })
+        },
+        .V128Const(v) => {
+            ctx.push_val(AotVal {
+                expr: "WasmV128 { lo: ${fmt_u64_hex(v.lo)}, hi: ${fmt_u64_hex(v.hi)} }",
+                ty: .V128,
+                flavor: .Generic,
+                mut_local: .None,
+                mut_slot: .None,
+            })
+        },
+        .Numeric(op) => lower_numeric_op(mut ctx, op)?,
+        .SimdMemLoad { op, arg } => lower_simd_mem_load(mut ctx, op, arg)?,
+        .SimdMemStore { arg } => lower_simd_mem_store(mut ctx, arg)?,
+        .SimdMemLane { op, arg, lane } => lower_simd_mem_lane(mut ctx, op, arg, lane)?,
+        .SimdShuffle(mask) => {
+            ctx.simd_op_count += 1
+            let b = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let a = coerce_v128_expr(ctx.pop_val()?, .Generic)
+            let m_lit = "WasmV128 { lo: ${fmt_u64_hex(mask.lo)}, hi: ${fmt_u64_hex(mask.hi)} }"
+            ctx.push_val(move ctx.fresh_tmp(.V128, .Generic, "wasm_simd_shuffle($a, $b, $m_lit)"))
+        },
+        .SimdLane { op, lane } => lower_simd_lane(mut ctx, op, lane)?,
+        .SimdOp(op) => lower_simd_op(mut ctx, op)?,
+        _ => (),
+    }
+}
+
+priv fn lower_func_body(
+    m: Module,
+    local_func_idx: u64,
+    metas: [FuncMeta],
+    all_ftypes: [u32],
+    all_globals: [GlobalType],
+    imported_funcs: u32,
+) -> FuncLowerCtx fails { Error } {
+    let ctx = init_func_lower_ctx(m, local_func_idx)
+    for ins in m.codes[local_func_idx].instrs {
+        match ins {
+            .Block(_) | .Loop(_) | .If(_) | .Else | .End => {
+                lower_structured_ctrl(mut ctx, ins, m.types)?
+            },
+            _ => {
+                if !ctx.is_unreachable() {
+                    lower_reachable_instr(
+                        mut ctx,
+                        ins,
+                        m.types,
+                        metas,
+                        all_ftypes,
+                        all_globals,
+                        imported_funcs,
+                    )?
+                }
+            },
+        }
+    }
+    ctx
+}

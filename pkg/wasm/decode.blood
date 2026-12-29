@@ -780,10 +780,7 @@ priv fn section_order(id: u8) -> u8 fails { Error } {
 // Public binary decoder
 // ---------------------------------------------------------------------------
 
-/// Decodes a raw WebAssembly binary into an unvalidated `Module`.
-/// Rejects malformed headers, overlong/overflowing LEB128, invalid UTF-8,
-/// out-of-order sections, and unknown opcodes without trapping.
-pub fn decode(bytes: [u8]) -> Module fails { Error } {
+priv fn validate_wasm_header(bytes: [u8]) fails { Error } {
     if bytes.len() < 8 {
         fail .Decode("wasm binary shorter than 8-byte header")
     }
@@ -793,6 +790,259 @@ pub fn decode(bytes: [u8]) -> Module fails { Error } {
     if bytes[4] != 0x01 || bytes[5] != 0x00 || bytes[6] != 0x00 || bytes[7] != 0x00 {
         fail .Decode("unsupported wasm binary version")
     }
+}
+
+priv fn Reader.read_checked_count(mut r: Reader, bytes: [u8], label: str) -> u64 fails { Error } {
+    let count = r.read_varuint32(bytes)?.to_u64()
+    if count > r.remaining() {
+        fail .Decode("$label count exceeds section size")
+    }
+    count
+}
+
+priv fn decode_custom_section(mut sr: Reader, bytes: [u8]) -> CustomSection fails { Error } {
+    let name = sr.read_name(bytes)?
+    let payload_len = sr.remaining()
+    let (ps, pe) = sr.read_bytes_slice(bytes, payload_len)?
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in ps..pe {
+        payload.push(bytes[i])
+    }
+    CustomSection { name, data: move payload }
+}
+
+priv fn decode_type_section(mut sr: Reader, bytes: [u8], mut types: Vec<FuncType>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "type section")?
+    for _ in 0..count {
+        let form = sr.read_u8(bytes)?
+        if form != 0x60 {
+            fail .Decode("expected functype tag 0x60, got $form")
+        }
+        let pc = sr.read_checked_count(bytes, "param")?
+        let params: Vec<ValType> = Vec.with_capacity(pc)
+        for _ in 0..pc {
+            params.push(sr.read_valtype(bytes)?)
+        }
+        let rc = sr.read_checked_count(bytes, "result")?
+        let results: Vec<ValType> = Vec.with_capacity(rc)
+        for _ in 0..rc {
+            results.push(sr.read_valtype(bytes)?)
+        }
+        types.push(FuncType { params: move params, results: move results })
+    }
+}
+
+priv fn decode_import_section(mut sr: Reader, bytes: [u8], mut imports: Vec<Import>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "import")?
+    for _ in 0..count {
+        let module = sr.read_name(bytes)?
+        let name = sr.read_name(bytes)?
+        let kind = sr.read_u8(bytes)?
+        let desc = match kind {
+            0x00 => ImportDesc.Func(sr.read_varuint32(bytes)?),
+            0x01 => ImportDesc.Table(sr.read_table_type(bytes)?),
+            0x02 => ImportDesc.Mem(sr.read_mem_type(bytes)?),
+            0x03 => ImportDesc.Global(sr.read_global_type(bytes)?),
+            _ => fail .Decode("invalid import kind: $kind"),
+        }
+        imports.push(Import { module, name, desc })
+    }
+}
+
+priv fn decode_func_section(mut sr: Reader, bytes: [u8], mut funcs: Vec<u32>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "function")?
+    for _ in 0..count {
+        funcs.push(sr.read_varuint32(bytes)?)
+    }
+}
+
+priv fn decode_table_section(mut sr: Reader, bytes: [u8], mut tables: Vec<TableType>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "table")?
+    for _ in 0..count {
+        tables.push(sr.read_table_type(bytes)?)
+    }
+}
+
+priv fn decode_memory_section(mut sr: Reader, bytes: [u8], mut memories: Vec<MemType>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "memory")?
+    for _ in 0..count {
+        memories.push(sr.read_mem_type(bytes)?)
+    }
+}
+
+priv fn decode_global_section(mut sr: Reader, bytes: [u8], mut globals: Vec<GlobalDef>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "global")?
+    for _ in 0..count {
+        let ty = sr.read_global_type(bytes)?
+        let init = sr.read_init_expr(bytes)?
+        globals.push(GlobalDef { ty, init })
+    }
+}
+
+priv fn decode_export_section(mut sr: Reader, bytes: [u8], mut exports: Vec<Export>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "export")?
+    for _ in 0..count {
+        let name = sr.read_name(bytes)?
+        let kind_b = sr.read_u8(bytes)?
+        let kind = match kind_b {
+            0x00 => ExportKind.Func,
+            0x01 => ExportKind.Table,
+            0x02 => ExportKind.Mem,
+            0x03 => ExportKind.Global,
+            _ => fail .Decode("invalid export kind: $kind_b"),
+        }
+        let idx = sr.read_varuint32(bytes)?
+        exports.push(Export { name, kind, idx })
+    }
+}
+
+priv fn decode_elem_func_items(mut sr: Reader, bytes: [u8]) -> Vec<InitExpr> fails { Error } {
+    let n = sr.read_checked_count(bytes, "element func")?
+    let items: Vec<InitExpr> = Vec.with_capacity(n)
+    for _ in 0..n {
+        items.push(.RefFunc(sr.read_varuint32(bytes)?))
+    }
+    items
+}
+
+priv fn decode_elem_expr_items(mut sr: Reader, bytes: [u8]) -> Vec<InitExpr> fails { Error } {
+    let n = sr.read_checked_count(bytes, "element expr")?
+    let items: Vec<InitExpr> = Vec.with_capacity(n)
+    for _ in 0..n {
+        items.push(sr.read_init_expr(bytes)?)
+    }
+    items
+}
+
+priv fn decode_elem_kind(mut sr: Reader, bytes: [u8]) fails { Error } {
+    let ek = sr.read_u8(bytes)?
+    if ek != 0x00 {
+        fail .Decode("expected elemkind 0x00")
+    }
+}
+
+priv fn decode_elem_segment(mut sr: Reader, bytes: [u8]) -> ElemSegment fails { Error } {
+    let flags = sr.read_varuint32(bytes)?
+    match flags {
+        0 => {
+            let offset = sr.read_init_expr(bytes)?
+            let items = decode_elem_func_items(mut sr, bytes)?
+            ElemSegment { elem_type: .FuncRef, mode: .Active { table_idx: 0, offset }, items: move items }
+        },
+        1 | 3 => {
+            decode_elem_kind(mut sr, bytes)?
+            let items = decode_elem_func_items(mut sr, bytes)?
+            let mode = if flags == 1 { ElemMode.Passive } else { ElemMode.Declarative }
+            ElemSegment { elem_type: .FuncRef, mode, items: move items }
+        },
+        2 => {
+            let table_idx = sr.read_varuint32(bytes)?
+            let offset = sr.read_init_expr(bytes)?
+            decode_elem_kind(mut sr, bytes)?
+            let items = decode_elem_func_items(mut sr, bytes)?
+            ElemSegment { elem_type: .FuncRef, mode: .Active { table_idx, offset }, items: move items }
+        },
+        4 => {
+            let offset = sr.read_init_expr(bytes)?
+            let items = decode_elem_expr_items(mut sr, bytes)?
+            ElemSegment { elem_type: .FuncRef, mode: .Active { table_idx: 0, offset }, items: move items }
+        },
+        5 | 7 => {
+            let elem_type = sr.read_reftype(bytes)?
+            let items = decode_elem_expr_items(mut sr, bytes)?
+            let mode = if flags == 5 { ElemMode.Passive } else { ElemMode.Declarative }
+            ElemSegment { elem_type, mode, items: move items }
+        },
+        6 => {
+            let table_idx = sr.read_varuint32(bytes)?
+            let offset = sr.read_init_expr(bytes)?
+            let elem_type = sr.read_reftype(bytes)?
+            let items = decode_elem_expr_items(mut sr, bytes)?
+            ElemSegment { elem_type, mode: .Active { table_idx, offset }, items: move items }
+        },
+        _ => fail .Decode("invalid element segment flags: $flags"),
+    }
+}
+
+priv fn decode_elem_section(mut sr: Reader, bytes: [u8], mut elems: Vec<ElemSegment>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "element")?
+    for _ in 0..count {
+        elems.push(decode_elem_segment(mut sr, bytes)?)
+    }
+}
+
+priv fn decode_code_body(bytes: [u8], bs: u64, be: u64) -> RawFuncBody fails { Error } {
+    let br = Reader.new(bs, be)
+    let local_decl_count = br.read_varuint32(bytes)?.to_u64()
+    if local_decl_count > br.remaining() {
+        fail .Decode("local decl count exceeds body size")
+    }
+    let locals: Vec<(u32, ValType)> = Vec.with_capacity(local_decl_count)
+    let total_locals: u64 = 0
+    for _ in 0..local_decl_count {
+        let lc = br.read_varuint32(bytes)?
+        let lt = br.read_valtype(bytes)?
+        total_locals += lc.to_u64()
+        if total_locals > std.u32.MAX.to_u64() {
+            fail .Decode("too many locals")
+        }
+        locals.push((lc, lt))
+    }
+    let instrs: Vec<RawInstr> = []
+    let depth: u32 = 1
+    while depth > 0 {
+        let ins = br.read_instr(bytes)?
+        match ins {
+            .Block(_) | .Loop(_) | .If(_) => depth += 1,
+            .End => depth -= 1,
+            _ => (),
+        }
+        instrs.push(move ins)
+    }
+    if !br.is_eof() {
+        fail .Decode("trailing bytes in function body")
+    }
+    RawFuncBody { locals: move locals, instrs: move instrs }
+}
+
+priv fn decode_code_section(mut sr: Reader, bytes: [u8], mut codes: Vec<RawFuncBody>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "code")?
+    for _ in 0..count {
+        let body_size = sr.read_varuint32(bytes)?.to_u64()
+        let (bs, be) = sr.read_bytes_slice(bytes, body_size)?
+        codes.push(decode_code_body(bytes, bs, be)?)
+    }
+}
+
+priv fn decode_data_section(mut sr: Reader, bytes: [u8], mut datas: Vec<DataSegment>) fails { Error } {
+    let count = sr.read_checked_count(bytes, "data")?
+    for _ in 0..count {
+        let flags = sr.read_varuint32(bytes)?
+        let mode = match flags {
+            0 => DataMode.Active { mem_idx: 0, offset: sr.read_init_expr(bytes)? },
+            1 => DataMode.Passive,
+            2 => {
+                let mem_idx = sr.read_varuint32(bytes)?
+                let offset = sr.read_init_expr(bytes)?
+                DataMode.Active { mem_idx, offset }
+            },
+            _ => fail .Decode("invalid data segment flags: $flags"),
+        }
+        let dlen = sr.read_varuint32(bytes)?.to_u64()
+        let (ds, de) = sr.read_bytes_slice(bytes, dlen)?
+        let seg_bytes: Vec<u8> = Vec.with_capacity(dlen)
+        for i in ds..de {
+            seg_bytes.push(bytes[i])
+        }
+        datas.push(DataSegment { mode, bytes: move seg_bytes })
+    }
+}
+
+/// Decodes a raw WebAssembly binary into an unvalidated `Module`.
+/// Rejects malformed headers, overlong/overflowing LEB128, invalid UTF-8,
+/// out-of-order sections, and unknown opcodes without trapping.
+pub fn decode(bytes: [u8]) -> Module fails { Error } {
+    validate_wasm_header(bytes)?
 
     let r = Reader.new(8, bytes.len())
     let types: Vec<FuncType> = []
@@ -817,14 +1067,7 @@ pub fn decode(bytes: [u8]) -> Module fails { Error } {
         let sr = Reader.new(sec_start, sec_end)
 
         if sec_id == 0 {
-            let name = sr.read_name(bytes)?
-            let payload_len = sr.remaining()
-            let (ps, pe) = sr.read_bytes_slice(bytes, payload_len)?
-            let payload: Vec<u8> = Vec.with_capacity(payload_len)
-            for i in ps..pe {
-                payload.push(bytes[i])
-            }
-            customs.push(CustomSection { name, data: move payload })
+            customs.push(decode_custom_section(mut sr, bytes)?)
             continue
         }
 
@@ -835,296 +1078,18 @@ pub fn decode(bytes: [u8]) -> Module fails { Error } {
         last_order = ord
 
         match sec_id {
-            1 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("type section count exceeds section size")
-                }
-                for _ in 0..count {
-                    let form = sr.read_u8(bytes)?
-                    if form != 0x60 {
-                        fail .Decode("expected functype tag 0x60, got $form")
-                    }
-                    let pc = sr.read_varuint32(bytes)?.to_u64()
-                    if pc > sr.remaining() {
-                        fail .Decode("param count exceeds section size")
-                    }
-                    let params: Vec<ValType> = Vec.with_capacity(pc)
-                    for _ in 0..pc {
-                        params.push(sr.read_valtype(bytes)?)
-                    }
-                    let rc = sr.read_varuint32(bytes)?.to_u64()
-                    if rc > sr.remaining() {
-                        fail .Decode("result count exceeds section size")
-                    }
-                    let results: Vec<ValType> = Vec.with_capacity(rc)
-                    for _ in 0..rc {
-                        results.push(sr.read_valtype(bytes)?)
-                    }
-                    types.push(FuncType { params: move params, results: move results })
-                }
-            },
-            2 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("import count exceeds section size")
-                }
-                for _ in 0..count {
-                    let module = sr.read_name(bytes)?
-                    let name = sr.read_name(bytes)?
-                    let kind = sr.read_u8(bytes)?
-                    let desc = match kind {
-                        0x00 => ImportDesc.Func(sr.read_varuint32(bytes)?),
-                        0x01 => ImportDesc.Table(sr.read_table_type(bytes)?),
-                        0x02 => ImportDesc.Mem(sr.read_mem_type(bytes)?),
-                        0x03 => ImportDesc.Global(sr.read_global_type(bytes)?),
-                        _ => fail .Decode("invalid import kind: $kind"),
-                    }
-                    imports.push(Import { module, name, desc })
-                }
-            },
-            3 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("function count exceeds section size")
-                }
-                for _ in 0..count {
-                    funcs.push(sr.read_varuint32(bytes)?)
-                }
-            },
-            4 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("table count exceeds section size")
-                }
-                for _ in 0..count {
-                    tables.push(sr.read_table_type(bytes)?)
-                }
-            },
-            5 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("memory count exceeds section size")
-                }
-                for _ in 0..count {
-                    memories.push(sr.read_mem_type(bytes)?)
-                }
-            },
-            6 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("global count exceeds section size")
-                }
-                for _ in 0..count {
-                    let ty = sr.read_global_type(bytes)?
-                    let init = sr.read_init_expr(bytes)?
-                    globals.push(GlobalDef { ty, init })
-                }
-            },
-            7 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("export count exceeds section size")
-                }
-                for _ in 0..count {
-                    let name = sr.read_name(bytes)?
-                    let kind_b = sr.read_u8(bytes)?
-                    let kind = match kind_b {
-                        0x00 => ExportKind.Func,
-                        0x01 => ExportKind.Table,
-                        0x02 => ExportKind.Mem,
-                        0x03 => ExportKind.Global,
-                        _ => fail .Decode("invalid export kind: $kind_b"),
-                    }
-                    let idx = sr.read_varuint32(bytes)?
-                    exports.push(Export { name, kind, idx })
-                }
-            },
-            8 => {
-                start = .Some(sr.read_varuint32(bytes)?)
-            },
-            9 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("element count exceeds section size")
-                }
-                for _ in 0..count {
-                    let flags = sr.read_varuint32(bytes)?
-                    match flags {
-                        0 => {
-                            let offset = sr.read_init_expr(bytes)?
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element func count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(.RefFunc(sr.read_varuint32(bytes)?))
-                            }
-                            elems.push(ElemSegment {
-                                elem_type: .FuncRef,
-                                mode: .Active { table_idx: 0, offset },
-                                items: move items,
-                            })
-                        },
-                        1 | 3 => {
-                            let ek = sr.read_u8(bytes)?
-                            if ek != 0x00 {
-                                fail .Decode("expected elemkind 0x00")
-                            }
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element func count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(.RefFunc(sr.read_varuint32(bytes)?))
-                            }
-                            let mode = if flags == 1 { ElemMode.Passive } else { ElemMode.Declarative }
-                            elems.push(ElemSegment { elem_type: .FuncRef, mode, items: move items })
-                        },
-                        2 => {
-                            let table_idx = sr.read_varuint32(bytes)?
-                            let offset = sr.read_init_expr(bytes)?
-                            let ek = sr.read_u8(bytes)?
-                            if ek != 0x00 {
-                                fail .Decode("expected elemkind 0x00")
-                            }
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element func count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(.RefFunc(sr.read_varuint32(bytes)?))
-                            }
-                            elems.push(ElemSegment {
-                                elem_type: .FuncRef,
-                                mode: .Active { table_idx, offset },
-                                items: move items,
-                            })
-                        },
-                        4 => {
-                            let offset = sr.read_init_expr(bytes)?
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element expr count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(sr.read_init_expr(bytes)?)
-                            }
-                            elems.push(ElemSegment {
-                                elem_type: .FuncRef,
-                                mode: .Active { table_idx: 0, offset },
-                                items: move items,
-                            })
-                        },
-                        5 | 7 => {
-                            let elem_type = sr.read_reftype(bytes)?
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element expr count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(sr.read_init_expr(bytes)?)
-                            }
-                            let mode = if flags == 5 { ElemMode.Passive } else { ElemMode.Declarative }
-                            elems.push(ElemSegment { elem_type, mode, items: move items })
-                        },
-                        6 => {
-                            let table_idx = sr.read_varuint32(bytes)?
-                            let offset = sr.read_init_expr(bytes)?
-                            let elem_type = sr.read_reftype(bytes)?
-                            let n = sr.read_varuint32(bytes)?.to_u64()
-                            if n > sr.remaining() {
-                                fail .Decode("element expr count exceeds section size")
-                            }
-                            let items: Vec<InitExpr> = Vec.with_capacity(n)
-                            for _ in 0..n {
-                                items.push(sr.read_init_expr(bytes)?)
-                            }
-                            elems.push(ElemSegment {
-                                elem_type,
-                                mode: .Active { table_idx, offset },
-                                items: move items,
-                            })
-                        },
-                        _ => fail .Decode("invalid element segment flags: $flags"),
-                    }
-                }
-            },
-            12 => {
-                data_count = .Some(sr.read_varuint32(bytes)?)
-            },
-            10 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("code count exceeds section size")
-                }
-                for _ in 0..count {
-                    let body_size = sr.read_varuint32(bytes)?.to_u64()
-                    let (bs, be) = sr.read_bytes_slice(bytes, body_size)?
-                    let br = Reader.new(bs, be)
-                    let local_decl_count = br.read_varuint32(bytes)?.to_u64()
-                    if local_decl_count > br.remaining() {
-                        fail .Decode("local decl count exceeds body size")
-                    }
-                    let locals: Vec<(u32, ValType)> = Vec.with_capacity(local_decl_count)
-                    let total_locals: u64 = 0
-                    for _ in 0..local_decl_count {
-                        let lc = br.read_varuint32(bytes)?
-                        let lt = br.read_valtype(bytes)?
-                        total_locals += lc.to_u64()
-                        if total_locals > std.u32.MAX.to_u64() {
-                            fail .Decode("too many locals")
-                        }
-                        locals.push((lc, lt))
-                    }
-                    let instrs: Vec<RawInstr> = []
-                    let depth: u32 = 1
-                    while depth > 0 {
-                        let ins = br.read_instr(bytes)?
-                        match ins {
-                            .Block(_) | .Loop(_) | .If(_) => depth += 1,
-                            .End => depth -= 1,
-                            _ => (),
-                        }
-                        instrs.push(move ins)
-                    }
-                    if !br.is_eof() {
-                        fail .Decode("trailing bytes in function body")
-                    }
-                    codes.push(RawFuncBody { locals: move locals, instrs: move instrs })
-                }
-            },
-            11 => {
-                let count = sr.read_varuint32(bytes)?.to_u64()
-                if count > sr.remaining() {
-                    fail .Decode("data count exceeds section size")
-                }
-                for _ in 0..count {
-                    let flags = sr.read_varuint32(bytes)?
-                    let mode = match flags {
-                        0 => DataMode.Active { mem_idx: 0, offset: sr.read_init_expr(bytes)? },
-                        1 => DataMode.Passive,
-                        2 => {
-                            let mem_idx = sr.read_varuint32(bytes)?
-                            let offset = sr.read_init_expr(bytes)?
-                            DataMode.Active { mem_idx, offset }
-                        },
-                        _ => fail .Decode("invalid data segment flags: $flags"),
-                    }
-                    let dlen = sr.read_varuint32(bytes)?.to_u64()
-                    let (ds, de) = sr.read_bytes_slice(bytes, dlen)?
-                    let seg_bytes: Vec<u8> = Vec.with_capacity(dlen)
-                    for i in ds..de {
-                        seg_bytes.push(bytes[i])
-                    }
-                    datas.push(DataSegment { mode, bytes: move seg_bytes })
-                }
-            },
+            1 => decode_type_section(mut sr, bytes, mut types)?,
+            2 => decode_import_section(mut sr, bytes, mut imports)?,
+            3 => decode_func_section(mut sr, bytes, mut funcs)?,
+            4 => decode_table_section(mut sr, bytes, mut tables)?,
+            5 => decode_memory_section(mut sr, bytes, mut memories)?,
+            6 => decode_global_section(mut sr, bytes, mut globals)?,
+            7 => decode_export_section(mut sr, bytes, mut exports)?,
+            8 => start = .Some(sr.read_varuint32(bytes)?),
+            9 => decode_elem_section(mut sr, bytes, mut elems)?,
+            12 => data_count = .Some(sr.read_varuint32(bytes)?),
+            10 => decode_code_section(mut sr, bytes, mut codes)?,
+            11 => decode_data_section(mut sr, bytes, mut datas)?,
             _ => fail .Decode("unknown section id: $sec_id"),
         }
 
