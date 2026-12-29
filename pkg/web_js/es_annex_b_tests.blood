@@ -434,7 +434,156 @@ test "annex_b: RegExp.prototype.compile semantics, cache invalidation, and error
             try { fn(); return false; } catch (e) { return e instanceof TypeError; }
         });
 
-        [r1, r2, r3, r4, r5, r6, reWithFlagsErr, reWithEmptyFlagsErr, r7, r8, r9, r10, badRecv].every(Boolean);
+        // Subclass instance throws TypeError
+        class SubRegExp extends RegExp {}
+        const sub = new SubRegExp("a");
+        let subErr = false;
+        try { sub.compile("b"); } catch (e) { subErr = e instanceof TypeError; }
+
+        [r1, r2, r3, r4, r5, r6, reWithFlagsErr, reWithEmptyFlagsErr, r7, r8, r9, r10, badRecv, subErr].every(Boolean);
     """)
+    assert out == "true"
+}
+
+test "annex_b: RegExp legacy static accessors and fast-path sync" {
+    let out = annex_b_eval(r#"
+        // Descriptor checks: accessor, non-enumerable, configurable
+        const names = [
+            "input", "$_", "lastMatch", "$&", "lastParen", "$+",
+            "leftContext", "$`", "rightContext", "$'",
+            "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9",
+        ];
+        const descOk = names.every(k => {
+            const d = Object.getOwnPropertyDescriptor(RegExp, k);
+            return d && typeof d.get === "function" && !d.enumerable && d.configurable
+                && ((k === "input" || k === "$_") ? typeof d.set === "function" : d.set === undefined);
+        });
+
+        // Initial values are empty strings
+        const initOk = RegExp.input === "" && RegExp.$_ === "" && RegExp.lastMatch === ""
+            && RegExp["$&"] === "" && RegExp.lastParen === "" && RegExp["$+"] === ""
+            && RegExp.leftContext === "" && RegExp["$`"] === "" && RegExp.rightContext === ""
+            && RegExp["$'"] === "" && RegExp.$1 === "" && RegExp.$9 === "";
+
+        // exec updates all legacy properties (including $1..$9, aliases, contexts)
+        const re = /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/;
+        re.exec("PREabcdefghijPOST");
+        const execOk = RegExp.input === "PREabcdefghijPOST"
+            && RegExp.$_ === "PREabcdefghijPOST"
+            && RegExp.lastMatch === "abcdefghij"
+            && RegExp["$&"] === "abcdefghij"
+            && RegExp.lastParen === "j"
+            && RegExp["$+"] === "j"
+            && RegExp.leftContext === "PRE"
+            && RegExp["$`"] === "PRE"
+            && RegExp.rightContext === "POST"
+            && RegExp["$'"] === "POST"
+            && RegExp.$1 === "a" && RegExp.$5 === "e" && RegExp.$9 === "i";
+
+        // Failed match preserves prior state
+        /zzz/.exec("nomatch");
+        const preserveOk = RegExp.lastMatch === "abcdefghij" && RegExp.$1 === "a";
+
+        // test() fast path (including IC hot loop) updates legacy properties lazily
+        const loopRe = /(foo)(\d+)/;
+        for (let i = 0; i < 6; i++) {
+            loopRe.test("xxfoo" + i + "yy");
+        }
+        const testOk = RegExp.input === "xxfoo5yy"
+            && RegExp.lastMatch === "foo5"
+            && RegExp.leftContext === "xx"
+            && RegExp.rightContext === "yy"
+            && RegExp.$1 === "foo"
+            && RegExp.$2 === "5"
+            && RegExp.$3 === ""
+            && RegExp.lastParen === "5";
+
+        // compile() flushes pending legacy state before mutating RegExp
+        const mutRe = /(bar)/;
+        mutRe.test("123bar456");
+        mutRe.compile("other");
+        const compileFlushOk = RegExp.lastMatch === "bar" && RegExp.$1 === "bar"
+            && RegExp.leftContext === "123" && RegExp.rightContext === "456";
+
+        // input / $_ setters coerce to string without wiping lastMatch
+        RegExp.input = 12345;
+        const setInputOk = RegExp.input === "12345" && RegExp.$_ === "12345" && RegExp.lastMatch === "bar";
+        RegExp.$_ = "hello";
+        const setAliasOk = RegExp.input === "hello" && RegExp.$_ === "hello";
+
+        // Subclass and non-RegExp constructor receivers throw TypeError
+        class SubRegExp extends RegExp {}
+        const badRecv = [
+            () => SubRegExp.input,
+            () => { SubRegExp.input = "x"; },
+            () => SubRegExp.$1,
+            () => Object.getOwnPropertyDescriptor(RegExp, "$1").get.call({}),
+            () => Object.getOwnPropertyDescriptor(RegExp, "lastMatch").get.call(Object),
+        ].every(fn => {
+            try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+        });
+
+        // Subclass exec does NOT clobber RegExp legacy state
+        const subRe = new SubRegExp("(clobber)");
+        subRe.exec("clobber");
+        const subNoClobber = RegExp.lastMatch === "bar" && RegExp.$1 === "bar";
+
+        [descOk, initOk, execOk, preserveOk, testOk, compileFlushOk, setInputOk, setAliasOk, badRecv, subNoClobber].every(Boolean);
+    "#)
+    assert out == "true"
+}
+
+test "annex_b: non-Unicode RegExp pattern syntax extensions" {
+    let out = annex_b_eval(r#"
+        // Legacy octal escapes & \8 / \9 identity escapes
+        const octOk = /\01/.exec("\x01")?.[0] === "\x01"
+            && /\123/.exec("S")?.[0] === "S"
+            && /\377/.exec("\xff")?.[0] === "\xff"
+            && /\400/.exec(" 0")?.[0] === " 0"
+            && /\8/.exec("8")?.[0] === "8"
+            && /\9/.exec("9")?.[0] === "9"
+            && /[\01-\05]/.test("\x03")
+            && /[\8\9]/.test("8")
+            && /[\8\9]/.test("9");
+
+        // Incomplete \x / \u identity escapes
+        const hexOk = /\x/.exec("x")?.[0] === "x"
+            && /\x1/.exec("x1")?.[0] === "x1"
+            && /\u/.exec("u")?.[0] === "u"
+            && /\u123/.exec("u123")?.[0] === "u123"
+            && /[\x]/.test("x") && /[\u]/.test("u");
+
+        // Control escapes outside and inside character class
+        const ctrlOk = /\c/.exec("\\c")?.[0] === "\\c"
+            && /\c1/.exec("\\c1")?.[0] === "\\c1"
+            && /[\c0]/.test("\x10")
+            && /[\c_]/.test("\x1f")
+            && /[\c!]/.test("\\") && /[\c!]/.test("c") && /[\c!]/.test("!");
+
+        // Class range unions involving character class escapes
+        const classRangeOk = /[\d-z]/.test("5") && /[\d-z]/.test("-") && /[\d-z]/.test("z") && !/[\d-z]/.test("a")
+            && /[a-\d]/.test("a") && /[a-\d]/.test("-") && /[a-\d]/.test("7") && !/[a-\d]/.test("b");
+
+        // Quantifiable lookahead assertions (non-Unicode only)
+        const qaOk = /(?=a)+a/.exec("a")?.[0] === "a"
+            && /(?!b)*a/.exec("a")?.[0] === "a"
+            && /(?=a){2}a/.exec("a")?.[0] === "a"
+            && /(?!a)?a/.exec("a")?.[0] === "a";
+        let qaUnicodeErr = false;
+        try { new RegExp("(?=a)+", "u"); } catch (e) { qaUnicodeErr = e instanceof SyntaxError; }
+        let qlbErr = false;
+        try { new RegExp("(?<=a)+"); } catch (e) { qlbErr = e instanceof SyntaxError; }
+
+        // Lone brackets, incomplete quantifiers, bare \k, and \A / \z / \Z outside /u
+        const litOk = /]/.test("]") && /}/.test("}") && /{a}/.test("{a}")
+            && /\k/.exec("k")?.[0] === "k"
+            && /\A/.exec("A")?.[0] === "A"
+            && /\z/.exec("z")?.[0] === "z"
+            && /\Z/.exec("Z")?.[0] === "Z";
+        let bareKWithNamedErr = false;
+        try { new RegExp("(?<a>x)\\k"); } catch (e) { bareKWithNamedErr = e instanceof SyntaxError; }
+
+        [octOk, hexOk, ctrlOk, classRangeOk, qaOk, qaUnicodeErr, qlbErr, litOk, bareKWithNamedErr].every(Boolean);
+    "#)
     assert out == "true"
 }

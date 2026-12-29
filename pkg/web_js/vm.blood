@@ -2425,6 +2425,59 @@ priv fn exec_cached_ascii_re_test(mut vm: Vm, rid: RegExpId, sidx: u64) -> bool 
     false
 }
 
+priv fn exec_fast_ascii_regexp_match(
+    mut vm: Vm,
+    rid: RegExpId,
+    sid: StrId,
+    s_len: u64,
+) -> Option<Value> {
+    let ridx = rid.raw.to_u64()
+    if vm.heap.regexps[ridx].ascii_fast.is_some() {
+        let res_v = build_ascii_fast_re_result(mut vm, rid, sid, s_len)
+        if res_v is .Array(_) { vm.heap.legacy_re_pending = .Some((rid, sid)) }
+        return .Some(res_v)
+    }
+    if vm.heap.regexps[ridx].matcher_idx is .Some(midx)
+        && vm.heap.re_matchers[midx.to_u64()] is .Some(m)
+    {
+        let inp = vm.heap.strings[sid.raw.to_u64()].clone()
+        let res_v: Value = match m.captures_at(inp, 0) {
+            .Some(caps) => {
+                let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
+                let ncaps = caps.len()
+                let items: Vec<Value> = Vec.with_capacity(ncaps)
+                for g in 0..ncaps {
+                    match caps.get(g) {
+                        .Some(sp) => {
+                            if sp.lo == 0 && sp.hi == inp.len() {
+                                items.push(.Str(sid))
+                            } else {
+                                let sv: view str = inp[sp.lo..sp.hi]
+                                items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
+                            }
+                        }
+                        .None => items.push(.Undefined)
+                    }
+                }
+                let aid = vm.heap.alloc_array_with(move items)
+                let ep_oid = vm.heap.alloc_object_with_shape(
+                    .None,
+                    vm.regexp_result_shape,
+                    [.Number(sp0.lo.to_f64()), .Str(sid), .Undefined],
+                    [],
+                    false,
+                )
+                vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
+                vm.heap.legacy_re_pending = .Some((rid, sid))
+                .Array(aid)
+            }
+            .None => .Null
+        }
+        return .Some(res_v)
+    }
+    .None
+}
+
 priv fn build_ascii_fast_re_result(mut vm: Vm, rid: RegExpId, sid: StrId, s_len: u64) -> Value {
     let sidx_chk = sid.raw.to_u64()
     if !ensure_cached_ascii_re(mut vm, rid) { return .Null }
@@ -2966,40 +3019,38 @@ priv fn construct_value_with_new_target(
         return construct_promise_v2(mut vm, args, new_target)?
     }
     if nat == NAT_REGEXP_CTOR {
+        let pat_is_re = if !args.is_empty() && is_js_object_like(args[0]) {
+            let m_v = get_member(mut vm, args[0], "\0sym:${vm.sym_match.raw}")?
+            if m_v is .Undefined { args[0] is .RegExp(_) } else { m_v.is_truthy(vm.heap) }
+        } else {
+            false
+        }
+        let (pat_arg, flg_arg): (Value, Value) = if !args.is_empty() && args[0] is .RegExp(erid) {
+            let eidx = erid.raw.to_u64()
+            let p_s = vm.heap.regexps[eidx].pattern.clone()
+            let f_v = if args.len() < 2 || args[1] is .Undefined {
+                Value.Str(vm.heap.alloc_str(vm.heap.regexps[eidx].flags.clone()))
+            } else {
+                args[1]
+            }
+            (.Str(vm.heap.alloc_str(p_s)), f_v)
+        } else if pat_is_re {
+            let src_v = get_member(mut vm, args[0], "source")?
+            let flg_v = if args.len() < 2 || args[1] is .Undefined {
+                get_member(mut vm, args[0], "flags")?
+            } else {
+                args[1]
+            }
+            (src_v, flg_v)
+        } else {
+            let p_v = if args.is_empty() { Value.Undefined } else { args[0] }
+            let f_v = if args.len() < 2 { Value.Undefined } else { args[1] }
+            (p_v, f_v)
+        }
         let p_val = get_prototype_from_constructor(mut vm, new_target, "RegExp", .Object(vm.regexp_proto))?
         let custom_p: Option<ObjId> = if p_val is .Object(poid) && poid != vm.regexp_proto { .Some(poid) } else { .None }
-        if !args.is_empty() && args[0] is .RegExp(erid) {
-            let eidx = erid.raw.to_u64()
-            let pat = vm.heap.regexps[eidx].pattern.clone()
-            let flg = if args.len() < 2 || args[1] is .Undefined {
-                vm.heap.regexps[eidx].flags.clone()
-            } else {
-                to_string_vm(mut vm, args[1])?
-            }
-            let rid = compile_js_regexp_full(mut vm, pat, flg)?
-            if custom_p is .Some(poid) { vm.heap.write_barrier_root(.Object(poid)) }
-            vm.heap.regexps[rid.raw.to_u64()].custom_proto = custom_p
-            return .RegExp(rid)
-        }
-        if !args.is_empty() && is_js_object_like(args[0]) {
-            let m_v = get_member(mut vm, args[0], "\0sym:${vm.sym_match.raw}")?
-            if !(m_v is .Undefined) && m_v.is_truthy(vm.heap) {
-                let src_v = get_member(mut vm, args[0], "source")?
-                let flg_v = if args.len() < 2 || args[1] is .Undefined {
-                    get_member(mut vm, args[0], "flags")?
-                } else {
-                    args[1]
-                }
-                let pat = if src_v is .Undefined { "" } else { to_string_vm(mut vm, src_v)? }
-                let flg = if flg_v is .Undefined { "" } else { to_string_vm(mut vm, flg_v)? }
-                let rid = compile_js_regexp_full(mut vm, pat, flg)?
-                if custom_p is .Some(poid) { vm.heap.write_barrier_root(.Object(poid)) }
-                vm.heap.regexps[rid.raw.to_u64()].custom_proto = custom_p
-                return .RegExp(rid)
-            }
-        }
-        let pat = if args.is_empty() || args[0] is .Undefined { "" } else { to_string_vm(mut vm, args[0])? }
-        let flg = if args.len() < 2 || args[1] is .Undefined { "" } else { to_string_vm(mut vm, args[1])? }
+        let pat = if pat_arg is .Undefined { "" } else { to_string_vm(mut vm, pat_arg)? }
+        let flg = if flg_arg is .Undefined { "" } else { to_string_vm(mut vm, flg_arg)? }
         let rid = compile_js_regexp_full(mut vm, pat, flg)?
         if custom_p is .Some(poid) { vm.heap.write_barrier_root(.Object(poid)) }
         vm.heap.regexps[rid.raw.to_u64()].custom_proto = custom_p
@@ -8293,46 +8344,7 @@ priv fn run_chunk_from(
                                     true
                                 }
                                 if is_ascii {
-                                    if vm.heap.regexps[ridx].ascii_fast.is_some() {
-                                        stack[recv_pos] = build_ascii_fast_re_result(mut vm, rid, sid, s_len)
-                                        stack.truncate(recv_pos + 1)
-                                        continue
-                                    }
-                                    if vm.heap.regexps[ridx].matcher_idx is .Some(midx)
-                                        && vm.heap.re_matchers[midx.to_u64()] is .Some(m)
-                                    {
-                                        let inp = vm.heap.strings[sidx_chk].clone()
-                                        let res_v: Value = match m.captures_at(inp, 0) {
-                                            .Some(caps) => {
-                                                let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
-                                                let ncaps = caps.len()
-                                                let items: Vec<Value> = Vec.with_capacity(ncaps)
-                                                for g in 0..ncaps {
-                                                    match caps.get(g) {
-                                                        .Some(sp) => {
-                                                            if sp.lo == 0 && sp.hi == inp.len() {
-                                                                items.push(.Str(sid))
-                                                            } else {
-                                                                let sv: view str = inp[sp.lo..sp.hi]
-                                                                items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
-                                                            }
-                                                        }
-                                                        .None => items.push(.Undefined)
-                                                    }
-                                                }
-                                                let aid = vm.heap.alloc_array_with(move items)
-                                                let ep_oid = vm.heap.alloc_object_with_shape(
-                                                    .None,
-                                                    vm.regexp_result_shape,
-                                                    [.Number(sp0.lo.to_f64()), .Str(sid), .Undefined],
-                                                    [],
-                                                    false,
-                                                )
-                                                vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
-                                                .Array(aid)
-                                            }
-                                            .None => .Null
-                                        }
+                                    if exec_fast_ascii_regexp_match(mut vm, rid, sid, s_len) is .Some(res_v) {
                                         stack[recv_pos] = res_v
                                         stack.truncate(recv_pos + 1)
                                         continue
@@ -8351,6 +8363,9 @@ priv fn run_chunk_from(
                                 }
                                 if is_ascii && vm.heap.regexps[ridx].ascii_fast.is_some() {
                                     let hit = exec_cached_ascii_re_test(mut vm, rid, sidx_chk)
+                                    if hit && vm.heap.regexps[ridx].custom_proto.is_none() {
+                                        vm.heap.legacy_re_pending = .Some((rid, sid))
+                                    }
                                     stack[recv_pos] = .Bool(hit)
                                     stack.truncate(recv_pos + 1)
                                     continue
@@ -8360,6 +8375,9 @@ priv fn run_chunk_from(
                                     && vm.heap.re_matchers[midx.to_u64()] is .Some(m)
                                 {
                                     let hit = m.is_match_bytes_at(vm.heap.strings[sidx_chk], 0)
+                                    if hit && vm.heap.regexps[ridx].custom_proto.is_none() {
+                                        vm.heap.legacy_re_pending = .Some((rid, sid))
+                                    }
                                     stack[recv_pos] = .Bool(hit)
                                     stack.truncate(recv_pos + 1)
                                     continue
@@ -8389,46 +8407,7 @@ priv fn run_chunk_from(
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].shape0 = vm.regexp_proto.raw
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = NAT_REGEXP_EXEC
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].epoch = vm.heap.proto_epoch
-                                            if vm.heap.regexps[ridx].ascii_fast.is_some() {
-                                                stack[recv_pos] = build_ascii_fast_re_result(mut vm, rid, sid, s_len)
-                                                stack.truncate(recv_pos + 1)
-                                                continue
-                                            }
-                                            if vm.heap.regexps[ridx].matcher_idx is .Some(midx)
-                                                && vm.heap.re_matchers[midx.to_u64()] is .Some(m)
-                                            {
-                                                let inp = vm.heap.strings[sidx_chk].clone()
-                                                let res_v: Value = match m.captures_at(inp, 0) {
-                                                    .Some(caps) => {
-                                                        let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
-                                                        let ncaps = caps.len()
-                                                        let items: Vec<Value> = Vec.with_capacity(ncaps)
-                                                        for g in 0..ncaps {
-                                                            match caps.get(g) {
-                                                                .Some(sp) => {
-                                                                    if sp.lo == 0 && sp.hi == inp.len() {
-                                                                        items.push(.Str(sid))
-                                                                    } else {
-                                                                        let sv: view str = inp[sp.lo..sp.hi]
-                                                                        items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
-                                                                    }
-                                                                }
-                                                                .None => items.push(.Undefined)
-                                                            }
-                                                        }
-                                                        let aid = vm.heap.alloc_array_with(move items)
-                                                        let ep_oid = vm.heap.alloc_object_with_shape(
-                                                            .None,
-                                                            vm.regexp_result_shape,
-                                                            [.Number(sp0.lo.to_f64()), .Str(sid), .Undefined],
-                                                            [],
-                                                            false,
-                                                        )
-                                                        vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
-                                                        .Array(aid)
-                                                    }
-                                                    .None => .Null
-                                                }
+                                            if exec_fast_ascii_regexp_match(mut vm, rid, sid, s_len) is .Some(res_v) {
                                                 stack[recv_pos] = res_v
                                                 stack.truncate(recv_pos + 1)
                                                 continue
@@ -8457,6 +8436,9 @@ priv fn run_chunk_from(
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = NAT_REGEXP_TEST
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].epoch = vm.heap.proto_epoch
                                             let hit = exec_cached_ascii_re_test(mut vm, rid, sidx_chk)
+                                            if hit && vm.heap.regexps[ridx].custom_proto.is_none() {
+                                                vm.heap.legacy_re_pending = .Some((rid, sid))
+                                            }
                                             stack[recv_pos] = .Bool(hit)
                                             stack.truncate(recv_pos + 1)
                                             continue
@@ -8470,6 +8452,9 @@ priv fn run_chunk_from(
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = NAT_REGEXP_TEST
                                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].epoch = vm.heap.proto_epoch
                                             let hit = m.is_match_bytes_at(vm.heap.strings[sidx_chk], 0)
+                                            if hit && vm.heap.regexps[ridx].custom_proto.is_none() {
+                                                vm.heap.legacy_re_pending = .Some((rid, sid))
+                                            }
                                             stack[recv_pos] = .Bool(hit)
                                             stack.truncate(recv_pos + 1)
                                             continue
@@ -13374,7 +13359,11 @@ priv fn call_native(
             if vm.heap.regexps[ridx].matcher_idx is .Some(midx)
                 && vm.heap.re_matchers[midx.to_u64()] is .Some(m)
             {
-                return .Bool(m.is_match_bytes_at(vm.heap.strings[sidx], 0))
+                let hit = m.is_match_bytes_at(vm.heap.strings[sidx], 0)
+                if hit && vm.heap.regexps[ridx].custom_proto.is_none() {
+                    vm.heap.legacy_re_pending = .Some((rid, sid))
+                }
+                return .Bool(hit)
             }
         }
     }
