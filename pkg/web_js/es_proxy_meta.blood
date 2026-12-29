@@ -143,20 +143,7 @@ priv fn set_member_with_receiver(
             }
             if !is_js_object_like(receiver) { return false }
             let kv = prop_key_to_value(mut vm.heap, key)
-            let existing = object_get_own_prop_descriptor(mut vm, receiver, kv)?
-            if existing is .Object(edoid) {
-                if vm.heap.has_prop(edoid, "get") || vm.heap.has_prop(edoid, "set") { return false }
-                if !(vm.heap.get_own_prop(edoid, "writable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
-                let vd = vm.heap.alloc_object()
-                vm.heap.set_prop(vd, "value", val)
-                return define_prop_non_throwing(mut vm, receiver, kv, .Object(vd))?
-            }
-            let nd = vm.heap.alloc_object()
-            vm.heap.set_prop(nd, "value", val)
-            vm.heap.set_prop(nd, "writable", .Bool(true))
-            vm.heap.set_prop(nd, "enumerable", .Bool(true))
-            vm.heap.set_prop(nd, "configurable", .Bool(true))
-            return define_prop_non_throwing(mut vm, receiver, kv, .Object(nd))?
+            return set_data_prop_on_receiver(mut vm, receiver, kv, val)?
         }
     }
     if target.same_value(receiver, vm.heap) && !(receiver is .Proxy(_)) {
@@ -170,21 +157,7 @@ priv fn set_member_with_receiver(
             return set_member_with_receiver(mut vm, parent, key, val, receiver)?
         }
         // Treat as writable data descriptor
-        if !is_js_object_like(receiver) { return false }
-        let existing = object_get_own_prop_descriptor(mut vm, receiver, kv)?
-        if existing is .Object(edoid) {
-            if vm.heap.has_prop(edoid, "get") || vm.heap.has_prop(edoid, "set") { return false }
-            if !(vm.heap.get_own_prop(edoid, "writable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
-            let vd = vm.heap.alloc_object()
-            vm.heap.set_prop(vd, "value", val)
-            return define_prop_non_throwing(mut vm, receiver, kv, .Object(vd))?
-        }
-        let nd = vm.heap.alloc_object()
-        vm.heap.set_prop(nd, "value", val)
-        vm.heap.set_prop(nd, "writable", .Bool(true))
-        vm.heap.set_prop(nd, "enumerable", .Bool(true))
-        vm.heap.set_prop(nd, "configurable", .Bool(true))
-        return define_prop_non_throwing(mut vm, receiver, kv, .Object(nd))?
+        return set_data_prop_on_receiver(mut vm, receiver, kv, val)?
     }
     if own_desc is .Object(doid) {
         if vm.heap.has_prop(doid, "get") || vm.heap.has_prop(doid, "set") {
@@ -196,23 +169,32 @@ priv fn set_member_with_receiver(
         if !(vm.heap.get_own_prop(doid, "writable") ?? .Bool(false)).is_truthy(vm.heap) {
             return false
         }
-        if !is_js_object_like(receiver) { return false }
-        let existing = object_get_own_prop_descriptor(mut vm, receiver, kv)?
-        if existing is .Object(edoid) {
-            if vm.heap.has_prop(edoid, "get") || vm.heap.has_prop(edoid, "set") { return false }
-            if !(vm.heap.get_own_prop(edoid, "writable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
-            let vd = vm.heap.alloc_object()
-            vm.heap.set_prop(vd, "value", val)
-            return define_prop_non_throwing(mut vm, receiver, kv, .Object(vd))?
-        }
-        let nd = vm.heap.alloc_object()
-        vm.heap.set_prop(nd, "value", val)
-        vm.heap.set_prop(nd, "writable", .Bool(true))
-        vm.heap.set_prop(nd, "enumerable", .Bool(true))
-        vm.heap.set_prop(nd, "configurable", .Bool(true))
-        return define_prop_non_throwing(mut vm, receiver, kv, .Object(nd))?
+        return set_data_prop_on_receiver(mut vm, receiver, kv, val)?
     }
     false
+}
+
+priv fn set_data_prop_on_receiver(
+    mut vm: Vm,
+    receiver: Value,
+    kv: Value,
+    val: Value,
+) -> bool needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { return false }
+    let existing = object_get_own_prop_descriptor(mut vm, receiver, kv)?
+    if existing is .Object(edoid) {
+        if vm.heap.has_prop(edoid, "get") || vm.heap.has_prop(edoid, "set") { return false }
+        if !(vm.heap.get_own_prop(edoid, "writable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
+        let vd = vm.heap.alloc_object()
+        vm.heap.set_prop(vd, "value", val)
+        return define_prop_non_throwing(mut vm, receiver, kv, .Object(vd))?
+    }
+    let nd = vm.heap.alloc_object()
+    vm.heap.set_prop(nd, "value", val)
+    vm.heap.set_prop(nd, "writable", .Bool(true))
+    vm.heap.set_prop(nd, "enumerable", .Bool(true))
+    vm.heap.set_prop(nd, "configurable", .Bool(true))
+    define_prop_non_throwing(mut vm, receiver, kv, .Object(nd))?
 }
 
 priv fn proxy_get_prop(
@@ -544,17 +526,7 @@ priv fn prevent_extensions_value_vm(
             true
         }
         .Array(aid) => {
-            let aidx = aid.raw.to_u64()
-            vm.heap.materialize_arr_match_meta(aid)
-            let ep = match vm.heap.arrays[aidx].extra_props {
-                .Some(e) => e
-                .None => {
-                    let fresh = vm.heap.alloc_object_with_proto(.None)
-                    vm.heap.write_barrier_arr_nan(aidx, NanVal.from_obj(fresh))
-                    vm.heap.arrays[aidx].extra_props = .Some(fresh)
-                    fresh
-                }
-            }
+            let ep = array_ensure_extra_props(mut vm.heap, aid)
             vm.heap.objects[ep.raw.to_u64()].extensible = false
             true
         }
@@ -2030,6 +2002,20 @@ priv fn object_define_properties_impl(
     target
 }
 
+priv fn array_ensure_extra_props(mut heap: Heap, aid: ArrId) -> ObjId {
+    let aidx = aid.raw.to_u64()
+    heap.materialize_arr_match_meta(aid)
+    match heap.arrays[aidx].extra_props {
+        .Some(e) => e
+        .None => {
+            let fresh = heap.alloc_object_with_proto(.None)
+            heap.write_barrier_arr_nan(aidx, NanVal.from_obj(fresh))
+            heap.arrays[aidx].extra_props = .Some(fresh)
+            fresh
+        }
+    }
+}
+
 priv fn object_get_own_property_names_v2(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let target = if args.is_empty() { Value.Undefined } else { args[0] }
     require_object_coercible(mut vm, target, "Object.getOwnPropertyNames")?
@@ -2069,16 +2055,6 @@ priv fn object_get_own_property_names_v2(mut vm: Vm, args: Vec<Value>) -> Value 
                     if k != "length" && parse_canonical_array_index(k).is_none() {
                         items.push(.Str(vm.heap.alloc_str(k)))
                     }
-                }
-            }
-            .Array(vm.heap.alloc_array_with(move items))
-        }
-        .RegExp(rid) => {
-            let items: Vec<Value> = [.Str(vm.heap.alloc_str("lastIndex"))]
-            let ridx = rid.raw.to_u64()
-            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].extra_props is .Some(ep) {
-                for k in vm.heap.object_own_prop_names(ep) {
-                    if k != "lastIndex" { items.push(.Str(vm.heap.alloc_str(k))) }
                 }
             }
             .Array(vm.heap.alloc_array_with(move items))
