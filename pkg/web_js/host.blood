@@ -291,3 +291,175 @@ pub layer HostBridge.None: HostBridge {
         let _ = roots
     }
 }
+
+// ============================================================================
+// Zero-Park Host Ergonomics, Pinned Host Roots, & Expando Helpers
+//
+// Zero-park contract for embedders (`blood-web`, `js-cli`, `wasm_js`, etc.):
+// - Keep mutable host state in a `view std.sync.Mutex<HostState>` (or pure
+//   `HostRootId` slots on `Vm`) rather than parking/swapping `Vm` across calls.
+// - Pin long-lived JS values/callbacks directly in `Vm` via `vm.pin_host_root`
+//   (O(1) freelist-backed, traced by both minor nursery and full GC) or report
+//   them from `HostBridge.host_collect_gc_roots`.
+// - Use `try_primitive_to_string`, `try_primitive_to_number`, `try_primitive_to_i32`, and
+//   `to_boolean_value` on hot host/WebIDL paths to coerce primitives without
+//   re-entering JS or mutating `Vm`, falling back to `to_string_vm`/`to_number_vm`
+//   only when `.None` is returned (objects, symbols, BigInt-to-number).
+// ============================================================================
+
+/// Opaque handle to a pinned GC root stored directly inside `Vm.host_roots`.
+@derive(Copy, Eq, Hash)
+pub struct HostRootId {
+    pub raw: u32
+}
+
+/// Pin `val` directly in `Vm` with O(1) freelist slot reuse so it survives both
+/// minor nursery and full GC without `HostBridge.host_collect_gc_roots` overhead.
+pub fn Vm.pin_host_root(mut vm: Vm, val: Value) -> HostRootId {
+    vm.heap.write_barrier_root(val)
+    if (try vm.host_root_free.pop()) is .Ok(slot) {
+        vm.host_roots[slot.to_u64()] = .Some(val)
+        return HostRootId { raw: slot }
+    }
+    let idx = vm.host_roots.len().to_u32()
+    vm.host_roots.push(.Some(val))
+    HostRootId { raw: idx }
+}
+
+/// Unpin a previously pinned host root in O(1), returning its value and
+/// releasing the slot for reuse (safe no-op returning `.None` on double-unpin).
+pub fn Vm.unpin_host_root(mut vm: Vm, id: HostRootId) -> Option<Value> {
+    let idx = id.raw.to_u64()
+    if idx >= vm.host_roots.len() {
+        return .None
+    }
+    let prev = vm.host_roots[idx]
+    if prev.is_some() {
+        vm.host_roots[idx] = .None
+        vm.host_root_free.push(id.raw)
+    }
+    prev
+}
+
+/// Read a pinned host root value in O(1) without mutating `Vm`.
+pub fn Vm.get_host_root(vm: Vm, id: HostRootId) -> Option<Value> {
+    let idx = id.raw.to_u64()
+    if idx < vm.host_roots.len() {
+        vm.host_roots[idx]
+    } else {
+        .None
+    }
+}
+
+/// Replace the value stored in an active pinned host root slot in O(1).
+/// Returns `false` if `id` is out of bounds or unpinned.
+pub fn Vm.set_host_root(mut vm: Vm, id: HostRootId, val: Value) -> bool {
+    let idx = id.raw.to_u64()
+    if idx >= vm.host_roots.len() || vm.host_roots[idx].is_none() {
+        return false
+    }
+    vm.heap.write_barrier_root(val)
+    vm.host_roots[idx] = .Some(val)
+    true
+}
+
+/// Number of currently live pinned host roots on `vm`.
+pub fn Vm.host_root_count(vm: Vm) -> u64 {
+    vm.host_roots.len() - vm.host_root_free.len()
+}
+
+/// O(1) pure zero-park JS `ToString` fast path for primitives.
+/// Returns `.None` only for values that need JS `ToPrimitive`/`toString` or
+/// throw `TypeError` (`.Object`, `.Array`, `.Function`, `.Host`, `.Symbol`, etc.).
+pub fn try_primitive_to_string(vm: Vm, val: Value) -> Option<str> {
+    match val {
+        .Str(sid) => .Some(vm.heap.get_str(sid))
+        .Undefined | .Uninitialized => .Some("undefined")
+        .Null => .Some("null")
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Number(n) => .Some(format_js_number(n))
+        .BigInt(id) => .Some(vm.heap.bigint_to_str(id))
+        _ => .None
+    }
+}
+
+/// O(1) pure zero-park JS `ToNumber` fast path for non-throwing primitives.
+/// Returns `.None` for objects/arrays/functions/hosts (need `ToPrimitive`) and
+/// for `.Symbol`/`.BigInt` (which throw `TypeError` in JS `ToNumber`).
+pub fn try_primitive_to_number(vm: Vm, val: Value) -> Option<f64> {
+    match val {
+        .Number(n) => .Some(n)
+        .Undefined | .Uninitialized => .Some(std.f64.NAN)
+        .Null | .Bool(false) => .Some(0.0)
+        .Bool(true) => .Some(1.0)
+        .Str(sid) => .Some(str_to_js_number(vm.heap.get_str(sid)))
+        _ => .None
+    }
+}
+
+/// O(1) pure zero-park JS `ToInt32` fast path for non-throwing primitives.
+/// Returns `.None` whenever `try_primitive_to_number` returns `.None`.
+pub fn try_primitive_to_i32(vm: Vm, val: Value) -> Option<i32> {
+    match try_primitive_to_number(vm, val) {
+        .Some(n) => .Some(js_to_int32(n))
+        .None => .None
+    }
+}
+
+/// O(1) pure zero-park JS `ToBoolean` (ECMA-262 `ToBoolean` never invokes JS or throws).
+pub fn to_boolean_value(vm: Vm, val: Value) -> bool {
+    val.is_truthy(vm.heap)
+}
+
+/// Define or update an expando property on opaque host handle `(kind, id)`.
+/// Allocates the expando carrier lazily and maintains minor-GC write barriers.
+pub fn host_define_expando(mut vm: Vm, kind: HostKind, id: HostId, key: str, val: Value) {
+    let hk = HostKey { kind: kind, id: id }
+    let ep = match vm.host_extra_props.lookup(hk) {
+        .Some(existing) => existing
+        .None => {
+            let fresh = vm.heap.alloc_object_with_proto(.None)
+            vm.host_extra_props.insert(hk, fresh)
+            vm.heap.write_barrier_root(.Object(fresh))
+            fresh
+        }
+    }
+    vm.heap.set_prop(ep, key, val)
+}
+
+/// Look up an own expando property on opaque host handle `(kind, id)`.
+pub fn host_get_expando(vm: Vm, kind: HostKind, id: HostId, key: str) -> Option<Value> {
+    if vm.host_extra_props.lookup(HostKey { kind: kind, id: id }) is .Some(ep) {
+        return vm.heap.get_own_prop(ep, key)
+    }
+    .None
+}
+
+/// Drop all expando properties for opaque host handle `(kind, id)` so dead host
+/// handles do not retain carrier objects or values in `vm.host_extra_props`.
+pub fn host_clear_expandos(mut vm: Vm, kind: HostKind, id: HostId) {
+    let _ = vm.host_extra_props.remove(HostKey { kind: kind, id: id })
+}
+
+/// Lightweight value guard for toggling `vm.has_host` with `defer`:
+/// ```
+/// let guard = HostBridgeGuard.enter(mut vm)
+/// defer { guard.restore(mut vm) }
+/// ```
+@derive(Copy, Eq)
+pub struct HostBridgeGuard {
+    pub prev_has_host: bool
+}
+
+/// Enable `vm.has_host` and capture the previous state for later restoration.
+pub fn HostBridgeGuard.enter(mut vm: Vm) -> HostBridgeGuard {
+    let prev = vm.has_host
+    vm.has_host = true
+    HostBridgeGuard { prev_has_host: prev }
+}
+
+/// Restore `vm.has_host` to the value captured by `HostBridgeGuard.enter`.
+pub fn HostBridgeGuard.restore(g: HostBridgeGuard, mut vm: Vm) {
+    vm.has_host = g.prev_has_host
+}
+
