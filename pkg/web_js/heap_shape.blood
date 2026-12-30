@@ -110,33 +110,47 @@ priv fn heap_convert_obj_to_dict(mut h: Heap, obj: ObjId) -> u32 {
     } else {
         []
     }
+    let pm_opt: Option<std.SecureMap<str, PropMeta>> = if has_sf {
+        let existing = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16 {
+            h.obj_prop_meta.remove(obj.raw) ?? std.SecureMap.with_key(h.hash_key)
+        } else {
+            std.SecureMap.with_key(h.hash_key)
+        }
+        .Some(move existing)
+    } else {
+        .None
+    }
+    let pm_dirty = false
     for i in 0u64..nprops {
         let a_raw = h.shapes[sidx].prop_atoms[i]
         let v = if i < slen { h.obj_slot_nan(idx, i) } else { NAN_UNDEF }
         h.dict_arena[di].keys.push(a_raw)
         h.dict_arena[di].vals.push(v)
         h.dict_arena[di].index.insert(a_raw, i.to_u32())
-        h.dict_arena[di].live_count += 1u32
         if has_sf && i < sf_vec.len() {
             let f = sf_vec[i]
             if (f & 8u8) != 0u8 {
-                let kname = h.shapes[sidx].prop_names[i].clone()
-                let pm = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16 {
-                    h.obj_prop_meta.remove(obj.raw) ?? std.SecureMap.with_key(h.hash_key)
-                } else {
-                    std.SecureMap.with_key(h.hash_key)
+                if std.mem.take(mut pm_opt) is .Some(pm) {
+                    let kname = h.shapes[sidx].prop_names[i].clone()
+                    if !pm.contains_str(kname) {
+                        pm.insert(move kname, PropMeta {
+                            writable: (f & 1u8) != 0u8
+                            enumerable: (f & 2u8) != 0u8
+                            configurable: (f & 4u8) != 0u8
+                            is_accessor: false
+                        })
+                    }
+                    pm_opt = .Some(move pm)
+                    pm_dirty = true
                 }
-                if !pm.contains_str(kname) {
-                    pm.insert(move kname, PropMeta {
-                        writable: (f & 1u8) != 0u8
-                        enumerable: (f & 2u8) != 0u8
-                        configurable: (f & 4u8) != 0u8
-                        is_accessor: false
-                    })
-                }
-                h.obj_prop_meta.insert(obj.raw, move pm)
-                h.objects[idx].obj_flags |= OBJ_FLAG_HAS_PROP_META
             }
+        }
+    }
+    h.dict_arena[di].live_count = nprops.to_u32()
+    if move pm_opt is .Some(pm) {
+        if pm_dirty || (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16 {
+            h.obj_prop_meta.insert(obj.raw, move pm)
+            h.objects[idx].obj_flags |= OBJ_FLAG_HAS_PROP_META
         }
     }
     h.obj_clear_slots(idx)
@@ -202,49 +216,47 @@ priv fn heap_dict_delete_atom(mut h: Heap, obj: ObjId, atom: AtomId) -> bool {
     }
     let klen = h.dict_arena[di].keys.len()
     if klen > 64u64 && h.dict_arena[di].live_count.to_u64() * 2u64 < klen {
-        let new_keys: Vec<u32> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64() + 8u64)
-        let new_vals: Vec<NanVal> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64() + 8u64)
         h.dict_arena[di].index.clear()
+        let w: u64 = 0u64
         for i in 0u64..klen {
             let k = h.dict_arena[di].keys[i]
             if k != DICT_TOMBSTONE {
-                let np = new_keys.len().to_u32()
-                new_keys.push(k)
-                new_vals.push(h.dict_arena[di].vals[i])
-                h.dict_arena[di].index.insert(k, np)
+                if w != i {
+                    h.dict_arena[di].keys[w] = k
+                    h.dict_arena[di].vals[w] = h.dict_arena[di].vals[i]
+                }
+                h.dict_arena[di].index.insert(k, w.to_u32())
+                w += 1u64
             }
         }
-        h.dict_arena[di].keys = move new_keys
-        h.dict_arena[di].vals = move new_vals
+        h.dict_arena[di].keys.truncate(w)
+        h.dict_arena[di].vals.truncate(w)
     }
     true
 }
 
 pub fn Heap.alloc_shared_shape(mut h: Heap, keys: Vec<str>) -> ShapeId {
     heap_ensure_root_shape(mut h)
-    let use_map = keys.len() > 8u64
-    let atoms: Vec<u32> = Vec.with_capacity(keys.len())
+    let n = keys.len()
+    let atoms: Vec<u32> = Vec.with_capacity(n)
+    let plain_ok = true
     let json_ok = true
     let ascii_safe = true
-    let indices: Option<std.SecureMap<u32, u32>> = if use_map {
-        let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, keys.len() + 2)
-        for i in 0..keys.len() {
-            let a = h.intern_atom(keys[i])
-            atoms.push(a.raw)
-            m.insert(a.raw, i.to_u32())
-            let (_, k_json, k_ascii) = shape_key_flags(keys[i])
-            if !k_json { json_ok = false }
-            if !k_ascii { ascii_safe = false }
+    for i in 0..n {
+        let a = h.intern_atom(keys[i])
+        atoms.push(a.raw)
+        let (k_non_int, k_json, k_ascii) = shape_key_flags(keys[i])
+        if !(k_non_int && (k_json || keys[i] == "toJSON")) { plain_ok = false }
+        if !k_json { json_ok = false }
+        if !k_ascii { ascii_safe = false }
+    }
+    let indices: Option<std.SecureMap<u32, u32>> = if n > 8u64 {
+        let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, n + 2)
+        for i in 0..n {
+            m.insert(atoms[i], i.to_u32())
         }
         .Some(move m)
     } else {
-        for i in 0..keys.len() {
-            let a = h.intern_atom(keys[i])
-            atoms.push(a.raw)
-            let (_, k_json, k_ascii) = shape_key_flags(keys[i])
-            if !k_json { json_ok = false }
-            if !k_ascii { ascii_safe = false }
-        }
         .None
     }
     let id = ShapeId { raw: h.shapes.len().to_u32() }
@@ -252,6 +264,7 @@ pub fn Heap.alloc_shared_shape(mut h: Heap, keys: Vec<str>) -> ShapeId {
         prop_indices: move indices
         prop_atoms: move atoms
         prop_names: keys.clone()
+        plain_shape: plain_ok
         json_plain_ok: json_ok
         json_keys_ascii_safe: ascii_safe
         transitions: Map.new()
@@ -471,7 +484,21 @@ priv fn parse_canonical_array_index(s: str) -> Option<u32> {
     }
 }
 
-priv fn sort_own_string_keys(raw_keys: Vec<str>) -> Vec<str> {
+priv fn has_canonical_array_index_key(keys: Vec<str>) -> bool {
+    for k in keys {
+        if !k.is_empty() && k.byte(0) >= '0' && k.byte(0) <= '9' {
+            if parse_canonical_array_index(k).is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sort_own_string_keys(move raw_keys: Vec<str>) -> Vec<str> {
+    if !has_canonical_array_index_key(raw_keys) {
+        return move raw_keys
+    }
     let idx_keys: Vec<u32> = []
     let str_keys: Vec<str> = []
     for k in raw_keys {
@@ -481,7 +508,6 @@ priv fn sort_own_string_keys(raw_keys: Vec<str>) -> Vec<str> {
             str_keys.push(k.clone())
         }
     }
-    if idx_keys.is_empty() { return str_keys }
     idx_keys.sort()
     let out: Vec<str> = Vec.with_capacity(idx_keys.len() + str_keys.len())
     for idx in idx_keys {
@@ -497,13 +523,19 @@ priv fn sort_own_string_keys(raw_keys: Vec<str>) -> Vec<str> {
 pub fn Heap.ensure_shape_enum_keys(mut h: Heap, sid: ShapeId) {
     let sidx = sid.raw.to_u64()
     if sidx >= h.shapes.len() || h.shapes[sidx].enum_keys_built { return }
+    if h.shapes[sidx].plain_shape && !h.shapes[sidx].owned_shape {
+        h.shapes[sidx].enum_keys = h.shapes[sidx].prop_names.clone()
+        h.shapes[sidx].enum_atoms = h.shapes[sidx].prop_atoms.clone()
+        h.shapes[sidx].enum_keys_built = true
+        return
+    }
     let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
     for k in h.shapes[sidx].prop_names {
         if !k.starts_with("\0") {
             raw.push(k.clone())
         }
     }
-    h.shapes[sidx].enum_keys = sort_own_string_keys(raw)
+    h.shapes[sidx].enum_keys = sort_own_string_keys(move raw)
     h.shapes[sidx].enum_keys_built = true
 }
 
@@ -516,17 +548,25 @@ pub fn Heap.ensure_shape_enum_cache(mut h: Heap, sid: ShapeId) {
         h.ensure_shape_enum_keys(sid)
     }
     let n = h.shapes[sidx].enum_keys.len()
-    if h.shapes[sidx].enum_str_ids.len() == n { return }
-    let atoms: Vec<u32> = Vec.with_capacity(n)
+    if n == 0u64 || h.shapes[sidx].enum_str_ids.len() == n { return }
+    let atoms_ready = h.shapes[sidx].enum_atoms.len() == n
+    let ekeys = std.mem.take(mut h.shapes[sidx].enum_keys)
     let sids: Vec<StrId> = Vec.with_capacity(n)
-    for ki in 0u64..n {
-        let ks = h.shapes[sidx].enum_keys[ki].clone()
-        let atom = h.intern_atom(ks)
-        let str_id = h.alloc_str(ks)
-        atoms.push(atom.raw)
-        sids.push(str_id)
+    if atoms_ready {
+        for ki in 0u64..n {
+            sids.push(h.alloc_str(ekeys[ki]))
+        }
+    } else {
+        let atoms: Vec<u32> = Vec.with_capacity(n)
+        for ki in 0u64..n {
+            let atom = h.intern_atom(ekeys[ki])
+            let str_id = h.alloc_str(ekeys[ki])
+            atoms.push(atom.raw)
+            sids.push(str_id)
+        }
+        h.shapes[sidx].enum_atoms = move atoms
     }
-    h.shapes[sidx].enum_atoms = move atoms
+    h.shapes[sidx].enum_keys = move ekeys
     h.shapes[sidx].enum_str_ids = move sids
 }
 
@@ -634,7 +674,7 @@ priv fn Heap.dict_object_keys(h: Heap, obj_raw: u32, idx: u64) -> Vec<str> {
         if has_pm && h.dict_prop_hidden(obj_raw, k) { continue }
         raw.push(k.to_owned())
     }
-    sort_own_string_keys(raw)
+    sort_own_string_keys(move raw)
 }
 
 @inline(always)
@@ -676,13 +716,16 @@ pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {
         if h.shapes[sidx].enum_keys_built {
             return h.shapes[sidx].enum_keys.clone()
         }
+        if h.shapes[sidx].plain_shape && !h.shapes[sidx].owned_shape {
+            return h.shapes[sidx].prop_names.clone()
+        }
         let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
         for k in h.shapes[sidx].prop_names {
             if !k.starts_with("\0") { raw.push(k.clone()) }
         }
-        return sort_own_string_keys(raw)
+        return sort_own_string_keys(move raw)
     }
-    let raw: Vec<str> = []
+    let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
     let oflags = h.objects[idx].obj_flags
     let has_pm = (oflags & OBJ_FLAG_HAS_PROP_META) != 0u16
     let has_sf = (oflags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u16
@@ -693,7 +736,7 @@ pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {
             raw.push(k.clone())
         }
     }
-    sort_own_string_keys(raw)
+    sort_own_string_keys(move raw)
 }
 
 /// Fast borrowed view over cached enumerable keys when `obj` has no custom property descriptors.
@@ -710,10 +753,10 @@ pub fn Heap.object_enum_keys_view(h: Heap, obj: ObjId) -> Option<[str]> from { h
 }
 
 priv fn Heap.dict_own_prop_names(h: Heap, raw_oid: u32) -> Vec<str> {
-    let raw: Vec<str> = []
-    let .Some(did) = h.obj_dict_id.lookup(raw_oid) else { return raw }
+    let .Some(did) = h.obj_dict_id.lookup(raw_oid) else { return [] }
     let di = did.to_u64()
-    if di >= h.dict_arena.len() { return raw }
+    if di >= h.dict_arena.len() { return [] }
+    let raw: Vec<str> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64())
     for a_raw in h.dict_arena[di].keys {
         if a_raw == DICT_TOMBSTONE { continue }
         let k: view str = h.atom_to_str[a_raw.to_u64()]
@@ -721,7 +764,7 @@ priv fn Heap.dict_own_prop_names(h: Heap, raw_oid: u32) -> Vec<str> {
             raw.push(k.to_owned())
         }
     }
-    sort_own_string_keys(raw)
+    sort_own_string_keys(move raw)
 }
 
 pub fn Heap.object_own_prop_names(h: Heap, obj: ObjId) -> Vec<str> {
@@ -732,13 +775,16 @@ pub fn Heap.object_own_prop_names(h: Heap, obj: ObjId) -> Vec<str> {
     }
     let sidx = h.objects[idx].shape.raw.to_u64()
     if sidx >= h.shapes.len() { return [] }
-    let raw: Vec<str> = []
+    if h.shapes[sidx].plain_shape && !h.shapes[sidx].owned_shape {
+        return h.shapes[sidx].prop_names.clone()
+    }
+    let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
     for k in h.shapes[sidx].prop_names {
         if !k.starts_with("\0") {
             raw.push(k.clone())
         }
     }
-    sort_own_string_keys(raw)
+    sort_own_string_keys(move raw)
 }
 
 priv fn parse_sym_prop_key(k: view str) -> Option<SymId> {
@@ -774,6 +820,7 @@ pub fn Heap.object_own_prop_symbols(h: Heap, obj: ObjId) -> Vec<SymId> {
     }
     let sidx = h.objects[idx].shape.raw.to_u64()
     if sidx >= h.shapes.len() { return [] }
+    if h.shapes[sidx].plain_shape && !h.shapes[sidx].owned_shape { return [] }
     let out: Vec<SymId> = []
     for k in h.shapes[sidx].prop_names {
         if parse_sym_prop_key(k) is .Some(sym) {

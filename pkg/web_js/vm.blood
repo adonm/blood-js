@@ -38,12 +38,12 @@ priv enum Microtask {
 
 /// Enqueue a host-defined microtask (delivered via `HostBridge.host_run_microtask`).
 pub fn Vm.enqueue_host_microtask(mut vm: Vm, kind: u32, payload: u32) {
-    vm.microtasks.push(.Host { kind, payload })
+    microtask_ring_push(mut vm.microtasks, .Host { kind, payload })
 }
 
 /// Enqueue a JS callback value onto the microtask queue.
 pub fn Vm.enqueue_callback_microtask(mut vm: Vm, cb: Value) {
-    vm.microtasks.push(.Callback(cb))
+    microtask_ring_push(mut vm.microtasks, .Callback(cb))
 }
 
 priv struct AsyncFrame {
@@ -234,8 +234,7 @@ pub struct Vm {
     pub global_lex_env: EnvId
     pub call_depth: u32 = 0
     pub perf_calls: u64 = 0
-    priv microtasks: Vec<Microtask> = []
-    priv microtask_head: u64 = 0
+    priv microtasks: MicrotaskRing = MicrotaskRing {}
     priv performing_microtask_checkpoint: bool = false
     pub now_ms: u64 = 0
     priv async_frames: Vec<AsyncFrame> = []
@@ -661,22 +660,7 @@ priv fn collect_vm_queue_and_host_roots(
     for buf in vm.spread_buf {
         for v in buf { roots.push(v) }
     }
-    for mi in vm.microtask_head..vm.microtasks.len() {
-        match vm.microtasks[mi] {
-            .Callback(cb) => roots.push(cb)
-            .PromiseReactionJob { handler, settled_val, child, .. } => {
-                if handler is .Some(cb) { roots.push(cb) }
-                roots.push(settled_val)
-                roots.push(.Promise(child))
-            }
-            .ResumeAsync { value, .. } => roots.push(value)
-            .ResumeAsyncGen { gid, value, .. } => {
-                roots.push(.Generator(gid))
-                roots.push(value)
-            }
-            .Host { .. } => {}
-        }
-    }
+    microtask_ring_collect_gc_roots(vm.microtasks, mut roots)
     for f in vm.async_frames {
         if f.alive {
             roots.push(.Promise(f.promise))
@@ -845,7 +829,7 @@ pub fn box_primitive_object_in_realm(mut vm: Vm, v: Value, realm_global: Option<
 
 /// Return true if any microtasks are queued on this VM.
 pub fn Vm.has_pending_microtasks(vm: Vm) -> bool {
-    vm.microtask_head < vm.microtasks.len()
+    !microtask_ring_is_empty(vm.microtasks)
 }
 
 /// Configure the VM's IANA timezone name and JS `getTimezoneOffset()` offset (UTC - local, in minutes).

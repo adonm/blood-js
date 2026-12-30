@@ -12,7 +12,7 @@ priv fn enqueue_reaction(
 ) {
     match r.resume {
         .Frame(frame_id) => {
-            vm.microtasks.push(.ResumeAsync {
+            microtask_ring_push(mut vm.microtasks, .ResumeAsync {
                 frame_id
                 value: settled_val
                 is_throw: is_reject
@@ -20,7 +20,7 @@ priv fn enqueue_reaction(
             return
         }
         .Gen(gid) => {
-            vm.microtasks.push(.ResumeAsyncGen {
+            microtask_ring_push(mut vm.microtasks, .ResumeAsyncGen {
                 gid
                 value: settled_val
                 is_throw: is_reject
@@ -31,7 +31,7 @@ priv fn enqueue_reaction(
     }
     if r.child is .Some(child_pid) {
         let handler = if is_reject { r.on_rejected } else { r.on_fulfilled }
-        vm.microtasks.push(.PromiseReactionJob {
+        microtask_ring_push(mut vm.microtasks, .PromiseReactionJob {
             handler
             is_reject
             settled_val
@@ -93,7 +93,7 @@ priv fn enqueue_thenable_resolution(mut vm: Vm, pid: PromiseId, thenable: Value,
     vm.heap.set_prop(job_oid, "resolve", .Function(res_fn))
     vm.heap.set_prop(job_oid, "reject", .Function(rej_fn))
     let job_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THENABLE_JOB, "", .Some(.Object(job_oid)))
-    vm.microtasks.push(.Callback(.Function(job_fn)))
+    microtask_ring_push(mut vm.microtasks, .Callback(.Function(job_fn)))
 }
 
 pub fn resolve_promise(mut vm: Vm, pid: PromiseId, val: Value) {
@@ -868,23 +868,6 @@ pub fn Vm.drain_microtasks_standalone(mut vm: Vm) -> () fails { Error } {
     }
 }
 
-/// Pure ES microtask checkpoint loop; delegates `.Host` microtasks and post-checkpoint hooks via `HostBridge`.
-priv fn compact_microtask_queue(mut vm: Vm) {
-    if vm.microtask_head >= vm.microtasks.len() {
-        vm.microtasks.clear()
-        vm.microtask_head = 0
-        return
-    }
-    if vm.microtask_head >= 256 && vm.microtask_head * 2 >= vm.microtasks.len() {
-        let rem = vm.microtasks.len() - vm.microtask_head
-        for ci in 0..rem {
-            vm.microtasks[ci] = vm.microtasks[vm.microtask_head + ci]
-        }
-        vm.microtasks.truncate(rem)
-        vm.microtask_head = 0
-    }
-}
-
 priv fn can_fast_invoke_reaction_fn(mut vm: Vm, cfid: FnId) -> bool {
     if !vm.realm_by_env.is_empty() || vm.call_depth >= MAX_CALL_DEPTH { return false }
     let fidx = cfid.raw.to_u64()
@@ -1029,15 +1012,14 @@ priv fn run_resume_async_gen_microtask(
     }
 }
 
+/// Pure ES microtask checkpoint loop; delegates `.Host` microtasks and post-checkpoint hooks via `HostBridge`.
 pub fn drain_microtasks_es(mut vm: Vm) -> () needs { HostBridge } fails { Error } {
     let .Some(mt_guard) = microtask_checkpoint_try_enter(mut vm) else { return }
     defer { microtask_checkpoint_leave(move mt_guard, mut vm) }
-    while vm.microtask_head < vm.microtasks.len() {
+    while !microtask_ring_is_empty(vm.microtasks) {
         vm.instructions += 1
         if vm.instructions > vm.max_instructions { fail Error.FuelExhausted }
-        let task = vm.microtasks[vm.microtask_head]
-        vm.microtask_head += 1
-        compact_microtask_queue(mut vm)
+        let .Some(task) = microtask_ring_pop(mut vm.microtasks) else { break }
         let gc_scope = gc_root_scope_enter(vm)
         defer { gc_root_scope_leave(move gc_scope, mut vm) }
         match move task {
