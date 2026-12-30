@@ -6,6 +6,7 @@ namespace web_js
 pub fn Heap.promise_add_reaction(mut h: Heap, pid: PromiseId, r: PromiseReaction) {
     let idx = pid.raw.to_u64()
     if idx >= h.promises.len() || !h.promises[idx].alive { return }
+    gc_write_barrier_promise_reaction(mut h, idx, r)
     if h.promises[idx].reaction0.is_none() && h.promises[idx].reactions.is_empty() {
         h.promises[idx].reaction0 = .Some(r)
         return
@@ -16,6 +17,7 @@ pub fn Heap.promise_add_reaction(mut h: Heap, pid: PromiseId, r: PromiseReaction
 pub fn Heap.alloc_env_with_cap(mut h: Heap, parent: Option<EnvId>, cap: u64) -> EnvId {
     let id = EnvId { raw: h.envs.len().to_u32() }
     h.envs.push(Env { parent, bindings: Map.with_capacity(cap) })
+    if h.inc_gc_active { inc_note_alloc_env(mut h, id) }
     id
 }
 
@@ -87,7 +89,9 @@ pub fn heap_alloc_array_buffer_full(
             is_shared
             max_byte_length
         }
-        return BufferId { raw }
+        let bid = BufferId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .ArrayBuffer(bid)) }
+        return bid
     }
     let id = BufferId { raw: h.array_buffers.len().to_u32() }
     h.array_buffers.push(ArrayBufferData {
@@ -99,6 +103,7 @@ pub fn heap_alloc_array_buffer_full(
         is_shared
         max_byte_length
     })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .ArrayBuffer(id)) }
     id
 }
 
@@ -140,7 +145,9 @@ pub fn Heap.alloc_typed_array(
             extra_props: .None
             custom_proto: .None
         }
-        return Uint8ArrayId { raw }
+        let uid = Uint8ArrayId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Uint8Array(uid)) }
+        return uid
     }
     let id = Uint8ArrayId { raw: h.uint8_arrays.len().to_u32() }
     h.uint8_arrays.push(Uint8ArrayData {
@@ -153,6 +160,7 @@ pub fn Heap.alloc_typed_array(
         extra_props: .None
         custom_proto: .None
     })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Uint8Array(id)) }
     id
 }
 
@@ -236,7 +244,7 @@ priv fn Heap.reset_recycled_array_meta(mut h: Heap, i: u64, raw: u32, track_youn
 }
 
 pub fn Heap.alloc_array(mut h: Heap) -> ArrId {
-    let track_young = !h.building_builtins
+    let track_young = !h.building_builtins && !h.inc_gc_active
     if track_young {
         h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
     }
@@ -244,19 +252,23 @@ pub fn Heap.alloc_array(mut h: Heap) -> ArrId {
         let i = raw.to_u64()
         h.arrays[i].items.clear()
         h.reset_recycled_array_meta(i, raw, track_young)
-        return ArrId { raw }
+        let aid = ArrId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Array(aid)) }
+        return aid
     }
     let id = ArrId { raw: h.arrays.len().to_u32() }
     let init_flags: u8 = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
     h.arrays.push(Array { items: [], arr_flags: init_flags })
     if h.building_builtins {
         h.nursery_base_arrays = h.arrays.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .Array(id))
     }
     id
 }
 
 pub fn Heap.alloc_array_with_nan(mut h: Heap, move items: Vec<NanVal>) -> ArrId {
-    let track_young = !h.building_builtins
+    let track_young = !h.building_builtins && !h.inc_gc_active
     if track_young {
         h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
     }
@@ -264,13 +276,17 @@ pub fn Heap.alloc_array_with_nan(mut h: Heap, move items: Vec<NanVal>) -> ArrId 
         let i = raw.to_u64()
         h.arrays[i].items = move items
         h.reset_recycled_array_meta(i, raw, track_young)
-        return ArrId { raw }
+        let aid = ArrId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Array(aid)) }
+        return aid
     }
     let id = ArrId { raw: h.arrays.len().to_u32() }
     let init_flags: u8 = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
     h.arrays.push(Array { items: move items, arr_flags: init_flags })
     if h.building_builtins {
         h.nursery_base_arrays = h.arrays.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .Array(id))
     }
     id
 }
@@ -647,10 +663,13 @@ pub fn Heap.alloc_env(mut h: Heap, parent: Option<EnvId>) -> EnvId {
         h.envs[i].bindings.clear()
         h.envs[i].lexical_bindings.clear()
         h.env_epoch = h.env_epoch.wrapping_add(1u32)
-        return EnvId { raw }
+        let eid = EnvId { raw }
+        if h.inc_gc_active { inc_note_alloc_env(mut h, eid) }
+        return eid
     }
     let id = EnvId { raw: h.envs.len().to_u32() }
     h.envs.push(Env { parent })
+    if h.inc_gc_active { inc_note_alloc_env(mut h, id) }
     id
 }
 
@@ -804,10 +823,13 @@ pub fn Heap.env_set(mut h: Heap, env: EnvId, name: str, val: Value) -> bool {
 pub fn Heap.alloc_fn(mut h: Heap, move params: Vec<str>, move body: Vec<StmtId>) -> FnId {
     if h.free_functions.try_pop() is .Some(raw) {
         h.functions[raw.to_u64()] = Function { params: move params, body: move body }
-        return FnId { raw }
+        let fid = FnId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(fid)) }
+        return fid
     }
     let id = FnId { raw: h.functions.len().to_u32() }
     h.functions.push(Function { params: move params, body: move body })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(id)) }
     id
 }
 
@@ -850,7 +872,9 @@ priv fn heap_alloc_closure_full(
             is_async
             is_generator
         }
-        return FnId { raw }
+        let fid = FnId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(fid)) }
+        return fid
     }
     let id = FnId { raw: h.functions.len().to_u32() }
     h.functions.push(Function {
@@ -861,6 +885,7 @@ priv fn heap_alloc_closure_full(
         is_async
         is_generator
     })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(id)) }
     id
 }
 
@@ -897,7 +922,9 @@ priv fn heap_alloc_bound_native_fn_opt(
             is_constructor: is_ctor
             promise_gen: pgen
         }
-        return FnId { raw }
+        let fid = FnId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(fid)) }
+        return fid
     }
     let id = FnId { raw: h.functions.len().to_u32() }
     h.functions.push(Function {
@@ -907,6 +934,7 @@ priv fn heap_alloc_bound_native_fn_opt(
         is_constructor: is_ctor
         promise_gen: pgen
     })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Function(id)) }
     id
 }
 
@@ -1038,12 +1066,28 @@ pub fn Heap.ensure_fn_prototype(mut h: Heap, fid: FnId) -> ObjId {
 }
 
 pub fn Heap.alloc_promise(mut h: Heap) -> PromiseId {
+    let track_young = !h.building_builtins && !h.inc_gc_active
+    if track_young {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let flags: u8 = if track_young { PROMISE_FLAG_IN_NURSERY } else { PROMISE_FLAG_OLD_MARK }
     if h.free_promises.try_pop() is .Some(raw) {
-        h.promises[raw.to_u64()] = Promise {}
-        return PromiseId { raw }
+        h.promises[raw.to_u64()] = Promise { promise_flags: flags }
+        let pid = PromiseId { raw }
+        if track_young {
+            h.nursery_recycled_promises.push(raw)
+        } else if h.inc_gc_active {
+            inc_note_alloc_val(mut h, .Promise(pid))
+        }
+        return pid
     }
     let id = PromiseId { raw: h.promises.len().to_u32() }
-    h.promises.push(Promise {})
+    h.promises.push(Promise { promise_flags: flags })
+    if h.building_builtins {
+        h.nursery_base_promises = h.promises.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .Promise(id))
+    }
     id
 }
 
@@ -1104,6 +1148,11 @@ pub fn Heap.alloc_regexp_pooled(
     use_bt: bool,
     fast_kind: u8,
 ) -> RegExpId {
+    let track_young = !h.building_builtins && !h.inc_gc_active
+    if track_young {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let re_flags: u8 = if track_young { REGEXP_FLAG_IN_NURSERY } else { REGEXP_FLAG_OLD_MARK }
     let has_named_groups = pattern.contains("(?<")
     if h.free_regexps.try_pop() is .Some(raw) {
         h.regexps[raw.to_u64()] = RegExp {
@@ -1116,8 +1165,15 @@ pub fn Heap.alloc_regexp_pooled(
             has_named_groups
             use_bt
             fast_kind
+            regexp_flags: re_flags
         }
-        return RegExpId { raw }
+        let rid = RegExpId { raw }
+        if track_young {
+            h.nursery_recycled_regexps.push(raw)
+        } else if h.inc_gc_active {
+            inc_note_alloc_val(mut h, .RegExp(rid))
+        }
+        return rid
     }
     let id = RegExpId { raw: h.regexps.len().to_u32() }
     h.regexps.push(RegExp {
@@ -1130,7 +1186,13 @@ pub fn Heap.alloc_regexp_pooled(
         has_named_groups
         use_bt
         fast_kind
+        regexp_flags: re_flags
     })
+    if h.building_builtins {
+        h.nursery_base_regexps = h.regexps.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .RegExp(id))
+    }
     id
 }
 
@@ -1169,36 +1231,70 @@ pub fn Heap.alloc_regexp_bt(
 }
 
 pub fn Heap.alloc_map(mut h: Heap) -> MapId {
+    let track_young = !h.building_builtins && !h.inc_gc_active
+    if track_young {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let flags: u8 = if track_young { MAP_FLAG_IN_NURSERY } else { MAP_FLAG_OLD_MARK }
     if h.free_maps.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.maps[i].alive = true
-        h.maps[i].entries = []
+        h.maps[i].entries.clear()
         h.maps[i].live_count = 0
         h.maps[i].custom_proto = .None
-        h.maps[i].key_index = std.SecureMap.with_key(h.hash_key)
+        h.maps[i].key_index.clear()
         h.maps[i].index_built = false
         h.maps[i].has_collision = false
-        return MapId { raw }
+        h.maps[i].map_flags = flags
+        let mid = MapId { raw }
+        if track_young {
+            h.nursery_recycled_maps.push(raw)
+        } else if h.inc_gc_active {
+            inc_note_alloc_val(mut h, .Map(mid))
+        }
+        return mid
     }
     let id = MapId { raw: h.maps.len().to_u32() }
-    h.maps.push(ValueMap { key_index: std.SecureMap.with_key(h.hash_key) })
+    h.maps.push(ValueMap { key_index: std.SecureMap.with_key(h.hash_key), map_flags: flags })
+    if h.building_builtins {
+        h.nursery_base_maps = h.maps.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .Map(id))
+    }
     id
 }
 
 pub fn Heap.alloc_set(mut h: Heap) -> SetId {
+    let track_young = !h.building_builtins && !h.inc_gc_active
+    if track_young {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let flags: u8 = if track_young { SET_FLAG_IN_NURSERY } else { SET_FLAG_OLD_MARK }
     if h.free_sets.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.sets[i].alive = true
-        h.sets[i].items = []
+        h.sets[i].items.clear()
         h.sets[i].live_count = 0
         h.sets[i].custom_proto = .None
-        h.sets[i].key_index = std.SecureMap.with_key(h.hash_key)
+        h.sets[i].key_index.clear()
         h.sets[i].index_built = false
         h.sets[i].has_collision = false
-        return SetId { raw }
+        h.sets[i].set_flags = flags
+        let sid = SetId { raw }
+        if track_young {
+            h.nursery_recycled_sets.push(raw)
+        } else if h.inc_gc_active {
+            inc_note_alloc_val(mut h, .Set(sid))
+        }
+        return sid
     }
     let id = SetId { raw: h.sets.len().to_u32() }
-    h.sets.push(ValueSet { key_index: std.SecureMap.with_key(h.hash_key) })
+    h.sets.push(ValueSet { key_index: std.SecureMap.with_key(h.hash_key), set_flags: flags })
+    if h.building_builtins {
+        h.nursery_base_sets = h.sets.len().to_u32()
+    } else if h.inc_gc_active {
+        inc_note_alloc_val(mut h, .Set(id))
+    }
     id
 }
 
@@ -1698,10 +1794,15 @@ pub fn Heap.alloc_weak_map(mut h: Heap) -> WeakMapId {
         let i = raw.to_u64()
         h.weak_maps[i].alive = true
         h.weak_maps[i].entries = []
-        return WeakMapId { raw }
+        h.weak_maps[i].custom_proto = .None
+        h.weak_maps[i].wmap_flags = 0u8
+        let wmid = WeakMapId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .WeakMap(wmid)) }
+        return wmid
     }
     let id = WeakMapId { raw: h.weak_maps.len().to_u32() }
     h.weak_maps.push(WeakMapData {})
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .WeakMap(id)) }
     id
 }
 
@@ -1710,10 +1811,15 @@ pub fn Heap.alloc_weak_set(mut h: Heap) -> WeakSetId {
         let i = raw.to_u64()
         h.weak_sets[i].alive = true
         h.weak_sets[i].items = []
-        return WeakSetId { raw }
+        h.weak_sets[i].custom_proto = .None
+        h.weak_sets[i].wset_flags = 0u8
+        let wsid = WeakSetId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .WeakSet(wsid)) }
+        return wsid
     }
     let id = WeakSetId { raw: h.weak_sets.len().to_u32() }
     h.weak_sets.push(WeakSetData {})
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .WeakSet(id)) }
     id
 }
 
@@ -1733,7 +1839,9 @@ pub fn Heap.alloc_generator(
             cur_env
             fn_env
         }
-        return GeneratorId { raw }
+        let gid = GeneratorId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Generator(gid)) }
+        return gid
     }
     let id = GeneratorId { raw: h.generators.len().to_u32() }
     h.generators.push(GeneratorData {
@@ -1744,6 +1852,7 @@ pub fn Heap.alloc_generator(
         cur_env
         fn_env
     })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Generator(id)) }
     id
 }
 
@@ -1764,10 +1873,13 @@ pub fn Heap.alloc_bigint_val(mut h: Heap, move val: std.bigint.BigInt) -> BigInt
         let i = raw.to_u64()
         h.bigints[i].alive = true
         h.bigints[i].val = move val
-        return BigIntId { raw }
+        let bid = BigIntId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .BigInt(bid)) }
+        return bid
     }
     let id = BigIntId { raw: h.bigints.len().to_u32() }
     h.bigints.push(BigIntData { val: move val })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .BigInt(id)) }
     id
 }
 
@@ -1823,9 +1935,12 @@ pub fn Heap.alloc_proxy(mut h: Heap, target: Value, handler: Value) -> ProxyId {
     if h.free_proxies.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.proxies[i] = ProxyData { alive: true, target, handler, revoked: false, is_callable }
-        return ProxyId { raw }
+        let pid = ProxyId { raw }
+        if h.inc_gc_active { inc_note_alloc_val(mut h, .Proxy(pid)) }
+        return pid
     }
     let id = ProxyId { raw: h.proxies.len().to_u32() }
     h.proxies.push(ProxyData { alive: true, target, handler, revoked: false, is_callable })
+    if h.inc_gc_active { inc_note_alloc_val(mut h, .Proxy(id)) }
     id
 }
