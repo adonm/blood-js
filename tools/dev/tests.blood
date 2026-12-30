@@ -2,7 +2,7 @@ namespace dev
 
 test "usage_text documents all commands" {
     let u = usage_text()
-    for cmd in ["fetch", "check", "lint", "test-fast", "test-budget", "test-native", "test-aot", "test-all", "audit-safety", "quality", "quality-baseline", "worktree", "worktree-clean", "bench-build", "bench", "bench-all", "verify", "test262", "--pgo", "--single", "--single-pgo", "--lto"] {
+    for cmd in ["fetch", "check", "lint", "test-fast", "test-budget", "test-native", "test-aot", "test-all", "wasm32-build", "audit-safety", "quality", "quality-baseline", "worktree", "worktree-clean", "bench-build", "bench", "bench-all", "verify", "test262", "--pgo", "--single", "--single-pgo", "--lto"] {
         assert(u.contains(cmd))
     }
 }
@@ -11,12 +11,13 @@ test "package groups partition pure VM and native/AOT packages" {
     let pure = pure_pkgs()
     let vm = vm_pkgs()
     let io = io_pkgs()
-    assert(pure.len() == 4u64)
+    assert(pure.len() == 5u64)
     assert(pure.contains("pkg/web_js"))
     assert(pure.contains("pkg/wasm"))
     assert(pure.contains("pkg/wasm_js"))
     assert(pure.contains("pkg/js_aot_core"))
-    assert(vm.len() == 4u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm") && vm.contains("pkg/wasm_js") && vm.contains("pkg/js_aot_core"))
+    assert(pure.contains("pkg/web_js_wasm32"))
+    assert(vm.len() == 5u64 && vm.contains("pkg/web_js") && vm.contains("pkg/wasm") && vm.contains("pkg/wasm_js") && vm.contains("pkg/js_aot_core") && vm.contains("pkg/web_js_wasm32"))
     assert(io.len() == 2u64 && io.contains("pkg/js_aot_dl") && io.contains("pkg/js_blood_aot"))
 }
 
@@ -67,6 +68,7 @@ test "test lane argument builders skip slow AOT and forward extra args" {
     assert(slow_aot.contains("--tag"))
     assert(slow_aot.contains("slow-aot"))
     assert(slow_aot.contains("pkg/wasm"))
+    assert(slow_aot.contains("pkg/web_js_wasm32"))
     assert(slow_aot.contains("tools/js-bench"))
 }
 
@@ -377,9 +379,36 @@ Package {
 """)
     let r_aot_bad_caps = evaluate_package_policy("pkg/js_blood_aot", m_aot_bad_caps, 3u64, 5000u64, [], [])
     assert(!r_aot_bad_caps.passed)
+
+    let m_wasm32_ok = parse_package_manifest("""
+Package {
+    name: "web_js_wasm32"
+    caps: []
+    ffi: Ffi {
+        symbols: ["js_session_new", "js_eval_input"]
+    }
+}
+""")
+    let r_wasm32_ok = evaluate_package_policy("pkg/web_js_wasm32", m_wasm32_ok, 2u64, 300u64, [], [])
+    assert(r_wasm32_ok.passed)
+    assert(r_wasm32_ok.note == "wasm32 exports only")
+
+    let m_wasm32_c = parse_package_manifest("""
+Package {
+    name: "web_js_wasm32"
+    caps: []
+    ffi: Ffi {
+        symbols: ["js_eval_input"]
+        common: Link { c_sources: ["c/shim.c"] }
+    }
+}
+""")
+    assert(!evaluate_package_policy("pkg/web_js_wasm32", m_wasm32_c, 2u64, 300u64, [], []).passed)
+    assert(!evaluate_package_policy("pkg/web_js_wasm32", m_wasm32_ok, 2u64, 300u64, [], ["lib.blood:10"]).passed)
+    assert(!evaluate_package_policy("pkg/web_js_wasm32", m_wasm32_ok, 2u64, 300u64, ["lib.blood:20"], []).passed)
 }
 
-test "audit-safety: live workspace passes with 4 pure packages, zero-FFI driver, and single js_aot_dl leaf" {
+test "audit-safety: live workspace passes with 5 pure packages, zero-FFI driver, and single js_aot_dl leaf" {
     provide { std.sys.SystemFs } {
         let root = resolve_workspace_root()
         let rep = match audit_workspace(root) {
@@ -390,8 +419,8 @@ test "audit-safety: live workspace passes with 4 pure packages, zero-FFI driver,
             }
         }
         assert(rep.ok)
-        assert(rep.total_packages == 6u64)
-        assert(rep.pure_packages == 4u64)
+        assert(rep.total_packages == 7u64)
+        assert(rep.pure_packages == 5u64)
         assert(rep.total_unsafe == 0u64)
         assert(rep.total_extern == 1u64)
 
@@ -400,15 +429,17 @@ test "audit-safety: live workspace passes with 4 pure packages, zero-FFI driver,
         assert(table.contains("pkg/wasm"))
         assert(table.contains("pkg/wasm_js"))
         assert(table.contains("pkg/js_aot_core"))
+        assert(table.contains("pkg/web_js_wasm32"))
         assert(table.contains("pkg/js_aot_dl"))
         assert(table.contains("pkg/js_blood_aot"))
         assert(table.contains("PASS"))
         assert(table.contains("dl_loader only"))
         assert(table.contains("zero FFI"))
+        assert(table.contains("wasm32 exports only"))
 
         let json_str = audit_report_to_json(rep)
-        assert(json_str.contains("\"total_packages\": 6"))
-        assert(json_str.contains("\"pure_packages\": 4"))
+        assert(json_str.contains("\"total_packages\": 7"))
+        assert(json_str.contains("\"pure_packages\": 5"))
         assert(json_str.contains("\"total_unsafe\": 0"))
     }
 }
@@ -641,6 +672,38 @@ test "dispatch routes test lanes and verify under fake Process, MemFs, Env, Cloc
 
         assert(dispatch(["test-all"]) == 0u8)
         assert(RecordedCmdControl.take_cmds().len() == 5u64)
+
+        // Test wasm32-build arg parser and dispatch routing
+        let .Ok(w_def) = parse_wasm32_build_args([]) else {
+            assert(false)
+            return
+        }
+        assert(w_def.mode == "release" && w_def.portable && !w_def.help)
+        let .Ok(w_optz) = parse_wasm32_build_args(["--opt-z", "--simd", "-o", "/tmp/out.wasm"]) else {
+            assert(false)
+            return
+        }
+        assert(w_optz.mode == "opt-z" && !w_optz.portable && w_optz.out_path == "/tmp/out.wasm")
+        assert(parse_wasm32_build_args(["--bogus"]).is_err())
+        assert(parse_wasm32_build_args(["-o"]).is_err())
+        let w_args = build_wasm32_cdylib_args("release", "/tmp/out.wasm")
+        assert(w_args.contains("--target") && w_args.contains("wasm32-unknown-unknown") && w_args.contains("cdylib"))
+
+        let wasm32_dir = std.path.join(root, "pkg/web_js_wasm32")
+        assert((try std.sys.Fs.make_dir_all(wasm32_dir)).is_ok())
+        assert((try std.sys.write_text(
+            std.path.join(wasm32_dir, "package.blood"),
+            "Package {\n    name: \"web_js_wasm32\"\n    caps: []\n    ffi: Ffi { symbols: [\"js_eval_input\"] }\n}\n",
+        )).is_ok())
+        assert((try std.sys.write_text(
+            std.path.join(wasm32_dir, "lib.blood"),
+            "namespace web_js_wasm32\npub fn ok() -> bool { true }\n",
+        )).is_ok())
+        assert(dispatch(["wasm32-build", "--release"]) == 0u8)
+        let wasm_cmds = RecordedCmdControl.take_cmds()
+        assert(wasm_cmds.len() == 1u64)
+        assert(wasm_cmds[0].args.contains("wasm32-unknown-unknown"))
+        assert(wasm_cmds[0].args.contains("cdylib"))
 
         assert(dispatch(["verify"]) == 0u8)
         let verify_cmds = RecordedCmdControl.take_cmds()
