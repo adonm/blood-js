@@ -5,7 +5,7 @@ namespace js_blood_aot
 // ============================================================================
 
 /// Compiler ABI & codegen version salt folded into every content-addressed cache key.
-pub const TIER2_CACHE_VERSION: str = "blood-0.0.26-tier2-v5"
+pub const TIER2_CACHE_VERSION: str = "blood-0.0.26-tier2-v6"
 
 /// Fixed package name used inside the persistent pre-warmed Tier-2 workspace so
 /// `package.blood` stays immutable and Blood reuses its full std-store cache.
@@ -31,6 +31,10 @@ pub struct CacheConfig {
     /// Reuse a persistent `$cache_dir/blood-db` + `$cache_dir/t2-workspace` across compiles.
     pub use_persistent_db: bool = true
     pub blood_bin: str = "blood"
+    /// Isolated worker slot index (`0` = primary shared persistent DB; `1..N` = concurrent worker slots).
+    pub worker_slot: u32 = 0u32
+    /// Monotonic build sequence folded into temporary artifact paths for race-free atomic renames.
+    pub build_seq: u64 = 0u64
 }
 
 /// Result of compiling or reusing a cached Tier-2 `cdylib` artifact.
@@ -281,12 +285,20 @@ priv fn write_text_if_changed(path: str, text: str) needs { std.sys.Fs } fails {
     write_text_file(path, text)?
 }
 
-priv fn persistent_ws_dir(cache_dir: str) -> str {
-    std.path.join(cache_dir, "t2-workspace")
+priv fn persistent_ws_dir_slot(cache_dir: str, worker_slot: u32) -> str {
+    if worker_slot == 0u32 {
+        std.path.join(cache_dir, "t2-workspace")
+    } else {
+        std.path.join(cache_dir, "t2-workspace-w$worker_slot")
+    }
 }
 
-priv fn persistent_db_dir(cache_dir: str) -> str {
-    std.path.join(cache_dir, "blood-db")
+priv fn persistent_db_dir_slot(cache_dir: str, worker_slot: u32) -> str {
+    if worker_slot == 0u32 {
+        std.path.join(cache_dir, "blood-db")
+    } else {
+        std.path.join(cache_dir, "blood-db-w$worker_slot")
+    }
 }
 
 /// Pre-warm the persistent Tier-2 compiler cache DB (`$cache_dir/blood-db`) once at
@@ -296,8 +308,8 @@ pub fn prewarm_tier2_cache(
     config: CacheConfig,
 ) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
     let t0 = std.perf.now_ns()
-    let ws_dir = persistent_ws_dir(config.cache_dir)
-    let db_dir = persistent_db_dir(config.cache_dir)
+    let ws_dir = persistent_ws_dir_slot(config.cache_dir, config.worker_slot)
+    let db_dir = persistent_db_dir_slot(config.cache_dir, config.worker_slot)
     std.sys.Fs.make_dir_all(ws_dir) catch {
         std.sys.IoError { kind, .. } => {
             fail .IoFailed { op: "make_dir_all $ws_dir", detail: kind.message() }
@@ -437,15 +449,17 @@ priv fn compile_emitted_cdylib(
 
     let pid = std.sys.Process.pid()
     let stamp = std.perf.now_ns()
+    let wslot = config.worker_slot
+    let bseq = config.build_seq
     let build_dir = if config.use_persistent_db {
-        persistent_ws_dir(config.cache_dir)
+        persistent_ws_dir_slot(config.cache_dir, wslot)
     } else {
-        std.path.join(config.cache_dir, ".build-${slice_prefix(key, 12u64)}-$pid-$stamp")
+        std.path.join(config.cache_dir, ".build-${slice_prefix(key, 12u64)}-$pid-w$wslot-$bseq-$stamp")
     }
     let store_dir = if config.use_persistent_db {
-        persistent_db_dir(config.cache_dir)
+        persistent_db_dir_slot(config.cache_dir, wslot)
     } else {
-        std.path.join(config.cache_dir, ".store-${slice_prefix(key, 12u64)}-$pid-$stamp")
+        std.path.join(config.cache_dir, ".store-${slice_prefix(key, 12u64)}-$pid-w$wslot-$bseq-$stamp")
     }
 
     std.sys.Fs.make_dir_all(build_dir) catch {
@@ -485,7 +499,7 @@ priv fn compile_emitted_cdylib(
         lint_passed = true
     }
 
-    let tmp_so = std.path.join(config.cache_dir, ".tmp-$so_name.$pid.$stamp")
+    let tmp_so = std.path.join(config.cache_dir, ".tmp-$so_name.$pid.w$wslot.$bseq.$stamp")
     let build_args: Vec<str> = [
         "build",
         emitted.pkg_name.clone(),

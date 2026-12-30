@@ -104,7 +104,9 @@ pub fn find_enclosing_loops_at_pc(rc: web_js.RegChunk, pc: u64) -> Vec<(u64, u64
     out
 }
 
-pub fn lower_live_reg_loop(
+/// Attempt specialized fast-path OSR loop lowering (PureReg, ObjArray, TypedArray SIMD,
+/// ProtoMethod, DenseArray, MapSet, CharCodeScan, StrConcat) without falling through to general SSA.
+pub fn lower_specialized_reg_loop(
     vm: web_js.Vm,
     sess: web_js.RegSession,
     cid: u64,
@@ -126,7 +128,20 @@ pub fn lower_live_reg_loop(
     if try_lower_dense_array_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
     if try_lower_map_set_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
     if try_lower_charcode_scan_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
-    if try_lower_str_concat_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    try_lower_str_concat_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc)
+}
+
+pub fn lower_live_reg_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    if lower_specialized_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) {
+        return .Some(p)
+    }
     try_lower_general_ssa_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc)
 }
 
@@ -150,21 +165,19 @@ priv struct GeneralSsaLoopScan {
 }
 
 priv fn scan_general_ssa_loop_op(
-    vm: web_js.Vm,
+    snap: ChunkCompileSnapshot,
     rc: web_js.RegChunk,
-    ch: web_js.Chunk,
-    header_pc: u64,
-    exit_pc: u64,
     op: web_js.RegOp,
     mut st: GeneralSsaLoopScan,
 ) -> bool {
     reg_op_io_regs(op, mut st.reads, mut st.writes)
     if is_general_ssa_core_op(op) { return true }
     if reg_op_branch_target(op, true, true) is .Some(tu) {
-        return tu >= header_pc && tu <= exit_pc
+        return tu <= rc.ops.len()
     }
     match op {
-        .NewObjectR(_) | .SetPropR(_, _, _, _) | .GetElemR(_, _, _) => true
+        .NewObjectR(_) | .SetPropInitR(_, _, _, _) | .SetPropR(_, _, _, _) | .GetElemR(_, _, _)
+        | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) => true
         .Move(d, s) => {
             move_math_reg_tracking(d.to_u32(), s.to_u32(), mut st.math_regs, mut st.math_method_regs)
             true
@@ -174,8 +187,8 @@ priv fn scan_general_ssa_loop_op(
             let ou_is_math = st.math_regs.contains(obj_r.to_u32())
             let _ = st.math_regs.remove(du)
             let _ = st.math_method_regs.remove(du)
-            if ou_is_math && ni.to_u64() < ch.names.len() {
-                st.math_method_regs.insert(du, ch.names[ni.to_u64()].clone())
+            if ou_is_math && ni.to_u64() < snap.names.len() {
+                st.math_method_regs.insert(du, snap.names[ni.to_u64()].clone())
             }
             true
         }
@@ -183,7 +196,7 @@ priv fn scan_general_ssa_loop_op(
             let du = dst.to_u32()
             let _ = st.math_regs.remove(du)
             let _ = st.math_method_regs.remove(du)
-            if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "Math" {
+            if ni.to_u64() < snap.names.len() && snap.names[ni.to_u64()] == "Math" {
                 st.math_regs.insert(du)
                 st.uses_math = true
             } else {
@@ -196,7 +209,9 @@ priv fn scan_general_ssa_loop_op(
             true
         }
         .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
-            check_general_ssa_math_call(vm, ch, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used)
+            check_snapshot_ssa_math_call(
+                snap.feedback, snap.names, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used,
+            )
         }
         .SetVarR(ni, _, _, _) => {
             if !st.seen_env_names.contains(ni) {
@@ -238,61 +253,57 @@ priv struct GeneralSsaLoopHints {
     seen_bufs: Set<u32>
 }
 
-priv fn try_alloc_ssa_f64_array(
-    vm: web_js.Vm,
-    uid: web_js.Uint8ArrayId,
+priv fn try_alloc_ssa_f64_buf(
+    buf_id: u32,
+    len: u32,
     mut h: GeneralSsaLoopHints,
 ) -> Option<(u32, u32)> {
-    let .Some(meta) = vm.typed_array_meta(uid) else { return .None }
-    if meta.kind != .Float64 || meta.length == 0u64 || meta.length > 1_048_576u64 { return .None }
-    if h.seen_bufs.contains(meta.buffer.raw) { return .None }
-    h.seen_bufs.insert(meta.buffer.raw)
+    if len == 0u32 || len > 1_048_576u32 || h.seen_bufs.contains(buf_id) { return .None }
+    h.seen_bufs.insert(buf_id)
     let bo = h.next_f64_base
-    let ln = meta.length.to_u32()
-    h.next_f64_base += ln
-    .Some((bo, ln))
+    h.next_f64_base += len
+    .Some((bo, len))
 }
 
-priv fn promote_ssa_loop_env_vars(
-    vm: web_js.Vm,
-    sess: web_js.RegSession,
-    ch: web_js.Chunk,
+priv fn promote_ssa_loop_env_vars_snapshot(
+    fb: IcFeedbackSnapshot,
     st: GeneralSsaLoopScan,
     mut h: GeneralSsaLoopHints,
 ) -> bool {
     for ni in st.env_name_ids {
-        let niu = ni.to_u64()
-        if niu >= ch.names.len() { return false }
-        let vn = ch.names[niu]
-        let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vn) else { return false }
-        if nv.is_uint8_array() {
-            let .Some((bo, ln)) = try_alloc_ssa_f64_array(vm, nv.as_uint8_array(), mut h) else { return false }
-            h.env_f64_vars.insert(ni, (bo, ln))
-            h.f64_vars.push((vn.clone(), ln, bo, st.f64_written_env_names.contains(ni)))
-        } else if nv.is_smi() || nv.is_number() {
-            let sr = h.next_shadow_reg
-            h.next_shadow_reg += 1u32
-            h.env_var_regs.insert(ni, sr)
-            h.env_i32_vars.push((vn.clone(), sr))
-            if nv.is_smi() {
+        let .Some(ev) = snapshot_env_var_feedback(fb, ni) else { return false }
+        match ev.ty {
+            .TypedF64 { buf_id, len } => {
+                let .Some((bo, ln)) = try_alloc_ssa_f64_buf(buf_id, len, mut h) else { return false }
+                h.env_f64_vars.insert(ni, (bo, ln))
+                h.f64_vars.push((ev.name.clone(), ln, bo, st.f64_written_env_names.contains(ni)))
+            }
+            .Int32 => {
+                let sr = h.next_shadow_reg
+                h.next_shadow_reg += 1u32
+                h.env_var_regs.insert(ni, sr)
+                h.env_i32_vars.push((ev.name.clone(), sr))
                 h.reg_hints.insert(sr, .Int32)
                 h.live_in_regs.push(sr)
                 if st.env_written_names.contains(ni) { h.live_out_regs.push(sr) }
-            } else {
+            }
+            .Float64 => {
+                let sr = h.next_shadow_reg
+                h.next_shadow_reg += 1u32
+                h.env_var_regs.insert(ni, sr)
+                h.env_i32_vars.push((ev.name.clone(), sr))
                 h.reg_hints.insert(sr, .Float64)
                 h.live_in_f64_regs.push(sr)
                 if st.env_written_names.contains(ni) { h.live_out_f64_regs.push(sr) }
             }
-        } else {
-            return false
+            _ => return false
         }
     }
     true
 }
 
-priv fn collect_ssa_loop_reg_hints(
-    vm: web_js.Vm,
-    sess: web_js.RegSession,
+priv fn collect_ssa_loop_reg_hints_snapshot(
+    reg_types: [RegTypeFeedback],
     rc: web_js.RegChunk,
     header_pc: u64,
     backedge_pc: u64,
@@ -304,20 +315,24 @@ priv fn collect_ssa_loop_reg_hints(
     let post_reads = collect_read_before_write(rc, exit_pc, rc.ops.len())
     let read_before_write = collect_read_before_write(rc, header_pc, backedge_pc + 1u64)
     for r in 0u32..orig_regs {
-        let v = sess.reg_or_undef(r.to_u64())
+        let ru = r.to_u64()
+        let ty = if ru < reg_types.len { reg_types[ru] } else { RegTypeFeedback.Undef }
         if read_before_write.contains(r) {
-            if v.is_smi() {
-                h.reg_hints.insert(r, .Int32)
-                h.live_in_regs.push(r)
-            } else if v.is_number() {
-                h.reg_hints.insert(r, .Float64)
-                h.live_in_f64_regs.push(r)
-            } else if v.is_uint8_array() {
-                let .Some((bo, ln)) = try_alloc_ssa_f64_array(vm, v.as_uint8_array(), mut h) else { return false }
-                h.reg_hints.insert(r, .TypedF64 { base_offset: bo, len: ln })
-                h.f64_regs.push((r, ln, bo, st.f64_written_regs.contains(r)))
-            } else if !st.writes.contains(r) {
-                return false
+            match ty {
+                .Int32 => {
+                    h.reg_hints.insert(r, .Int32)
+                    h.live_in_regs.push(r)
+                }
+                .Float64 => {
+                    h.reg_hints.insert(r, .Float64)
+                    h.live_in_f64_regs.push(r)
+                }
+                .TypedF64 { buf_id, len } => {
+                    let .Some((bo, ln)) = try_alloc_ssa_f64_buf(buf_id, len, mut h) else { return false }
+                    h.reg_hints.insert(r, .TypedF64 { base_offset: bo, len: ln })
+                    h.f64_regs.push((r, ln, bo, st.f64_written_regs.contains(r)))
+                }
+                _ => if !st.writes.contains(r) { return false }
             }
         }
         if st.writes.contains(r) && !st.reg_from_env_name.contains(r) && post_reads.contains(r) {
@@ -331,17 +346,19 @@ priv fn collect_ssa_loop_reg_hints(
     true
 }
 
-priv fn try_lower_general_ssa_loop(
-    vm: web_js.Vm,
-    sess: web_js.RegSession,
-    cid: u64,
-    header_pc: u64,
-    backedge_pc: u64,
-    exit_pc: u64,
-) -> Option<LiveLoopPlan> {
-    let rc = vm.reg_chunks[cid]
-    let ch = vm.chunks[cid]
+/// Pure general CFG-SSA OSR loop lowerer operating strictly on an immutable `ChunkCompileSnapshot`.
+priv fn lower_general_ssa_loop_from_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveLoopPlan> {
+    let .Some(osr) = snap.osr_loop else { return .None }
+    let rc = snapshot_to_reg_chunk(snap)
+    let n_ops = rc.ops.len()
+    let header_pc = osr.header_pc
+    let backedge_pc = osr.backedge_pc
+    let exit_pc = osr.exit_pc
+    if n_ops == 0u64 || backedge_pc >= n_ops || header_pc > backedge_pc || exit_pc > n_ops {
+        return .None
+    }
     let orig_regs = rc.num_regs.to_u32()
+    if orig_regs == 0u32 || orig_regs > 120u32 { return .None }
 
     let st = GeneralSsaLoopScan {
         reads: Set.new()
@@ -358,12 +375,12 @@ priv fn try_lower_general_ssa_loop(
         math_methods_used: Set.new()
     }
     for pc in header_pc..(backedge_pc + 1u64) {
-        if !scan_general_ssa_loop_op(vm, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) {
+        if !scan_general_ssa_loop_op(snap, rc, rc.ops[pc], mut st) {
             return .None
         }
     }
-    let .Some((builtin_method_guards, global_binding_guards)) = build_math_guards(
-        vm, sess.cur_env(), st.uses_math, st.math_methods_used,
+    let .Some((builtin_method_guards, global_binding_guards)) = build_snapshot_math_guards(
+        snap.feedback, st.uses_math, st.math_methods_used,
     ) else { return .None }
 
     let h = GeneralSsaLoopHints {
@@ -381,8 +398,10 @@ priv fn try_lower_general_ssa_loop(
         next_shadow_reg: orig_regs
         seen_bufs: Set.new()
     }
-    if !promote_ssa_loop_env_vars(vm, sess, ch, st, mut h) { return .None }
-    if !collect_ssa_loop_reg_hints(vm, sess, rc, header_pc, backedge_pc, exit_pc, st, mut h) { return .None }
+    if !promote_ssa_loop_env_vars_snapshot(snap.feedback, st, mut h) { return .None }
+    if !collect_ssa_loop_reg_hints_snapshot(snap.feedback.reg_types, rc, header_pc, backedge_pc, exit_pc, st, mut h) {
+        return .None
+    }
 
     let all_in: Vec<u32> = []
     for r in h.live_in_regs { all_in.push(r) }
@@ -393,16 +412,16 @@ priv fn try_lower_general_ssa_loop(
     if all_out.is_empty() && h.f64_regs.is_empty() && h.f64_vars.is_empty() { return .None }
 
     let (src_h, ic_h) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
-    let fn_name = "live_ssa_loop_${cid}_${header_pc}"
+    let fn_name = "live_ssa_loop_${snap.cid}_${header_pc}"
     let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
-        fn_name, rc, ch.names, st.uses_math, header_pc, backedge_pc, exit_pc, h.next_shadow_reg,
+        fn_name, rc, snap.names, st.uses_math, header_pc, backedge_pc, exit_pc, h.next_shadow_reg,
         h.reg_hints, h.env_var_regs, h.env_f64_vars, all_in, all_out, src_h, ic_h, false, 0u32,
     ) else { return .None }
 
     let ic_guards: Vec<IcGuard> = []
     for r in h.live_in_regs { ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() }) }
     for r in h.live_in_f64_regs { ic_guards.push(IcGuard { kind: .Float64, reg: r, deopt_pc: header_pc.to_u32() }) }
-    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards) else { return .None }
+    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards, rc, header_pc, backedge_pc, exit_pc, false) else { return .None }
 
     let mspec = ModuleSpec { name: fn_name, fns: [spec], entry_fn: 0u32 }
     let is_ta_kind = !h.f64_regs.is_empty()
@@ -426,9 +445,23 @@ priv fn try_lower_general_ssa_loop(
         .PureRegLoop { live_in_regs: h.live_in_regs, live_out_regs: h.live_out_regs }
     }
     .Some(LiveLoopPlan {
-        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs, kind
+        mspec, cid: snap.cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs, kind
         builtin_method_guards, global_binding_guards
     })
+}
+
+priv fn try_lower_general_ssa_loop(
+    vm: web_js.Vm,
+    sess: web_js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let .Some(snap) = capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc) else {
+        return .None
+    }
+    lower_osr_from_snapshot(snap)
 }
 
 // ============================================================================
