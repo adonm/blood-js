@@ -33,6 +33,17 @@ pub linear struct Tier2Engine {
     pub disk_cache_hits: u64
     pub mem_cache_hits: u64
     pub deopt_count: u64
+    pub async_workers: u32
+    pub async_wait_on_exit: bool
+    pub async_prefer_snapshot: bool
+    pub async_enqueued: u64
+    pub async_completed: u64
+    pub async_dropped: u64
+    pub async_osr_entries: u64
+    pub async_poll_hits: u64
+    priv next_async_job_id: u64
+    priv pending_fns: Set<u64>
+    priv pending_loops: Set<u64>
     priv modules: Vec<js_aot_dl.LoadedModule>
     priv key_to_mod: Map<str, u64>
     priv fn_entries: Vec<CompiledFnEntry>
@@ -58,6 +69,17 @@ pub fn Tier2Engine.new(cache_dir: str, opt_tier: OptTier) -> Tier2Engine {
         disk_cache_hits: 0u64
         mem_cache_hits: 0u64
         deopt_count: 0u64
+        async_workers: 1u32
+        async_wait_on_exit: false
+        async_prefer_snapshot: false
+        async_enqueued: 0u64
+        async_completed: 0u64
+        async_dropped: 0u64
+        async_osr_entries: 0u64
+        async_poll_hits: 0u64
+        next_async_job_id: 1u64
+        pending_fns: Set.new()
+        pending_loops: Set.new()
         modules: []
         key_to_mod: Map.new()
         fn_entries: []
@@ -80,6 +102,19 @@ pub fn Tier2Engine.with_thresholds(
     eng
 }
 
+/// Construct a `Tier2Engine` tuned for off-thread asynchronous Tier-2 compilation and OSR.
+pub fn Tier2Engine.with_async(
+    cache_dir: str,
+    opt_tier: OptTier,
+    call_threshold: u32,
+    loop_threshold: u32,
+    workers: u32,
+) -> Tier2Engine {
+    let eng = Tier2Engine.with_thresholds(cache_dir, opt_tier, call_threshold, loop_threshold)
+    eng.async_workers = if workers == 0u32 { 1u32 } else if workers > 4u32 { 4u32 } else { workers }
+    eng
+}
+
 pub fn Tier2Engine.prewarm(
     mut eng: Tier2Engine,
 ) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
@@ -98,7 +133,7 @@ pub fn Tier2Engine.close(move eng: Tier2Engine) needs { js_aot_dl.Tier2Loader } 
     }
 }
 
-priv fn Tier2Engine.ensure_prewarmed(
+priv fn eng_ensure_prewarmed(
     mut eng: Tier2Engine,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !eng.prewarmed && eng.config.use_persistent_db {
@@ -108,12 +143,16 @@ priv fn Tier2Engine.ensure_prewarmed(
     }
 }
 
-priv fn Tier2Engine.register_artifact(
+priv fn eng_register_artifact(
     mut eng: Tier2Engine,
     key: str,
     so_path: str,
     cache_hit: bool,
 ) -> Option<(u64, str)> needs { js_aot_dl.Tier2Loader } {
+    if eng.key_to_mod.get_cloned(key) is .Some(existing) {
+        eng.mem_cache_hits += 1u64
+        return .Some((existing, key.clone()))
+    }
     if cache_hit {
         eng.disk_cache_hits += 1u64
     } else {
@@ -136,10 +175,10 @@ priv fn Tier2Engine.load_or_compile_fn(
         eng.mem_cache_hits += 1u64
         return .Some((midx, key))
     }
-    eng.ensure_prewarmed()
+    eng_ensure_prewarmed(mut eng)
     let art_res = try compile_or_load_cached(spec, eng.config)
     let .Ok(art) = move art_res else { return .None }
-    eng.register_artifact(key, art.so_path, art.cache_hit)
+    eng_register_artifact(mut eng, key, art.so_path, art.cache_hit)
 }
 
 priv fn Tier2Engine.load_or_compile_module(
@@ -151,10 +190,10 @@ priv fn Tier2Engine.load_or_compile_module(
         eng.mem_cache_hits += 1u64
         return .Some((midx, key))
     }
-    eng.ensure_prewarmed()
+    eng_ensure_prewarmed(mut eng)
     let art_res = try compile_or_load_module_cached(mspec, eng.config)
     let .Ok(art) = move art_res else { return .None }
-    eng.register_artifact(key, art.so_path, art.cache_hit)
+    eng_register_artifact(mut eng, key, art.so_path, art.cache_hit)
 }
 
 priv fn marshal_obj_into_slots(
@@ -387,7 +426,7 @@ priv fn Tier2Engine.exec_str_transform_fn_call(
     vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
 }
 
-priv fn Tier2Engine.exec_compiled_fn_call(
+priv fn eng_exec_compiled_fn_call(
     mut eng: Tier2Engine,
     mut vm: web_js.Vm,
     mut sess: web_js.RegSession,
@@ -1181,7 +1220,7 @@ priv fn writeback_loop_outputs(
     live_raws
 }
 
-priv fn Tier2Engine.exec_compiled_loop(
+priv fn eng_exec_compiled_loop(
     mut eng: Tier2Engine,
     mut vm: web_js.Vm,
     mut sess: web_js.RegSession,
@@ -1248,7 +1287,7 @@ priv fn compute_loop_cache_key(rc: web_js.RegChunk, hdr: u64, be: u64) -> u64 {
     (sh ^ ih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (hdr << 1u64) ^ be
 }
 
-priv fn Tier2Engine.outer_loop_is_eligible(
+priv fn eng_outer_loop_is_eligible(
     mut eng: Tier2Engine,
     vm: web_js.Vm,
     sess: web_js.RegSession,
@@ -1270,7 +1309,7 @@ priv fn Tier2Engine.outer_loop_is_eligible(
     ok
 }
 
-priv fn Tier2Engine.should_defer_call_to_outer_loop(
+priv fn eng_should_defer_call_to_outer_loop(
     mut eng: Tier2Engine,
     mut vm: web_js.Vm,
     mut sess: web_js.RegSession,
@@ -1287,7 +1326,7 @@ priv fn Tier2Engine.should_defer_call_to_outer_loop(
         return false
     }
     let (ohdr, obe, oexit) = enclosing[0]
-    if !eng.outer_loop_is_eligible(vm, sess, caller_cid, ohdr, obe, oexit) {
+    if !eng_outer_loop_is_eligible(mut eng, vm, sess, caller_cid, ohdr, obe, oexit) {
         return false
     }
     vm.set_chunk_tier2_id(callee_cid, web_js.TIER2_INELIGIBLE)
@@ -1317,18 +1356,11 @@ priv fn Tier2Engine.handle_tier2_call(
     if t2_id == web_js.TIER2_NONE || t2_id == web_js.TIER2_LOOP_ONLY {
         let had_loop = t2_id == web_js.TIER2_LOOP_ONLY
         // Defer non-recursive leaf promotion when an enclosing caller loop can inline it.
-        if eng.should_defer_call_to_outer_loop(mut vm, mut sess, caller_cid, resume_pc, callee_cid) {
+        if eng_should_defer_call_to_outer_loop(mut eng, mut vm, mut sess, caller_cid, resume_pc, callee_cid) {
             vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
             return
         }
-        let samples: Vec<web_js.NanVal> = []
-        if inline_arg0 is .Some(a0) {
-            samples.push(a0)
-        } else {
-            for k in 0u64..argc.to_u64() {
-                samples.push(sess.reg_at(arg_base.to_u64() + k))
-            }
-        }
+        let samples = collect_call_arg_samples(sess, arg_base, argc, inline_arg0)
         t2_id = if had_loop { web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE } else { web_js.TIER2_INELIGIBLE }
         if js_aot_core.lower_live_reg_fn(vm, callee_cid, callee_env, samples) is .Some(plan) {
             if eng.load_or_compile_fn(plan.spec) is .Some((mod_idx, cache_key)) {
@@ -1340,7 +1372,8 @@ priv fn Tier2Engine.handle_tier2_call(
         vm.set_chunk_tier2_id(callee_cid, t2_id)
     }
     if t2_id >= 0i32 && t2_id.to_u64() < eng.fn_entries.len() {
-        eng.exec_compiled_fn_call(
+        eng_exec_compiled_fn_call(
+            mut eng,
             mut vm,
             mut sess,
             t2_id.to_u64(),
@@ -1374,18 +1407,44 @@ priv fn normalize_loop_backedge(rc: web_js.RegChunk, header_pc: u64, raw_be: u64
     (backedge_pc, exit_pc)
 }
 
-priv fn Tier2Engine.handle_tier2_loop(
+priv fn collect_call_arg_samples(
+    sess: web_js.RegSession,
+    arg_base: u16,
+    argc: u8,
+    inline_arg0: Option<web_js.NanVal>,
+) -> Vec<web_js.NanVal> {
+    let samples: Vec<web_js.NanVal> = []
+    if inline_arg0 is .Some(a0) {
+        samples.push(a0)
+    } else {
+        for k in 0u64..argc.to_u64() {
+            samples.push(sess.reg_at(arg_base.to_u64() + k))
+        }
+    }
+    samples
+}
+
+priv fn mark_chunk_loop_only(mut vm: web_js.Vm, cid: u64) {
+    let cur_t2 = vm.chunk_tier2_id(cid)
+    if cur_t2 == web_js.TIER2_NONE {
+        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY)
+    } else if cur_t2 == web_js.TIER2_INELIGIBLE {
+        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE)
+    }
+}
+
+priv fn eng_prepare_loop_osr(
     mut eng: Tier2Engine,
-    mut vm: web_js.Vm,
+    vm: web_js.Vm,
     mut sess: web_js.RegSession,
     cid: u64,
     header_pc: u64,
     raw_be: u64,
     raw_exit: u64,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader } {
+) -> Option<(u64, u64, u64, u64)> {
     if cid < vm.reg_chunks.len() && js_aot_core.is_pass2_tail_jump(vm.reg_chunks[cid], raw_be) {
         sess.set_loop_backedge_hits(eng.loop_threshold)
-        return
+        return .None
     }
     let (backedge_pc, exit_pc) = if cid < vm.reg_chunks.len() {
         normalize_loop_backedge(vm.reg_chunks[cid], header_pc, raw_be, raw_exit)
@@ -1397,15 +1456,32 @@ priv fn Tier2Engine.handle_tier2_loop(
     if eng.ineligible_loops.contains(loop_cache_key) {
         sess.set_skip_osr_key(sess_osr_key)
         sess.set_loop_backedge_hits(0u32)
-        return
+        return .None
     }
     // Check for an eligible enclosing outer loop before compiling/running an inner loop.
     if js_aot_core.find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
-        if eng.outer_loop_is_eligible(vm, sess, cid, ohdr, obe, oexit) {
+        if eng_outer_loop_is_eligible(mut eng, vm, sess, cid, ohdr, obe, oexit) {
             sess.set_skip_osr_key(sess_osr_key)
             sess.set_loop_backedge_hits(eng.loop_threshold)
-            return
+            return .None
         }
+    }
+    .Some((backedge_pc, exit_pc, sess_osr_key, loop_cache_key))
+}
+
+priv fn Tier2Engine.handle_tier2_loop(
+    mut eng: Tier2Engine,
+    mut vm: web_js.Vm,
+    mut sess: web_js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    raw_be: u64,
+    raw_exit: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader } {
+    let .Some((backedge_pc, exit_pc, sess_osr_key, loop_cache_key)) = eng_prepare_loop_osr(
+        mut eng, vm, mut sess, cid, header_pc, raw_be, raw_exit,
+    ) else {
+        return
     }
     if !eng.loop_entries.contains(loop_cache_key) {
         let compiled = if js_aot_core.lower_live_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
@@ -1425,13 +1501,8 @@ priv fn Tier2Engine.handle_tier2_loop(
             return
         }
     }
-    let cur_t2 = vm.chunk_tier2_id(cid)
-    if cur_t2 == web_js.TIER2_NONE {
-        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY)
-    } else if cur_t2 == web_js.TIER2_INELIGIBLE {
-        vm.set_chunk_tier2_id(cid, web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE)
-    }
-    let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
+    mark_chunk_loop_only(mut vm, cid)
+    let ok = eng_exec_compiled_loop(mut eng, mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
     if !ok {
         sess.set_skip_osr_key(sess_osr_key)
     }

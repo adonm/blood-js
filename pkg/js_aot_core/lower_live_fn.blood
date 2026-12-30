@@ -4,33 +4,20 @@ namespace js_aot_core
 // Live JS Function & Method Tier-2 Lowering
 // ============================================================================
 
-priv fn is_self_recursive_call_var(
-    vm: web_js.Vm,
-    ch: web_js.Chunk,
+priv fn is_self_recursive_snapshot_call(
+    snap: ChunkCompileSnapshot,
     rc: web_js.RegChunk,
-    cid: u64,
-    callee_env: web_js.EnvId,
     name_i: u16,
     ic_i: u16,
 ) -> bool {
     let ic_u = ic_i.to_u64()
     if ic_u < rc.ics.len() {
         let ic = rc.ics[ic_u]
-        if ic.kind == LIVE_IC_ENV_FAST_FN && ic.slot1.to_u64() == cid {
+        if ic.kind == LIVE_IC_ENV_FAST_FN && ic.slot1.to_u64() == snap.cid {
             return true
         }
     }
-    let ni = name_i.to_u64()
-    if ni >= ch.names.len() {
-        return false
-    }
-    let name: view str = ch.names[ni]
-    if vm.read_env_var_nan(callee_env, name) is .Some(nv) {
-        if vm.resolve_fn_chunk(nv.to_value()) is .Some((target_cid, _)) {
-            return target_cid.to_u64() == cid
-        }
-    }
-    false
+    snapshot_env_fn_target(snap.feedback, name_i) == .Some(snap.cid)
 }
 
 priv struct GeneralSsaFnScan {
@@ -40,12 +27,12 @@ priv struct GeneralSsaFnScan {
     math_method_regs: Map<u32, str>
     math_methods_used: Set<str>
     ic_obj_shapes: Map<u32, u64>
+    local_alloc_regs: Set<u32>
 }
 
 priv fn scan_general_ssa_fn_op(
-    vm: web_js.Vm,
+    snap: ChunkCompileSnapshot,
     rc: web_js.RegChunk,
-    ch: web_js.Chunk,
     orig_regs: u32,
     n_ops: u64,
     op: web_js.RegOp,
@@ -56,16 +43,28 @@ priv fn scan_general_ssa_fn_op(
         return tu < n_ops
     }
     match op {
-        .LoadNull(_) | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) | .NewObjectR(_) => true
+        .LoadNull(_) | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) => true
+        .NewObjectR(dst) => {
+            st.local_alloc_regs.insert(dst.to_u32())
+            true
+        }
+        .SetPropInitR(obj_r, _, _, _) => st.local_alloc_regs.contains(obj_r.to_u32())
         .Move(d, s) => {
-            move_math_reg_tracking(d.to_u32(), s.to_u32(), mut st.math_regs, mut st.math_method_regs)
+            let du = d.to_u32()
+            let su = s.to_u32()
+            move_math_reg_tracking(du, su, mut st.math_regs, mut st.math_method_regs)
+            if st.local_alloc_regs.contains(su) {
+                st.local_alloc_regs.insert(du)
+            } else {
+                let _ = st.local_alloc_regs.remove(du)
+            }
             true
         }
         .GetVarR(dst, ni, _) => {
             let du = dst.to_u32()
             let _ = st.math_regs.remove(du)
             let _ = st.math_method_regs.remove(du)
-            if ni.to_u64() < ch.names.len() && ch.names[ni.to_u64()] == "Math" {
+            if ni.to_u64() < snap.names.len() && snap.names[ni.to_u64()] == "Math" {
                 st.math_regs.insert(du)
                 st.uses_math = true
                 true
@@ -83,18 +82,27 @@ priv fn scan_general_ssa_fn_op(
             let ou_is_math = st.math_regs.contains(ou)
             let _ = st.math_regs.remove(du)
             let _ = st.math_method_regs.remove(du)
-            if ou_is_math && ni.to_u64() < ch.names.len() {
-                st.math_method_regs.insert(du, ch.names[ni.to_u64()].clone())
+            if ou_is_math && ni.to_u64() < snap.names.len() {
+                st.math_method_regs.insert(du, snap.names[ni.to_u64()].clone())
+                return true
+            }
+            if st.local_alloc_regs.contains(ou) {
                 return true
             }
             record_mono_own_ic_shape(rc, orig_regs, ou, ic_i, mut st.ic_obj_shapes)
         }
         .SetPropR(obj_r, _, _, ic_i) => {
+            let ou = obj_r.to_u32()
+            if st.local_alloc_regs.contains(ou) {
+                return true
+            }
             st.mutates_objects = true
-            record_mono_own_ic_shape(rc, orig_regs, obj_r.to_u32(), ic_i, mut st.ic_obj_shapes)
+            record_mono_own_ic_shape(rc, orig_regs, ou, ic_i, mut st.ic_obj_shapes)
         }
         .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
-            check_general_ssa_math_call(vm, ch, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used)
+            check_snapshot_ssa_math_call(
+                snap.feedback, snap.names, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used,
+            )
         }
         _ => false
     }
@@ -119,11 +127,10 @@ priv fn record_mono_own_ic_shape(
 }
 
 priv fn build_general_ssa_fn_entry_hints(
-    vm: web_js.Vm,
     rc: web_js.RegChunk,
     num_params: u32,
     orig_regs: u32,
-    arg_samples: [web_js.NanVal],
+    param_types: [RegTypeFeedback],
     ic_obj_shapes: Map<u32, u64>,
 ) -> Option<(Map<u32, RegInitHint>, Vec<IcGuard>, Vec<u32>)> {
     let reg_hints: Map<u32, RegInitHint> = Map.new()
@@ -132,8 +139,8 @@ priv fn build_general_ssa_fn_entry_hints(
     for p in 0u32..num_params {
         live_in_regs.push(p)
         let pu = p.to_u64()
-        if pu < arg_samples.len {
-            if !apply_arg_sample_hint(vm, p, arg_samples[pu], mut reg_hints, mut ic_guards) {
+        if pu < param_types.len {
+            if !apply_param_type_hint(p, param_types[pu], mut reg_hints, mut ic_guards) {
                 return .None
             }
         } else if ic_obj_shapes.get_cloned(p) is .Some(shape) {
@@ -150,72 +157,162 @@ priv fn build_general_ssa_fn_entry_hints(
     .Some((reg_hints, ic_guards, live_in_regs))
 }
 
-priv fn apply_arg_sample_hint(
-    vm: web_js.Vm,
+priv fn apply_param_type_hint(
     p: u32,
-    av: web_js.NanVal,
+    ty: RegTypeFeedback,
     mut reg_hints: Map<u32, RegInitHint>,
     mut ic_guards: Vec<IcGuard>,
 ) -> bool {
-    if av.is_smi() {
-        reg_hints.insert(p, .Int32)
-        ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
-        true
-    } else if av.is_f64() {
-        reg_hints.insert(p, .Float64)
-        ic_guards.push(IcGuard { kind: .Float64, reg: p, deopt_pc: 0u32 })
-        true
-    } else if av.is_obj() {
-        let oid = av.as_obj()
-        if !vm.object_is_plain_dense(oid) { return false }
-        let shape = vm.object_shape_raw(oid).to_u64()
-        reg_hints.insert(p, .Object { shape })
-        ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
-        true
-    } else {
-        av.is_bool() || av.is_null() || av.is_undef()
+    match ty {
+        .Int32 => {
+            reg_hints.insert(p, .Int32)
+            ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
+            true
+        }
+        .Float64 => {
+            reg_hints.insert(p, .Float64)
+            ic_guards.push(IcGuard { kind: .Float64, reg: p, deopt_pc: 0u32 })
+            true
+        }
+        .Object { shape, plain_dense, .. } => {
+            if !plain_dense { return false }
+            reg_hints.insert(p, .Object { shape })
+            ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
+            true
+        }
+        .Bool | .Null | .Undef => true
+        _ => false
     }
 }
 
-priv fn build_math_guards(
-    vm: web_js.Vm,
-    env: web_js.EnvId,
-    uses_math: bool,
-    math_methods_used: Set<str>,
-) -> Option<(Vec<(str, str)>, Vec<(str, u64)>)> {
-    let builtin_method_guards: Vec<(str, str)> = []
-    let global_binding_guards: Vec<(str, u64)> = []
-    if uses_math {
-        let .Some(m_raw) = verify_unshadowed_global_binding(vm, env, "Math") else { return .None }
-        global_binding_guards.push(("Math", m_raw))
-        for mn in math_methods_used.items_view() {
-            builtin_method_guards.push(("Math", mn.clone()))
+priv const SYNTHETIC_ALLOC_SHAPE_MIN: u64 = 0x5A00_0000u64
+priv const SYNTHETIC_ALLOC_SHAPE_MAX: u64 = 0x5A0A_0000u64
+
+priv fn is_synthetic_local_alloc(f: T2Fn, vid: u32) -> bool {
+    let rv = t2_resolve_copy(f, vid)
+    if rv.to_u64() >= f.values.len() { return false }
+    match f.values[rv.to_u64()].op {
+        .AllocObj { shape, .. } | .MaterializeObj { shape, .. } => {
+            shape >= SYNTHETIC_ALLOC_SHAPE_MIN && shape < SYNTHETIC_ALLOC_SHAPE_MAX
+        }
+        _ => false
+    }
+}
+
+priv fn reg_live_after_deopt_pc(
+    rc: web_js.RegChunk,
+    deopt_pc: u64,
+    start_pc: u64,
+    end_pc: u64,
+    exit_pc: u64,
+    whole_fn: bool,
+    reg: u32,
+) -> bool {
+    let n_ops = rc.ops.len()
+    if deopt_pc >= n_ops { return false }
+    let tail_end = if whole_fn { n_ops } else if deopt_pc >= start_pc && deopt_pc <= end_pc { end_pc + 1u64 } else { n_ops }
+    let rbw_tail = collect_read_before_write(rc, deopt_pc, tail_end)
+    if rbw_tail.contains(reg) {
+        return true
+    }
+    if whole_fn || tail_end >= n_ops {
+        return false
+    }
+    let (_, writes_tail) = collect_loop_io_sets(rc, deopt_pc, tail_end)
+    if writes_tail.contains(reg) {
+        return false
+    }
+    let rbw_hdr = collect_read_before_write(rc, start_pc, end_pc + 1u64)
+    if rbw_hdr.contains(reg) {
+        return true
+    }
+    if exit_pc < n_ops {
+        let rbw_exit = collect_read_before_write(rc, exit_pc, n_ops)
+        if rbw_exit.contains(reg) {
+            return true
         }
     }
-    .Some((builtin_method_guards, global_binding_guards))
+    false
 }
 
-priv fn run_t2_opt_and_lower(mut t2: T2Fn, ic_guards: Vec<IcGuard>) -> Option<FnSpec> {
-    let av = analyze_av(t2)
-    let _ = apply_av_rewrites(mut t2, av)
-    let _ = run_pea(mut t2)
+priv fn sanitize_synthetic_deopt_sites(
+    mut t2: T2Fn,
+    rc: web_js.RegChunk,
+    start_pc: u64,
+    end_pc: u64,
+    exit_pc: u64,
+    whole_fn: bool,
+) -> bool {
+    let live_deopts: Set<u32> = Set.new()
+    for tb in t2.blocks {
+        for oid in tb.ops {
+            let v = t2.values[oid.to_u64()]
+            if v.dead { continue }
+            if is_synthetic_local_alloc(t2, oid) {
+                return false
+            }
+            if t2_live_deopt_id(v.op, tb.id == t2.entry) is .Some(did) {
+                live_deopts.insert(did)
+            }
+        }
+        if tb.term is .Deopt { deopt_id } {
+            live_deopts.insert(deopt_id)
+        }
+    }
+    for did in live_deopts.items_view() {
+        let du = did.to_u64()
+        if du >= t2.deopt_table.len() { continue }
+        let dpc = t2.deopt_table[du].pc.to_u64()
+        let kept: Vec<ValRecipe> = []
+        for rec in t2.deopt_table[du].values {
+            if is_synthetic_local_alloc(t2, rec.val_id) {
+                if reg_live_after_deopt_pc(rc, dpc, start_pc, end_pc, exit_pc, whole_fn, rec.bytecode_reg) {
+                    return false
+                }
+            } else {
+                kept.push(rec)
+            }
+        }
+        t2.deopt_table[du].values = kept
+        t2.deopt_table[du].virtuals = []
+    }
+    true
+}
+
+priv fn run_t2_opt_and_lower(
+    mut t2: T2Fn,
+    ic_guards: Vec<IcGuard>,
+    rc: web_js.RegChunk,
+    start_pc: u64,
+    end_pc: u64,
+    exit_pc: u64,
+    whole_fn: bool,
+) -> Option<FnSpec> {
+    let av0 = analyze_av(t2)
+    let _ = apply_av_rewrites(mut t2, av0)
+    let pea_stats = run_pea(mut t2)
+    let folded = t2_fold_unbox_box(mut t2)
+    let av = if pea_stats.scalarized_loads > 0u32 || folded > 0u32 {
+        t2_rewrite_collapsed_copies(mut t2)
+        let av1 = analyze_av(t2)
+        let _ = apply_av_rewrites(mut t2, av1)
+        av1
+    } else {
+        av0
+    }
     let _ = plan_vectorize_t2fn(mut t2, av)
+    if !sanitize_synthetic_deopt_sites(mut t2, rc, start_pc, end_pc, exit_pc, whole_fn) {
+        return .None
+    }
     if (try verify_t2fn(t2)).is_err() { return .None }
     let .Some(spec) = lower_t2fn_to_fn_spec(t2, ic_guards) else { return .None }
     if (try verify_fn(spec)).is_err() { return .None }
     .Some(spec)
 }
 
-/// General CFG-SSA whole-function Tier-2 lowerer.
-priv fn try_lower_general_ssa_fn(
-    vm: web_js.Vm,
-    cid: u64,
-    callee_env: web_js.EnvId,
-    arg_samples: [web_js.NanVal],
-) -> Option<LiveFnPlan> {
-    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
-    let rc = vm.reg_chunks[cid]
-    let ch = vm.chunks[cid]
+/// Pure general CFG-SSA whole-function Tier-2 lowerer operating strictly on an immutable snapshot.
+priv fn lower_general_ssa_fn_from_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveFnPlan> {
+    let rc = snapshot_to_reg_chunk(snap)
     let n_ops = rc.ops.len()
     if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() { return .None }
     let orig_regs = rc.num_regs.to_u32()
@@ -229,30 +326,31 @@ priv fn try_lower_general_ssa_fn(
         math_method_regs: Map.new()
         math_methods_used: Set.new()
         ic_obj_shapes: Map.new()
+        local_alloc_regs: Set.new()
     }
     for pc in 0u64..n_ops {
-        if !scan_general_ssa_fn_op(vm, rc, ch, orig_regs, n_ops, rc.ops[pc], mut st) {
+        if !scan_general_ssa_fn_op(snap, rc, orig_regs, n_ops, rc.ops[pc], mut st) {
             return .None
         }
     }
-    let .Some((builtin_method_guards, global_binding_guards)) = build_math_guards(
-        vm, callee_env, st.uses_math, st.math_methods_used,
+    let .Some((builtin_method_guards, global_binding_guards)) = build_snapshot_math_guards(
+        snap.feedback, st.uses_math, st.math_methods_used,
     ) else { return .None }
 
     let .Some((reg_hints, ic_guards, live_in_regs)) = build_general_ssa_fn_entry_hints(
-        vm, rc, num_params, orig_regs, arg_samples, st.ic_obj_shapes,
+        rc, num_params, orig_regs, snap.feedback.param_types, st.ic_obj_shapes,
     ) else { return .None }
 
     let empty_env_regs: Map<u16, u32> = Map.new()
     let empty_env_f64: Map<u16, (u32, u32)> = Map.new()
     let (src_h, ic_h) = hash_reg_chunk_code(rc, 0u64, n_ops)
-    let fn_name = sanitize_t2_ident("live_fn_", ch.name, cid)
+    let fn_name = sanitize_t2_ident("live_fn_", snap.chunk_name, snap.cid)
     let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
-        fn_name, rc, ch.names, st.uses_math, 0u64, n_ops - 1u64, n_ops, orig_regs,
+        fn_name, rc, snap.names, st.uses_math, 0u64, n_ops - 1u64, n_ops, orig_regs,
         reg_hints, empty_env_regs, empty_env_f64, live_in_regs, [], src_h, ic_h, true, num_params,
     ) else { return .None }
 
-    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards) else { return .None }
+    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards, rc, 0u64, n_ops - 1u64, n_ops, true) else { return .None }
     let obj_param_regs: Vec<u32> = []
     for p in 0u32..num_params {
         if reg_hints.get_cloned(p) is .Some(.Object { .. }) {
@@ -261,7 +359,7 @@ priv fn try_lower_general_ssa_fn(
     }
     .Some(LiveFnPlan {
         spec
-        cid
+        cid: snap.cid
         num_regs: orig_regs
         num_params
         obj_param_regs
@@ -269,7 +367,7 @@ priv fn try_lower_general_ssa_fn(
         is_self_recursive: false
         has_this_param: false
         returns_object: false
-        expected_proto_epoch: if st.uses_math { .Some(vm.heap.proto_epoch) } else { .None }
+        expected_proto_epoch: if st.uses_math { .Some(snap.feedback.proto_epoch) } else { .None }
         builtin_method_guards
         global_binding_guards
     })
@@ -277,18 +375,17 @@ priv fn try_lower_general_ssa_fn(
 
 /// Automatically lower a real live `web_js.Vm` `RegChunk` (with warmed `IcEntry` feedback)
 /// into a verified Tier-2 `FnSpec` + `LiveFnPlan`.
-/// Returns `.None` cleanly for unsupported opcodes (closures, DOM, exceptions, cold ICs).
+/// Captures an immutable `ChunkCompileSnapshot` first, then runs pure snapshot lowering.
 pub fn lower_live_reg_fn(
     vm: web_js.Vm,
     cid: u64,
     callee_env: web_js.EnvId,
     arg_samples: [web_js.NanVal],
 ) -> Option<LiveFnPlan> {
-    if lower_live_reg_fn_impl(vm, cid, callee_env, arg_samples, false, 0u64) is .Some(plan) {
-        return .Some(plan)
-    }
-    if try_lower_general_ssa_fn(vm, cid, callee_env, arg_samples) is .Some(plan) {
-        return .Some(plan)
+    if capture_fn_compile_snapshot(vm, cid, callee_env, arg_samples) is .Some(snap) {
+        if lower_from_feedback_snapshot(snap) is .Some(plan) {
+            return .Some(plan)
+        }
     }
     try_lower_str_transform_fn(vm, cid, callee_env, arg_samples)
 }
@@ -301,8 +398,10 @@ pub fn lower_live_reg_method(
     callee_env: web_js.EnvId,
     recv_shape_hint: u64,
 ) -> Option<LiveFnPlan> {
-    let empty_samples: Vec<web_js.NanVal> = []
-    lower_live_reg_fn_impl(vm, cid, callee_env, empty_samples, true, recv_shape_hint)
+    let .Some(snap) = capture_method_compile_snapshot(vm, cid, callee_env, recv_shape_hint) else {
+        return .None
+    }
+    lower_from_feedback_snapshot(snap)
 }
 
 priv struct LiveFnScan {
@@ -376,11 +475,8 @@ priv fn scan_live_fn_prop_op(
 }
 
 priv fn scan_live_fn_op(
-    vm: web_js.Vm,
-    ch: web_js.Chunk,
+    snap: ChunkCompileSnapshot,
     rc: web_js.RegChunk,
-    cid: u64,
-    callee_env: web_js.EnvId,
     pc: u64,
     num_params: u32,
     this_slot_u: Option<u32>,
@@ -405,14 +501,14 @@ priv fn scan_live_fn_op(
             scan_live_fn_prop_op(rc, pc, num_params, this_slot_u, op, mut st)
         }
         .CallVar1SubRI(_, name_i, _, _, ic_i) => {
-            if num_params != 1u32 || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+            if num_params != 1u32 || !is_self_recursive_snapshot_call(snap, rc, name_i, ic_i) {
                 return false
             }
             st.is_self_recursive = true
             true
         }
         .CallVarR(_, name_i, _, argc, ic_i) => {
-            if argc.to_u32() != num_params || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+            if argc.to_u32() != num_params || !is_self_recursive_snapshot_call(snap, rc, name_i, ic_i) {
                 return false
             }
             st.is_self_recursive = true
@@ -589,18 +685,18 @@ priv fn emit_live_fn_op(
     }
 }
 
-priv fn verify_live_fn_arg_samples(
+priv fn verify_snapshot_param_types(
     num_params: u32,
-    arg_samples: [web_js.NanVal],
+    param_types: [RegTypeFeedback],
     obj_regs: Set<u32>,
 ) -> bool {
     for p in 0u32..num_params {
         let pu = p.to_u64()
-        if pu >= arg_samples.len { continue }
-        let av = arg_samples[pu]
+        if pu >= param_types.len { continue }
+        let pt = param_types[pu]
         if obj_regs.contains(p) {
-            if !av.is_obj() { return false }
-        } else if !av.is_smi() {
+            if !(pt is .Object { .. }) { return false }
+        } else if pt != .Int32 {
             return false
         }
     }
@@ -638,17 +734,12 @@ priv fn emit_live_fn_param_guards(
     }
 }
 
-priv fn lower_live_reg_fn_impl(
-    vm: web_js.Vm,
-    cid: u64,
-    callee_env: web_js.EnvId,
-    arg_samples: [web_js.NanVal],
+priv fn lower_leaf_fn_from_snapshot(
+    snap: ChunkCompileSnapshot,
     allow_this: bool,
     recv_shape_hint: u64,
 ) -> Option<LiveFnPlan> {
-    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
-    let rc = vm.reg_chunks[cid]
-    let ch = vm.chunks[cid]
+    let rc = snapshot_to_reg_chunk(snap)
     let n_ops = rc.ops.len()
     if n_ops == 0u64 || !rc.is_fast_frame || (!allow_this && rc.this_slot.is_some()) { return .None }
     let this_slot_u: Option<u32> = if allow_this {
@@ -679,11 +770,11 @@ priv fn lower_live_reg_fn_impl(
         if recv_shape_hint != 0u64 { st.mono_shapes.insert(ts_u, recv_shape_hint) }
     }
     for pc in 0u64..n_ops {
-        if !scan_live_fn_op(vm, ch, rc, cid, callee_env, pc, num_params, this_slot_u, mut st) {
+        if !scan_live_fn_op(snap, rc, pc, num_params, this_slot_u, mut st) {
             return .None
         }
     }
-    if !verify_live_fn_arg_samples(num_params, arg_samples, st.obj_regs) { return .None }
+    if !verify_snapshot_param_types(num_params, snap.feedback.param_types, st.obj_regs) { return .None }
 
     let next_tmp = min_regs + 6u32
     let hoisted = try_hoist_poly_reads(rc, st, mut next_tmp)
@@ -726,8 +817,8 @@ priv fn lower_live_reg_fn_impl(
     patch_snapshot_jumps(mut instrs, orig_to_snap)
 
     let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
-    let snap = RegChunkSnapshot {
-        name: sanitize_t2_ident("fn_", ch.name, cid)
+    let chunk_snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("fn_", snap.chunk_name, snap.cid)
         reg_count: next_tmp
         arg_count: tier2_arg_count
         instrs
@@ -735,13 +826,13 @@ priv fn lower_live_reg_fn_impl(
         source_hash
         ic_profile_hash
     }
-    let spec_res = try lower_reg_chunk(snap)
+    let spec_res = try lower_reg_chunk(chunk_snap)
     let .Ok(spec) = move spec_res else { return .None }
     if (try verify_fn(spec)).is_err() { return .None }
 
     .Some(LiveFnPlan {
         spec
-        cid
+        cid: snap.cid
         num_regs: orig_regs
         num_params
         obj_param_regs

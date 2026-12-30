@@ -318,6 +318,7 @@ priv struct CountedLoopHeader {
     iv_id: u32
     iv_next_id: u32
     bound_id: u32
+    cond_id: u32
 }
 
 priv struct VecDagBuilder {
@@ -332,15 +333,67 @@ priv struct VecDagBuilder {
     elem_load_base: Map<u32, u32>
 }
 
+priv fn match_iv_phi_inputs(f: T2Fn, iv_id: u32, body_id: u32) -> Option<u32> {
+    let .Phi { inputs } = f.values[iv_id.to_u64()].op else { return .None }
+    if inputs.len() != 2u64 { return .None }
+    let iv_next_opt: Option<u32> = .None
+    let iv_init_ok = false
+    let entry_blk = f.blocks[f.entry.to_u64()]
+    for (pb, inv) in inputs {
+        if pb == body_id {
+            if is_unit_increment(f, inv, iv_id) {
+                iv_next_opt = .Some(t2_resolve_copy(f, inv))
+            }
+        } else if is_const_i32_val(f, inv, 0i32) {
+            iv_init_ok = true
+        } else if !f.osr_sites.is_empty() && pb == f.entry && is_defined_in_block(entry_blk, t2_resolve_copy(f, inv)) {
+            iv_init_ok = true
+        }
+    }
+    if !iv_init_ok { return .None }
+    iv_next_opt
+}
+
+priv fn match_bottom_tested_counted_loop(
+    f: T2Fn,
+    hdr_id: u32,
+    hb: T2Block,
+    exit_id: u32,
+    rcond: u32,
+) -> Option<CountedLoopHeader> {
+    if exit_id == hdr_id { return .None }
+    let .LtI32 { lhs: next_raw, rhs: bound_raw } = f.values[rcond.to_u64()].op else { return .None }
+    let iv_next_id = t2_resolve_copy(f, next_raw)
+    let bound_id = t2_resolve_copy(f, bound_raw)
+    if is_defined_in_block(hb, bound_id) { return .None }
+    for pid in hb.phis {
+        if f.values[pid.to_u64()].dead { continue }
+        if match_iv_phi_inputs(f, pid, hdr_id) is .Some(inext) && inext == iv_next_id {
+            return .Some(CountedLoopHeader {
+                body_id: hdr_id
+                exit_id
+                iv_id: pid
+                iv_next_id
+                bound_id
+                cond_id: rcond
+            })
+        }
+    }
+    .None
+}
+
 priv fn match_counted_loop_header(f: T2Fn, hdr_id: u32) -> Option<CountedLoopHeader> {
     let hb = f.blocks[hdr_id.to_u64()]
     let .Branch { cond, then_bb: body_id, else_bb: exit_id } = hb.term else {
         return .None
     }
-    if body_id == hdr_id || exit_id == hdr_id || body_id.to_u64() >= f.blocks.len() {
+    let rcond = t2_resolve_copy(f, cond)
+    if body_id == hdr_id {
+        return match_bottom_tested_counted_loop(f, hdr_id, hb, exit_id, rcond)
+    }
+    if exit_id == hdr_id || body_id.to_u64() >= f.blocks.len() {
         return .None
     }
-    let rcond = t2_resolve_copy(f, cond)
     let .LtI32 { lhs: iv_raw, rhs: bound_raw } = f.values[rcond.to_u64()].op else {
         return .None
     }
@@ -353,28 +406,8 @@ priv fn match_counted_loop_header(f: T2Fn, hdr_id: u32) -> Option<CountedLoopHea
     if is_defined_in_block(bb, bound_id) || is_defined_in_block(hb, bound_id) {
         return .None
     }
-    let .Phi { inputs } = f.values[iv_id.to_u64()].op else {
-        return .None
-    }
-    if inputs.len() != 2u64 {
-        return .None
-    }
-    let iv_next_opt: Option<u32> = .None
-    let iv_init_zero = false
-    for (pb, inv) in inputs {
-        if pb == body_id {
-            if is_unit_increment(f, inv, iv_id) {
-                iv_next_opt = .Some(t2_resolve_copy(f, inv))
-            }
-        } else if is_const_i32_val(f, inv, 0i32) {
-            iv_init_zero = true
-        }
-    }
-    let .Some(iv_next_id) = iv_next_opt else { return .None }
-    if !iv_init_zero {
-        return .None
-    }
-    .Some(CountedLoopHeader { body_id, exit_id, iv_id, iv_next_id, bound_id })
+    let .Some(iv_next_id) = match_iv_phi_inputs(f, iv_id, body_id) else { return .None }
+    .Some(CountedLoopHeader { body_id, exit_id, iv_id, iv_next_id, bound_id, cond_id: rcond })
 }
 
 priv fn collect_reduction_phis(
@@ -623,12 +656,72 @@ priv fn build_vec_alias_checks(write_bases: [u32], read_bases: [u32]) -> Vec<Vec
     alias_checks
 }
 
+priv fn vec_val_escapes_clean(
+    f: T2Fn,
+    vid: u32,
+    body_ops: Set<u32>,
+    allowed_remaps: Map<u32, u32>,
+) -> bool {
+    let r = t2_resolve_copy(f, vid)
+    !body_ops.contains(r) || allowed_remaps.contains(r)
+}
+
+priv fn vec_vals_list_escapes_clean(
+    f: T2Fn,
+    ids: [u32],
+    body_ops: Set<u32>,
+    allowed_remaps: Map<u32, u32>,
+) -> bool {
+    for id in ids {
+        let v = f.values[id.to_u64()]
+        if v.dead { continue }
+        for opnd in t2_op_operands(v.op) {
+            if !vec_val_escapes_clean(f, opnd, body_ops, allowed_remaps) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn vec_block_escapes_clean(
+    f: T2Fn,
+    b: T2Block,
+    body_ops: Set<u32>,
+    allowed_remaps: Map<u32, u32>,
+) -> bool {
+    if !vec_vals_list_escapes_clean(f, b.phis, body_ops, allowed_remaps) { return false }
+    if !vec_vals_list_escapes_clean(f, b.ops, body_ops, allowed_remaps) { return false }
+    match b.term {
+        .Branch { cond, .. } => vec_val_escapes_clean(f, cond, body_ops, allowed_remaps)
+        .Return { val, .. } => vec_val_escapes_clean(f, val, body_ops, allowed_remaps)
+        _ => true
+    }
+}
+
+priv fn vec_body_escapes_clean(
+    f: T2Fn,
+    hdr_id: u32,
+    hb: T2Block,
+    allowed_remaps: Map<u32, u32>,
+) -> bool {
+    let body_ops: Set<u32> = Set.new()
+    for oid in hb.ops {
+        let _ = body_ops.insert(oid)
+    }
+    for b in f.blocks {
+        if b.id == hdr_id { continue }
+        if !vec_block_escapes_clean(f, b, body_ops, allowed_remaps) { return false }
+    }
+    true
+}
+
 priv fn try_build_vec_plan_for_loop(
     f: T2Fn,
     av: AvResult,
     hdr_id: u32,
     next_plan_id: u32,
-) -> Option<VecPlan> {
+) -> Option<(VecPlan, Map<u32, u32>)> {
     let .Some(hdr) = match_counted_loop_header(f, hdr_id) else { return .None }
     let hb = f.blocks[hdr_id.to_u64()]
     let bb = f.blocks[hdr.body_id.to_u64()]
@@ -647,8 +740,9 @@ priv fn try_build_vec_plan_for_loop(
         deopt_pc: 0u32
         elem_load_base: Map.new()
     }
+    let single_block = hdr.body_id == hdr_id
     for oid in bb.ops {
-        if f.values[oid.to_u64()].dead || oid == hdr.iv_next_id {
+        if f.values[oid.to_u64()].dead || oid == hdr.iv_next_id || (single_block && oid == hdr.cond_id) {
             continue
         }
         if !vec_dag_lower_op(f, av, hb, bb, hdr.iv_id, red_next_to_phi, mut dag, oid) {
@@ -660,9 +754,22 @@ priv fn try_build_vec_plan_for_loop(
     if (dag.stores.is_empty() && dag.reductions.is_empty()) || red_phi_to_next.len() != dag.reductions.len() {
         return .None
     }
-    let alias_checks = build_vec_alias_checks(dag.write_bases, dag.read_bases)
 
-    .Some(VecPlan {
+    let exit_remaps: Map<u32, u32> = Map.new()
+    if single_block {
+        exit_remaps.insert(hdr.iv_next_id, hdr.iv_id)
+        for next_v in red_next_to_phi.keys_view() {
+            if red_next_to_phi.get_cloned(next_v) is .Some(phi_v) {
+                exit_remaps.insert(next_v, phi_v)
+            }
+        }
+        if !vec_body_escapes_clean(f, hdr_id, hb, exit_remaps) {
+            return .None
+        }
+    }
+
+    let alias_checks = build_vec_alias_checks(dag.write_bases, dag.read_bases)
+    let plan = VecPlan {
         id: next_plan_id
         loop_header: hdr_id
         body_block: hdr.body_id
@@ -677,7 +784,8 @@ priv fn try_build_vec_plan_for_loop(
         alias_checks
         deopt_pc: dag.deopt_pc
         allow_fma: false
-    })
+    }
+    .Some((plan, exit_remaps))
 }
 
 priv fn f64_binop_kind(op: T2Op) -> Option<(u8, u32, u32)> {
@@ -846,7 +954,10 @@ pub fn plan_vectorize_t2fn(mut f: T2Fn, av: AvResult) -> VecOptStats {
     let vectorized_loops = 0u32
 
     for hdr_id in cfg.loop_headers.items_view() {
-        if try_build_vec_plan_for_loop(f, av, hdr_id, f.vec_plans.len().to_u32()) is .Some(plan) {
+        if try_build_vec_plan_for_loop(f, av, hdr_id, f.vec_plans.len().to_u32()) is .Some((plan, exit_remaps)) {
+            if !exit_remaps.is_empty() {
+                t2_remap_uses_in_blocks(mut f, .Some(hdr_id), exit_remaps)
+            }
             f.vec_plans.push(plan)
             vectorized_loops += 1u32
         }

@@ -55,11 +55,13 @@ pub fn lower_reg_chunk_to_t2fn(
 }
 
 priv struct RegLowerState {
+    whole_fn: bool
     allow_math: bool
     end_pc: u64
     exit_pc: u64
     exit_bb: u32
     pc_to_bb: Map<u64, u32>
+    side_pc_to_bb: Map<u64, u32>
     env_var_regs: Map<u16, u32>
     env_f64_vars: Map<u16, (u32, u32)>
     typed_f64_regs: Map<u32, (u32, u32)>
@@ -69,10 +71,36 @@ priv struct RegLowerState {
     zero_f64: u32
     undef_v: u32
     next_alloc_shape: u64
+    local_alloc_shape: Map<u32, u64>
+    local_alloc_slots: Map<u32, Map<u16, u32>>
     bool_vals: Set<u32>
     math_regs: Set<u32>
     math_method_regs: Map<u32, str>
     incoming_edges: Vec<Vec<u32>>
+}
+
+priv fn reg_find_side_exits(
+    rc: web_js.RegChunk,
+    start_pc: u64,
+    end_pc: u64,
+    exit_pc: u64,
+    whole_fn: bool,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if whole_fn {
+        return out
+    }
+    let seen: Set<u64> = Set.new()
+    for pc in start_pc..(end_pc + 1u64) {
+        if web_js.reg_op_jump_target(rc.ops[pc]) is .Some(t) {
+            let tu = t.to_u64()
+            if tu != exit_pc && (tu < start_pc || tu > end_pc) && !seen.contains(tu) {
+                seen.insert(tu)
+                out.push(tu)
+            }
+        }
+    }
+    out
 }
 
 priv fn reg_find_leaders(rc: web_js.RegChunk, start_pc: u64, end_pc: u64) -> (Vec<u64>, Set<u64>) {
@@ -171,32 +199,64 @@ priv fn reg_init_entry_block(
     (env0, typed_len_vals, env_typed_len_vals)
 }
 
+priv fn reg_precreate_block_phis(
+    mut f: T2Fn,
+    bid: u32,
+    lpc: u32,
+    written_regs: Set<u32>,
+    reg_hints: Map<u32, RegInitHint>,
+    record_osr: bool,
+    mut bb_phis: Vec<Map<u32, u32>>,
+    mut osr_phi_inits: Vec<(u32, u32, Repr)>,
+) {
+    let bu = bid.to_u64()
+    for wr in written_regs.items_view() {
+        let init_repr = match reg_hints.get_cloned(wr) {
+            .Some(.Float64) => Repr.F64
+            .Some(.Object { shape }) => Repr.Obj { shape }
+            _ => Repr.I32
+        }
+        let pid = t2_add_val(mut f, init_repr, .Phi { inputs: [] }, lpc, .Some(wr))
+        f.blocks[bu].phis.push(pid)
+        bb_phis[bu].insert(wr, pid)
+        if record_osr {
+            osr_phi_inits.push((pid, wr, init_repr))
+        }
+    }
+}
+
 priv fn reg_precreate_phis(
     mut f: T2Fn,
+    total_blocks: u32,
     exit_bb: u32,
+    exit_pc: u64,
+    whole_fn: bool,
     sorted_leaders: [u64],
+    side_exit_pcs: [u64],
     backedge_targets: Set<u64>,
     written_regs: Set<u32>,
     reg_hints: Map<u32, RegInitHint>,
 ) -> (Vec<Map<u32, u32>>, Vec<(u32, u32, Repr)>) {
     let bb_phis: Vec<Map<u32, u32>> = []
-    for _ in 0u32..(exit_bb + 1u32) { bb_phis.push(Map.new()) }
+    for _ in 0u32..total_blocks { bb_phis.push(Map.new()) }
     let osr_phi_inits: Vec<(u32, u32, Repr)> = []
     for li in 0u64..sorted_leaders.len {
         let lpc = sorted_leaders[li]
         let bid = 1u32 + li.to_u32()
-        for wr in written_regs.items_view() {
-            let init_repr = match reg_hints.get_cloned(wr) {
-                .Some(.Float64) => Repr.F64
-                .Some(.Object { shape }) => Repr.Obj { shape }
-                _ => Repr.I32
-            }
-            let pid = t2_add_val(mut f, init_repr, .Phi { inputs: [] }, lpc.to_u32(), .Some(wr))
-            f.blocks[bid.to_u64()].phis.push(pid)
-            bb_phis[bid.to_u64()].insert(wr, pid)
-            if li == 0u64 && backedge_targets.contains(lpc) {
-                osr_phi_inits.push((pid, wr, init_repr))
-            }
+        let is_osr_hdr = li == 0u64 && backedge_targets.contains(lpc)
+        reg_precreate_block_phis(
+            mut f, bid, lpc.to_u32(), written_regs, reg_hints, is_osr_hdr, mut bb_phis, mut osr_phi_inits,
+        )
+    }
+    if !whole_fn {
+        reg_precreate_block_phis(
+            mut f, exit_bb, exit_pc.to_u32(), written_regs, reg_hints, false, mut bb_phis, mut osr_phi_inits,
+        )
+        for si in 0u64..side_exit_pcs.len {
+            let sbb = exit_bb + 1u32 + si.to_u32()
+            reg_precreate_block_phis(
+                mut f, sbb, side_exit_pcs[si].to_u32(), written_regs, reg_hints, false, mut bb_phis, mut osr_phi_inits,
+            )
         }
     }
     (bb_phis, osr_phi_inits)
@@ -587,8 +647,21 @@ priv fn reg_lower_get_prop(
         return false
     }
     let ov = env.get_cloned(ou) ?? st.undef_v
-    let ic_u = ic_i.to_u64()
+    let rov = t2_resolve_copy(f, ov)
     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
+    if st.local_alloc_shape.get_cloned(rov) is .Some(local_sh) {
+        if st.local_alloc_slots.get_view(rov) is .Some(smap) {
+            if smap.get_cloned(name_i) is .Some(slot) {
+                let v = t2_add_val(mut f, .Tagged, .LoadSlot { obj: rov, shape: local_sh, slot, deopt_id: did, shape_checked: false }, pc32, .Some(du))
+                f.blocks[bu].ops.push(v)
+                env.insert(du, v)
+                return false
+            }
+        }
+        reg_emit_deopt_with_id(mut f, bu, pc32, did)
+        return true
+    }
+    let ic_u = ic_i.to_u64()
     if ic_u < rc.ics.len() && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP && rc.ics[ic_u].count == 1u8 {
         let ic = rc.ics[ic_u]
         let v = t2_add_val(mut f, .Tagged, .LoadSlot { obj: ov, shape: ic.shape0.to_u64(), slot: ic.slot0, deopt_id: did, shape_checked: true }, pc32, .Some(du))
@@ -600,28 +673,81 @@ priv fn reg_lower_get_prop(
     true
 }
 
+priv fn reg_box_slot_val(mut f: T2Fn, bu: u64, pc32: u32, raw_vv: u32) -> u32 {
+    if raw_vv.to_u64() < f.values.len() && (f.values[raw_vv.to_u64()].repr == .I32 || f.values[raw_vv.to_u64()].repr == .F64) {
+        let bv = t2_add_val(mut f, .Tagged, .Box { src: raw_vv }, pc32, .None)
+        f.blocks[bu].ops.push(bv)
+        return bv
+    }
+    raw_vv
+}
+
+priv fn reg_alloc_local_slot(mut st: RegLowerState, alloc_v: u32, name_i: u16) -> Option<(u64, u32)> {
+    let .Some(local_sh) = st.local_alloc_shape.get_cloned(alloc_v) else { return .None }
+    let smap = st.local_alloc_slots.get_cloned(alloc_v) ?? Map.new()
+    if smap.get_cloned(name_i) is .Some(slot) {
+        return .Some((local_sh, slot))
+    }
+    let next_slot = smap.len().to_u32()
+    if next_slot >= 8u32 {
+        return .None
+    }
+    smap.insert(name_i, next_slot)
+    st.local_alloc_slots.insert(alloc_v, smap)
+    .Some((local_sh, next_slot))
+}
+
+priv fn reg_lower_set_prop_init(
+    mut f: T2Fn,
+    mut st: RegLowerState,
+    bu: u64,
+    pc32: u32,
+    obj_r: u16,
+    name_i: u16,
+    val_r: u16,
+    env: Map<u32, u32>,
+) -> bool {
+    let ov = t2_resolve_copy(f, env.get_cloned(obj_r.to_u32()) ?? st.undef_v)
+    let raw_vv = env.get_cloned(val_r.to_u32()) ?? st.undef_v
+    let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), true)
+    if reg_alloc_local_slot(mut st, ov, name_i) is .Some((local_sh, slot)) {
+        let vv = reg_box_slot_val(mut f, bu, pc32, raw_vv)
+        let v = t2_add_val(mut f, .Undef, .StoreSlot { obj: ov, shape: local_sh, slot, val: vv, deopt_id: did, shape_checked: false }, pc32, .None)
+        f.blocks[bu].ops.push(v)
+        return false
+    }
+    reg_emit_deopt_with_id(mut f, bu, pc32, did)
+    true
+}
+
 priv fn reg_lower_set_prop(
     mut f: T2Fn,
-    st: RegLowerState,
+    mut st: RegLowerState,
     rc: web_js.RegChunk,
     bu: u64,
     pc32: u32,
     obj_r: u16,
+    name_i: u16,
     val_r: u16,
     ic_i: u16,
     env: Map<u32, u32>,
 ) -> bool {
     let ov = env.get_cloned(obj_r.to_u32()) ?? st.undef_v
+    let rov = t2_resolve_copy(f, ov)
     let raw_vv = env.get_cloned(val_r.to_u32()) ?? st.undef_v
-    let vv = if raw_vv.to_u64() < f.values.len() && (f.values[raw_vv.to_u64()].repr == .I32 || f.values[raw_vv.to_u64()].repr == .F64) {
-        let bv = t2_add_val(mut f, .Tagged, .Box { src: raw_vv }, pc32, .None)
-        f.blocks[bu].ops.push(bv)
-        bv
-    } else {
-        raw_vv
-    }
-    let ic_u = ic_i.to_u64()
     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), true)
+    if st.local_alloc_shape.contains(rov) {
+        if reg_alloc_local_slot(mut st, rov, name_i) is .Some((local_sh, slot)) {
+            let vv = reg_box_slot_val(mut f, bu, pc32, raw_vv)
+            let v = t2_add_val(mut f, .Undef, .StoreSlot { obj: rov, shape: local_sh, slot, val: vv, deopt_id: did, shape_checked: false }, pc32, .None)
+            f.blocks[bu].ops.push(v)
+            return false
+        }
+        reg_emit_deopt_with_id(mut f, bu, pc32, did)
+        return true
+    }
+    let vv = reg_box_slot_val(mut f, bu, pc32, raw_vv)
+    let ic_u = ic_i.to_u64()
     if ic_u < rc.ics.len() && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP && rc.ics[ic_u].count == 1u8 {
         let ic = rc.ics[ic_u]
         let v = t2_add_val(mut f, .Undef, .StoreSlot { obj: ov, shape: ic.shape0.to_u64(), slot: ic.slot0, val: vv, deopt_id: did, shape_checked: true }, pc32, .None)
@@ -718,7 +844,7 @@ priv fn reg_lower_cmp_imm_jump_false(
     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
     f.blocks[bu].ops.push(iv)
     let cv = emit_t2_cmp(mut f, bu, cmp_kind, av, iv, st.bool_vals.contains(av), false, .None, pc32, env)
-    let else_bb = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb)
+    let else_bb = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb)
     let then_bb = reg_fallthrough_bb(st, pc)
     reg_set_branch(mut f, mut st, bid, cv, then_bb, else_bb)
 }
@@ -735,17 +861,17 @@ priv fn reg_lower_term_op(
     let pc32 = pc.to_u32()
     match op {
         .Jump(t) => {
-            let tgt = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb)
+            let tgt = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb)
             f.blocks[bu].term = .Jump { target: tgt }
             st.incoming_edges[tgt.to_u64()].push(bid)
         }
         .JumpIfFalse(c, t) => {
             let cv = coerce_t2_cond(mut f, bu, env.get_cloned(c.to_u32()) ?? st.zero_i32, pc32, env)
-            reg_set_branch(mut f, mut st, bid, cv, reg_fallthrough_bb(st, pc), resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb))
+            reg_set_branch(mut f, mut st, bid, cv, reg_fallthrough_bb(st, pc), resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb))
         }
         .JumpIfTrue(c, t) => {
             let cv = coerce_t2_cond(mut f, bu, env.get_cloned(c.to_u32()) ?? st.zero_i32, pc32, env)
-            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb), reg_fallthrough_bb(st, pc))
+            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb), reg_fallthrough_bb(st, pc))
         }
         .LtRIJumpFalse(a, imm, t) => reg_lower_cmp_imm_jump_false(mut f, mut st, bid, pc, 0u8, a, imm, t, env)
         .LeRIJumpFalse(a, imm, t) => reg_lower_cmp_imm_jump_false(mut f, mut st, bid, pc, 1u8, a, imm, t, env)
@@ -754,11 +880,11 @@ priv fn reg_lower_term_op(
             let av = env.get_cloned(a.to_u32()) ?? st.zero_i32
             let bv = env.get_cloned(b.to_u32()) ?? st.zero_i32
             let cv = emit_t2_cmp(mut f, bu, 0u8, av, bv, st.bool_vals.contains(av), st.bool_vals.contains(bv), .None, pc32, env)
-            reg_set_branch(mut f, mut st, bid, cv, reg_fallthrough_bb(st, pc), resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb))
+            reg_set_branch(mut f, mut st, bid, cv, reg_fallthrough_bb(st, pc), resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb))
         }
         .IncRJump(r, t) => {
             let _ = reg_emit_inc_dec(mut f, bu, pc32, r.to_u32(), true, st.zero_i32, mut env)
-            let tgt = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb)
+            let tgt = resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb)
             f.blocks[bu].term = .Jump { target: tgt }
             st.incoming_edges[tgt.to_u64()].push(bid)
         }
@@ -768,25 +894,39 @@ priv fn reg_lower_term_op(
             let cv = t2_add_val(mut f, .I32, .LtI32 { lhs: nv, rhs: lim_v }, pc32, .None)
             f.blocks[bu].ops.push(lim_v)
             f.blocks[bu].ops.push(cv)
-            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb), reg_fallthrough_bb(st, pc))
+            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb), reg_fallthrough_bb(st, pc))
         }
         .IncRLtRRJump(r, lim_r, t) => {
             let nv = reg_emit_inc_dec(mut f, bu, pc32, r.to_u32(), true, st.zero_i32, mut env)
             let lv = env.get_cloned(lim_r.to_u32()) ?? st.zero_i32
             let cv = t2_add_val(mut f, .I32, .LtI32 { lhs: nv, rhs: lv }, pc32, .None)
             f.blocks[bu].ops.push(cv)
-            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb), reg_fallthrough_bb(st, pc))
+            reg_set_branch(mut f, mut st, bid, cv, resolve_bb_target(t.to_u64(), st.exit_pc, st.exit_bb, st.pc_to_bb, st.side_pc_to_bb), reg_fallthrough_bb(st, pc))
         }
         .ReturnR(r) => {
-            let rv = t2_resolve_copy(f, env.get_cloned(r.to_u32()) ?? st.undef_v)
-            let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.Tagged }
-            f.blocks[bu].term = .Return { val: rv, repr }
+            if !st.whole_fn {
+                reg_emit_generic_deopt(mut f, bu, pc32, env)
+            } else {
+                let rv = t2_resolve_copy(f, env.get_cloned(r.to_u32()) ?? st.undef_v)
+                let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.Tagged }
+                f.blocks[bu].term = .Return { val: rv, repr }
+            }
         }
-        .ReturnUndef => f.blocks[bu].term = .Return { val: st.undef_v, repr: .Tagged }
+        .ReturnUndef => {
+            if !st.whole_fn {
+                reg_emit_generic_deopt(mut f, bu, pc32, env)
+            } else {
+                f.blocks[bu].term = .Return { val: st.undef_v, repr: .Tagged }
+            }
+        }
         .AddReturnR(a, b) => {
-            let rv = emit_t2_num_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? st.zero_i32, env.get_cloned(b.to_u32()) ?? st.zero_i32, 0u32, pc32, env)
-            let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.I32 }
-            f.blocks[bu].term = .Return { val: rv, repr }
+            if !st.whole_fn {
+                reg_emit_generic_deopt(mut f, bu, pc32, env)
+            } else {
+                let rv = emit_t2_num_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? st.zero_i32, env.get_cloned(b.to_u32()) ?? st.zero_i32, 0u32, pc32, env)
+                let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.I32 }
+                f.blocks[bu].term = .Return { val: rv, repr }
+            }
         }
         _ => return false
     }
@@ -848,6 +988,8 @@ priv fn reg_lower_single_op(
             let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
             let v = t2_add_val(mut f, .Obj { shape: sh }, .AllocObj { shape: sh, n_slots: 8u32, deopt_id: did }, pc32, .Some(dst.to_u32()))
             f.blocks[bu].ops.push(v)
+            st.local_alloc_shape.insert(v, sh)
+            st.local_alloc_slots.insert(v, Map.new())
             env.insert(dst.to_u32(), v)
             false
         }
@@ -859,7 +1001,8 @@ priv fn reg_lower_single_op(
             false
         }
         .GetPropR(dst, obj_r, name_i, ic_i) => reg_lower_get_prop(mut f, mut st, rc, ch_names, bu, pc32, dst, obj_r, name_i, ic_i, mut env)
-        .SetPropR(obj_r, _, val_r, ic_i) => reg_lower_set_prop(mut f, st, rc, bu, pc32, obj_r, val_r, ic_i, env)
+        .SetPropInitR(obj_r, name_i, val_r, _) => reg_lower_set_prop_init(mut f, mut st, bu, pc32, obj_r, name_i, val_r, env)
+        .SetPropR(obj_r, name_i, val_r, ic_i) => reg_lower_set_prop(mut f, mut st, rc, bu, pc32, obj_r, name_i, val_r, ic_i, env)
         .GetElemR(_, _, _) | .SetElemR(_, _, _) => { reg_lower_get_set_elem(mut f, st, bu, pc32, op, mut env); false }
         .CallMethodR(dst, recv_r, ni, arg_base, argc, _) => {
             let mn: Option<str> = if ni.to_u64() < ch_names.len { .Some(ch_names[ni.to_u64()].clone()) } else { .Some("") }
@@ -919,13 +1062,13 @@ priv fn reg_wire_single_phi(
 
 priv fn reg_wire_all_phis(
     mut f: T2Fn,
-    exit_bb: u32,
+    num_blocks: u32,
     bb_phis: [Map<u32, u32>],
     incoming_edges: [Vec<u32>],
     out_envs: [Map<u32, u32>],
     zero_i32: u32,
 ) {
-    for bi in 1u32..exit_bb {
+    for bi in 1u32..num_blocks {
         let bu = bi.to_u64()
         if bb_phis[bu].is_empty() { continue }
         let kept: Vec<u32> = []
@@ -1069,10 +1212,16 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
         return .None
     }
 
+    let side_exit_pcs = reg_find_side_exits(rc, start_pc, end_pc, exit_pc, whole_fn)
     let exit_bb = 1u32 + sorted_leaders.len().to_u32()
+    let total_blocks = exit_bb + 1u32 + side_exit_pcs.len().to_u32()
     let pc_to_bb: Map<u64, u32> = Map.new()
     for li in 0u64..sorted_leaders.len() {
         pc_to_bb.insert(sorted_leaders[li], 1u32 + li.to_u32())
+    }
+    let side_pc_to_bb: Map<u64, u32> = Map.new()
+    for si in 0u64..side_exit_pcs.len() {
+        side_pc_to_bb.insert(side_exit_pcs[si], exit_bb + 1u32 + si.to_u32())
     }
     let typed_f64_regs: Map<u32, (u32, u32)> = Map.new()
     for r in reg_hints.keys_view() {
@@ -1095,7 +1244,7 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
         source_hash
         feedback_hash
     }
-    for bi in 0u32..(exit_bb + 1u32) {
+    for bi in 0u32..total_blocks {
         f.blocks.push(T2Block { id: bi, phis: [], ops: [], term: .Jump { target: exit_bb }, frame_state_deopt_id: .None })
     }
 
@@ -1109,14 +1258,17 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
     let (env0, typed_len_vals, env_typed_len_vals) = reg_init_entry_block(
         mut f, start_pc.to_u32(), live_in_regs, reg_hints, typed_f64_regs, env_f64_vars,
     )
-    let (bb_phis, osr_phi_inits) = reg_precreate_phis(mut f, exit_bb, sorted_leaders, backedge_targets, written_regs, reg_hints)
+    let (bb_phis, osr_phi_inits) = reg_precreate_phis(
+        mut f, total_blocks, exit_bb, exit_pc, whole_fn, sorted_leaders, side_exit_pcs,
+        backedge_targets, written_regs, reg_hints,
+    )
     let out_live_vec: Vec<u32> = []
     for r in live_out_regs { out_live_vec.push(r) }
     f.osr_sites.push(OsrSite { id: 0u32, header_pc: start_pc.to_u32(), block_id: 1u32, phi_inits: osr_phi_inits, live_out: out_live_vec })
 
     let out_envs: Vec<Map<u32, u32>> = []
     let incoming_edges: Vec<Vec<u32>> = []
-    for _ in 0u32..(exit_bb + 1u32) {
+    for _ in 0u32..total_blocks {
         out_envs.push(Map.new())
         incoming_edges.push([])
     }
@@ -1124,11 +1276,13 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
     incoming_edges[1].push(0u32)
 
     let st = RegLowerState {
+        whole_fn
         allow_math
         end_pc
         exit_pc
         exit_bb
         pc_to_bb
+        side_pc_to_bb
         env_var_regs: env_var_regs.clone()
         env_f64_vars: env_f64_vars.clone()
         typed_f64_regs
@@ -1138,6 +1292,8 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
         zero_f64
         undef_v
         next_alloc_shape: 0x5A00_0001u64
+        local_alloc_shape: Map.new()
+        local_alloc_slots: Map.new()
         bool_vals: Set.new()
         math_regs: Set.new()
         math_method_regs: Map.new()
@@ -1169,19 +1325,54 @@ priv fn lower_reg_chunk_to_t2fn_with_names(
         out_envs[bu] = env
     }
 
-    reg_wire_all_phis(mut f, exit_bb, bb_phis, st.incoming_edges, out_envs, zero_i32)
+    reg_wire_all_phis(mut f, total_blocks, bb_phis, st.incoming_edges, out_envs, zero_i32)
     t2_reconcile_promoted_f64(mut f)
 
-    let exit_env = if !st.incoming_edges[exit_bb.to_u64()].is_empty() {
-        out_envs[st.incoming_edges[exit_bb.to_u64()][0].to_u64()]
-    } else {
-        out_envs[0]
-    }
+    let exit_env = reg_merged_block_env(f, exit_bb, bb_phis, st.incoming_edges, out_envs)
+    reg_finalize_side_exits(mut f, exit_bb, side_exit_pcs, bb_phis, st.incoming_edges, out_envs)
     if !reg_finalize_exit_and_bools(mut f, whole_fn, exit_bb, exit_pc.to_u32(), zero_i32, undef_v, live_out_regs, exit_env, mut st.bool_vals) {
         return .None
     }
     .Some(f)
 }
+
+priv fn reg_merged_block_env(
+    f: T2Fn,
+    bid: u32,
+    bb_phis: [Map<u32, u32>],
+    incoming_edges: [Vec<u32>],
+    out_envs: [Map<u32, u32>],
+) -> Map<u32, u32> {
+    let bu = bid.to_u64()
+    let env: Map<u32, u32> = Map.new()
+    let seed = if !incoming_edges[bu].is_empty() { incoming_edges[bu][0].to_u64() } else { 0u64 }
+    copy_u32_map_into(out_envs[seed], mut env)
+    for wr in bb_phis[bu].keys_view() {
+        if bb_phis[bu].get_cloned(wr) is .Some(pid) {
+            env.insert(wr, t2_resolve_copy(f, pid))
+        }
+    }
+    env
+}
+
+priv fn reg_finalize_side_exits(
+    mut f: T2Fn,
+    exit_bb: u32,
+    side_exit_pcs: [u64],
+    bb_phis: [Map<u32, u32>],
+    incoming_edges: [Vec<u32>],
+    out_envs: [Map<u32, u32>],
+) {
+    for si in 0u64..side_exit_pcs.len {
+        let sbb = exit_bb + 1u32 + si.to_u32()
+        let sbu = sbb.to_u64()
+        let side_pc32 = side_exit_pcs[si].to_u32()
+        let s_env = reg_merged_block_env(f, sbb, bb_phis, incoming_edges, out_envs)
+        let did = t2_add_deopt(mut f, side_pc32, .OsrExit, build_reg_recipes(s_env, f), true)
+        f.blocks[sbu].term = .Deopt { deopt_id: did }
+    }
+}
+
 priv fn bytecode_op_dst_reg(op: web_js.RegOp) -> Option<u32> {
     reg_op_ssa_dst(op)
 }
@@ -1190,18 +1381,28 @@ priv fn build_reg_recipes(env: Map<u32, u32>, f: T2Fn) -> Vec<ValRecipe> {
     let out: Vec<ValRecipe> = []
     for r in env.keys_view() {
         if env.get_cloned(r) is .Some(vid) {
-            let repr = if vid.to_u64() < f.values.len() { f.values[vid.to_u64()].repr } else { Repr.Tagged }
-            out.push(ValRecipe { bytecode_reg: r, val_id: vid, repr })
+            let rvid = t2_resolve_copy(f, vid)
+            let repr = if rvid.to_u64() < f.values.len() { f.values[rvid.to_u64()].repr } else { Repr.Tagged }
+            out.push(ValRecipe { bytecode_reg: r, val_id: rvid, repr })
         }
     }
     out
 }
 
-priv fn resolve_bb_target(t_pc: u64, exit_pc: u64, exit_bb: u32, pc_to_bb: Map<u64, u32>) -> u32 {
+priv fn resolve_bb_target(
+    t_pc: u64,
+    exit_pc: u64,
+    exit_bb: u32,
+    pc_to_bb: Map<u64, u32>,
+    side_pc_to_bb: Map<u64, u32>,
+) -> u32 {
     if t_pc == exit_pc {
         return exit_bb
     }
-    pc_to_bb.get_cloned(t_pc) ?? exit_bb
+    if pc_to_bb.get_cloned(t_pc) is .Some(bb) {
+        return bb
+    }
+    side_pc_to_bb.get_cloned(t_pc) ?? exit_bb
 }
 
 priv fn coerce_t2_f64(mut f: T2Fn, bu: u64, val_id: u32, pc32: u32) -> u32 {
