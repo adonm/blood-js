@@ -257,9 +257,9 @@ priv fn run_capture(
 // Workspace package groups and CLI help
 // ---------------------------------------------------------------------------
 
-/// Pure `caps: []` zero-FFI library packages in this workspace.
+/// Pure `caps: []` zero-C/zero-extern library packages in this workspace.
 pub fn pure_pkgs() -> Vec<str> {
-    ["pkg/web_js", "pkg/wasm", "pkg/wasm_js", "pkg/js_aot_core"]
+    ["pkg/web_js", "pkg/wasm", "pkg/wasm_js", "pkg/js_aot_core", "pkg/web_js_wasm32"]
 }
 
 /// Packages whose non-`slow-aot`, non-`budget` tests run on Blood's VM lane.
@@ -280,10 +280,11 @@ Workspace commands:
   fetch                  Fetch locked Blood workspace packages (blood pkg fetch)
   check                  Type-check all workspace packages using the lockfile
   lint                   Lint all workspace packages using the lockfile
-  test-fast [args...]    Run all 4 pure VM-lane pkgs (web_js, wasm, wasm_js, js_aot_core) with BLOOD_TEST_VM=1 (--skip-tag slow-aot --skip-tag budget)
+  test-fast [args...]    Run all 5 pure VM-lane pkgs (web_js, wasm, wasm_js, js_aot_core, web_js_wasm32) with BLOOD_TEST_VM=1 (--skip-tag slow-aot --skip-tag budget)
   test-budget [args...]  Run @tag("budget") allocation & buffer-copy gates natively (--engine native --tag budget pkg/web_js)
   test-native [args...]  Run workspace tools tests natively (--all-reaching --skip-tag slow-aot tools)
-  test-aot [args...]     Run pkg/js_aot_dl + pkg/js_blood_aot and @tag("slow-aot") wasm/js-bench tests natively
+  test-aot [args...]     Run pkg/js_aot_dl + pkg/js_blood_aot and @tag("slow-aot") wasm/web_js_wasm32/js-bench tests natively
+  wasm32-build [opts]    Build zero-import pkg/web_js_wasm32 cdylib (--release|--opt-z|--opt-s|--dev, --portable|--simd, -o PATH)
   test [args...]         Run fast + budget + native lanes
   test-all [args...]     Run fast + budget + native + AOT lanes
   audit-safety [--json PATH]
@@ -364,7 +365,7 @@ pub fn build_test_aot_args(extra_args: Vec<str>) -> Vec<str> {
 }
 
 pub fn build_test_slow_aot_args() -> Vec<str> {
-    ["--frozen", "test", "--all-reaching", "--tag", "slow-aot", "pkg/wasm", "tools/js-bench"]
+    ["--frozen", "test", "--all-reaching", "--tag", "slow-aot", "pkg/wasm", "pkg/web_js_wasm32", "tools/js-bench"]
 }
 
 // Keep Blood's automatic routing for tests that require the VM, such as tape-backed properties.
@@ -424,7 +425,7 @@ priv fn run_test_aot(
     let native_env = without_vm_preference(env_list)
     let rc = run_test_lane("test-aot (js_aot_dl + js_blood_aot)", build_test_aot_args(extra_args), root, native_env)
     if rc != 0u8 || !extra_args.is_empty() { return rc }
-    run_test_lane("test-aot (wasm + js_bench slow-aot)", build_test_slow_aot_args(), root, native_env)
+    run_test_lane("test-aot (wasm + web_js_wasm32 + js_bench slow-aot)", build_test_slow_aot_args(), root, native_env)
 }
 
 priv fn run_test_suite(
@@ -980,6 +981,151 @@ priv fn run_js_cli_smoke(
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Import Wasm32 cdylib build (`dev wasm32-build`)
+// ---------------------------------------------------------------------------
+
+pub struct Wasm32BuildConfig {
+    pub mode: str
+    pub out_path: str
+    pub portable: bool
+    pub help: bool
+}
+
+priv fn wasm32_build_usage_text() -> str {
+    "Usage: dev wasm32-build [--release|--opt-z|--opt-s|--dev] [--portable|--simd] [-o PATH|--out PATH]"
+}
+
+pub fn parse_wasm32_build_args(args: Vec<str>) -> Result<Wasm32BuildConfig, str> {
+    let mode = "release"
+    let out_path = ".tmp/web_js_wasm32.wasm"
+    let portable = true
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            help = true
+            i += 1
+        } else if a == "--release" {
+            mode = "release"
+            i += 1
+        } else if a == "--opt-z" {
+            mode = "opt-z"
+            i += 1
+        } else if a == "--opt-s" {
+            mode = "opt-s"
+            i += 1
+        } else if a == "--dev" {
+            mode = "dev"
+            i += 1
+        } else if a == "--portable" {
+            portable = true
+            i += 1
+        } else if a == "--simd" {
+            portable = false
+            i += 1
+        } else if a == "-o" || a == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err("wasm32-build: missing value for $a")
+            }
+            out_path = args[i + 1u64].clone()
+            i += 2
+        } else if a.starts_with("--out=") {
+            out_path = str_slice(a, 6u64, a.len())
+            if out_path.is_empty() {
+                return .Err("wasm32-build: empty value for --out=")
+            }
+            i += 1
+        } else {
+            return .Err("wasm32-build: unknown option: $a")
+        }
+    }
+    .Ok(Wasm32BuildConfig { mode, out_path, portable, help })
+}
+
+pub fn build_wasm32_cdylib_args(mode: str, out_path: str) -> Vec<str> {
+    let args: Vec<str> = ["--frozen", "build"]
+    if mode == "opt-z" {
+        args.push("--opt")
+        args.push("z")
+    } else if mode == "opt-s" {
+        args.push("--opt")
+        args.push("s")
+    } else if mode == "dev" {
+        args.push("--dev")
+    } else {
+        args.push("--release")
+    }
+    args.push("--target")
+    args.push("wasm32-unknown-unknown")
+    args.push("--emit")
+    args.push("cdylib")
+    args.push("pkg/web_js_wasm32")
+    args.push("-o")
+    args.push(out_path.clone())
+    args
+}
+
+priv fn with_wasm32_cpu_env(env_list: Vec<str>, portable: bool) -> Vec<str> {
+    if !portable {
+        return env_list.clone()
+    }
+    let out: Vec<str> = [entry.clone() for entry in env_list if !entry.starts_with("BLOOD_CPU=")]
+    out.push("BLOOD_CPU=-mno-simd128")
+    out
+}
+
+priv fn cmd_wasm32_build(
+    root: str,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let cfg = match parse_wasm32_build_args(args) {
+        .Ok(c) => c
+        .Err(e) => {
+            write_err(e)
+            return 2u8
+        }
+    }
+    if cfg.help {
+        write_out("${wasm32_build_usage_text()}\n")
+        return 0u8
+    }
+    if !is_file(std.path.join(root, "pkg/web_js_wasm32/package.blood")) {
+        write_err("wasm32-build: pkg/web_js_wasm32/package.blood not found in workspace")
+        return 1u8
+    }
+    let out_path = if cfg.out_path.starts_with("/") {
+        cfg.out_path.clone()
+    } else {
+        std.path.join(root, cfg.out_path)
+    }
+    if (try std.path.parent(out_path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                std.sys.IoError { .. } => {
+                    write_err("wasm32-build: failed to create parent directory $parent")
+                    return 1u8
+                }
+            }
+        }
+    }
+    let build_args = build_wasm32_cdylib_args(cfg.mode, out_path)
+    let build_env = with_wasm32_cpu_env(env_list, cfg.portable)
+    let t0 = std.sys.Clock.now()
+    let rc = run_inherit("blood", build_args, root, build_env)
+    if rc != 0u8 { return rc }
+    let t1 = std.sys.Clock.now()
+    let profile = if cfg.portable { "portable" } else { "simd128" }
+    let size_suffix = match (try std.sys.Fs.stat(out_path)).ok() {
+        .Some(st) => " (${st.len} bytes)"
+        .None => ""
+    }
+    write_out("[wasm32-build] built (${cfg.mode}, $profile) -> $out_path$size_suffix in ${format_fixed_2(elapsed_secs(t0, t1))}s\n")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
 // Verify, dispatch, main
 // ---------------------------------------------------------------------------
 
@@ -1053,6 +1199,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "bench-build" => cmd_bench_build(root, env_map, env_list, rest)
         "bench" => cmd_bench(root, env_map, env_list, rest)
         "bench-all" => cmd_bench_all(root, env_map, env_list, rest)
+        "wasm32-build" => cmd_wasm32_build(root, env_list, rest)
         "verify" => cmd_verify(root, env_list)
         _ => {
             write_err("unknown command: $cmd")

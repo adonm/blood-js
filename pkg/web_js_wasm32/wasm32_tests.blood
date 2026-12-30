@@ -1,0 +1,468 @@
+namespace web_js_wasm32
+
+// ---------------------------------------------------------------------------
+// Pure unit tests for the wasm32 ABI (zero Fs/Process/Env)
+// ---------------------------------------------------------------------------
+
+priv fn push_str(handle: u64, text: str) {
+    assert input_reset(handle) == STATUS_OK
+    let raw: [u8] = text
+    for i in 0..raw.len {
+        let new_len = input_push(handle, raw[i].to_i32())
+        assert new_len == (i + 1u64).to_i32()
+    }
+}
+
+priv fn read_session_output(handle: u64) -> str {
+    let n = output_len(handle)
+    assert n >= 0i32
+    let buf = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        let b = output_byte(handle, i.to_i32())
+        assert b >= 0i32 && b <= 255i32
+        buf.push_byte(b.to_u8())
+    }
+    assert output_byte(handle, -1i32) == STATUS_INVALID_HANDLE
+    assert output_byte(handle, n) == STATUS_INVALID_HANDLE
+    assert output_byte(handle, n + 10i32) == STATUS_INVALID_HANDLE
+    buf.into_str_lossy()
+}
+
+test "wasm32 session ABI evaluates JS expressions, JSON, and ES2025 features" {
+    let h = js_session_new()
+    assert h != 0u64
+
+    push_str(h, "1 + 2 * 20")
+    assert js_eval_input(h) == STATUS_OK
+    assert read_session_output(h) == "41"
+
+    push_str(h, "JSON.stringify({a: [1,2,3]})")
+    assert js_eval_input(h) == STATUS_OK
+    assert read_session_output(h) == "{\"a\":[1,2,3]}"
+
+    push_str(h, "const m = new Map([['x', 7], ['y', 8]]); [...m.values()].reduce((a, b) => a + b, 0)")
+    assert js_eval_input(h) == STATUS_OK
+    assert read_session_output(h) == "15"
+
+    assert js_session_drop(h) == 1i32
+    // Double-drop and use-after-drop must safely return error codes without trapping
+    assert js_session_drop(h) == 0i32
+    assert js_input_reset(h) == STATUS_INVALID_HANDLE
+    assert js_input_push(h, 65i32) == STATUS_INVALID_HANDLE
+    assert js_eval_input(h) == STATUS_INVALID_HANDLE
+    assert js_aot_check_input(h) == STATUS_INVALID_HANDLE
+    assert js_output_len(h) == STATUS_INVALID_HANDLE
+    assert js_output_byte(h, 0i32) == STATUS_INVALID_HANDLE
+}
+
+test "wasm32 session ABI handles errors, invalid UTF-8, invalid args, and invalid handles" {
+    assert js_input_reset(0u64) == STATUS_INVALID_HANDLE
+    assert js_output_len(0u64) == STATUS_INVALID_HANDLE
+    assert js_output_byte(0u64, 0i32) == STATUS_INVALID_HANDLE
+
+    let h = js_session_new()
+    assert h != 0u64
+
+    // Byte range validation
+    assert js_input_push(h, -1i32) == STATUS_INVALID_ARG
+    assert js_input_push(h, 256i32) == STATUS_INVALID_ARG
+
+    // Invalid UTF-8
+    assert js_input_reset(h) == STATUS_OK
+    assert js_input_push(h, 0xFFi32) == 1i32
+    assert js_eval_input(h) == STATUS_INVALID_UTF8
+    assert read_session_output(h).contains("UTF-8")
+    assert js_aot_check_input(h) == STATUS_INVALID_UTF8
+    assert read_session_output(h).contains("UTF-8")
+
+    // Syntax error
+    push_str(h, "function (")
+    assert js_eval_input(h) == STATUS_EVAL_ERROR
+    assert read_session_output(h).starts_with("SyntaxError:")
+
+    // Runtime error
+    push_str(h, "throw new Error('boom')")
+    assert js_eval_input(h) == STATUS_EVAL_ERROR
+    assert read_session_output(h).starts_with("RuntimeError:")
+
+    assert js_session_drop(h) == 1i32
+}
+
+test "wasm32 AOT ABI lowers named kernels and live JS functions via js_aot_core" {
+    let h = js_session_new()
+    assert h != 0u64
+
+    push_str(h, "fib-rec")
+    assert js_aot_check_input(h) == STATUS_OK
+    let fib_blood = read_session_output(h)
+    assert fib_blood.contains("namespace wasm32_aot")
+    assert fib_blood.contains("pub fn js_fn_")
+
+    push_str(h, "loop-arith")
+    assert js_aot_check_input(h) == STATUS_OK
+    let loop_blood = read_session_output(h)
+    assert loop_blood.contains("namespace wasm32_aot")
+
+    push_str(h, "function score(n) { let s = 0; for (let i = 0; i < n; i++) { s = (s + i) | 0; } return s; } score(20);")
+    assert js_aot_check_input(h) == STATUS_OK
+    let live_blood = read_session_output(h)
+    assert live_blood.contains("namespace wasm32_aot")
+    assert live_blood.contains("pub fn js_fn_live_fn_score")
+
+    // Empty / non-function input returns STATUS_AOT_ERROR cleanly
+    push_str(h, "   ")
+    assert js_aot_check_input(h) == STATUS_AOT_ERROR
+    assert read_session_output(h).contains("empty")
+
+    push_str(h, "42")
+    assert js_aot_check_input(h) == STATUS_AOT_ERROR
+
+    assert js_session_drop(h) == 1i32
+}
+
+test "wasm32 stateless add check and linear-memory slice exports" {
+    assert js_eval_add_check(19i32, 23i32) == 42i32
+    assert js_eval_add_check(-10i32, 42i32) == 32i32
+    assert js_eval_add_check(0i32, 0i32) == 0i32
+
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let expr: [u8] = "1 + 2 * 20"
+    let n1 = js_eval_slice(expr, mut out)
+    assert n1 == 2i32
+    let s1 = (try std.text.from_utf8_slice(out[0..2])).ok() ?? ""
+    assert s1 == "41"
+
+    // Buffer too small
+    let tiny = Vec.filled<u8>(1u64, 0u8)
+    assert js_eval_slice(expr, mut tiny) == SLICE_ERR_BUFFER_TOO_SMALL
+
+    // Invalid UTF-8 and eval error
+    let bad_utf8: Vec<u8> = [0xFFu8]
+    assert js_eval_slice(bad_utf8, mut out) == SLICE_ERR_UTF8
+    assert js_aot_emit_slice(bad_utf8, mut out) == SLICE_ERR_UTF8
+    let bad_js: [u8] = "throw 1"
+    assert js_eval_slice(bad_js, mut out) == SLICE_ERR_EVAL
+
+    // AOT emit slice
+    let kernel: [u8] = "fib-rec"
+    let n2 = js_aot_emit_slice(kernel, mut out)
+    assert n2 > 100i32
+    let s2 = (try std.text.from_utf8_slice(out[0..n2.to_u64()])).ok() ?? ""
+    assert s2.contains("namespace wasm32_aot")
+}
+
+// ---------------------------------------------------------------------------
+// Self-Hosting End-to-End Wasm32 Build + `pkg/wasm` Execution Gate
+// ---------------------------------------------------------------------------
+
+priv fn test_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    let st = (try std.sys.Fs.stat(resolved)).ok() ?? return false
+    st.kind == .File
+}
+
+priv fn test_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    let st = (try std.sys.Fs.stat(resolved)).ok() ?? return false
+    st.kind == .Dir
+}
+
+priv fn test_find_workspace_root() -> str needs { std.sys.Fs } {
+    let start = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    let cur = start.clone()
+    loop {
+        if test_is_file(std.path.join(cur, "workspace.blood")) {
+            return cur
+        }
+        let next = (try std.path.parent(cur)).ok() ?? break
+        if next == cur || next.is_empty() { break }
+        cur = next
+    }
+    start
+}
+
+priv fn test_path_has(path_val: str, dir: str) -> bool {
+    for part in path_val.split(":") {
+        if part == dir { return true }
+    }
+    false
+}
+
+priv fn test_resolve_blood_env(root: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Env } {
+    let env_map: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        env_map.insert(pair.0.clone(), pair.1.clone())
+    }
+    let home = env_map.lookup("HOME") ?? ""
+    let path_val = env_map.lookup("PATH") ?? ""
+    let extras: Vec<str> = []
+    if !home.is_empty() {
+        extras.push(std.path.join(home, ".blood/bin"))
+        extras.push(std.path.join(home, ".local/bin"))
+    }
+    extras.push("/home/linuxbrew/.linuxbrew/opt/llvm/bin")
+    extras.push("/home/linuxbrew/.linuxbrew/opt/lld/bin")
+    extras.push("/opt/homebrew/opt/llvm/bin")
+    extras.push("/usr/local/bin")
+    extras.push("/usr/bin")
+    extras.push("/bin")
+    for d in extras {
+        if !d.is_empty() && test_is_dir(d) && !test_path_has(path_val, d) {
+            if path_val.is_empty() {
+                path_val = d.clone()
+            } else {
+                path_val.push(":")
+                path_val.push(d)
+            }
+        }
+    }
+    env_map.insert("PATH", path_val.clone())
+    // Portable baseline wasm32 (no SIMD128) for universal Wasm & pkg/wasm self-hosting
+    env_map.insert("BLOOD_CPU", "-mno-simd128")
+    let blood_bin = if !home.is_empty() && test_is_file(std.path.join(home, ".blood/bin/blood")) {
+        std.path.join(home, ".blood/bin/blood")
+    } else {
+        "blood"
+    }
+    let db = env_map.lookup("BLOOD_DB") ?? ""
+    if db.is_empty() {
+        let seed_file = std.path.join(root, ".tmp/blood-db.path")
+        if test_is_file(seed_file) {
+            if (try std.sys.Fs.read(seed_file)).ok() is .Some(raw) {
+                let seeded = std.text.from_utf8_lossy(raw).trim()
+                if !seeded.is_empty() && test_is_dir(seeded) {
+                    env_map.insert("BLOOD_DB", seeded)
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for k in env_map.keys_view() {
+        if env_map.get_view(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    (move out, blood_bin)
+}
+
+priv fn wasm_call_i32(
+    mut inst: wasm.Instance,
+    mut store: wasm.Store,
+    name: str,
+    args: [wasm.Val],
+) -> i32 fails { wasm.Error } {
+    let res = inst.call(mut store, name, args)?
+    assert res.len() == 1u64
+    let .I32(v) = res[0] else {
+        assert false
+        return 0i32
+    }
+    v
+}
+
+priv fn wasm_call_i64(
+    mut inst: wasm.Instance,
+    mut store: wasm.Store,
+    name: str,
+    args: [wasm.Val],
+) -> i64 fails { wasm.Error } {
+    let res = inst.call(mut store, name, args)?
+    assert res.len() == 1u64
+    let .I64(v) = res[0] else {
+        assert false
+        return 0i64
+    }
+    v
+}
+
+priv fn wasm_push_str(
+    mut inst: wasm.Instance,
+    mut store: wasm.Store,
+    handle: i64,
+    text: str,
+) fails { wasm.Error } {
+    assert wasm_call_i32(mut inst, mut store, "js_input_reset", [.I64(handle)])? == STATUS_OK
+    let raw: [u8] = text
+    for i in 0..raw.len {
+        let len = wasm_call_i32(
+            mut inst,
+            mut store,
+            "js_input_push",
+            [.I64(handle), .I32(raw[i].to_i32())],
+        )?
+        assert len == (i + 1u64).to_i32()
+    }
+}
+
+priv fn wasm_read_output(
+    mut inst: wasm.Instance,
+    mut store: wasm.Store,
+    handle: i64,
+) -> str fails { wasm.Error } {
+    let n = wasm_call_i32(mut inst, mut store, "js_output_len", [.I64(handle)])?
+    assert n >= 0i32
+    let buf = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        let b = wasm_call_i32(
+            mut inst,
+            mut store,
+            "js_output_byte",
+            [.I64(handle), .I32(i.to_i32())],
+        )?
+        assert b >= 0i32 && b <= 255i32
+        buf.push_byte(b.to_u8())
+    }
+    buf.into_str_lossy()
+}
+
+priv fn wasm_eval_via_linear_memory(
+    mut inst: wasm.Instance,
+    mut store: wasm.Store,
+    expr: str,
+) -> str fails { wasm.Error } {
+    let .Some(mem_addr) = inst.memory_addr("memory") else {
+        assert false
+        return ""
+    }
+    let raw: [u8] = expr
+    let in_len = raw.len.to_i32()
+    let out_cap = 256i32
+    let in_ptr = wasm_call_i32(mut inst, mut store, "blood_alloc", [.I32(in_len), .I32(1i32)])?
+    let out_ptr = wasm_call_i32(mut inst, mut store, "blood_alloc", [.I32(out_cap), .I32(1i32)])?
+    assert in_ptr != 0i32 && out_ptr != 0i32
+    let in_base = in_ptr.cast_unsigned().to_u64()
+    for i in 0..raw.len {
+        store.memories[mem_addr.to_u64()].data[in_base + i] = raw[i]
+    }
+    let written = wasm_call_i32(
+        mut inst,
+        mut store,
+        "js_eval_slice",
+        [.I32(in_ptr), .I32(in_len), .I32(out_ptr), .I32(out_cap)],
+    )?
+    assert written >= 0i32
+    let out_base = out_ptr.cast_unsigned().to_u64()
+    let out_buf = std.bytes.Bytes.with_capacity(written.to_u64())
+    for i in 0..written.to_u64() {
+        out_buf.push_byte(store.memories[mem_addr.to_u64()].data[out_base + i])
+    }
+    let _ = inst.call(mut store, "blood_free", [.I32(in_ptr), .I32(in_len)])?
+    let _ = inst.call(mut store, "blood_free", [.I32(out_ptr), .I32(out_cap)])?
+    out_buf.into_str_lossy()
+}
+
+priv fn assert_expected_wasm_exports(mod: wasm.Module) {
+    let names: Vec<str> = []
+    for ex in mod.exports {
+        names.push(ex.name.clone())
+    }
+    for req in [
+        "memory",
+        "blood_alloc",
+        "blood_free",
+        "js_session_new",
+        "js_session_drop",
+        "js_input_reset",
+        "js_input_push",
+        "js_eval_input",
+        "js_aot_check_input",
+        "js_output_len",
+        "js_output_byte",
+        "js_eval_add_check",
+        "js_eval_slice",
+        "js_aot_emit_slice",
+    ] {
+        assert names.contains(req)
+    }
+}
+
+@tag("slow-aot")
+test "wasm32-unknown-unknown cdylib builds with 0 imports and executes inside pkg/wasm" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let root = test_find_workspace_root()
+        let td = std.r#test.TempDir.with_prefix("web-js-wasm32")?
+        let temp_dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let wasm_out = std.path.join(temp_dir, "web_js_wasm32.wasm")
+        let (env_vars, blood_bin) = test_resolve_blood_env(root)
+        let cmd = std.sys.Command {
+            program: blood_bin
+            args: [
+                "--frozen",
+                "build",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--emit",
+                "cdylib",
+                "pkg/web_js_wasm32",
+                "-o",
+                wasm_out.clone(),
+            ]
+            cwd: root
+            env: .Some(move env_vars)
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0u64
+        }
+        let build_out = std.sys.Process.run_status(cmd)?
+        let build_ok = match build_out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        if !build_ok {
+            let _ = try std.sys.Stdio.write_out("wasm32 build failed:\n${build_out.stdout}\n${build_out.stderr}\n")
+            assert false
+        }
+
+        let wasm_bytes = std.sys.Fs.read(wasm_out)?
+        assert wasm_bytes.len() > 1024u64
+
+        // 1. Decode via pure-Blood pkg/wasm and verify ZERO imports + full export table
+        let mod = wasm.decode(wasm_bytes)?
+        assert mod.imports.len() == 0u64
+        assert_expected_wasm_exports(mod)
+
+        // 2. Validate via pure-Blood pkg/wasm
+        let compiled = wasm.validate(move mod)?
+
+        // 3. Instantiate with ZERO host imports and execute inside pkg/wasm!
+        let store = wasm.Store.new()
+        let inst = wasm.instantiate(mut store, move compiled, [])?
+        if inst.func_idx("__wasm_call_ctors").is_some() {
+            let _ = inst.call(mut store, "__wasm_call_ctors", [])?
+        }
+
+        // Stateless JS eval smoke inside pkg/wasm
+        let add_res = wasm_call_i32(mut inst, mut store, "js_eval_add_check", [.I32(19i32), .I32(23i32)])?
+        assert add_res == 42i32
+
+        // Session-backed JS evaluation inside pkg/wasm
+        let handle = wasm_call_i64(mut inst, mut store, "js_session_new", [])?
+        assert handle != 0i64
+
+        wasm_push_str(mut inst, mut store, handle, "1 + 2 * 20")?
+        assert wasm_call_i32(mut inst, mut store, "js_eval_input", [.I64(handle)])? == STATUS_OK
+        let r1 = wasm_read_output(mut inst, mut store, handle)?
+        assert r1 == "41"
+
+        wasm_push_str(mut inst, mut store, handle, "JSON.stringify({a: [1,2,3]})")?
+        assert wasm_call_i32(mut inst, mut store, "js_eval_input", [.I64(handle)])? == STATUS_OK
+        let r2 = wasm_read_output(mut inst, mut store, handle)?
+        assert r2 == "{\"a\":[1,2,3]}"
+
+        // Tier-2 AOT lowering + Pure Safe Blood emission inside pkg/wasm!
+        wasm_push_str(mut inst, mut store, handle, "fib-rec")?
+        assert wasm_call_i32(mut inst, mut store, "js_aot_check_input", [.I64(handle)])? == STATUS_OK
+        let aot_src = wasm_read_output(mut inst, mut store, handle)?
+        assert aot_src.contains("namespace wasm32_aot")
+        assert aot_src.contains("pub fn js_fn_")
+
+        assert wasm_call_i32(mut inst, mut store, "js_session_drop", [.I64(handle)])? == 1i32
+
+        // Zero-copy linear-memory slice evaluation via blood_alloc + js_eval_slice inside pkg/wasm!
+        let r3 = wasm_eval_via_linear_memory(mut inst, mut store, "JSON.stringify({ok: true, n: 6 * 7})")?
+        assert r3 == "{\"ok\":true,\"n\":42}"
+    }
+}
