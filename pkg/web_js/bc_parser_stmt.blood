@@ -49,6 +49,9 @@ priv struct Parser {
     allow_module_syntax: bool = false
     in_module: bool = false
     in_new_callee: bool = false
+    base_line: u32 = 1u32
+    base_col: u32 = 1u32
+    enable_preparse: bool = true
 }
 
 priv fn peek_start(p: Parser) -> u32 {
@@ -58,11 +61,13 @@ priv fn peek_start(p: Parser) -> u32 {
 priv fn peek_loc(p: Parser) -> u64 {
     if p.pos >= p.tokens.len() { return 0u64 }
     let tok = p.tokens[p.pos]
-    let line = tok.line
-    if line == 0u32 { return 0u64 }
-    let lidx = (line - 1u32).to_u64()
+    let raw_line = tok.line
+    if raw_line == 0u32 { return 0u64 }
+    let lidx = (raw_line - 1u32).to_u64()
     let line_start = if lidx < p.line_starts.len() { p.line_starts[lidx] } else { 0u32 }
-    let col = if tok.start >= line_start { (tok.start - line_start) + 1u32 } else { 1u32 }
+    let raw_col = if tok.start >= line_start { (tok.start - line_start) + 1u32 } else { 1u32 }
+    let line = p.base_line + (raw_line - 1u32)
+    let col = if raw_line == 1u32 { p.base_col + (raw_col - 1u32) } else { raw_col }
     pack_src_loc(line, col)
 }
 
@@ -214,33 +219,37 @@ priv fn can_continue_expr_after_newline(tok: Tok) -> bool {
     }
 }
 
-priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
+priv fn tokens_block_has_use_strict(tokens: [Tok], start_idx: u64, end_idx: u64) -> bool {
     let idx = start_idx
-    while idx < p.tokens.len() {
-        if p.tokens[idx].kind is .Str(s) {
-            let nxt_idx = idx + 1
-            let end_ln = if p.tokens[idx].end_line != 0 { p.tokens[idx].end_line } else { p.tokens[idx].line }
-            let is_stmt_end = if nxt_idx >= p.tokens.len() {
+    while idx < end_idx {
+        if tokens[idx].kind is .Str(s) {
+            let nxt_idx = idx + 1u64
+            let end_ln = if tokens[idx].end_line != 0u32 { tokens[idx].end_line } else { tokens[idx].line }
+            let is_stmt_end = if nxt_idx >= end_idx {
                 true
             } else {
-                let nk = p.tokens[nxt_idx].kind.clone()
+                let nk = tokens[nxt_idx].kind.clone()
                 nk == .Semi
                     || nk == .RBrace
                     || nk == .Eof
-                    || (p.tokens[nxt_idx].line > end_ln
-                        && !can_continue_expr_after_newline(p.tokens[nxt_idx]))
+                    || (tokens[nxt_idx].line > end_ln
+                        && !can_continue_expr_after_newline(tokens[nxt_idx]))
             }
             if !is_stmt_end { break }
-            if !p.tokens[idx].had_escape && !p.tokens[idx].was_template && s == "use strict" {
+            if !tokens[idx].had_escape && !tokens[idx].was_template && s == "use strict" {
                 return true
             }
-            idx += 1
-            if idx < p.tokens.len() && p.tokens[idx].kind == .Semi { idx += 1 }
+            idx += 1u64
+            if idx < end_idx && tokens[idx].kind == .Semi { idx += 1u64 }
             continue
         }
         break
     }
     false
+}
+
+priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
+    tokens_block_has_use_strict(p.tokens, start_idx, p.tokens.len())
 }
 
 priv fn validate_binding_ident(
@@ -381,6 +390,7 @@ priv fn parse_checked_fn_body(
     allow_super_call: bool,
     allow_super_prop: bool,
     keep_field_init: bool,
+    lazy_mode: LazyMode,
 ) -> (Vec<StmtId>, bool) fails { Error } {
     let body_has_strict = peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1)
     let eff_strict = p.in_strict || body_has_strict
@@ -414,7 +424,18 @@ priv fn parse_checked_fn_body(
     p.allow_super_prop = allow_super_prop
     if !keep_field_init { p.in_field_init = false }
     p.in_static_block = false
-    let body = parse_block_stmts(mut p, mut ast)?
+    let body: Vec<StmtId> = if lazy_mode != .Eager
+        && p.enable_preparse
+        && peek(p) == .LBrace
+        && params_have_no_exprs(ast, params)
+    {
+        match try_preparse_fn_body(mut p, ast, params, is_arrow, lazy_mode == .DeferUnlessIife) {
+            .Some(lb) => [ast_add_lazy_body(mut ast, move lb)]
+            .None => parse_block_stmts(mut p, mut ast)?
+        }
+    } else {
+        parse_block_stmts(mut p, mut ast)?
+    }
     p.in_strict = prev_strict
     p.in_function = prev_fn
     p.allow_new_target = prev_nt
@@ -876,6 +897,7 @@ priv fn parse_class_method_member(
     let (body, _) = parse_checked_fn_body(
         mut p, mut ast, mname, params, false, true,
         mods.is_async, mods.is_generator, is_ctor && has_super, true, false,
+        if is_ctor { .Eager } else { .Defer },
     )?
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
@@ -1355,7 +1377,7 @@ priv fn parse_export_default_fn_decl(mut p: Parser, mut ast: AstArena, is_async:
     p.allow_super_prop = false
     p.in_field_init = false
     let params = parse_param_list(mut p, mut ast)?
-    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false)?
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false, .Defer)?
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
     p.in_generator = prev_gen
@@ -1550,7 +1572,8 @@ priv fn parse_fn_decl(
     if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
         validate_binding_ident(name, true, false, prev_async, prev_gen)?
     }
-    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false)?
+    let fn_lazy_mode: LazyMode = if p.block_depth == 0u32 || p.in_strict { .Defer } else { .Eager }
+    let (body, is_strict) = parse_checked_fn_body(mut p, mut ast, "", params, false, false, is_async, is_generator, false, false, false, fn_lazy_mode)?
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
     p.in_generator = prev_gen
