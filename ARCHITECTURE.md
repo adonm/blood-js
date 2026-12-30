@@ -11,7 +11,7 @@ Top-down layer order (enforced by `bandage.toml`; each namespace may use only na
 5. `wasm` — self-contained WebAssembly runtime; may not use any other workspace package.
 6. `web_js` — pure ES2025 engine; may not use any other workspace package.
 
-`pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, `pkg/wasm_js`, and `pkg/web_js_wasm32` (5/7 packages) are `caps: []`, zero `unsafe`, zero `extern`/`ffi` (`web_js_wasm32` declares only `@export` `wasm32` ABI symbols via `ffi.symbols`). Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio, .Scheduler]`, zero `unsafe`, and zero `ffi` block.
+`pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, `pkg/wasm_js`, and `pkg/web_js_wasm32` (5/7 packages) are `caps: []`, zero `unsafe`, zero `extern`/`ffi` (`web_js_wasm32` declares only `@export` `wasm32` ABI symbols via `ffi.symbols`). Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process, .Scheduler]` with `test_caps: [.Stdio]`, zero `unsafe`, and zero `ffi` block.
 
 ## Tier 0: compiler, heap, and register VM (`pkg/web_js`)
 
@@ -95,7 +95,7 @@ Tier 2 is strictly split into three layered packages so pure/VM/`wasm32` consume
   4. **Blood emitter (`emit_*.blood`):** `emit_blood.blood`, `emit_ops.blood`, and `emit_helpers.blood` emit a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
 - **Minimal FFI loader (`pkg/js_aot_dl`, `caps: []`, `deps: []`):**
   - `loader.blood` declares the single `extern service Tier2Loader` and typed `LoadedModule`/`CallOutcome`/`LoadError` wrappers over `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`).
-- **Disk cache & off-thread async driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process]`, zero FFI):**
+- **Disk cache & off-thread async driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process, .Scheduler]`, zero FFI):**
   - `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier with per-worker isolated persistent DB slots and atomic rename; writes `.so`/`.dylib`/static artifacts.
   - `async_compiler.blood` implements structured-concurrency off-thread compilation over `std.tasks` + `std.sync.Channel` + `std.sys.Env.Fixed` snapshots (with deadlock-free inline fallback for `Tasks.Deterministic`/`wasm32`), keeping `dlopen` strictly on the mutator thread.
   - `engine.blood` implements `Tier2Engine` bridging `RegSession` to synchronous and non-blocking off-thread OSR/call compilation (`eval_js_async`, `eval_chunk_async`, `call_hot_async`, `compile_snapshots_parallel`) through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, async counters, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
@@ -104,7 +104,7 @@ Tier 2 is strictly split into three layered packages so pure/VM/`wasm32` consume
 
 - **`pkg/web_js_wasm32`** (`caps: []`, zero `unsafe`, zero `extern`, zero C sources) compiles `pkg/web_js` + `pkg/js_aot_core` into a zero-import `wasm32-unknown-unknown` `cdylib` exposing handle-backed scalar session exports (`js_session_new/drop`, `js_input_reset/push`, `js_eval_input`, `js_aot_check_input`, `js_output_len/byte`), stateless smoke (`js_eval_add_check`), and zero-copy linear-memory slice exports (`js_eval_slice`, `js_aot_emit_slice`). Verified self-hosted inside `pkg/wasm` (`0` host imports, `16` exports) via `dev wasm32-build` and `dev test-aot`.
 
-The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process], allow_ffi: true }`; pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
+The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process, .Scheduler], allow_ffi: true }`; pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
 
 ## WebAssembly (`pkg/wasm` and `pkg/wasm_js`)
 

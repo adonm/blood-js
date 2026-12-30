@@ -37,7 +37,7 @@ See [conformance/README.md](conformance/README.md) and [ROADMAP.md](ROADMAP.md) 
 | `pkg/web_js` | `web_js` | `0.1.0` | `[]` | — | `regex`, `cache` (`.Blood`); `verify` (`test_deps`) | ES2025 compiler + RegVM/StackVM (`tier 0`/`0.5`), generic `HostBridge`; pure Blood, zero `unsafe`, zero FFI. |
 | `pkg/js_aot_core` | `js_aot_core` | `0.1.0` | `[]` | — | `web_js`; `verify` (`test_deps`) | Pure Tier-2 AOT pipeline: split `lower_*.blood`, SSA IR, verifier, AV/PEA/SIMD passes, safe Blood emitter; `wasm32`-ready. |
 | `pkg/js_aot_dl` | `js_aot_dl` | `0.1.0` | `[]` | `[.Env, .Fs]` | `[]` | Minimal isolated `dlopen`/`dlsym`/`dlclose` FFI leaf: single `extern service Tier2Loader` in `loader.blood`, `c/dl_loader.c` plus `libdl` on Linux. |
-| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process]` | `[.Stdio, .Scheduler]` | `web_js`, `js_aot_core`, `js_aot_dl` | Opt-in Tier-2 AOT driver: LLVM `-O3` content-addressed disk cache, off-thread async `Tier2Engine`/OSR/deopt, static AOT build; zero `unsafe`, zero `ffi`. |
+| `pkg/js_blood_aot` | `js_blood_aot` | `0.1.0` | `[.Env, .Fs, .Process, .Scheduler]` | `[.Stdio]` | `web_js`, `js_aot_core`, `js_aot_dl` | Opt-in Tier-2 AOT driver: LLVM `-O3` content-addressed disk cache, off-thread async `Tier2Engine`/OSR/deopt, static AOT build; zero `unsafe`, zero `ffi`. |
 | `pkg/wasm` | `wasm` | `0.1.0` | `[]` | `[.Fs, .Process, .Env, .Stdio]` | `[]` | Wasm 1.0 + sign-ext + non-trapping f2i + bulk-memory + multi-value + ref types + SIMD128 + tail calls + multi-memory; `FuelPolicy` interpreter & Blood emission. |
 | `pkg/wasm_js` | `wasm_js` | `0.1.0` | `[]` | — | `web_js`, `wasm` | Pure W3C WebAssembly JS API bridge with O(1) zero-copy `std.mem.replace` linear memory lending; zero `unsafe`, zero FFI. |
 | `pkg/web_js_wasm32` | `web_js_wasm32` | `0.1.0` | `[]` | `[.Env, .Fs, .Process]` | `web_js`, `js_aot_core`; `wasm` (`test_deps`) | Zero-import `wasm32-unknown-unknown` `cdylib` ABI over `web_js` + `js_aot_core`; zero `unsafe`, zero `extern`, self-hosted in `pkg/wasm`. |
@@ -82,7 +82,7 @@ blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/web_js
 blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_aot_core
 # Live Tier-2 AOT is opt-in (FFI isolated in js_aot_dl; Blood requires --allow-ffi on edges leading to FFI):
 blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_aot_dl --allow-ffi
-blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --allow-ffi
+blood pkg add github:adonm/blood-js --rev "$rev" --path pkg/js_blood_aot --caps .Env --caps .Fs --caps .Process --caps .Scheduler --allow-ffi
 ```
 
 Minimal API:
@@ -92,7 +92,7 @@ let vm = web_js.Vm.new()
 let value = vm.eval_standalone("1 + 2")?
 ```
 
-`js_blood_aot` has zero `ffi` block of its own and requires `caps: [.Env, .Fs, .Process]` plus `allow_ffi: true` on the dependency edge; `js_aot_dl` isolates the `dlopen` FFI boundary (`js_aot_dl.Tier2Loader`). Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts.
+`js_blood_aot` has zero `ffi` block of its own and requires `caps: [.Env, .Fs, .Process, .Scheduler]` plus `allow_ffi: true` on the dependency edge; `js_aot_dl` isolates the `dlopen` FFI boundary (`js_aot_dl.Tier2Loader`). Clang/LLVM must be on `PATH` at runtime to compile cached `cdylib` artifacts.
 
 ## Verification & 4 Test Lanes
 
