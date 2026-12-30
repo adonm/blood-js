@@ -4,7 +4,7 @@
 
 Our twin north stars:
 1. **Standards Conformance:** 100% TC39 Test262 across ES2025 Core, ES Modules + TLA + Import Attributes, TC39 Temporal, ECMA-402 Intl (including Intl↔Temporal), ShadowRealm, Atomics/SAB, Hashbang, and Annex B; plus W3C WebAssembly 1.0 + modern proposals + JS API.
-2. **Pure-Blood Engineering & Performance:** Strictly `caps: []`, zero `unsafe`, zero FFI across `pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, and `pkg/wasm_js`; isolated `dlopen` FFI leaf (`pkg/js_aot_dl`); never trap on untrusted JS/Wasm input; zero-copy `std.mem.replace` ownership lending across boundaries; competitive Tier-0 VM + opt-in Tier-2 LLVM `-O3` AOT (`pkg/js_blood_aot`).
+2. **Pure-Blood Engineering & Performance:** Strictly `caps: []`, zero `unsafe`, zero FFI across `pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, `pkg/wasm_js`, and `pkg/web_js_wasm32` (5/7 packages); isolated `dlopen` FFI leaf (`pkg/js_aot_dl`); never trap on untrusted JS/Wasm input; zero-copy `std.mem.replace` ownership lending across boundaries; competitive Tier-0 VM + opt-in off-thread Tier-2 LLVM `-O3` AOT (`pkg/js_blood_aot`).
 
 ---
 
@@ -78,15 +78,21 @@ Our twin north stars:
 
 ---
 
-## Wave 5 — High-Leverage Acceleration, Snapshots, `wasm32` & `blood-web` Cutover
+## Wave 5 — High-Leverage Acceleration, Snapshots, Off-Thread OSR & `wasm32` (Shipped in `blood-js`)
 
-- [ ] **5A — Tier-0 Mutator, Shapes & Strings Surge:**
-  - O(1) ring-buffer microtask queue, immutable shared closure templates on `Chunk`, dictionary-mode object tuning, `StrId → AtomId` memo, `Float64Array` `load_u64_le`/`store_u64_le`, inline 6-byte immediate ASCII strings + zero-copy `SlicedString`, and unified 4-way `ChainIc` + `EnumCache`.
-- [ ] **5B — Watermark Bump Nursery & Linear Ephemerons:**
-  - Uniform young-generation flags & write barriers across objects/arrays/promises/maps/sets, O(1) nursery reset, inline first-reaction `Promise` arena, Hayes/sfink linear ephemeron table for `WeakMap`/`WeakSet`, and budgeted incremental `gc_step`.
-- [ ] **5C — `BJSS` v1 Snapshots, Lazy PreParser & `fdlibm`:**
-  - Versioned checksummed (`CRC32C`) startup/quiescent snapshot container for ≥10× faster `Vm.new()` startup with forward-compatible format evolution tests; conservative PreParser lazy compilation; pure-Blood `fdlibm` cross-arch `Math.*`.
-- [ ] **5D — Tier-2 AOT Generalization & Off-Thread OSR (`pkg/js_blood_aot`):**
-  - Immutable Tier-0 IC feedback snapshot → CFG-SSA `T2IR` with `deopt_id` frame states, widening/narrowing `AV` range analysis, Partial Escape Analysis (PEA) scalar replacement, loop/SLP `std.simd` vectorization, and canonical-header OSR.
-- [ ] **5E — `SandboxHost`, `wasm32` Target & `blood-web` Cutover:**
-  - `SandboxHost` (`maxSteps`, `maxMemoryBytes`, `deadline_ms`, virtual clock/PRNG, structured `SandboxTrap`), ship zero-import `wasm32-unknown-unknown` `cdylib` over `pkg/web_js` + `pkg/js_aot_core`, and cut `adonm/blood-web` over to consume `adonm/blood-js` (`pkg/web_js`, `pkg/wasm`, `pkg/wasm_js`, `pkg/js_blood_aot`) directly.
+- [x] **5A — 4-Way `ChainIc`, O(1) `MicrotaskRing` & `heap_shape` Tuning:**
+  - Upgraded Tier-0.5 self-validating `ChainIc` to 4-way associative (inline `w0` hit path + out-of-line `w1..w3` probe, `-27.95%` and `-99.64%` IC misses on 4-shape polymorphic proto churn), replaced `Vm.microtasks` with O(1) power-of-2 `MicrotaskRing` (`pkg/web_js/vm_microtask_ring.blood`), and tuned `heap_shape.blood` (hoisted dict-conversion meta lookup, in-place tombstone compaction, immutable plain-shape `EnumCache` fast paths) — winning `-2.71%` min / `-2.89%` med on `js-bench --suite` and `-2.76%` min / `-4.43%` med on `js-bench --realworld`.
+- [x] **5B — Extended Watermark Bump Nursery & Budgeted Incremental Tri-Color GC:**
+  - Extended watermark bump nursery + O(1) tail truncation to `Promise`, `Map`, `Set`, and `RegExp` arenas alongside `Object`/`Array`; added budgeted incremental tri-color mark-sweep (`pkg/web_js/heap_gc_inc.blood`: `gc_start_incremental`, `gc_step`, `gc_finish_incremental`) with Dijkstra insertion write barriers, allocate-black protection, and linear-time ephemeron fixpoint; verified with formal `pkg/verify` state-machine exploration, STW bit-exact parity, and `verify.breaks` mutation gates (`verify_gc_inc_tests.blood`).
+- [x] **5C — Pure-Blood `fdlibm`, `BJSS` v1 Checksummed Snapshots & Conservative Lazy PreParser:**
+  - **5C-1 (`es_fdlibm.blood`):** Pure-Blood IEEE-754 transcendental `Math.*` + `js_pow` (incl. 1280-bit Payne-Hanek trig reduction, ≤1 ULP, **327/327 = 100%** Test262 `test/built-ins/Math/`, zero libm FFI).
+  - **5C-2 (`snapshot.blood`):** Versioned `BJSS` v1 binary VM snapshot container with 4-way Slicing-by-8 Castagnoli `CRC32C`, full quiescent `Vm`/`Heap`/`LazyFnDesc` serialization, bounds-checked untrusted-input validation + 300-trial `pkg/verify` fuzzing (**1.53×** faster startup over cold `Vm.new()`, **2.34×** faster pre-warmed bundle restore).
+  - **5C-3 (`bc_preparser.blood`):** Conservative zero-AST lazy PreParser with up-front early-error validation and on-demand `Chunk` materialization (**2.42×** faster `parse_ms` on `--realworld`, **1.55×** on `--suite`, **40,839/40,839** Test262 `es2025-core` & **1,074/1,074** `annexB`).
+- [x] **5D — Immutable IC Feedback Snapshots, Multi-Exit OSR, PEA, OSR SIMD & Off-Thread Async Tier-2 (`pkg/js_aot_core`, `pkg/js_blood_aot`):**
+  - Added immutable `Portable` `IcFeedbackSnapshot` / `ChunkCompileSnapshot` with BLAKE3-256 hashing and canonical multi-backedge OSR loop discovery (`pkg/js_aot_core/feedback.blood`), multi-exit `OsrExit` deopt maps, local-object PEA scalarization + `t2_fold_unbox_box`, and OSR-aware `std.simd.f64x4` vectorization.
+  - Added structured-concurrency off-thread Tier-2 compiler (`pkg/js_blood_aot/async_compiler.blood`) over `std.tasks` + `std.sync.Channel` + `std.sys.Env.Fixed` with per-worker isolated DB cache slots, mutator-only `dlopen`, non-blocking OSR promotion, and deadlock-free `Tasks.Deterministic`/`wasm32` inline fallback.
+- [x] **5E — `SandboxHost` & Zero-Import `wasm32-unknown-unknown` `cdylib` (`pkg/web_js/sandbox.blood`, `pkg/web_js_wasm32`):**
+  - Shipped pure `caps: []` `SandboxHost` (`max_steps`, `max_memory_bytes`, `deadline_ms`, virtual `clock_ms`, deterministic SplitMix64 PRNG, console capture, structured `SandboxTrap`, and `pkg/verify` determinism/isolation tests).
+  - Shipped zero-import `pkg/web_js_wasm32` `cdylib` (`caps: []`, `0` imports, `16` exports, `6.28 MB` `--opt-z`, verified self-hosted inside `pkg/wasm`, `dev wasm32-build`, CI `slow-aot` lane).
+- [ ] **External Downstream Cutover (`adonm/blood-web`):**
+  - Cut `adonm/blood-web` over to consume `adonm/blood-js` (`pkg/web_js`, `pkg/wasm`, `pkg/wasm_js`, `pkg/js_blood_aot`) directly via git dependency.

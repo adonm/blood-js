@@ -5,20 +5,20 @@
 Top-down layer order (enforced by `bandage.toml`; each namespace may use only namespaces after it):
 
 1. `dev`, `js_cli`, `js_bench`, `test262_runner` — leaf tools.
-2. `js_blood_aot` — opt-in Tier-2 AOT disk-cache & live driver; may use only `web_js`, `js_aot_core`, and `js_aot_dl`.
+2. `js_blood_aot` — opt-in Tier-2 AOT disk-cache & off-thread async live driver; may use only `web_js`, `js_aot_core`, and `js_aot_dl`. `web_js_wasm32` — zero-import `wasm32-unknown-unknown` `cdylib` export surface over `web_js` and `js_aot_core`.
 3. `js_aot_core` (pure Tier-2 compiler pipeline; may use only `web_js`) and `js_aot_dl` (isolated `dlopen` FFI leaf; zero workspace deps).
 4. `wasm_js` — pure W3C WebAssembly ↔ JS bridge; may use only `web_js` and `wasm`.
 5. `wasm` — self-contained WebAssembly runtime; may not use any other workspace package.
 6. `web_js` — pure ES2025 engine; may not use any other workspace package.
 
-`pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, and `pkg/wasm_js` are `caps: []`, zero `unsafe`, zero `extern`/`ffi`. Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio]`, zero `unsafe`, and zero `ffi` block.
+`pkg/web_js`, `pkg/js_aot_core`, `pkg/wasm`, `pkg/wasm_js`, and `pkg/web_js_wasm32` (5/7 packages) are `caps: []`, zero `unsafe`, zero `extern`/`ffi` (`web_js_wasm32` declares only `@export` `wasm32` ABI symbols via `ffi.symbols`). Only the isolated `pkg/js_aot_dl` leaf (`caps: []`, `deps: []`) crosses FFI: `loader.blood` declares the single `extern service Tier2Loader`, and `c/dl_loader.c` is the sole `c_sources` entry (`dlopen(RTLD_NOW|RTLD_LOCAL)`, `dlsym`, `dlclose`, and a thread-local error buffer; no `mmap`/`mprotect` / no W^X). Linux links `dl`; macOS resolves through libSystem; Windows AOT is deferred. `pkg/js_blood_aot` is `caps: [.Env, .Fs, .Process]` with `test_caps: [.Stdio, .Scheduler]`, zero `unsafe`, and zero `ffi` block.
 
 ## Tier 0: compiler, heap, and register VM (`pkg/web_js`)
 
 `pkg/web_js` is decomposed into focused domain modules with zero `unsafe`, zero FFI, and `caps: []`:
 
-- **Bytecode compiler (`bc_*.blood`):** `bc_lexer.blood`, `bc_lexer_scan.blood`, `bc_regexp_validate.blood`, `bc_ast.blood`, `bc_parser_expr.blood`, `bc_parser_stmt.blood`, `bc_analysis.blood`, `bc_emit_expr.blood`, `bc_emit_expr_ops.blood`, `bc_emit_stmt.blood`, and `bc_emit_stmt_ops.blood` compile ES2025 scripts and ES modules (including hashbangs, TLA, import attributes, `using`, and Annex B) into stack bytecode chunks.
-- **Stack VM & runtime (`vm_*.blood`):**
+- **Bytecode compiler & lazy PreParser (`bc_*.blood`):** `bc_lexer.blood`, `bc_lexer_scan.blood`, `bc_regexp_validate.blood`, `bc_ast.blood`, `bc_parser_expr.blood`, `bc_parser_stmt.blood`, `bc_preparser.blood` (conservative zero-AST lazy PreParser with up-front early-error verification and on-demand `Chunk` materialization), `bc_analysis.blood`, `bc_emit_expr.blood`, `bc_emit_expr_ops.blood`, `bc_emit_stmt.blood`, and `bc_emit_stmt_ops.blood` compile ES2025 scripts and ES modules (including hashbangs, TLA, import attributes, `using`, and Annex B) into stack bytecode chunks.
+- **Stack VM, runtime, snapshots & sandbox (`vm_*.blood`, `snapshot.blood`, `sandbox.blood`):**
   - `vm.blood` — `Vm`, `Report`, and public standalone/host script & module entry points.
   - `vm_init.blood` — VM and isolated realm intrinsic/prototype bootstrap.
   - `vm_exec.blood` — stack bytecode dispatch loop, exception unwinding, and inline-cache helpers.
@@ -27,7 +27,10 @@ Top-down layer order (enforced by `bandage.toml`; each namespace may use only na
   - `vm_call.blood` — script entry, invocation, construction, `super`, and call-frame environment setup.
   - `vm_methods.blood` — built-in method dispatch (Array, String, Map/Set, ASCII RegExp) and Unicode case/trim.
   - `vm_natives.blood` — native built-in dispatcher, leaf callback / Array HOF fast paths, and number parsing.
+  - `vm_microtask_ring.blood` — O(1) power-of-2 ring-buffer microtask queue with warm buffer retention and two-segment live GC root tracing.
   - `vm_guards.blood` — linear RAII restoration guards for mutable VM state and buffer pools.
+  - `snapshot.blood` — pure-Blood `BJSS` v1 checksummed (4-way Slicing-by-8 Castagnoli `CRC32C`) binary VM snapshot container (`Vm.to_snapshot`, `Vm.from_snapshot`, `build_startup_snapshot`) with bounds-checked untrusted-input validation and `LazyFnDesc` preservation.
+  - `sandbox.blood` — pure `caps: []` `SandboxHost` enforcing deterministic instruction/step limits, memory limits, virtual deadline/clock, deterministic SplitMix64 PRNG, console capture, and structured `SandboxTrap`.
 - **3-Address Register VM (`regvm_*.blood`):** Complete synchronous ES2025 coverage (Phase 1A+1B: `try`/`catch`/`finally`, `class`/`extends`/`super`/`#private`, spread/rest, `for..of`/`for..in`, sync `using`, Annex B hoisting):
   - `regvm.blood` — `ensure_reg_chunk`, entry points, and the pure `caps: []` Tier-2 `RegSession` bridge.
   - `regvm_ir.blood` — explicit-frame 3-address `RegOp` / `RegChunk` IR.
@@ -38,12 +41,12 @@ Top-down layer order (enforced by `bandage.toml`; each namespace may use only na
 - **Heap, shapes & typed `ObjSlot` (`heap_*.blood`):**
   - `heap.blood` — core `Heap`, typed IDs (`StrId`, `ObjId`, `HostId`, `HostKind`), and `ObjSlot`.
   - `heap_arenas.blood` — inline-first `Promise` reactions, Map/Set, TypedArray/ArrayBuffer, and Generator arenas.
-  - `heap_gc.blood` — generational nursery + full mark-sweep GC, old→young write barriers, `Heap.set_obj_slot`, and freelist reclamation.
+  - `heap_gc.blood` & `heap_gc_inc.blood` — generational watermark bump nursery (objects, arrays, promises, maps, sets, regexps with O(1) tail truncation), full mark-sweep GC, budgeted incremental tri-color mark-sweep (`Heap.gc_start_incremental`, `Heap.gc_step`, `Heap.gc_finish_incremental`) with Dijkstra insertion write barriers and linear-time ephemeron fixpoint (`WeakMap`/`WeakSet`), `Heap.set_obj_slot`, and freelist reclamation.
   - `heap_obj.blood` — object flags, exotic hooks, and typed internal slot accessors.
-  - `heap_shape.blood` — hidden-class `Shape` transitions, inline caches, and dictionary-mode objects.
+  - `heap_shape.blood` — hidden-class `Shape` transitions, plain-shape `EnumCache` fast paths, inline caches, and in-place compacting dictionary-mode objects.
   - `heap_str.blood` — interned strings, ropes, and zero-copy slices.
 - **ECMAScript built-ins, Intl, Temporal, RegExp & Error stacks:**
-  - Core built-ins: dispatchers `es_builtins.blood` & `es_builtins_ext.blood` backed by `es_builtins_object.blood`, `es_builtins_prim_err.blood`, `es_builtins_collections.blood`, `es_builtins_math.blood`, `es_builtins_regexp.blood`, `es_builtins_uri.blood`, `es_date_core.blood`, plus `es_objects.blood`, `es_ops.blood`, `es_stdlib.blood`, `es_array_string.blood`, `es_array_proto.blood`, `es_string_proto.blood`, `es_iterators.blood`, `es_promises.blood`, `es_proxy_meta.blood`, `es_proxy_define.blood`, `es_buffers.blood`, `es_buffers_natives.blood`, `es_buffers_ta_proto.blood`, `es_json.blood`, `es_erm_wave4.blood`, `es_atomics.blood`, `es_shadow_realm.blood`, `es_annex_b.blood`, `es_wasm.blood`.
+  - Core built-ins: dispatchers `es_builtins.blood` & `es_builtins_ext.blood` backed by `es_builtins_object.blood`, `es_builtins_prim_err.blood`, `es_builtins_collections.blood`, `es_builtins_math.blood`, `es_fdlibm.blood` (pure-Blood IEEE-754 transcendental math including 1280-bit Payne-Hanek trig reduction, zero libm FFI), `es_builtins_regexp.blood`, `es_builtins_uri.blood`, `es_date_core.blood`, plus `es_objects.blood`, `es_ops.blood`, `es_stdlib.blood`, `es_array_string.blood`, `es_array_proto.blood`, `es_string_proto.blood`, `es_iterators.blood`, `es_promises.blood`, `es_proxy_meta.blood`, `es_proxy_define.blood`, `es_buffers.blood`, `es_buffers_natives.blood`, `es_buffers_ta_proto.blood`, `es_json.blood`, `es_erm_wave4.blood`, `es_atomics.blood`, `es_shadow_realm.blood`, `es_annex_b.blood`, `es_wasm.blood`.
   - Lazy error stacks: `es_error_stack.blood` captures JS call frames at construction time, formats `.stack` lazily with `Error.stackTraceLimit`, `Error.captureStackTrace`, `Error.prepareStackTrace`/`CallSite`, and exposes pure non-reentrant `format_error_stack_host`.
   - TC39 Temporal: `es_temporal.blood`, `es_calendars.blood`, `es_tzdb.blood`.
   - ECMA-402 Intl (`es_intl*.blood`): `es_intl.blood` (registry, `Locale`, canonicalization), `es_intl_collator_seg.blood` (`Collator`, `Segmenter`), `es_intl_dtf.blood` (`DateTimeFormat` + Temporal integration), `es_intl_fmt.blood` (`ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`), and `es_intl_num_plural.blood` (`NumberFormat`, `PluralRules`).
@@ -79,22 +82,27 @@ The VM owns a FIFO microtask queue (`enqueue_microtask`, promise jobs, `queueMic
 
 ## Tier 0.5 fast paths (`pkg/web_js`)
 
-`tier05_cbfast.blood`, `tier05_chainic.blood`, `tier05_numloop.blood`, `tier05_numloop_compile.blood`, `tier05_numloop_simd.blood`, `tier05_recleaf.blood`, and `tier05_strloop.blood` add specialized inline caches and loop/arithmetic fast paths (numeric/SIMD loops with `@cold` slow-path outlining, string loops, callback/Powersort shortcuts, record-leaf access) on top of Tier 0. They respect host flags (such as `has_exotic_arrays`) so exotic host arrays fall back to generic paths.
+`tier05_cbfast.blood`, `tier05_chainic.blood` (4-way self-validating polymorphic prototype/method/`CHAIN_F_MISSING` `ChainIc` with inline `w0` fast path and out-of-line `w1..w3` probe), `tier05_numloop.blood`, `tier05_numloop_compile.blood`, `tier05_numloop_simd.blood`, `tier05_recleaf.blood`, and `tier05_strloop.blood` add specialized inline caches and loop/arithmetic fast paths (numeric/SIMD loops with `@cold` slow-path outlining, string loops, callback/Powersort shortcuts, record-leaf access) on top of Tier 0. They respect host flags (such as `has_exotic_arrays`) so exotic host arrays fall back to generic paths.
 
-## Tier 2: opt-in AOT compiler (`pkg/js_aot_core`, `pkg/js_aot_dl`, `pkg/js_blood_aot`)
+## Tier 2: opt-in AOT compiler & off-thread OSR (`pkg/js_aot_core`, `pkg/js_aot_dl`, `pkg/js_blood_aot`)
 
 Tier 2 is strictly split into three layered packages so pure/VM/`wasm32` consumers never touch FFI or filesystem/process capabilities:
 
 - **Pure compiler pipeline (`pkg/js_aot_core`, `caps: []`, zero FFI):**
-  1. **Front-end / lowering (`lower_*.blood`):** `lower.blood` snapshots chunks and polymorphic inline caches into `FnSpec`/`ModuleSpec`; `lower_live_fn.blood` lowers live JS functions/methods; `lower_loops.blood` handles OSR loop discovery/dispatch and core SSA/register/dense-array loops; `lower_loops_collections.blood` lowers flat open-addressed Map/Set loops; `lower_loops_simd.blood` lowers TypedArray / explicit `std.simd.f64x4` loops; `lower_loops_strings.blood` lowers string loops. `ir.blood` holds NaN-boxing constants and IR types.
-  2. **Typed CFG-SSA IR (`ssa*.blood`):** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `ssa_opt.blood` optimizes it; `ssa_lower.blood` & `ssa_reg_lower.blood` lift/lower between `RegChunk`/`FnSpec` and `T2IR`; `verify.blood` validates it.
-  3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (SIMD loop/SLP vectorization with alias guards and scalar fallback), plus `emit_opt.blood` and `emit_analysis.blood`.
+  1. **Immutable feedback & lowering (`feedback.blood`, `lower_*.blood`):** `feedback.blood` captures immutable `Portable` `IcFeedbackSnapshot` / `ChunkCompileSnapshot` (canonical BLAKE3-256 hashing + canonical multi-backedge OSR loop discovery) for pure off-thread lowering; `lower.blood` snapshots chunks and polymorphic inline caches into `FnSpec`/`ModuleSpec`; `lower_live_fn.blood` lowers live JS functions/methods; `lower_loops.blood` handles OSR loop discovery/dispatch and core SSA/register/dense-array loops; `lower_loops_collections.blood` lowers flat open-addressed Map/Set loops; `lower_loops_simd.blood` lowers TypedArray / explicit `std.simd.f64x4` loops; `lower_loops_strings.blood` lowers string loops. `ir.blood` holds NaN-boxing constants and IR types.
+  2. **Typed CFG-SSA IR (`ssa*.blood`):** `ssa.blood` defines `T2IR` with explicit phis and `deopt_id` frame states; `ssa_opt.blood` optimizes it (including `t2_fold_unbox_box`); `ssa_lower.blood` & `ssa_reg_lower.blood` lift/lower between `RegChunk`/`FnSpec` and `T2IR` (including multi-exit `OsrExit` deopt maps and local-object PEA lowering); `verify.blood` validates it.
+  3. **Analyses/optimizations:** `av.blood` (fixed-point abstract values/ranges with widening/narrowing and bounds), `pea.blood` (partial escape analysis and scalar replacement with materialization recipes on deopt frames), `vec_plan.blood` (OSR-aware SIMD loop/SLP vectorization with alias guards and scalar fallback), plus `emit_opt.blood` and `emit_analysis.blood`.
   4. **Blood emitter (`emit_*.blood`):** `emit_blood.blood`, `emit_ops.blood`, and `emit_helpers.blood` emit a standalone pure Blood module (`caps: []`, zero `unsafe`, zero `extern`) exporting `js_entry`, `js_mod_call`, `js_entry_bytes`. Eligibility and guard/deopt checks preserve JS semantics; ineligible or deoptimized executions fall back to Tier 0.
 - **Minimal FFI loader (`pkg/js_aot_dl`, `caps: []`, `deps: []`):**
   - `loader.blood` declares the single `extern service Tier2Loader` and typed `LoadedModule`/`CallOutcome`/`LoadError` wrappers over `c/dl_loader.c` (`dlopen`/`dlsym`/`dlclose`).
-- **Disk cache & live driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process]`, zero FFI):**
-  - `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier; reuses a persistent pre-warmed workspace when available; writes `.so`/`.dylib`/static artifacts.
-  - `engine.blood` implements `Tier2Engine` bridging `RegSession` to compiled functions through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
+- **Disk cache & off-thread async driver (`pkg/js_blood_aot`, `caps: [.Env, .Fs, .Process]`, zero FFI):**
+  - `cache.blood` content-addresses artifacts by compiler version (`TIER2_CACHE_VERSION`), source/IR hash, target, and optimization tier with per-worker isolated persistent DB slots and atomic rename; writes `.so`/`.dylib`/static artifacts.
+  - `async_compiler.blood` implements structured-concurrency off-thread compilation over `std.tasks` + `std.sync.Channel` + `std.sys.Env.Fixed` snapshots (with deadlock-free inline fallback for `Tasks.Deterministic`/`wasm32`), keeping `dlopen` strictly on the mutator thread.
+  - `engine.blood` implements `Tier2Engine` bridging `RegSession` to synchronous and non-blocking off-thread OSR/call compilation (`eval_js_async`, `eval_chunk_async`, `call_hot_async`, `compile_snapshots_parallel`) through `js_aot_dl.Tier2Loader`, tracking `tier2_hits`, `tier2_compiles`, async counters, and deopts. `OptTier` selects `Peak`/`Fast`/`Dev` build profiles.
+
+## Zero-import `wasm32-unknown-unknown` target (`pkg/web_js_wasm32`)
+
+- **`pkg/web_js_wasm32`** (`caps: []`, zero `unsafe`, zero `extern`, zero C sources) compiles `pkg/web_js` + `pkg/js_aot_core` into a zero-import `wasm32-unknown-unknown` `cdylib` exposing handle-backed scalar session exports (`js_session_new/drop`, `js_input_reset/push`, `js_eval_input`, `js_aot_check_input`, `js_output_len/byte`), stateless smoke (`js_eval_add_check`), and zero-copy linear-memory slice exports (`js_eval_slice`, `js_aot_emit_slice`). Verified self-hosted inside `pkg/wasm` (`0` host imports, `16` exports) via `dev wasm32-build` and `dev test-aot`.
 
 The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name: "js_aot_dl", allow_ffi: true }` and `Dep { name: "js_blood_aot", caps: [.Env, .Fs, .Process], allow_ffi: true }`; pure consumers (and `js_aot_core`) never link `js_aot_dl` or `libdl`.
 
@@ -119,10 +127,10 @@ The FFI boundary is opt-in and isolated: live AOT consumers declare `Dep { name:
 
 ### 4 Testing lanes
 
-- **Fast/VM lane (`dev test-fast`):** `BLOOD_TEST_VM=1 blood --frozen test --all-reaching --skip-tag slow-aot --skip-tag budget pkg/web_js pkg/wasm pkg/wasm_js pkg/js_aot_core` runs all four pure packages (including `pkg/verify` PBT suites) on Blood's VM lane.
+- **Fast/VM lane (`dev test-fast`):** `BLOOD_TEST_VM=1 blood --frozen test --all-reaching --skip-tag slow-aot --skip-tag budget pkg/web_js pkg/wasm pkg/wasm_js pkg/js_aot_core pkg/web_js_wasm32` runs all five pure packages (including `pkg/verify` PBT/model-checking suites) on Blood's VM lane.
 - **Budget lane (`dev test-budget`):** `blood --frozen test --engine native --all-reaching --tag budget pkg/web_js` runs the `@budget(max_heap_allocs, max_buffer_copies)` hot-path gates natively so `std.rt` enforces both allocation and buffer-copy budgets.
 - **Native/tools lane (`dev test-native`):** `blood --frozen test --all-reaching --skip-tag slow-aot tools` runs `tools/dev`, `tools/js-cli`, `tools/js-bench`, and `tools/test262` (using fake `MemFs`/`Env.Test`/`Clock.Test`/`Stdio.Capture`/Process layers where OS I/O is not required), skipping the `slow-aot` live differential fuzzer.
-- **AOT lane (`dev test-aot`):** `pkg/js_aot_dl` + `pkg/js_blood_aot` + `@tag("slow-aot")` tests in `pkg/wasm` and `tools/js-bench` require `blood` and Clang/LLVM on `PATH`; run with `dev test-aot` or the CI `aot` job.
+- **AOT lane (`dev test-aot`):** `pkg/js_aot_dl` + `pkg/js_blood_aot` (including multi-threaded `PoolTasks` off-thread AOT/OSR tests) + `@tag("slow-aot")` tests in `pkg/wasm`, `pkg/web_js_wasm32` (self-hosted zero-import `wasm32` build + execution inside `pkg/wasm`), and `tools/js-bench` require `blood` and Clang/LLVM/`lld` on `PATH`; run with `dev test-aot` or the CI `aot` job.
 
 ## Vixen DOM compatibility shim
 
