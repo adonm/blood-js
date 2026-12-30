@@ -1,12 +1,13 @@
 namespace web_js
 
 // ============================================================================
-// Tier-0.5 Self-Validating `ChainIc` + `CHAIN_MISSING` (P03)
+// Tier-0.5 Self-Validating 4-Way `ChainIc` + `CHAIN_MISSING` (P03 / Wave 5A)
 // ============================================================================
-// 2-way associative `(receiver_shape, proto_shape0..3, slot, depth)` +
+// 4-way associative `(receiver_shape, proto_shape0..3, slot, depth)` +
 // `CHAIN_MISSING` table that validates live prototype chain node shapes on
 // every hit without relying on the global `Heap.proto_epoch`. Eliminates
-// whole-VM prototype-IC invalidation thrash when unrelated prototypes mutate.
+// whole-VM prototype-IC invalidation thrash when unrelated prototypes mutate
+// AND eliminates 3- and 4-shape polymorphic thrash on property/prototype chains.
 
 pub const CHAIN_F_VALID: u32 = 1u32 << 0u32
 pub const CHAIN_F_MISSING: u32 = 1u32 << 1u32
@@ -23,11 +24,14 @@ pub struct ChainWay {
     pub meta: u32 = 0u32
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct ChainIc {
     pub rr: u8 = 0u8
+    pub count: u8 = 0u8
     pub w0: ChainWay = ChainWay {}
     pub w1: ChainWay = ChainWay {}
+    pub w2: ChainWay = ChainWay {}
+    pub w3: ChainWay = ChainWay {}
 }
 
 @derive(Copy, Eq)
@@ -57,6 +61,17 @@ priv fn chain_way_set_proto_shape(mut way: ChainWay, level: u32, shp: u32) {
     }
 }
 
+@inline(always)
+priv fn Heap.chain_obj_is_clean(h: Heap, idx: u64) -> bool {
+    idx < h.objects.len()
+        && h.objects[idx].alive
+        && !h.objects[idx].is_exotic
+        && !h.obj_has_prop_meta(idx)
+        && h.objects[idx].proto_proxy.is_none()
+        && h.objects[idx].proto_arr.is_none()
+        && h.objects[idx].proto_val.is_none()
+}
+
 /// Fast self-validating probe when receiver `oidx` has already been verified
 /// alive, `!is_exotic`, `!has_meta`, and free of exotic prototype hooks.
 @inline(always)
@@ -74,13 +89,7 @@ pub fn Heap.chain_probe_way_checked(h: Heap, obj: ObjId, oidx: u64, obj_shape: u
 
 @inline(always)
 priv fn Heap.chain_proto_node_ok(h: Heap, cidx: u64, want_shape: u32) -> bool {
-    if cidx >= h.objects.len() || !h.objects[cidx].alive { return false }
-    h.objects[cidx].shape.raw == want_shape
-        && !h.objects[cidx].is_exotic
-        && !h.obj_has_prop_meta(cidx)
-        && h.objects[cidx].proto_proxy.is_none()
-        && h.objects[cidx].proto_arr.is_none()
-        && h.objects[cidx].proto_val.is_none()
+    h.chain_obj_is_clean(cidx) && h.objects[cidx].shape.raw == want_shape
 }
 
 @inline(always)
@@ -126,36 +135,73 @@ priv fn Heap.chain_probe_way_checked_cold(h: Heap, obj: ObjId, oidx: u64, way: C
     .Miss
 }
 
-/// 2-way associative `ChainIc` probe on an already-validated receiver (zero `proto_epoch` checks).
+/// Out-of-line ways 1..3 probe for polymorphic 4-way `ChainIc` sites.
+/// Kept out of `exec_reg_lite` to preserve zero I-cache bloat on monomorphic sites.
+priv fn Heap.chain_probe_ic_poly(h: Heap, obj: ObjId, oidx: u64, obj_shape: u32, ic: ChainIc) -> ChainProbe {
+    let way = if ic.w1.receiver_shape == obj_shape {
+        ic.w1
+    } else if ic.count > 2u8 && ic.w2.receiver_shape == obj_shape {
+        ic.w2
+    } else if ic.count > 3u8 && ic.w3.receiver_shape == obj_shape {
+        ic.w3
+    } else {
+        return .Miss
+    }
+    h.chain_probe_way_checked(obj, oidx, obj_shape, way)
+}
+
+/// 4-way associative `ChainIc` probe on an already-validated receiver (zero `proto_epoch` checks).
+/// Fast-paths `w0` inline (zero cache-line-1 touches on mono sites) and dispatches
+/// polymorphic ways `w1..w3` out-of-line when `count > 1`.
 @inline(always)
 pub fn Heap.chain_probe_ic_checked(h: Heap, obj: ObjId, oidx: u64, obj_shape: u32, ic: ChainIc) -> ChainProbe {
-    let p0 = h.chain_probe_way_checked(obj, oidx, obj_shape, ic.w0)
-    if !(p0 is .Miss) { return p0 }
-    if ic.w1.meta != 0u32 {
-        return h.chain_probe_way_checked(obj, oidx, obj_shape, ic.w1)
+    if ic.w0.receiver_shape == obj_shape {
+        return h.chain_probe_way_checked(obj, oidx, obj_shape, ic.w0)
+    }
+    if ic.count > 1u8 {
+        return h.chain_probe_ic_poly(obj, oidx, obj_shape, ic)
     }
     .Miss
 }
 
-/// Record a validated `ChainWay` into a 2-way `ChainIc` (filling empty slot first,
-/// updating matching receiver shape, else round-robin replacement).
+@inline(always)
+priv fn chain_way_matches_or_empty(slot: ChainWay, receiver_shape: u32) -> bool {
+    (slot.meta & CHAIN_F_VALID) == 0u32 || slot.receiver_shape == receiver_shape
+}
+
+/// Record a validated `ChainWay` into a 4-way `ChainIc` (filling empty slots
+/// first, updating any matching `receiver_shape` in place, else 4-way round-robin
+/// replacement). Keeps `w0.meta != 0` invariant whenever populated.
 pub fn ChainIc.record(mut ic: ChainIc, way: ChainWay) {
     if (way.meta & CHAIN_F_VALID) == 0u32 { return }
-    if (ic.w0.meta & CHAIN_F_VALID) == 0u32 || ic.w0.receiver_shape == way.receiver_shape {
+    let rshp = way.receiver_shape
+    if chain_way_matches_or_empty(ic.w0, rshp) {
         ic.w0 = way
+        if ic.count < 1u8 { ic.count = 1u8 }
         return
     }
-    if (ic.w1.meta & CHAIN_F_VALID) == 0u32 || ic.w1.receiver_shape == way.receiver_shape {
+    if chain_way_matches_or_empty(ic.w1, rshp) {
         ic.w1 = way
+        if ic.count < 2u8 { ic.count = 2u8 }
         return
     }
-    if ic.rr == 0u8 {
-        ic.w0 = way
-        ic.rr = 1u8
-    } else {
-        ic.w1 = way
-        ic.rr = 0u8
+    if chain_way_matches_or_empty(ic.w2, rshp) {
+        ic.w2 = way
+        if ic.count < 3u8 { ic.count = 3u8 }
+        return
     }
+    if chain_way_matches_or_empty(ic.w3, rshp) {
+        ic.w3 = way
+        if ic.count < 4u8 { ic.count = 4u8 }
+        return
+    }
+    match ic.rr & 3u8 {
+        0u8 => ic.w0 = way
+        1u8 => ic.w1 = way
+        2u8 => ic.w2 = way
+        _ => ic.w3 = way
+    }
+    ic.rr = (ic.rr + 1u8) & 3u8
 }
 
 /// Slow-path prototype-chain resolver for `ChainIc`: walks up to `CHAIN_MAX_DEPTH`
@@ -164,15 +210,7 @@ pub fn ChainIc.record(mut ic: ChainIc, way: ChainWay) {
 /// (`CHAIN_F_MISSING` when `proto` terminates at `.None`).
 pub fn Heap.resolve_chain_ic(h: Heap, receiver: ObjId, atom: AtomId) -> Option<(ChainWay, NanVal)> {
     let oidx = receiver.raw.to_u64()
-    if oidx >= h.objects.len() || !h.objects[oidx].alive { return .None }
-    if h.objects[oidx].is_exotic
-        || h.obj_has_prop_meta(oidx)
-        || h.objects[oidx].proto_proxy.is_some()
-        || h.objects[oidx].proto_arr.is_some()
-        || h.objects[oidx].proto_val.is_some()
-    {
-        return .None
-    }
+    if !h.chain_obj_is_clean(oidx) { return .None }
     let rshp = h.objects[oidx].shape
     if rshp == DICT_SHAPE { return .None }
     let ridx = rshp.raw.to_u64()
@@ -198,15 +236,7 @@ pub fn Heap.resolve_chain_ic(h: Heap, receiver: ObjId, atom: AtomId) -> Option<(
     let level: u32 = 0u32
     while cur is .Some(cid) && level < CHAIN_MAX_DEPTH {
         let cidx = cid.raw.to_u64()
-        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .None }
-        if h.objects[cidx].is_exotic
-            || h.obj_has_prop_meta(cidx)
-            || h.objects[cidx].proto_proxy.is_some()
-            || h.objects[cidx].proto_arr.is_some()
-            || h.objects[cidx].proto_val.is_some()
-        {
-            return .None
-        }
+        if !h.chain_obj_is_clean(cidx) { return .None }
         let cshp = h.objects[cidx].shape
         if cshp == DICT_SHAPE { return .None }
         let csidx = cshp.raw.to_u64()
