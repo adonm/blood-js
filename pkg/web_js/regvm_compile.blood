@@ -841,36 +841,12 @@ priv fn lower_direct_call_op(mut l: RegLowerer, op: Op) -> Option<()> {
     }
 }
 
-priv fn lower_return_op(mut l: RegLowerer, op: Op) -> Option<()> {
-    match op {
-        .ReturnLocal(slot) => {
-            let _ = l.emit(.ReturnR(slot.to_u16()))
-        }
-        .AddReturn => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => {
-                    let dst = l.temp_reg(base_d)?
-                    let _ = l.emit(.AddRI(dst, lr, iv))
-                    let _ = l.emit(.ReturnR(dst))
-                }
-                .Reg(rr) => {
-                    let _ = l.emit(.AddReturnR(lr, rr))
-                }
-            }
-        }
-        .Return => {
-            if l.vstack.try_pop() is .Some(rv) {
-                let r = l.materialize(rv, l.vstack.len())?
-                let _ = l.emit(.ReturnR(r))
-            } else {
-                let _ = l.emit(.ReturnUndef)
-            }
-        }
-        _ => return .None,
+priv fn lower_return_op(mut l: RegLowerer) -> Option<()> {
+    if l.vstack.try_pop() is .Some(rv) {
+        let r = l.materialize(rv, l.vstack.len())?
+        let _ = l.emit(.ReturnR(r))
+    } else {
+        let _ = l.emit(.ReturnUndef)
     }
     l.vstack.clear()
     .Some(())
@@ -1064,30 +1040,6 @@ priv fn lower_local_access_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             if !l.protect_local(s) { return .None }
             let _ = l.emit(if is_inc { .IncR(s) } else { .DecR(s) })
         }
-        _ => return .Some(false)
-    }
-    .Some(true)
-}
-
-priv fn lower_local_fused_op(
-    mut l: RegLowerer,
-    op: Op,
-    mut target_sp: Vec<i32>,
-    mut reachable: bool,
-) -> Option<bool> {
-    match op {
-        .IncLocalJump(slot, tgt) => {
-            let s = slot.to_u16()
-            if !l.protect_local(s) { return .None }
-            if !l.flush_vstack() { return .None }
-            let sp_i = l.vstack.len().to_i32()
-            let tu = tgt.to_u64()
-            if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i { return .None }
-            target_sp[tu] = sp_i
-            let jidx = l.emit(.IncRJump(s, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            reachable = false
-        }
         .AddAssignLocal(dst_s, src_s, sr) => {
             let d = dst_s.to_u16()
             let s = src_s.to_u16()
@@ -1095,98 +1047,12 @@ priv fn lower_local_fused_op(
             let _ = l.emit(.AddRR(d, d, s))
             if sr { let _ = l.emit(.SetResult(d)) }
         }
-        .AddAssignVarLocal(vni, src_s, sr) => {
-            let ic_get = l.alloc_ic()?
-            let ic_set = l.alloc_ic()?
-            let tmp = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetVarR(tmp, vni.to_u16(), ic_get))
-            let _ = l.emit(.AddRR(tmp, tmp, src_s.to_u16()))
-            let _ = l.emit(.SetVarR(vni.to_u16(), tmp, ic_set, sr))
-        }
-        .LocalAddConst(slot, ci) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.AddRI(dst, slot.to_u16(), iv))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len() + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.AddRR(dst, slot.to_u16(), ctmp))
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .LocalSubConst(slot, ci) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.SubRI(dst, slot.to_u16(), iv))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len() + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.SubRR(dst, slot.to_u16(), ctmp))
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .LocalMulConst(slot, ci) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.MulRI(dst, slot.to_u16(), iv))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len() + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.MulRR(dst, slot.to_u16(), ctmp))
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .LocalAddLocal(a, b) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.AddRR(dst, a.to_u16(), b.to_u16()))
-            l.vstack.push(.Reg(dst))
-        }
-        .LocalGetProp(slot, pni) => {
-            let ic = l.alloc_ic()?
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetPropR(dst, slot.to_u16(), pni.to_u16(), ic))
-            l.vstack.push(.Reg(dst))
-        }
-        .VarGetProp(vni, pni) => {
-            let ic_v = l.alloc_ic()?
-            let ic_p = l.alloc_ic()?
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetVarR(dst, vni.to_u16(), ic_v))
-            let _ = l.emit(.GetPropR(dst, dst, pni.to_u16(), ic_p))
-            l.vstack.push(.Reg(dst))
-        }
-        .VarGetPropAdd(vni, pni) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            let ic_v = l.alloc_ic()?
-            let ic_p = l.alloc_ic()?
-            let rhs = l.temp_reg(base_d + 1)?
-            let _ = l.emit(.GetVarR(rhs, vni.to_u16(), ic_v))
-            let _ = l.emit(.GetPropR(rhs, rhs, pni.to_u16(), ic_p))
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.AddRR(dst, lr, rhs))
-            l.vstack.push(.Reg(dst))
-        }
-        .VarSetPropLocal(vni, pni, lslot, sr) => {
-            let ic_v = l.alloc_ic()?
-            let ic_p = l.alloc_ic()?
-            let obj_r = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetVarR(obj_r, vni.to_u16(), ic_v))
-            let _ = l.emit(.SetPropR(obj_r, pni.to_u16(), lslot.to_u16(), ic_p))
-            if sr { let _ = l.emit(.SetResult(lslot.to_u16())) }
-        }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-
-priv fn lower_var_local_branch_op(
-    mut l: RegLowerer,
-    op: Op,
-    mut target_sp: Vec<i32>,
-) -> Option<bool> {
+priv fn lower_var_op(mut l: RegLowerer, op: Op) -> Option<bool> {
     match op {
         .LoadVar(ni) => {
             let ic = l.alloc_ic()?
@@ -1214,19 +1080,6 @@ priv fn lower_var_local_branch_op(
             let ic = l.alloc_ic()?
             let _ = l.emit(.SetVarR(ni.to_u16(), r, ic, true))
         }
-        .AddStoreVar(ni, sr) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.AddRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.AddRR(dst, lr, rr)) }
-            }
-            let ic = l.alloc_ic()?
-            let _ = l.emit(.SetVarR(ni.to_u16(), dst, ic, sr))
-        }
         .DefineLet(ni) => {
             let .Some(sv) = l.vstack.try_pop() else { return .None }
             let r = l.materialize(sv, l.vstack.len())?
@@ -1248,74 +1101,6 @@ priv fn lower_var_local_branch_op(
         .DefineVarIfAbsent(ni) => {
             let _ = l.emit(.DefineVarIfAbsentR(ni.to_u16()))
         }
-        .LocalLtConstJumpIfFalse(slot, ci, tgt) => {
-            if !l.flush_vstack() { return .None }
-            let sp_i = l.vstack.len().to_i32()
-            let tu = tgt.to_u64()
-            if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i { return .None }
-            target_sp[tu] = sp_i
-            let jidx = if l.const_smi(ci) is .Some(iv) {
-                l.emit(.LtRIJumpFalse(slot.to_u16(), iv, 0u32))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len())?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                l.emit(.LtRRJumpFalse(slot.to_u16(), ctmp, 0u32))
-            }
-            l.jump_patches.push((jidx, tgt))
-        }
-        .LocalLeConstJumpIfFalse(slot, ci, tgt) => {
-            if !l.flush_vstack() { return .None }
-            let sp_i = l.vstack.len().to_i32()
-            let tu = tgt.to_u64()
-            if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i { return .None }
-            target_sp[tu] = sp_i
-            if l.const_smi(ci) is .Some(iv) {
-                let jidx = l.emit(.LeRIJumpFalse(slot.to_u16(), iv, 0u32))
-                l.jump_patches.push((jidx, tgt))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len())?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.LeRR(ctmp, slot.to_u16(), ctmp))
-                let jidx = l.emit(.JumpIfFalse(ctmp, 0u32))
-                l.jump_patches.push((jidx, tgt))
-            }
-        }
-        .LocalLtLocalJumpIfFalse(a, b, tgt) => {
-            if !l.flush_vstack() { return .None }
-            let sp_i = l.vstack.len().to_i32()
-            let tu = tgt.to_u64()
-            if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i { return .None }
-            target_sp[tu] = sp_i
-            let jidx = l.emit(.LtRRJumpFalse(a.to_u16(), b.to_u16(), 0u32))
-            l.jump_patches.push((jidx, tgt))
-        }
-        .LocalLeConstReturnLocal(slot, ci, rslot) => {
-            let skip = if l.const_smi(ci) is .Some(iv) {
-                l.emit(.LeRIJumpFalse(slot.to_u16(), iv, 0u32))
-            } else {
-                let ctmp = l.temp_reg(l.vstack.len())?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.LeRR(ctmp, slot.to_u16(), ctmp))
-                l.emit(.JumpIfFalse(ctmp, 0u32))
-            }
-            let _ = l.emit(.ReturnR(rslot.to_u16()))
-            let after = l.ops.len().to_u32()
-            patch_reg_jump(mut l.ops, skip.to_u64(), after)
-        }
-        .CallVar1LocalSubConst(vni, slot, ci) => {
-            let base_d = l.vstack.len()
-            let arg_r = l.temp_reg(base_d)?
-            let ic = l.alloc_ic()?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.CallVar1SubRI(arg_r, slot.to_u16(), iv, vni.to_u16(), ic))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.SubRR(arg_r, slot.to_u16(), ctmp))
-                let _ = l.emit(.CallVarR(arg_r, vni.to_u16(), arg_r, 1u8, ic))
-            }
-            l.vstack.push(.Reg(arg_r))
-        }
         _ => return .Some(false)
     }
     .Some(true)
@@ -1335,20 +1120,6 @@ priv fn lower_arith_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             }
             l.vstack.push(.Reg(dst))
         }
-        .AddConst(ci) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.AddRI(dst, lr, iv))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.AddRR(dst, lr, ctmp))
-            }
-            l.vstack.push(.Reg(dst))
-        }
         .Sub => {
             let .Some(rv) = l.vstack.try_pop() else { return .None }
             let .Some(lv) = l.vstack.try_pop() else { return .None }
@@ -1361,20 +1132,6 @@ priv fn lower_arith_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             }
             l.vstack.push(.Reg(dst))
         }
-        .SubConst(ci) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.SubRI(dst, lr, iv))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.SubRR(dst, lr, ctmp))
-            }
-            l.vstack.push(.Reg(dst))
-        }
         .Mul => {
             let .Some(rv) = l.vstack.try_pop() else { return .None }
             let .Some(lv) = l.vstack.try_pop() else { return .None }
@@ -1384,20 +1141,6 @@ priv fn lower_arith_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             match rv {
                 .SmiImm(iv) => { let _ = l.emit(.MulRI(dst, lr, iv)) }
                 .Reg(rr) => { let _ = l.emit(.MulRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .MulConst(ci) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.MulRI(dst, lr, iv))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.MulRR(dst, lr, ctmp))
             }
             l.vstack.push(.Reg(dst))
         }
@@ -1437,20 +1180,6 @@ priv fn lower_bit_unary_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             match rv {
                 .SmiImm(iv) => { let _ = l.emit(.BitAndRI(dst, lr, iv)) }
                 .Reg(rr) => { let _ = l.emit(.BitAndRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .BitAndConst(ci) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            if l.const_smi(ci) is .Some(iv) {
-                let _ = l.emit(.BitAndRI(dst, lr, iv))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                let _ = l.emit(.BitAndRR(dst, lr, ctmp))
             }
             l.vstack.push(.Reg(dst))
         }
@@ -1550,16 +1279,6 @@ priv fn lower_cmp_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             let lr = l.materialize(lv, base_d)?
             let rr = l.materialize(rv, base_d + 1)?
             let _ = l.emit(.LtRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .LtConst(ci) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let ctmp = l.temp_reg(base_d + 1)?
-            let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-            let _ = l.emit(.LtRR(dst, lr, ctmp))
             l.vstack.push(.Reg(dst))
         }
         .Le => {
@@ -1700,20 +1419,6 @@ priv fn lower_cmp_jump_op(
             let jidx = match rv {
                 .SmiImm(iv) => l.emit(.LtRIJumpFalse(lr, iv, 0u32))
                 .Reg(rr) => l.emit(.LtRRJumpFalse(lr, rr, 0u32))
-            }
-            l.jump_patches.push((jidx, tgt))
-        }
-        .LtConstJumpIfFalse(ci, tgt) => {
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = if l.const_smi(ci) is .Some(iv) {
-                l.emit(.LtRIJumpFalse(lr, iv, 0u32))
-            } else {
-                let ctmp = l.temp_reg(base_d + 1)?
-                let _ = l.emit(.LoadConst(ctmp, ci.to_u16()))
-                l.emit(.LtRRJumpFalse(lr, ctmp, 0u32))
             }
             l.jump_patches.push((jidx, tgt))
         }
@@ -1909,8 +1614,7 @@ priv fn lower_single_op(
 ) -> Option<()> {
     if lower_stack_const_op(mut l, op)? { return .Some(()) }
     if lower_local_access_op(mut l, op)? { return .Some(()) }
-    if lower_local_fused_op(mut l, op, mut target_sp, mut reachable)? { return .Some(()) }
-    if lower_var_local_branch_op(mut l, op, mut target_sp)? { return .Some(()) }
+    if lower_var_op(mut l, op)? { return .Some(()) }
     if lower_arith_op(mut l, op)? { return .Some(()) }
     if lower_bit_unary_op(mut l, op)? { return .Some(()) }
     if lower_cmp_op(mut l, op)? { return .Some(()) }
@@ -1921,8 +1625,8 @@ priv fn lower_single_op(
         .Call(_) | .CallBound(_) | .CallMethod(_, _) | .Construct(_) => {
             lower_direct_call_op(mut l, op)?
         }
-        .ReturnLocal(_) | .AddReturn | .Return => {
-            lower_return_op(mut l, op)?
+        .Return => {
+            lower_return_op(mut l)?
             reachable = false
         }
         _ => {
@@ -2128,6 +1832,14 @@ priv fn opt_try_fuse_at(ops: [RegOp], is_target: [bool], i: u64, num_locals: u16
         {
             return .Some((3u64, .MulAddI32RI(d2, a, k1, k2)))
         }
+        if ops[i] is .GetVarR(g_dst, ni, ic)
+            && ops[i + 1u64] is .SubRI(s_dst, arg_r, iv)
+            && ops[i + 2u64] is .CallR(c_dst, callee_r, arg_base, 1u8)
+            && callee_r == g_dst && arg_base == s_dst && c_dst == g_dst
+            && g_dst >= num_locals && s_dst >= num_locals && arg_r != g_dst
+        {
+            return .Some((3u64, .CallVar1SubRI(c_dst, arg_r, iv, ni, ic)))
+        }
     }
     if i + 1u64 >= n || is_target[i + 1u64] {
         return .None
@@ -2140,6 +1852,9 @@ priv fn opt_try_fuse_at(ops: [RegOp], is_target: [bool], i: u64, num_locals: u16
     }
     if ops[i] is .AddRR(d0, a, b) && ops[i + 1u64] is .ReturnR(r1) && r1 == d0 {
         return .Some((2u64, .AddReturnR(a, b)))
+    }
+    if ops[i] is .IncR(s) && ops[i + 1u64] is .Jump(t) {
+        return .Some((2u64, .IncRJump(s, t)))
     }
     .None
 }

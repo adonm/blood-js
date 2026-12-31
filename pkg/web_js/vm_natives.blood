@@ -116,24 +116,6 @@ priv fn js_parse_float(raw: str) -> f64 {
     (try std.num.parse_f64(slice_v.to_owned())).ok() ?? std.f64.NAN
 }
 
-priv fn fast_self_rec_bin_add(
-    n: f64,
-    lim: f64,
-    d1: f64,
-    d2: f64,
-    depth: u32,
-    mut ins: u64,
-    max_ins: u64,
-) -> Result<f64, u8> {
-    ins += 4
-    if ins > max_ins { return .Err(2u8) }
-    if n <= lim { return .Ok(n) }
-    if depth >= MAX_CALL_DEPTH { return .Err(1u8) }
-    let r1 = fast_self_rec_bin_add(n - d1, lim, d1, d2, depth + 1, mut ins, max_ins)?
-    let r2 = fast_self_rec_bin_add(n - d2, lim, d1, d2, depth + 1, mut ins, max_ins)?
-    .Ok(r1 + r2)
-}
-
 @inline(always)
 priv fn leaf_cb_bin_op(op: Op, mut st: Vec<Value>) -> bool {
     let n = st.len()
@@ -159,44 +141,6 @@ priv fn leaf_cb_bin_op(op: Op, mut st: Vec<Value>) -> bool {
     }
     st.truncate(n - 1)
     true
-}
-
-@inline(always)
-priv fn leaf_cb_const_op(vm: Vm, cb_cid: u64, op: Op, mut st: Vec<Value>) -> bool {
-    match op {
-        .LocalAddConst(slot, ci) | .LocalSubConst(slot, ci) | .LocalMulConst(slot, ci) => {
-            let .Number(a) = st[slot.to_u64()] else { return false }
-            let .Number(b) = vm.chunks[cb_cid].consts[ci.to_u64()] else { return false }
-            let res = match op {
-                .LocalAddConst(_, _) => a + b
-                .LocalSubConst(_, _) => a - b
-                _ => a * b
-            }
-            st.push(.Number(res))
-            true
-        }
-        .LocalAddLocal(a_slot, b_slot) => {
-            let .Number(a) = st[a_slot.to_u64()] else { return false }
-            let .Number(b) = st[b_slot.to_u64()] else { return false }
-            st.push(.Number(a + b))
-            true
-        }
-        .AddConst(ci) | .SubConst(ci) | .MulConst(ci) | .BitAndConst(ci) | .LtConst(ci) => {
-            let n = st.len()
-            if n < 1 { return false }
-            let .Number(a) = st[n - 1] else { return false }
-            let .Number(b) = vm.chunks[cb_cid].consts[ci.to_u64()] else { return false }
-            st[n - 1] = match op {
-                .AddConst(_) => .Number(a + b)
-                .SubConst(_) => .Number(a - b)
-                .MulConst(_) => .Number(a * b)
-                .BitAndConst(_) => .Number(std.u32.cast_signed(fast_to_u32(a) & fast_to_u32(b)).to_f64())
-                _ => .Bool(a < b)
-            }
-            true
-        }
-        _ => false
-    }
 }
 
 priv fn try_exec_leaf_reg_fast(vm: Vm, cb_cid: u64, st: Vec<Value>, mut ins: u64, max_ins: u64) -> Option<Value> {
@@ -237,11 +181,6 @@ priv fn exec_fast_leaf_cb_hot(
             .True => st.push(.Bool(true))
             .False => st.push(.Bool(false))
             .LoadLocalFast(slot) => st.push(st[slot.to_u64()])
-            .LocalAddConst(_, _) | .LocalSubConst(_, _) | .LocalMulConst(_, _)
-            | .LocalAddLocal(_, _) | .AddConst(_) | .SubConst(_) | .MulConst(_)
-            | .BitAndConst(_) | .LtConst(_) => {
-                if !leaf_cb_const_op(vm, cb_cid, op, mut st) { return .None }
-            }
             .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor
             | .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe => {
                 if !leaf_cb_bin_op(op, mut st) { return .None }
@@ -254,12 +193,6 @@ priv fn exec_fast_leaf_cb_hot(
                 let n = st.len()
                 if n >= 1 { st[n - 1] = .Bool(!fast_is_truthy(st[n - 1], vm.heap)) } else { return .None }
             }
-            .AddReturn => {
-                let n = st.len()
-                if n >= 2 && st[n - 2] is .Number(a) && st[n - 1] is .Number(b) { return .Some(.Number(a + b)) }
-                return .None
-            }
-            .ReturnLocal(slot) => return .Some(st[slot.to_u64()])
             .Return => return .Some(if st.is_empty() { Value.Undefined } else { st[st.len() - 1] })
             _ => return .None
         }
@@ -464,16 +397,18 @@ priv fn try_array_map_affine_fast(
     max_ins: u64,
 ) -> bool {
     let ins = vm.instructions
-    if ops_len < 3
+    if ops_len < 6
         || len > vm.heap.arrays[aidx].items.len()
         || len > vm.heap.arrays[oidx].items.len()
         || ins + len * 3 > max_ins
     {
         return false
     }
-    let .LocalMulConst(0, cm) = vm.chunks[cb_cid].ops[0] else { return false }
-    let .AddConst(ca) = vm.chunks[cb_cid].ops[1] else { return false }
-    if !(vm.chunks[cb_cid].ops[2] is .Return) { return false }
+    if !(vm.chunks[cb_cid].ops[0] is .LoadLocalFast(0)) { return false }
+    let .Const(cm) = vm.chunks[cb_cid].ops[1] else { return false }
+    if !(vm.chunks[cb_cid].ops[2] is .Mul) { return false }
+    let .Const(ca) = vm.chunks[cb_cid].ops[3] else { return false }
+    if !(vm.chunks[cb_cid].ops[4] is .Add) || !(vm.chunks[cb_cid].ops[5] is .Return) { return false }
     let .Number(mul_k) = vm.chunks[cb_cid].consts[cm.to_u64()] else { return false }
     let .Number(add_k) = vm.chunks[cb_cid].consts[ca.to_u64()] else { return false }
     let all_num = for ii in 0..len {
@@ -822,10 +757,14 @@ priv fn try_array_reduce_sum_fast(
     max_ins: u64,
 ) -> Option<Value> {
     let ins = vm.instructions
-    if ops_len < 2 || len > vm.heap.arrays[aidx].items.len() || ins + (len - k) * 2 > max_ins {
+    if ops_len < 4 || len > vm.heap.arrays[aidx].items.len() || ins + (len - k) * 2 > max_ins {
         return .None
     }
-    if !(vm.chunks[cb_cid].ops[0] is .LocalAddLocal(0, 1)) || !(vm.chunks[cb_cid].ops[1] is .Return) {
+    if !(vm.chunks[cb_cid].ops[0] is .LoadLocalFast(0))
+        || !(vm.chunks[cb_cid].ops[1] is .LoadLocalFast(1))
+        || !(vm.chunks[cb_cid].ops[2] is .Add)
+        || !(vm.chunks[cb_cid].ops[3] is .Return)
+    {
         return .None
     }
     let .Number(acc_init) = acc else { return .None }

@@ -152,16 +152,6 @@ priv fn compile_return_stmt(
             compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
             if comp.chunk.is_async && comp.chunk.is_generator {
                 let _ = comp.chunk.emit(.Await)
-            } else if comp.finally_stack.is_empty() && comp.try_depth == 0 {
-                let n = comp.chunk.ops.len()
-                if ast.exprs[eid.raw.to_u64()] is .Ident(_) && n >= 1 && comp.chunk.ops[n - 1] is .LoadLocalFast(slot) {
-                    comp.chunk.ops[n - 1] = .ReturnLocal(slot)
-                    return
-                }
-                if ast.exprs[eid.raw.to_u64()] is .Binary { op: .Add, .. } && n >= 1 && comp.chunk.ops[n - 1] is .Add {
-                    comp.chunk.ops[n - 1] = .AddReturn
-                    return
-                }
             }
         }
         .None => { let _ = comp.chunk.emit(.Undefined) }
@@ -290,15 +280,7 @@ priv fn compile_if_stmt(
         return
     }
     let end_pc = comp.chunk.ops.len().to_u32()
-    if !comp.is_script && ast.stmts[then_branch.raw.to_u64()] is .Return(_) && end_pc == else_jump + 2
-        && comp.chunk.ops[else_jump.to_u64()] is .LocalLeConstJumpIfFalse(s, ci, _)
-        && comp.chunk.ops[(else_jump + 1).to_u64()] is .ReturnLocal(rs)
-    {
-        comp.chunk.pop_op()
-        comp.chunk.ops[else_jump.to_u64()] = .LocalLeConstReturnLocal(s, ci, rs)
-    } else {
-        comp.chunk.patch_jump(else_jump, end_pc)
-    }
+    comp.chunk.patch_jump(else_jump, end_pc)
 }
 
 priv fn prebind_switch_decls(
@@ -523,7 +505,6 @@ priv fn setup_for_let_scope(
 priv fn emit_for_update_jump(
     mut comp: Compiler,
     update: Option<ExprId>,
-    needs_per_iter: bool,
     cond_pc: u32,
     ast: AstArena,
     mut chunks: Vec<Chunk>,
@@ -535,13 +516,6 @@ priv fn emit_for_update_jump(
     }
     compile_expr(mut comp, ue, ast, mut chunks, mut heap)?
     emit_discard_last_expr(mut comp)
-    if !needs_per_iter && !comp.chunk.ops.is_empty() {
-        let ulast = comp.chunk.ops.len() - 1
-        if comp.chunk.ops[ulast] is .UpdateLocalDiscard(slot, true) {
-            comp.chunk.ops[ulast] = .IncLocalJump(slot, cond_pc)
-            return
-        }
-    }
     let _ = comp.chunk.emit(.Jump(cond_pc))
 }
 
@@ -620,7 +594,7 @@ priv fn compile_for_stmt(
     let continue_pc = comp.chunk.ops.len().to_u32()
     for cp in ctx.continue_patches { comp.chunk.patch_jump(cp, continue_pc) }
     if needs_per_iter { emit_for_per_iter_copy(mut comp, let_names, let_is_const, true) }
-    emit_for_update_jump(mut comp, update, needs_per_iter, cond_pc, ast, mut chunks, mut heap)?
+    emit_for_update_jump(mut comp, update, cond_pc, ast, mut chunks, mut heap)?
     let cond_exit_pc = comp.chunk.ops.len().to_u32()
     if exit_jump is .Some(ej) { comp.chunk.patch_jump(ej, cond_exit_pc) }
     if head_using {
@@ -756,24 +730,7 @@ priv fn compile_try_stmt(
     comp.chunk.patch_jump(skip_rethrow, end_pc)
 }
 
-priv fn try_fuse_var_set_prop_local(mut comp: Compiler, ast: AstArena, eid: ExprId, store_res: bool) -> bool {
-    let n = comp.chunk.ops.len()
-    if n < 3 { return false }
-    let .Assign { op: .Set, target: atgt, value: aval, .. } = ast.exprs[eid.raw.to_u64()] else { return false }
-    let .Member { object: mobj, .. } = ast.exprs[atgt.raw.to_u64()] else { return false }
-    if !(ast.exprs[mobj.raw.to_u64()] is .Ident(_)) || !(ast.exprs[aval.raw.to_u64()] is .Ident(_)) {
-        return false
-    }
-    if comp.chunk.ops[n - 3] is .LoadVar(vni) && comp.chunk.ops[n - 2] is .LoadLocalFast(slot) && comp.chunk.ops[n - 1] is .SetProp(pni) {
-        comp.chunk.pop_op()
-        comp.chunk.pop_op()
-        comp.chunk.ops[n - 3] = .VarSetPropLocal(vni, pni, slot, store_res)
-        return true
-    }
-    false
-}
-
-priv fn try_fuse_add_assign_expr_stmt(mut comp: Compiler, ast: AstArena, eid: ExprId, store_res: bool) -> bool {
+priv fn try_fuse_add_assign_local(mut comp: Compiler, ast: AstArena, eid: ExprId, store_res: bool) -> bool {
     let n = comp.chunk.ops.len()
     if n < 4 { return false }
     let .Assign { op: .Add, target: atgt, value: aval, .. } = ast.exprs[eid.raw.to_u64()] else { return false }
@@ -789,15 +746,6 @@ priv fn try_fuse_add_assign_expr_stmt(mut comp: Compiler, ast: AstArena, eid: Ex
         comp.chunk.ops[n - 4] = .AddAssignLocal(d, s, store_res)
         return true
     }
-    if comp.chunk.ops[n - 4] is .LoadVar(ni) && comp.chunk.ops[n - 3] is .LoadLocalFast(s)
-        && comp.chunk.ops[n - 2] is .Add && comp.chunk.ops[n - 1] is .StoreVar(ni2) && ni == ni2
-    {
-        comp.chunk.pop_op()
-        comp.chunk.pop_op()
-        comp.chunk.pop_op()
-        comp.chunk.ops[n - 4] = .AddAssignVarLocal(ni, s, store_res)
-        return true
-    }
     false
 }
 
@@ -810,13 +758,9 @@ priv fn compile_expr_stmt(
 ) -> () fails { Error } {
     compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
     let store_res = comp.is_script
-    if try_fuse_add_assign_expr_stmt(mut comp, ast, eid, store_res) { return }
-    if try_fuse_var_set_prop_local(mut comp, ast, eid, store_res) { return }
+    if try_fuse_add_assign_local(mut comp, ast, eid, store_res) { return }
     let n = comp.chunk.ops.len()
-    if ast.exprs[eid.raw.to_u64()] is .Assign { .. } && n >= 2 && comp.chunk.ops[n - 2] is .Add && comp.chunk.ops[n - 1] is .StoreVar(ni) {
-        comp.chunk.pop_op()
-        comp.chunk.ops[n - 2] = .AddStoreVar(ni, store_res)
-    } else if store_res {
+    if store_res {
         if n >= 1 && comp.chunk.ops[n - 1] is .StoreVar(ni) {
             comp.chunk.ops[n - 1] = .StoreVarResult(ni)
         } else {

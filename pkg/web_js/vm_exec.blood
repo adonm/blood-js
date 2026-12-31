@@ -295,52 +295,6 @@ priv fn recycle_vm_frames(mut vm: Vm, move frames: Vec<CallFrame>) {
     }
 }
 
-priv fn resolve_trace_plain_obj_var(
-    vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    vni: u32,
-    mut obj_var_ni: Option<u32>,
-    mut obj_oid_opt: Option<ObjId>,
-) -> Option<ObjId> {
-    if obj_var_ni == .Some(vni) {
-        return obj_oid_opt
-    }
-    if obj_var_ni.is_some() {
-        return .None
-    }
-    let oname = vm.chunks[cid].names[vni.to_u64()].clone()
-    let owalk: Option<EnvId> = .Some(cur_env)
-    let found_o: Option<ObjId> = .None
-    while owalk is .Some(eid) {
-        let eidx = eid.raw.to_u64()
-        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive { break }
-        if vm.heap.env_has_with(eidx) { break }
-        if vm.heap.envs[eidx].bindings.index_of_str_opt(oname) is .Some(oslot) {
-            let ov = vm.heap.envs[eidx].bindings.values_view()[oslot]
-            if ov.is_obj() {
-                let oid = ov.as_obj()
-                let oidx = oid.raw.to_u64()
-                if oidx < vm.heap.objects.len()
-                    && vm.heap.objects[oidx].alive
-                    && !vm.heap.objects[oidx].is_exotic
-                    && !vm.heap.objects[oidx].has_meta
-                    && !vm.heap.obj_is_proto(oidx)
-                {
-                    found_o = .Some(oid)
-                }
-            }
-            break
-        }
-        owalk = vm.heap.envs[eidx].parent
-    }
-    if found_o.is_some() {
-        obj_var_ni = .Some(vni)
-        obj_oid_opt = found_o
-    }
-    found_o
-}
-
 @inline(always)
 priv fn pop_call_frame_return(
     mut vm: Vm,
@@ -460,330 +414,6 @@ priv fn resolve_mutable_var_slot_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, c
     .Some((eidx, eslot))
 }
 
-priv struct CountedLoopTrace {
-    kinds: Vec<u8>
-    nums: Vec<f64>
-    slots: Vec<u64>
-    acc_eidx: u64
-    acc_eslot: u64
-    obj_oid: Option<ObjId>
-    body_ops_count: u64
-    store_res: bool
-}
-
-priv fn trace_push_op(mut kinds: Vec<u8>, mut nums: Vec<f64>, mut slots: Vec<u64>, k: u8, n: f64, s: u64) {
-    kinds.push(k)
-    nums.push(n)
-    slots.push(s)
-}
-
-priv fn decode_trace_plain_obj_set(
-    vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    slot: u32,
-    vni: u32,
-    k: u64,
-    body_end: u64,
-    mut obj_var_ni: Option<u32>,
-    mut obj_oid_opt: Option<ObjId>,
-    mut kinds: Vec<u8>,
-    mut nums: Vec<f64>,
-    mut slots: Vec<u64>,
-) -> Option<u64> {
-    if k + 2 >= body_end { return .None }
-    let .Some(oid) = resolve_trace_plain_obj_var(vm, cid, cur_env, vni, mut obj_var_ni, mut obj_oid_opt) else { return .None }
-    let mid_op = vm.chunks[cid].ops[k + 1]
-    let (pni, adv): (u32, u64) = match vm.chunks[cid].ops[k + 2] {
-        .SetPropPop(p) => (p, 3u64)
-        .SetProp(p) if k + 3 < body_end && (vm.chunks[cid].ops[k + 3] is .Pop || vm.chunks[cid].ops[k + 3] is .StoreResult) => (p, 4u64)
-        _ => return .None
-    }
-    let pname = vm.chunks[cid].names[pni.to_u64()].clone()
-    let oidx = oid.raw.to_u64()
-    let .Some(ps) = vm.heap.shape_slot(vm.heap.objects[oidx].shape, pname) else { return .None }
-    let psu = ps.to_u64()
-    if psu >= vm.heap.obj_slot_len(oidx) { return .None }
-    let mid_ok = match mid_op {
-        .LoadLocalFast(ls) if ls == slot => { trace_push_op(mut kinds, mut nums, mut slots, 1u8, 0.0, 0u64); true }
-        .LocalAddConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 4u8, cv, 0u64); true }
-            _ => false
-        }
-        .LocalSubConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 5u8, cv, 0u64); true }
-            _ => false
-        }
-        .LocalMulConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 3u8, cv, 0u64); true }
-            _ => false
-        }
-        _ => false
-    }
-    if !mid_ok { return .None }
-    trace_push_op(mut kinds, mut nums, mut slots, 16u8, 0.0, psu)
-    .Some(adv)
-}
-
-priv fn decode_trace_plain_obj_slot(
-    vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    vni: u32,
-    pni: u32,
-    require_number: bool,
-    mut obj_var_ni: Option<u32>,
-    mut obj_oid_opt: Option<ObjId>,
-) -> Option<u64> {
-    let .Some(oid) = resolve_trace_plain_obj_var(vm, cid, cur_env, vni, mut obj_var_ni, mut obj_oid_opt) else { return .None }
-    let oidx = oid.raw.to_u64()
-    let pname = vm.chunks[cid].names[pni.to_u64()].clone()
-    let .Some(ps) = vm.heap.shape_slot(vm.heap.objects[oidx].shape, pname) else { return .None }
-    let psu = ps.to_u64()
-    if psu >= vm.heap.obj_slot_len(oidx) { return .None }
-    if require_number && !vm.heap.obj_slot_nan(oidx, psu).is_number() { return .None }
-    .Some(psu)
-}
-
-priv fn decode_trace_simple_op(
-    vm: Vm,
-    cid: u64,
-    bop: Op,
-    slot: u32,
-    acc_ni: u32,
-    mut seen_acc_load: bool,
-    mut kinds: Vec<u8>,
-    mut nums: Vec<f64>,
-    mut slots: Vec<u64>,
-) -> bool {
-    match bop {
-        .LoadLocalFast(ls) if ls == slot => { trace_push_op(mut kinds, mut nums, mut slots, 1u8, 0.0, 0u64); true }
-        .Const(cci) => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 2u8, cv, 0u64); true }
-            _ => false
-        }
-        .LocalMulConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 3u8, cv, 0u64); true }
-            _ => false
-        }
-        .LocalAddConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 4u8, cv, 0u64); true }
-            _ => false
-        }
-        .LocalSubConst(ls, cci) if ls == slot => match vm.chunks[cid].consts[cci.to_u64()] {
-            .Number(cv) => { trace_push_op(mut kinds, mut nums, mut slots, 5u8, cv, 0u64); true }
-            _ => false
-        }
-        .Add => { trace_push_op(mut kinds, mut nums, mut slots, 6u8, 0.0, 0u64); true }
-        .Sub => { trace_push_op(mut kinds, mut nums, mut slots, 7u8, 0.0, 0u64); true }
-        .Mul => { trace_push_op(mut kinds, mut nums, mut slots, 8u8, 0.0, 0u64); true }
-        .Shr => { trace_push_op(mut kinds, mut nums, mut slots, 9u8, 0.0, 0u64); true }
-        .Shl => { trace_push_op(mut kinds, mut nums, mut slots, 10u8, 0.0, 0u64); true }
-        .Ushr => { trace_push_op(mut kinds, mut nums, mut slots, 11u8, 0.0, 0u64); true }
-        .BitAnd => { trace_push_op(mut kinds, mut nums, mut slots, 12u8, 0.0, 0u64); true }
-        .BitOr => { trace_push_op(mut kinds, mut nums, mut slots, 13u8, 0.0, 0u64); true }
-        .BitXor => { trace_push_op(mut kinds, mut nums, mut slots, 14u8, 0.0, 0u64); true }
-        .LoadVar(vni) if vni == acc_ni && !seen_acc_load => {
-            seen_acc_load = true
-            trace_push_op(mut kinds, mut nums, mut slots, 19u8, 0.0, 0u64)
-            true
-        }
-        _ => false
-    }
-}
-
-priv fn decode_counted_loop_trace(
-    vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    op_pc: u64,
-    target_u: u64,
-    slot: u32,
-    acc_ni: u32,
-    store_res: bool,
-) -> Option<CountedLoopTrace> {
-    let .Some((acc_eidx, acc_eslot)) = resolve_mutable_var_slot(vm, cid, acc_ni, cur_env) else { return .None }
-    if !vm.heap.envs[acc_eidx].bindings.values_view()[acc_eslot].is_number() { return .None }
-    let body_ops_count = target_u - op_pc
-    let kinds: Vec<u8> = Vec.with_capacity(body_ops_count)
-    let nums: Vec<f64> = Vec.with_capacity(body_ops_count)
-    let slots: Vec<u64> = Vec.with_capacity(body_ops_count)
-    let obj_var_ni: Option<u32> = .None
-    let obj_oid_opt: Option<ObjId> = .None
-    let seen_acc_load = false
-    let body_end = target_u - 2
-    let k = op_pc + 1
-    while k < body_end {
-        let bop = vm.chunks[cid].ops[k]
-        if decode_trace_simple_op(vm, cid, bop, slot, acc_ni, mut seen_acc_load, mut kinds, mut nums, mut slots) {
-            k += 1
-            continue
-        }
-        match bop {
-            .LoadVar(vni) if vni != acc_ni => {
-                let .Some(adv) = decode_trace_plain_obj_set(vm, cid, cur_env, slot, vni, k, body_end, mut obj_var_ni, mut obj_oid_opt, mut kinds, mut nums, mut slots) else {
-                    return .None
-                }
-                k += adv
-            }
-            .VarSetPropLocal(vni, pni, ls, _) if ls == slot && vni != acc_ni => {
-                let .Some(psu) = decode_trace_plain_obj_slot(vm, cid, cur_env, vni, pni, false, mut obj_var_ni, mut obj_oid_opt) else { return .None }
-                trace_push_op(mut kinds, mut nums, mut slots, 15u8, 0.0, psu)
-                k += 1
-            }
-            .VarGetProp(vni, pni) | .VarGetPropAdd(vni, pni) if vni != acc_ni => {
-                let .Some(psu) = decode_trace_plain_obj_slot(vm, cid, cur_env, vni, pni, true, mut obj_var_ni, mut obj_oid_opt) else { return .None }
-                let tk = if bop is .VarGetPropAdd(_, _) { 18u8 } else { 17u8 }
-                trace_push_op(mut kinds, mut nums, mut slots, tk, 0.0, psu)
-                k += 1
-            }
-            _ => return .None
-        }
-    }
-    if !seen_acc_load { return .None }
-    let sim_sp: i64 = 0
-    for tk in kinds {
-        if tk <= 5u8 || tk == 17u8 || tk == 19u8 { sim_sp += 1 }
-        else if tk == 16u8 || (tk >= 6u8 && tk <= 14u8) { sim_sp -= 1 }
-        if sim_sp < 0 || sim_sp > 8 { return .None }
-    }
-    if sim_sp != 2 { return .None }
-    .Some(CountedLoopTrace { kinds: move kinds, nums: move nums, slots: move slots, acc_eidx, acc_eslot, obj_oid: obj_oid_opt, body_ops_count, store_res })
-}
-
-@inline(always)
-priv fn exec_counted_trace_step(
-    tk: u8,
-    num: f64,
-    tslot: u64,
-    cur: f64,
-    acc: f64,
-    mut fstack: Vec<f64>,
-    mut fsp: u64,
-    mut oslots: Vec<f64>,
-) {
-    match tk {
-        1u8 => { fstack[fsp] = cur; fsp += 1 }
-        2u8 => { fstack[fsp] = num; fsp += 1 }
-        3u8 => { fstack[fsp] = cur * num; fsp += 1 }
-        4u8 => { fstack[fsp] = cur + num; fsp += 1 }
-        5u8 => { fstack[fsp] = cur - num; fsp += 1 }
-        6u8 => { fsp -= 1; fstack[fsp - 1] = fstack[fsp - 1] + fstack[fsp] }
-        7u8 => { fsp -= 1; fstack[fsp - 1] = fstack[fsp - 1] - fstack[fsp] }
-        8u8 => { fsp -= 1; fstack[fsp - 1] = fstack[fsp - 1] * fstack[fsp] }
-        9u8 => {
-            fsp -= 1
-            let sh = (fast_to_u32(fstack[fsp]) & 31u32).to_i32()
-            fstack[fsp - 1] = (std.u32.cast_signed(fast_to_u32(fstack[fsp - 1])) >> sh).to_f64()
-        }
-        10u8 => {
-            fsp -= 1
-            let sh = fast_to_u32(fstack[fsp]) & 31u32
-            fstack[fsp - 1] = std.u32.cast_signed(fast_to_u32(fstack[fsp - 1]) << sh).to_f64()
-        }
-        11u8 => {
-            fsp -= 1
-            let sh = fast_to_u32(fstack[fsp]) & 31u32
-            fstack[fsp - 1] = (fast_to_u32(fstack[fsp - 1]) >> sh).to_f64()
-        }
-        12u8 => { fsp -= 1; fstack[fsp - 1] = std.u32.cast_signed(fast_to_u32(fstack[fsp - 1]) & fast_to_u32(fstack[fsp])).to_f64() }
-        13u8 => { fsp -= 1; fstack[fsp - 1] = std.u32.cast_signed(fast_to_u32(fstack[fsp - 1]) | fast_to_u32(fstack[fsp])).to_f64() }
-        14u8 => { fsp -= 1; fstack[fsp - 1] = std.u32.cast_signed(fast_to_u32(fstack[fsp - 1]) ^ fast_to_u32(fstack[fsp])).to_f64() }
-        15u8 => { oslots[tslot] = cur }
-        16u8 => { fsp -= 1; oslots[tslot] = fstack[fsp] }
-        17u8 => { fstack[fsp] = oslots[tslot]; fsp += 1 }
-        18u8 => { fstack[fsp - 1] = fstack[fsp - 1] + oslots[tslot] }
-        19u8 => { fstack[fsp] = acc; fsp += 1 }
-        _ => {}
-    }
-}
-
-priv fn flush_counted_loop_state(
-    mut vm: Vm,
-    mut stack: Vec<Value>,
-    mut result_slot: Value,
-    sidx: u64,
-    cur: f64,
-    acc: f64,
-    acc_eidx: u64,
-    acc_eslot: u64,
-    has_obj: bool,
-    obj_idx: u64,
-    oslots: Vec<f64>,
-    store_res: bool,
-) {
-    stack[sidx] = .Number(cur)
-    let svals = vm.heap.envs[acc_eidx].bindings.values_view_mut()
-    svals[acc_eslot] = NanVal.from_f64(acc)
-    if has_obj {
-        for si in 0..oslots.len() {
-            if vm.heap.obj_slot_nan(obj_idx, si).is_number() {
-                vm.heap.obj_set_slot_nan(obj_idx, si, NanVal.from_f64(oslots[si]))
-            }
-        }
-    }
-    if store_res { result_slot = .Number(acc) }
-}
-
-priv fn try_exec_counted_loop_trace(
-    mut vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    op_pc: u64,
-    target_u: u64,
-    slot: u32,
-    sidx: u64,
-    a: f64,
-    b: f64,
-    max_ins: u64,
-    mut stack: Vec<Value>,
-    mut result_slot: Value,
-) -> bool fails { ExecError } {
-    let ops_len = vm.chunks[cid].ops.len()
-    if target_u < op_pc + 3 || target_u > ops_len || target_u - op_pc > 24 { return false }
-    let .IncLocalJump(inc_s, inc_t) = vm.chunks[cid].ops[target_u - 1] else { return false }
-    if inc_s != slot || inc_t != op_pc.to_u32() { return false }
-    let .AddStoreVar(acc_ni, acc_store_res) = vm.chunks[cid].ops[target_u - 2] else { return false }
-    let .Some(tr) = decode_counted_loop_trace(vm, cid, cur_env, op_pc, target_u, slot, acc_ni, acc_store_res) else {
-        return false
-    }
-    let acc_v = vm.heap.envs[tr.acc_eidx].bindings.values_view()[tr.acc_eslot]
-    let acc = if acc_v.is_number() { acc_v.as_num_f64() } else { 0.0 }
-    let oslots: Vec<f64> = []
-    let obj_idx: u64 = 0
-    let has_obj = false
-    if tr.obj_oid is .Some(oid) {
-        has_obj = true
-        obj_idx = oid.raw.to_u64()
-        let oslen = vm.heap.obj_slot_len(obj_idx)
-        for si in 0..oslen {
-            let sv = vm.heap.obj_slot_nan(obj_idx, si)
-            oslots.push(if sv.is_number() { sv.as_num_f64() } else { 0.0 })
-        }
-    }
-    let fstack: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    let tlen = tr.kinds.len()
-    let cur = a
-    let ins = vm.instructions
-    while cur < b {
-        ins += tr.body_ops_count
-        if ins > max_ins {
-            vm.instructions = ins
-            flush_counted_loop_state(mut vm, mut stack, mut result_slot, sidx, cur, acc, tr.acc_eidx, tr.acc_eslot, has_obj, obj_idx, oslots, tr.store_res)
-            fail ExecError.VmError(.FuelExhausted)
-        }
-        let fsp: u64 = 0
-        for ti in 0..tlen {
-            exec_counted_trace_step(tr.kinds[ti], tr.nums[ti], tr.slots[ti], cur, acc, mut fstack, mut fsp, mut oslots)
-        }
-        acc = fstack[0] + fstack[1]
-        cur = cur + 1.0
-    }
-    vm.instructions = ins
-    flush_counted_loop_state(mut vm, mut stack, mut result_slot, sidx, cur, acc, tr.acc_eidx, tr.acc_eslot, has_obj, obj_idx, oslots, tr.store_res)
-    true
-}
-
 priv fn array_proto_push_is_native(vm: Vm) -> bool {
     let .Some(.Function(pfid)) = vm.heap.get_own_prop(vm.array_proto, "push") else { return false }
     let pfidx = pfid.raw.to_u64()
@@ -792,144 +422,6 @@ priv fn array_proto_push_is_native(vm: Vm) -> bool {
         .None => false
     }
     !is_acc && pfidx < vm.heap.functions.len() && vm.heap.functions[pfidx].legacy_native_id() == NAT_ARRAY_PUSH
-}
-
-priv fn resolve_plain_array_var(vm: Vm, cid: u64, cur_env: EnvId, a_ni: u32) -> Option<u64> {
-    let a_name: view str = vm.chunks[cid].names[a_ni.to_u64()]
-    let walk: Option<EnvId> = .Some(cur_env)
-    while walk is .Some(eid) {
-        let eidx = eid.raw.to_u64()
-        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive || vm.heap.env_has_with(eidx) { break }
-        if vm.heap.envs[eidx].bindings.index_of_str_opt(a_name) is .Some(aslot) {
-            let av = vm.heap.envs[eidx].bindings.values_view()[aslot]
-            if !av.is_arr() { return .None }
-            let aidx = av.as_arr().raw.to_u64()
-            if is_dense_plain_array(vm, aidx) { return .Some(aidx) }
-            return .None
-        }
-        walk = vm.heap.envs[eidx].parent
-    }
-    .None
-}
-
-priv fn try_exec_counted_push_loop(
-    mut vm: Vm,
-    cid: u64,
-    cur_env: EnvId,
-    op_pc: u64,
-    slot: u32,
-    sidx: u64,
-    a: f64,
-    b: f64,
-    max_ins: u64,
-    mut stack: Vec<Value>,
-    mut result_slot: Value,
-) -> bool fails { ExecError } {
-    if op_pc + 5 >= vm.chunks[cid].ops.len() || vm.heap.array_proto_has_indices { return false }
-    let .LoadVar(a_ni) = vm.chunks[cid].ops[op_pc + 1] else { return false }
-    let .LoadLocalFast(s0) = vm.chunks[cid].ops[op_pc + 2] else { return false }
-    if s0 != slot { return false }
-    let .CallMethod(m_ni, 1) = vm.chunks[cid].ops[op_pc + 3] else { return false }
-    if !(vm.chunks[cid].ops[op_pc + 4] is .Pop || vm.chunks[cid].ops[op_pc + 4] is .StoreResult) { return false }
-    let .IncLocalJump(s1, jpc) = vm.chunks[cid].ops[op_pc + 5] else { return false }
-    if s1 != slot || jpc != op_pc.to_u32() || vm.chunks[cid].names[m_ni.to_u64()] != "push" { return false }
-    if !array_proto_push_is_native(vm) { return false }
-    let .Some(aidx) = resolve_plain_array_var(vm, cid, cur_env, a_ni) else { return false }
-    let store_res = vm.chunks[cid].ops[op_pc + 4] is .StoreResult
-    let cur = a
-    let ins = vm.instructions
-    let last_len: u64 = vm.heap.arrays[aidx].items.len()
-    while cur < b {
-        ins += 6
-        if ins > max_ins {
-            vm.instructions = ins
-            stack[sidx] = .Number(cur)
-            if store_res { result_slot = .Number(last_len.to_f64()) }
-            fail ExecError.VmError(.FuelExhausted)
-        }
-        vm.heap.arrays[aidx].items.push(NanVal.from_f64(cur))
-        last_len += 1
-        cur = cur + 1.0
-    }
-    vm.instructions = ins
-    stack[sidx] = .Number(cur)
-    if store_res { result_slot = .Number(last_len.to_f64()) }
-    true
-}
-
-priv fn try_exec_for_sum_var_loop(
-    mut vm: Vm,
-    cid: u64,
-    op_pc: u64,
-    cur_env: EnvId,
-    var_ni: u32,
-    sidx: u64,
-    i0: f64,
-    lim: f64,
-    store_res: bool,
-    max_ins: u64,
-    mut stack: Vec<Value>,
-    mut result_slot: Value,
-) -> bool fails { ExecError } {
-    let .Some((owner_idx, eslot)) = resolve_mutable_var_slot_ic(mut vm, cid, op_pc, var_ni, cur_env) else {
-        return false
-    }
-    let vals = vm.heap.envs[owner_idx].bindings.values_view_mut()
-    if !vals[eslot].is_number() { return false }
-    let acc = vals[eslot].as_num_f64()
-    let cur = i0
-    let ins = vm.instructions
-    while cur < lim {
-        ins += 3
-        if ins > max_ins {
-            vm.instructions = ins
-            stack[sidx] = .Number(cur)
-            vals[eslot] = NanVal.from_f64(acc)
-            if store_res { result_slot = .Number(acc) }
-            fail ExecError.VmError(.FuelExhausted)
-        }
-        acc = acc + cur
-        cur = cur + 1.0
-    }
-    vm.instructions = ins
-    stack[sidx] = .Number(cur)
-    vals[eslot] = NanVal.from_f64(acc)
-    if store_res { result_slot = .Number(acc) }
-    true
-}
-
-priv fn try_exec_for_sum_local_loop(
-    mut vm: Vm,
-    sidx: u64,
-    aidx: u64,
-    i0: f64,
-    lim: f64,
-    store_res: bool,
-    max_ins: u64,
-    mut stack: Vec<Value>,
-    mut result_slot: Value,
-) -> bool fails { ExecError } {
-    let .Number(s0) = stack[aidx] else { return false }
-    let acc = s0
-    let cur = i0
-    let ins = vm.instructions
-    while cur < lim {
-        ins += 3
-        if ins > max_ins {
-            vm.instructions = ins
-            stack[sidx] = .Number(cur)
-            stack[aidx] = .Number(acc)
-            if store_res { result_slot = .Number(acc) }
-            fail ExecError.VmError(.FuelExhausted)
-        }
-        acc = acc + cur
-        cur = cur + 1.0
-    }
-    vm.instructions = ins
-    stack[sidx] = .Number(cur)
-    stack[aidx] = .Number(acc)
-    if store_res { result_slot = .Number(acc) }
-    true
 }
 
 priv fn try_exec_update_var_fast(
@@ -1396,28 +888,6 @@ priv fn try_store_var_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: Env
 }
 
 @inline(always)
-priv fn try_add_assign_var_ic(mut vm: Vm, cid: u64, op_pc: u64, var_ni: u32, cur_env: EnvId, rhs_b: f64) -> Option<f64> {
-    let .Some((owner_idx, slot)) = resolve_mutable_var_slot_ic(mut vm, cid, op_pc, var_ni, cur_env) else {
-        return .None
-    }
-    let vals = vm.heap.envs[owner_idx].bindings.values_view_mut()
-    if !vals[slot].is_number() { return .None }
-    let sum = vals[slot].as_num_f64() + rhs_b
-    vals[slot] = NanVal.from_f64(sum)
-    .Some(sum)
-}
-
-@inline(always)
-priv fn try_add_store_var_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: EnvId, sum: f64) -> bool {
-    let .Some((owner_idx, slot)) = resolve_mutable_var_slot_ic(mut vm, cid, op_pc, ni, cur_env) else {
-        return false
-    }
-    let vals = vm.heap.envs[owner_idx].bindings.values_view_mut()
-    if vals[slot].is_uninit() { return false }
-    vals[slot] = NanVal.from_f64(sum)
-    true
-}
-
 priv fn try_get_obj_prop_ic_miss(
     mut vm: Vm,
     cid: u64,
@@ -1497,83 +967,6 @@ priv fn try_get_obj_prop_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, obj: Valu
         }
     }
     try_get_obj_prop_ic_miss(mut vm, cid, ni, ic_slot_id, oid, oidx, obj_shape)
-}
-
-priv fn resolve_var_obj_prop_ic_miss(
-    mut vm: Vm,
-    cid: u64,
-    ic_u: u64,
-    cur_env: EnvId,
-    var_ni: u32,
-    prop_ni: u32,
-) -> Option<(u64, u64)> {
-    let vname: view str = vm.chunks[cid].names[var_ni.to_u64()]
-    let walk: Option<EnvId> = .Some(cur_env)
-    while walk is .Some(eid) {
-        let eidx = eid.raw.to_u64()
-        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive || vm.heap.env_has_with(eidx) { break }
-        if vm.heap.envs[eidx].bindings.index_of_str_opt(vname) is .Some(eslot) {
-            let v = vm.heap.envs[eidx].bindings.values_view()[eslot]
-            if !v.is_obj() { return .None }
-            let oidx = v.as_obj().raw.to_u64()
-            if oidx >= vm.heap.objects.len()
-                || !vm.heap.objects[oidx].alive
-                || vm.heap.objects[oidx].is_exotic
-                || vm.heap.objects[oidx].has_meta
-            {
-                return .None
-            }
-            let obj_shape = vm.heap.objects[oidx].shape.raw
-            let patom = vm.chunks[cid].name_atoms[prop_ni.to_u64()]
-            let .Some(pslot) = vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) else { return .None }
-            let su = pslot.to_u64()
-            if su >= vm.heap.obj_slot_len(oidx) { return .None }
-            if cur_env.raw < 65535u32 && eid.raw < 65535u32 && eslot < 65535 && pslot < 65535u32 {
-                vm.chunks[cid].ics[ic_u].shape0 = (eid.raw << 16u32) | cur_env.raw
-                vm.chunks[cid].ics[ic_u].slot0 = (eslot.to_u32() << 16u32) | pslot
-                vm.chunks[cid].ics[ic_u].target0 = obj_shape
-                vm.chunks[cid].ics[ic_u].epoch = vm.heap.env_epoch
-            }
-            vm.ic_misses += 1
-            return .Some((oidx, su))
-        }
-        walk = vm.heap.envs[eidx].parent
-    }
-    .None
-}
-
-@inline(always)
-priv fn resolve_var_obj_prop_ic(
-    mut vm: Vm,
-    cid: u64,
-    op_pc: u64,
-    cur_env: EnvId,
-    var_ni: u32,
-    prop_ni: u32,
-) -> Option<(u64, u64)> {
-    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
-    if vm.chunks[cid].ics[ic_u].epoch == vm.heap.env_epoch {
-        let packed_env = vm.chunks[cid].ics[ic_u].shape0
-        if (packed_env & 65535u32) == cur_env.raw {
-            let owner_idx = (packed_env >> 16u32).to_u64()
-            let packed_slot = vm.chunks[cid].ics[ic_u].slot0
-            let env_slot = (packed_slot >> 16u32).to_u64()
-            let v = vm.heap.envs[owner_idx].bindings.values_view()[env_slot]
-            if v.is_obj() {
-                let oidx = v.as_obj().raw.to_u64()
-                if oidx < vm.heap.objects.len()
-                    && vm.heap.objects[oidx].alive
-                    && !vm.heap.objects[oidx].is_exotic
-                    && !vm.heap.objects[oidx].has_meta
-                    && vm.heap.objects[oidx].shape.raw == vm.chunks[cid].ics[ic_u].target0
-                {
-                    vm.ic_hits += 1
-                    return .Some((oidx, (packed_slot & 65535u32).to_u64()))
-                }
-            }
-        }
-    }
-    resolve_var_obj_prop_ic_miss(mut vm, cid, ic_u, cur_env, var_ni, prop_ni)
 }
 
 priv fn try_set_obj_prop_ic_miss(
@@ -2031,7 +1424,6 @@ priv fn exec_update_local_op(
     is_inc: bool,
     push_val: bool,
     is_prefix: bool,
-    jump_target: Option<u32>,
     mut handlers: Vec<TryHandler>,
     mut frames: Vec<CallFrame>,
     mut stack: Vec<Value>,
@@ -2048,7 +1440,6 @@ priv fn exec_update_local_op(
         let next = if is_inc { n + 1.0 } else { n - 1.0 }
         stack[idx] = .Number(next)
         if push_val { stack.push(.Number(if is_prefix { next } else { n })) }
-        if jump_target is .Some(t) { pc = t.to_u64() }
         return
     }
     if cur_v is .Uninitialized {
@@ -2064,7 +1455,6 @@ priv fn exec_update_local_op(
         .Ok((old_num, new_v)) => {
             stack[idx] = new_v
             if push_val { stack.push(if is_prefix { new_v } else { old_num }) }
-            if jump_target is .Some(t) { pc = t.to_u64() }
         }
         .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
     }
@@ -2110,45 +1500,9 @@ priv fn exec_add_assign_local(
 }
 
 @inline(always)
-priv fn exec_local_const_binop(
-    mut vm: Vm,
-    op: Op,
-    slot: u32,
-    ci: u32,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let l = stack[bp + slot.to_u64()]
-    let rhs = vm.chunks[cid].consts[ci.to_u64()]
-    if l is .Number(a) && rhs is .Number(b) {
-        let nv = match op {
-            .LocalAddConst(_, _) => a + b
-            .LocalSubConst(_, _) => a - b
-            _ => a * b
-        }
-        stack.push(.Number(nv))
-        return
-    }
-    let bop: Op = match op {
-        .LocalAddConst(_, _) => .Add
-        .LocalSubConst(_, _) => .Sub
-        _ => .Mul
-    }
-    slow_binary_push(mut vm, bop, l, rhs, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-}
-
-@inline(always)
 priv fn exec_stack_local_op(
     mut vm: Vm,
     op: Op,
-    op_pc: u64,
     mut handlers: Vec<TryHandler>,
     mut frames: Vec<CallFrame>,
     mut stack: Vec<Value>,
@@ -2170,164 +1524,10 @@ priv fn exec_stack_local_op(
         }
         .StoreLocal(slot, is_const) => exec_store_local(mut vm, slot, is_const, false, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
         .StoreLocalPop(slot, is_const) => exec_store_local(mut vm, slot, is_const, true, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        .UpdateLocal(slot, is_inc, is_prefix) => exec_update_local_op(mut vm, slot, is_inc, true, is_prefix, .None, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        .UpdateLocalDiscard(slot, is_inc) => exec_update_local_op(mut vm, slot, is_inc, false, true, .None, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        .IncLocalJump(slot, target) => exec_update_local_op(mut vm, slot, true, false, true, .Some(target), mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+        .UpdateLocal(slot, is_inc, is_prefix) => exec_update_local_op(mut vm, slot, is_inc, true, is_prefix, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+        .UpdateLocalDiscard(slot, is_inc) => exec_update_local_op(mut vm, slot, is_inc, false, true, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
         .AddAssignLocal(dst, src, store_res) => exec_add_assign_local(mut vm, dst, src, store_res, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        .LocalAddConst(slot, ci) | .LocalSubConst(slot, ci) | .LocalMulConst(slot, ci) => {
-            exec_local_const_binop(mut vm, op, slot, ci, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .LocalAddLocal(a_slot, b_slot) => {
-            let l = stack[bp + a_slot.to_u64()]
-            let r = stack[bp + b_slot.to_u64()]
-            if l is .Number(a) && r is .Number(b) { stack.push(.Number(a + b)); return }
-            if l is .Str(lsid) && r is .Str(rsid) && vm.heap.concat_strs(lsid, rsid) is .Some(csid) {
-                stack.push(.Str(csid))
-                return
-            }
-            slow_binary_push(mut vm, .Add, l, r, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .LocalGetProp(slot, prop_ni) => {
-            let obj = stack[bp + slot.to_u64()]
-            if try_get_obj_prop_ic(mut vm, cid, op_pc, prop_ni, obj) is .Some(v) {
-                stack.push(v)
-                return
-            }
-            slow_get_member_push(mut vm, obj, prop_ni, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
         _ => {}
-    }
-}
-
-priv fn exec_var_set_prop_local(
-    mut vm: Vm,
-    op_pc: u64,
-    var_ni: u32,
-    prop_ni: u32,
-    local_slot: u32,
-    store_res: bool,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let val = stack[bp + local_slot.to_u64()]
-    if resolve_var_obj_prop_ic(mut vm, cid, op_pc, cur_env, var_ni, prop_ni) is .Some((oidx, prop_slot)) {
-        let nval = val.to_nan()
-        vm.heap.write_barrier_obj_nan(oidx, nval)
-        vm.heap.obj_set_slot_nan(oidx, prop_slot, nval)
-        if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
-        if store_res { result_slot = val }
-        return
-    }
-    let sres: Result<bool, ExecError> = try {
-        let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
-        let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-        let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
-        defer { priv_env_leave(move pg, mut vm) }
-        set_member(mut vm, obj, prop, val)?
-    }
-    match move sres {
-        .Ok(true) => { if store_res { result_slot = val } }
-        .Ok(false) => {
-            if vm.chunks[cid].is_strict {
-                let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-                throw_named_error(mut vm, "TypeError", "Cannot assign to property '$prop'", mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-                return
-            }
-            if store_res { result_slot = val }
-        }
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
-    }
-}
-
-priv fn exec_var_get_prop_add(
-    mut vm: Vm,
-    op_pc: u64,
-    var_ni: u32,
-    prop_ni: u32,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let slen = stack.len()
-    let prop_val_opt: Option<Value> = match resolve_var_obj_prop_ic(mut vm, cid, op_pc, cur_env, var_ni, prop_ni) {
-        .Some((oidx, prop_slot)) => {
-            let pv_n = vm.heap.obj_slot_nan(oidx, prop_slot)
-            if slen >= 1 && stack[slen - 1] is .Number(ln) && pv_n.is_number() {
-                stack[slen - 1] = .Number(ln + pv_n.as_num_f64())
-                return
-            }
-            .Some(pv_n.to_value())
-        }
-        .None => .None
-    }
-    let lhs_v = stack.try_pop() ?? .Undefined
-    let gres: Result<Value, ExecError> = try {
-        let pv = match prop_val_opt {
-            .Some(p) => p
-            .None => {
-                let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
-                let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-                let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
-                defer { priv_env_leave(move pg, mut vm) }
-                get_member(mut vm, obj, prop)?
-            }
-        }
-        eval_binary_op_vm(mut vm, .Add, lhs_v, pv)?
-    }
-    match move gres {
-        .Ok(v) => stack.push(v)
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
-    }
-}
-
-priv fn exec_add_store_var_op(
-    mut vm: Vm,
-    op_pc: u64,
-    ni: u32,
-    store_res: bool,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let slen = stack.len()
-    if slen >= 2 && stack[slen - 2] is .Number(a) && stack[slen - 1] is .Number(b) {
-        let sum = a + b
-        if try_add_store_var_ic(mut vm, cid, op_pc, ni, cur_env, sum) {
-            stack.truncate(slen - 2)
-            if store_res { result_slot = .Number(sum) }
-            return
-        }
-    }
-    let r = stack.try_pop() ?? .Undefined
-    let l = stack.try_pop() ?? .Undefined
-    let sres: Result<Value, ExecError> = try {
-        let nv = eval_binary_op_vm(mut vm, .Add, l, r)?
-        stack.push(nv)
-        let _ = exec_fallible_op(mut vm, cid, .StoreVar(ni), cur_env, fn_env, mut stack)?
-        stack.try_pop() ?? nv
-    }
-    match move sres {
-        .Ok(v) => { if store_res { result_slot = v } }
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
     }
 }
 
@@ -2365,79 +1565,11 @@ priv fn exec_store_var_op(
     }
 }
 
-priv fn exec_add_assign_var_local(
-    mut vm: Vm,
-    op_pc: u64,
-    var_ni: u32,
-    src_slot: u32,
-    store_res: bool,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let r = stack[bp + src_slot.to_u64()]
-    if r is .Number(b) {
-        if try_add_assign_var_ic(mut vm, cid, op_pc, var_ni, cur_env, b) is .Some(sum) {
-            if store_res { result_slot = .Number(sum) }
-            return
-        }
-    }
-    let sres: Result<Value, ExecError> = try {
-        let lv = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
-        let sum = eval_binary_op_vm(mut vm, .Add, lv, r)?
-        stack.push(sum)
-        let _ = exec_fallible_op(mut vm, cid, .StoreVar(var_ni), cur_env, fn_env, mut stack)?
-        stack.try_pop() ?? sum
-    }
-    match move sres {
-        .Ok(v) => { if store_res { result_slot = v } }
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
-    }
-}
-
-priv fn exec_var_get_prop_op(
-    mut vm: Vm,
-    op_pc: u64,
-    var_ni: u32,
-    prop_ni: u32,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    if resolve_var_obj_prop_ic(mut vm, cid, op_pc, cur_env, var_ni, prop_ni) is .Some((oidx, prop_slot)) {
-        stack.push(vm.heap.obj_slot_nan(oidx, prop_slot).to_value())
-        return
-    }
-    let gres: Result<Value, ExecError> = try {
-        let obj = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
-        let prop = vm.chunks[cid].names[prop_ni.to_u64()].clone()
-        let pg = priv_env_enter_if_priv(mut vm, prop, cur_env)
-        defer { priv_env_leave(move pg, mut vm) }
-        get_member(mut vm, obj, prop)?
-    }
-    match move gres {
-        .Ok(v) => stack.push(v)
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
-    }
-}
-
+@inline(always)
 priv fn exec_stack_var_op(
     mut vm: Vm,
     op: Op,
     op_pc: u64,
-    max_ins: u64,
     mut handlers: Vec<TryHandler>,
     mut frames: Vec<CallFrame>,
     mut stack: Vec<Value>,
@@ -2449,45 +1581,6 @@ priv fn exec_stack_var_op(
     mut pc: u64,
 ) needs { HostBridge } fails { ExecError } {
     match op {
-        .AddAssignVarLocal(var_ni, src_slot, store_res) => {
-            exec_add_assign_var_local(mut vm, op_pc, var_ni, src_slot, store_res, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .VarGetProp(var_ni, prop_ni) => {
-            exec_var_get_prop_op(mut vm, op_pc, var_ni, prop_ni, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .VarSetPropLocal(var_ni, prop_ni, local_slot, store_res) => {
-            exec_var_set_prop_local(mut vm, op_pc, var_ni, prop_ni, local_slot, store_res, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .VarGetPropAdd(var_ni, prop_ni) => {
-            exec_var_get_prop_add(mut vm, op_pc, var_ni, prop_ni, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .AddStoreVar(ni, store_res) => {
-            exec_add_store_var_op(mut vm, op_pc, ni, store_res, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .ForSumVarLoop(var_ni, idx_slot, lim_ci, store_res, target) => {
-            let sidx = bp + idx_slot.to_u64()
-            let iv = stack[sidx]
-            let lv = vm.chunks[cid].consts[lim_ci.to_u64()]
-            if iv is .Number(i0) && lv is .Number(lim) {
-                if !(i0 < lim) || try_exec_for_sum_var_loop(mut vm, cid, op_pc, cur_env, var_ni, sidx, i0, lim, store_res, max_ins, mut stack, mut result_slot)? {
-                    pc = target.to_u64()
-                }
-                return
-            }
-            slow_cmp_jump_if_false(mut vm, .Lt, iv, lv, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .ForSumLocalLoop(acc_slot, idx_slot, lim_ci, store_res, target) => {
-            let sidx = bp + idx_slot.to_u64()
-            let iv = stack[sidx]
-            let lv = vm.chunks[cid].consts[lim_ci.to_u64()]
-            if iv is .Number(i0) && lv is .Number(lim) {
-                if !(i0 < lim) || try_exec_for_sum_local_loop(mut vm, sidx, bp + acc_slot.to_u64(), i0, lim, store_res, max_ins, mut stack, mut result_slot)? {
-                    pc = target.to_u64()
-                }
-                return
-            }
-            slow_cmp_jump_if_false(mut vm, .Lt, iv, lv, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
         .LoadVar(ni) => {
             if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
@@ -2628,44 +1721,6 @@ priv fn exec_stack_bit_binop(
     let r = stack.try_pop() ?? .Undefined
     let l = stack.try_pop() ?? .Undefined
     slow_binary_push(mut vm, op, l, r, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-}
-
-@inline(always)
-priv fn exec_stack_const_binop(
-    mut vm: Vm,
-    op: Op,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let (ci, bop): (u32, Op) = match op {
-        .AddConst(c) => (c, .Add)
-        .SubConst(c) => (c, .Sub)
-        .MulConst(c) => (c, .Mul)
-        .BitAndConst(c) => (c, .BitAnd)
-        .LtConst(c) => (c, .Lt)
-        _ => (0u32, .Add)
-    }
-    let slen = stack.len()
-    let rhs = vm.chunks[cid].consts[ci.to_u64()]
-    if slen >= 1 && stack[slen - 1] is .Number(a) && rhs is .Number(b) {
-        stack[slen - 1] = match bop {
-            .Add => .Number(a + b)
-            .Sub => .Number(a - b)
-            .Mul => .Number(a * b)
-            .BitAnd => .Number(std.u32.cast_signed(fast_to_u32(a) & fast_to_u32(b)).to_f64())
-            _ => .Bool(a < b)
-        }
-        return
-    }
-    let l = stack.try_pop() ?? .Undefined
-    slow_binary_push(mut vm, bop, l, rhs, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
 }
 
 @inline(always)
@@ -2852,90 +1907,6 @@ priv fn exec_stack_call_method_op(
         }
     }
     slow_exec_fallible_push(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-}
-
-priv fn try_exec_self_rec_fib_fast(
-    mut vm: Vm,
-    cid: u64,
-    var_ni: u32,
-    arg_val: f64,
-    max_ins: u64,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cur_cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) -> bool fails { ExecError } {
-    if vm.chunks[cid].ops.len() < 4 { return false }
-    let .LocalLeConstReturnLocal(0, c0, 0) = vm.chunks[cid].ops[0] else { return false }
-    let .CallVar1LocalSubConst(v1, 0, c1) = vm.chunks[cid].ops[1] else { return false }
-    let .CallVar1LocalSubConst(v2, 0, c2) = vm.chunks[cid].ops[2] else { return false }
-    if !(vm.chunks[cid].ops[3] is .AddReturn) || v1 != var_ni || v2 != var_ni { return false }
-    let .Number(lim) = vm.chunks[cid].consts[c0.to_u64()] else { return false }
-    let .Number(d1) = vm.chunks[cid].consts[c1.to_u64()] else { return false }
-    let .Number(d2) = vm.chunks[cid].consts[c2.to_u64()] else { return false }
-    if d1 <= 0.0 || d2 <= 0.0 { return false }
-    let ins = vm.instructions
-    let rec_res = fast_self_rec_bin_add(arg_val, lim, d1, d2, vm.call_depth + 1, mut ins, max_ins)
-    vm.instructions = ins
-    match rec_res {
-        .Ok(val) => { stack.push(.Number(val)); true }
-        .Err(1u8) => {
-            throw_named_error(mut vm, "RangeError", "Maximum call stack size exceeded", mut handlers, mut frames, mut stack, mut cur_cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-            true
-        }
-        .Err(_) => fail ExecError.VmError(.FuelExhausted)
-    }
-}
-
-priv fn exec_stack_call_var1_sub_const(
-    mut vm: Vm,
-    op_pc: u64,
-    var_ni: u32,
-    arg_slot: u32,
-    ci: u32,
-    max_ins: u64,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    let lv = stack[bp + arg_slot.to_u64()]
-    let cv = vm.chunks[cid].consts[ci.to_u64()]
-    if lv is .Number(a) && cv is .Number(b) {
-        if try_load_var_ic(mut vm, cid, op_pc, var_ni, cur_env) is .Some(.Function(fid)) {
-            let fidx = fid.raw.to_u64()
-            if is_fast_js_callee(vm, fidx) is .Some(fn_cid) && vm.chunks[fn_cid].this_slot.is_none() {
-                if fn_cid == cid && try_exec_self_rec_fib_fast(mut vm, cid, var_ni, a - b, max_ins, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? {
-                    return
-                }
-                let new_bp = stack.len()
-                push_fast_js_frame(mut vm, fid, fidx, fn_cid, new_bp, new_bp, 1u64, false, .Undefined, .Some(.Number(a - b)), mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-                return
-            }
-        }
-    }
-    let call_res: Result<Option<Value>, ExecError> = try {
-        let callee_v = exec_fallible_op(mut vm, cid, .LoadVar(var_ni), cur_env, fn_env, mut stack)? ?? .Undefined
-        let arg_v = eval_binary_op_vm(mut vm, .Sub, lv, cv)?
-        stack.push(callee_v)
-        stack.push(arg_v)
-        exec_fallible_op(mut vm, cid, .Call(1), cur_env, fn_env, mut stack)?
-    }
-    match move call_res {
-        .Ok(.Some(v)) => stack.push(v)
-        .Ok(.None) => {}
-        .Err(err) => { handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)? }
-    }
 }
 
 priv fn exec_define_lex_binding(
@@ -3324,61 +2295,6 @@ priv fn exec_stack_rel_jump_if_false(
 }
 
 @inline(always)
-priv fn exec_local_cmp_jump_op(
-    mut vm: Vm,
-    op: Op,
-    op_pc: u64,
-    max_ins: u64,
-    mut handlers: Vec<TryHandler>,
-    mut frames: Vec<CallFrame>,
-    mut stack: Vec<Value>,
-    mut cid: u64,
-    mut bp: u64,
-    mut cur_env: EnvId,
-    mut fn_env: EnvId,
-    mut result_slot: Value,
-    mut pc: u64,
-) needs { HostBridge } fails { ExecError } {
-    match op {
-        .LocalLtConstJumpIfFalse(slot, ci, target) => {
-            let sidx = bp + slot.to_u64()
-            let l = stack[sidx]
-            let rhs = vm.chunks[cid].consts[ci.to_u64()]
-            if l is .Number(a) && rhs is .Number(b) {
-                let target_u = target.to_u64()
-                if !(a < b)
-                    || try_exec_counted_loop_trace(mut vm, cid, cur_env, op_pc, target_u, slot, sidx, a, b, max_ins, mut stack, mut result_slot)?
-                    || try_exec_counted_push_loop(mut vm, cid, cur_env, op_pc, slot, sidx, a, b, max_ins, mut stack, mut result_slot)?
-                {
-                    pc = target_u
-                }
-                return
-            }
-            slow_cmp_jump_if_false(mut vm, .Lt, l, rhs, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .LocalLeConstJumpIfFalse(slot, ci, target) => {
-            let l = stack[bp + slot.to_u64()]
-            let rhs = vm.chunks[cid].consts[ci.to_u64()]
-            if l is .Number(a) && rhs is .Number(b) {
-                if !(a <= b) { pc = target.to_u64() }
-                return
-            }
-            slow_cmp_jump_if_false(mut vm, .Le, l, rhs, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .LocalLtLocalJumpIfFalse(a_slot, b_slot, target) => {
-            let l = stack[bp + a_slot.to_u64()]
-            let r = stack[bp + b_slot.to_u64()]
-            if l is .Number(a) && r is .Number(b) {
-                if !(a < b) { pc = target.to_u64() }
-                return
-            }
-            slow_cmp_jump_if_false(mut vm, .Lt, l, r, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        _ => {}
-    }
-}
-
-@inline(always)
 priv fn exec_stack_cond_jump_op(vm: Vm, op: Op, mut stack: Vec<Value>, mut pc: u64) {
     match op {
         .JumpIfFalse(target) => {
@@ -3430,8 +2346,6 @@ priv fn exec_stack_cond_jump_op(vm: Vm, op: Op, mut stack: Vec<Value>, mut pc: u
 priv fn exec_stack_jump_op(
     mut vm: Vm,
     op: Op,
-    op_pc: u64,
-    max_ins: u64,
     mut handlers: Vec<TryHandler>,
     mut frames: Vec<CallFrame>,
     mut stack: Vec<Value>,
@@ -3443,22 +2357,8 @@ priv fn exec_stack_jump_op(
     mut pc: u64,
 ) needs { HostBridge } fails { ExecError } {
     match op {
-        .LocalLtConstJumpIfFalse(_, _, _) | .LocalLeConstJumpIfFalse(_, _, _) | .LocalLtLocalJumpIfFalse(_, _, _) => {
-            exec_local_cmp_jump_op(mut vm, op, op_pc, max_ins, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
         .LtJumpIfFalse(target) | .LeJumpIfFalse(target) | .GtJumpIfFalse(target) | .GeJumpIfFalse(target) => {
             exec_stack_rel_jump_if_false(mut vm, op, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-        }
-        .LtConstJumpIfFalse(ci, target) => {
-            let slen = stack.len()
-            let rhs = vm.chunks[cid].consts[ci.to_u64()]
-            if slen >= 1 && stack[slen - 1] is .Number(a) && rhs is .Number(b) {
-                stack.truncate(slen - 1)
-                if !(a < b) { pc = target.to_u64() }
-                return
-            }
-            let l = stack.try_pop() ?? .Undefined
-            slow_cmp_jump_if_false(mut vm, .Lt, l, rhs, target, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
         }
         .StrictEqJumpIfFalse(target) => {
             let slen = stack.len()
@@ -3626,8 +2526,6 @@ priv fn exec_stack_tail_call_op(
 
 priv fn exec_stack_return_op(
     mut vm: Vm,
-    op: Op,
-    mut handlers: Vec<TryHandler>,
     mut frames: Vec<CallFrame>,
     mut stack: Vec<Value>,
     mut cid: u64,
@@ -3636,50 +2534,9 @@ priv fn exec_stack_return_op(
     mut fn_env: EnvId,
     mut result_slot: Value,
     mut pc: u64,
-) -> Option<RunOutcome> needs { HostBridge } fails { ExecError } {
-    let ret_val: Value = match op {
-        .Return => {
-            let slen = stack.len()
-            if slen > 0 { stack[slen - 1] } else { Value.Undefined }
-        }
-        .ReturnLocal(slot) => stack[bp + slot.to_u64()]
-        .AddReturn => {
-            let slen = stack.len()
-            if slen >= 2 && stack[slen - 2] is .Number(a) && stack[slen - 1] is .Number(b) {
-                Value.Number(a + b)
-            } else {
-                let r = stack.try_pop() ?? .Undefined
-                let l = stack.try_pop() ?? .Undefined
-                let bres = try eval_binary_op_vm(mut vm, .Add, l, r)
-                match move bres {
-                    .Ok(v) => v
-                    .Err(err) => {
-                        handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-                        return .None
-                    }
-                }
-            }
-        }
-        .LocalLeConstReturnLocal(slot, ci, ret_slot) => {
-            let l = stack[bp + slot.to_u64()]
-            let rhs = vm.chunks[cid].consts[ci.to_u64()]
-            let should_ret = if l is .Number(a) && rhs is .Number(b) {
-                a <= b
-            } else {
-                let bres = try eval_binary_op_vm(mut vm, .Le, l, rhs)
-                match move bres {
-                    .Ok(v) => fast_is_truthy(v, vm.heap)
-                    .Err(err) => {
-                        handle_exec_err(mut vm, err, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-                        return .None
-                    }
-                }
-            }
-            if !should_ret { return .None }
-            stack[bp + ret_slot.to_u64()]
-        }
-        _ => .Undefined
-    }
+) -> Option<RunOutcome> {
+    let slen = stack.len()
+    let ret_val = if slen > 0 { stack[slen - 1] } else { Value.Undefined }
     if pop_call_frame_return(mut vm, ret_val, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc) {
         return .None
     }
@@ -3733,8 +2590,8 @@ priv fn exec_stack_control_op(
     mut pc: u64,
 ) -> Option<RunOutcome> needs { HostBridge } fails { ExecError } {
     match op {
-        .Return | .ReturnLocal(_) | .AddReturn | .LocalLeConstReturnLocal(_, _, _) => {
-            exec_stack_return_op(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+        .Return => {
+            exec_stack_return_op(mut vm, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)
         }
         .Throw => exec_stack_throw_op(mut vm, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
         _ => exec_stack_tail_call_op(mut vm, op, allow_await, allow_yield, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
@@ -3846,29 +2703,16 @@ priv fn run_chunk_from(
             | .StoreLocalPop(_, _)
             | .UpdateLocal(_, _, _)
             | .UpdateLocalDiscard(_, _)
-            | .IncLocalJump(_, _)
-            | .AddAssignLocal(_, _, _)
-            | .LocalAddConst(_, _)
-            | .LocalSubConst(_, _)
-            | .LocalMulConst(_, _)
-            | .LocalAddLocal(_, _)
-            | .LocalGetProp(_, _) => {
-                exec_stack_local_op(mut vm, op, op_pc, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+            | .AddAssignLocal(_, _, _) => {
+                exec_stack_local_op(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
-            .AddAssignVarLocal(_, _, _)
-            | .VarGetProp(_, _)
-            | .VarSetPropLocal(_, _, _, _)
-            | .VarGetPropAdd(_, _)
-            | .AddStoreVar(_, _)
-            | .ForSumVarLoop(_, _, _, _, _)
-            | .ForSumLocalLoop(_, _, _, _, _)
-            | .LoadVar(_)
+            .LoadVar(_)
             | .StoreVar(_)
             | .StoreVarPop(_)
             | .StoreVarResult(_)
             | .UpdateVar(_, _, _)
             | .UpdateVarDiscard(_, _) => {
-                exec_stack_var_op(mut vm, op, op_pc, max_ins, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                exec_stack_var_op(mut vm, op, op_pc, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
             .Add => exec_stack_add_op(mut vm, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             .Sub | .Mul | .Div | .Rem | .Lt | .Le | .Gt | .Ge | .Eq | .Ne => {
@@ -3877,17 +2721,11 @@ priv fn run_chunk_from(
             .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Ushr => {
                 exec_stack_bit_binop(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
-            .AddConst(_) | .SubConst(_) | .MulConst(_) | .BitAndConst(_) | .LtConst(_) => {
-                exec_stack_const_binop(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-            }
             .StrictEq | .StrictNe | .Neg | .Inc | .Dec | .TypeOf => {
                 exec_stack_unary_or_strict_eq(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
             .Call(argc) => exec_stack_call_op(mut vm, op, argc, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             .CallMethod(ni, argc) => exec_stack_call_method_op(mut vm, op, op_pc, ni, argc, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-            .CallVar1LocalSubConst(var_ni, arg_slot, ci) => {
-                exec_stack_call_var1_sub_const(mut vm, op_pc, var_ni, arg_slot, ci, max_ins, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
-            }
             .PushWith | .PopEnv | .AnnexBUpdateFn(_) | .DefineLet(_) | .DefineConst(_) | .DefineLetUninit(_) | .DefineVar(_) => {
                 exec_stack_env_op(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
@@ -3922,11 +2760,7 @@ priv fn run_chunk_from(
             | .DisposeScopeAsync(_, _) => {
                 exec_stack_iter_op(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
-            .LocalLtConstJumpIfFalse(_, _, _)
-            | .LocalLeConstJumpIfFalse(_, _, _)
-            | .LocalLtLocalJumpIfFalse(_, _, _)
-            | .LtJumpIfFalse(_)
-            | .LtConstJumpIfFalse(_, _)
+            .LtJumpIfFalse(_)
             | .LeJumpIfFalse(_)
             | .GtJumpIfFalse(_)
             | .GeJumpIfFalse(_)
@@ -3940,12 +2774,9 @@ priv fn run_chunk_from(
             | .JumpIfNotNullishKeep(_)
             | .JumpIfGenReturnSentinel(_)
             | .YieldStarCheckAbrupt(_) => {
-                exec_stack_jump_op(mut vm, op, op_pc, max_ins, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                exec_stack_jump_op(mut vm, op, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
             }
             .Return
-            | .ReturnLocal(_)
-            | .AddReturn
-            | .LocalLeConstReturnLocal(_, _, _)
             | .Throw
             | .TailCall(_)
             | .TailCallSpread
