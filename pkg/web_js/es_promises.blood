@@ -649,18 +649,32 @@ priv fn promise_race(
     cap_prom
 }
 
-priv fn promise_any(
+@derive(Copy, Eq)
+priv enum PromiseCombinatorKind {
+    All
+    AllSettled
+    Any
+}
+
+priv fn promise_combinator_run(
     mut vm: Vm,
     receiver: Value,
     args: Vec<Value>,
+    kind: PromiseCombinatorKind,
 ) -> Value needs { HostBridge } fails { ExecError } {
+    let err_msg = match kind {
+        .All => "Promise.all called on non-object"
+        .AllSettled => "Promise.allSettled called on non-object"
+        .Any => "Promise.any called on non-object"
+    }
     let iter_arg = if args.is_empty() { Value.Undefined } else { args[0] }
-    let setup = promise_combinator_setup(mut vm, receiver, iter_arg, "Promise.any called on non-object")?
+    let setup = promise_combinator_setup(mut vm, receiver, iter_arg, err_msg)?
     let cap_prom = setup.cap_prom
     let cap_res = setup.cap_res
     let cap_rej = setup.cap_rej
     let .Some((promise_resolve, iter, next_fn)) = setup.ready else { return cap_prom }
-    let (errs_aid, state_oid) = promise_combinator_init_state(mut vm, "errors", cap_res, cap_rej)
+    let list_key = if kind == .Any { "errors" } else { "results" }
+    let (items_aid, state_oid) = promise_combinator_init_state(mut vm, list_key, cap_res, cap_rej)
     let index: u64 = 0
     loop {
         let next_val = match promise_combinator_next(mut vm, next_fn, iter, cap_rej)? {
@@ -669,7 +683,7 @@ priv fn promise_any(
             .Rejected => return cap_prom
         }
         let body_res: Result<(), ExecError> = try {
-            let _ = vm.heap.array_push(errs_aid, .Undefined)
+            let _ = vm.heap.array_push(items_aid, .Undefined)
             let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val])?
             let box_oid = vm.heap.alloc_object()
             vm.heap.set_prop(box_oid, "called", .Bool(false))
@@ -677,12 +691,29 @@ priv fn promise_any(
             vm.heap.set_prop(step_oid, "called_box", .Object(box_oid))
             vm.heap.set_prop(step_oid, "state", .Object(state_oid))
             vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
-            let rej_step = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ANY_REJECT_STEP, "", .Some(.Object(step_oid)))
-            vm.heap.functions[rej_step.raw.to_u64()].arity = .Some(1)
+            let (on_ful, on_rej) = match kind {
+                .All => {
+                    let step_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_STEP, "", .Some(.Object(step_oid)))
+                    vm.heap.functions[step_fn.raw.to_u64()].arity = .Some(1)
+                    (Value.Function(step_fn), cap_rej)
+                }
+                .AllSettled => {
+                    let ful_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_FULFILL, "", .Some(.Object(step_oid)))
+                    vm.heap.functions[ful_fn.raw.to_u64()].arity = .Some(1)
+                    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_REJECT, "", .Some(.Object(step_oid)))
+                    vm.heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
+                    (Value.Function(ful_fn), Value.Function(rej_fn))
+                }
+                .Any => {
+                    let rej_step = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ANY_REJECT_STEP, "", .Some(.Object(step_oid)))
+                    vm.heap.functions[rej_step.raw.to_u64()].arity = .Some(1)
+                    (cap_res, Value.Function(rej_step))
+                }
+            }
             let rem_now = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0
             vm.heap.set_prop(state_oid, "remaining", .Number(rem_now))
             let then_fn = get_member(mut vm, next_prom, "then")?
-            let _ = invoke_value(mut vm, then_fn, next_prom, [cap_res, .Function(rej_step)])?
+            let _ = invoke_value(mut vm, then_fn, next_prom, [on_ful, on_rej])?
         }
         match move body_res {
             .Ok(_) => {}
@@ -695,17 +726,29 @@ priv fn promise_any(
         }
         index += 1
     }
-    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
-    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
-    if rem_end <= 0.0 {
-        let agg = construct_js_error_with_opts(
-            mut vm,
-            "AggregateError",
-            [.Array(errs_aid), .Str(vm.heap.alloc_str("All promises were rejected"))],
-        )?
-        let _ = invoke_value(mut vm, cap_rej, .Undefined, [agg])?
+    if kind == .Any {
+        let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+        vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
+        if rem_end <= 0.0 {
+            let agg = construct_js_error_with_opts(
+                mut vm,
+                "AggregateError",
+                [.Array(items_aid), .Str(vm.heap.alloc_str("All promises were rejected"))],
+            )?
+            let _ = invoke_value(mut vm, cap_rej, .Undefined, [agg])?
+        }
+    } else {
+        promise_combinator_finish_results(mut vm, state_oid, items_aid, cap_res, cap_rej)?
     }
     cap_prom
+}
+
+priv fn promise_any(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    promise_combinator_run(mut vm, receiver, args, .Any)?
 }
 
 priv fn alloc_async_frame(mut vm: Vm, move frame: AsyncFrame) -> u32 {

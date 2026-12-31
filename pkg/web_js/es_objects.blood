@@ -574,6 +574,58 @@ pub fn new_iter_result(mut heap: Heap, value: Value, done: bool) -> Value {
     .Object(oid)
 }
 
+priv fn gen_unwind_finally(
+    mut heap: Heap,
+    mut stack: Vec<Value>,
+    mut handlers: Vec<TryHandler>,
+    mut cur_env: EnvId,
+    mut pc: u64,
+    ret_val: Value,
+) -> bool {
+    while handlers.try_pop() is .Some(h) {
+        if h.is_finally {
+            stack.truncate(h.stack_len)
+            cur_env = h.env
+            stack.push(make_gen_return_sentinel(mut heap, ret_val))
+            pc = h.catch_pc.to_u64()
+            return true
+        }
+    }
+    false
+}
+
+priv fn gen_unwind_throw(
+    mut stack: Vec<Value>,
+    mut handlers: Vec<TryHandler>,
+    mut cur_env: EnvId,
+    mut pc: u64,
+    thrown: Value,
+) -> bool {
+    let .Some(h) = handlers.try_pop() else { return false }
+    stack.truncate(h.stack_len)
+    cur_env = h.env
+    stack.push(thrown)
+    pc = h.catch_pc.to_u64()
+    true
+}
+
+priv fn gen_save_suspended(
+    mut heap: Heap,
+    idx: u64,
+    next_pc: u64,
+    move next_stack: Vec<Value>,
+    move next_handlers: Vec<TryHandler>,
+    next_env: EnvId,
+    state: GeneratorState,
+) {
+    heap.generators[idx].pc = next_pc
+    heap.generators[idx].stack = move next_stack
+    heap.write_barrier_gen_stack(idx)
+    heap.generators[idx].handlers = move next_handlers
+    heap.generators[idx].cur_env = next_env
+    heap.generators[idx].state = state
+}
+
 priv fn generator_step(
     mut vm: Vm,
     gid: GeneratorId,
@@ -608,36 +660,12 @@ priv fn generator_step(
     vm.heap.generators[idx].state = .Executing
 
     if is_return {
-        if state == .SuspendedStart {
-            vm.heap.generators[idx].state = .Completed
-            return (sent, true)
-        }
-        let found_fin = false
-        while handlers.try_pop() is .Some(h) {
-            if h.is_finally {
-                stack.truncate(h.stack_len)
-                cur_env = h.env
-                stack.push(make_gen_return_sentinel(mut vm.heap, sent))
-                pc = h.catch_pc.to_u64()
-                found_fin = true
-                break
-            }
-        }
-        if !found_fin {
+        if state == .SuspendedStart || !gen_unwind_finally(mut vm.heap, mut stack, mut handlers, mut cur_env, mut pc, sent) {
             vm.heap.generators[idx].state = .Completed
             return (sent, true)
         }
     } else if is_throw {
-        if state == .SuspendedStart {
-            vm.heap.generators[idx].state = .Completed
-            fail ExecError.JsThrow(sent)
-        }
-        if handlers.try_pop() is .Some(h) {
-            stack.truncate(h.stack_len)
-            cur_env = h.env
-            stack.push(sent)
-            pc = h.catch_pc.to_u64()
-        } else {
+        if state == .SuspendedStart || !gen_unwind_throw(mut stack, mut handlers, mut cur_env, mut pc, sent) {
             vm.heap.generators[idx].state = .Completed
             fail ExecError.JsThrow(sent)
         }
@@ -658,12 +686,7 @@ priv fn generator_step(
     )
     match move outcome {
         .Ok(.Yielded { value, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
-            vm.heap.generators[idx].pc = next_pc
-            vm.heap.generators[idx].stack = move next_stack
-            vm.heap.write_barrier_gen_stack(idx)
-            vm.heap.generators[idx].handlers = move next_handlers
-            vm.heap.generators[idx].cur_env = next_env
-            vm.heap.generators[idx].state = .SuspendedYield
+            gen_save_suspended(mut vm.heap, idx, next_pc, move next_stack, move next_handlers, next_env, .SuspendedYield)
             (value, false)
         }
         .Ok(.Returned(v)) => {
@@ -841,30 +864,14 @@ priv fn async_gen_run_step(
 
     if is_return {
         let ret_val = sent_opt ?? .Undefined
-        let found_fin = false
-        while handlers.try_pop() is .Some(h) {
-            if h.is_finally {
-                stack.truncate(h.stack_len)
-                cur_env = h.env
-                stack.push(make_gen_return_sentinel(mut vm.heap, ret_val))
-                pc = h.catch_pc.to_u64()
-                found_fin = true
-                break
-            }
-        }
-        if !found_fin {
+        if !gen_unwind_finally(mut vm.heap, mut stack, mut handlers, mut cur_env, mut pc, ret_val) {
             vm.heap.generators[idx].state = .Completed
             async_gen_resolve(mut vm, gid, ret_val, true)?
             return
         }
     } else if is_throw {
         let err = sent_opt ?? .Undefined
-        if handlers.try_pop() is .Some(h) {
-            stack.truncate(h.stack_len)
-            cur_env = h.env
-            stack.push(err)
-            pc = h.catch_pc.to_u64()
-        } else {
+        if !gen_unwind_throw(mut stack, mut handlers, mut cur_env, mut pc, err) {
             vm.heap.generators[idx].state = .Completed
             async_gen_reject(mut vm, gid, err)?
             return
@@ -886,21 +893,11 @@ priv fn async_gen_run_step(
     )
     match move outcome {
         .Ok(.Suspended { awaited, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
-            vm.heap.generators[idx].pc = next_pc
-            vm.heap.generators[idx].stack = move next_stack
-            vm.heap.write_barrier_gen_stack(idx)
-            vm.heap.generators[idx].handlers = move next_handlers
-            vm.heap.generators[idx].cur_env = next_env
-            vm.heap.generators[idx].state = .Executing
+            gen_save_suspended(mut vm.heap, idx, next_pc, move next_stack, move next_handlers, next_env, .Executing)
             async_gen_await_value(mut vm, gid, awaited, 0u8)?
         }
         .Ok(.Yielded { value, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
-            vm.heap.generators[idx].pc = next_pc
-            vm.heap.generators[idx].stack = move next_stack
-            vm.heap.write_barrier_gen_stack(idx)
-            vm.heap.generators[idx].handlers = move next_handlers
-            vm.heap.generators[idx].cur_env = next_env
-            vm.heap.generators[idx].state = .SuspendedYield
+            gen_save_suspended(mut vm.heap, idx, next_pc, move next_stack, move next_handlers, next_env, .SuspendedYield)
             async_gen_resolve(mut vm, gid, value, false)?
         }
         .Ok(.Returned(v)) => {
@@ -1019,39 +1016,7 @@ priv fn construct_weak_map(
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let wmid = vm.heap.alloc_weak_map()
-    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .WeakMap(wmid), "set")?
-        if !is_callable_value(vm, adder) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WeakMap.prototype.set is not a function"))
-        }
-        let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
-        loop {
-            tick(mut vm)?
-            let step = invoke_value(mut vm, next_fn, iter, [])?
-            if !is_js_object_like(step) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
-            }
-            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
-            let pair = get_member(mut vm, step, "value")?
-            let step_res: Result<(), ExecError> = try {
-                if !is_js_object_like(pair) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
-                }
-                let k = get_index(mut vm, pair, .Number(0.0))?
-                let v = get_index(mut vm, pair, .Number(1.0))?
-                let _ = invoke_value(mut vm, adder, .WeakMap(wmid), [k, v])?
-            }
-            match move step_res {
-                .Ok(_) => {}
-                .Err(.JsThrow(thrown)) => {
-                    iterator_close_on_error(mut vm, iter)
-                    fail ExecError.JsThrow(thrown)
-                }
-                .Err(.VmError(e)) => fail ExecError.VmError(e)
-            }
-        }
-    }
-    .WeakMap(wmid)
+    populate_collection_from_iterable(mut vm, .WeakMap(wmid), args, "WeakMap", true)?
 }
 
 priv fn weak_map_find_entry(vm: Vm, idx: u64, k: Value) -> Option<u64> {
@@ -1114,34 +1079,7 @@ priv fn construct_weak_set(
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let wsid = vm.heap.alloc_weak_set()
-    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .WeakSet(wsid), "add")?
-        if !is_callable_value(vm, adder) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "WeakSet.prototype.add is not a function"))
-        }
-        let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
-        loop {
-            tick(mut vm)?
-            let step = invoke_value(mut vm, next_fn, iter, [])?
-            if !is_js_object_like(step) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
-            }
-            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
-            let item = get_member(mut vm, step, "value")?
-            let step_res: Result<(), ExecError> = try {
-                let _ = invoke_value(mut vm, adder, .WeakSet(wsid), [item])?
-            }
-            match move step_res {
-                .Ok(_) => {}
-                .Err(.JsThrow(thrown)) => {
-                    iterator_close_on_error(mut vm, iter)
-                    fail ExecError.JsThrow(thrown)
-                }
-                .Err(.VmError(e)) => fail ExecError.VmError(e)
-            }
-        }
-    }
-    .WeakSet(wsid)
+    populate_collection_from_iterable(mut vm, .WeakSet(wsid), args, "WeakSet", false)?
 }
 
 priv fn call_weak_set_method(

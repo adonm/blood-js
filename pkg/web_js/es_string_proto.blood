@@ -94,24 +94,49 @@ priv fn str_proto_split(
     .Array(vm.heap.alloc_array_with(move items))
 }
 
-priv fn str_proto_replace(
+priv enum StrReplacePrelude {
+    Delegated(Value)
+    Ready(StrReplaceSpec)
+}
+
+priv fn str_replace_prelude(
     mut vm: Vm,
     receiver: Value,
     args: Vec<Value>,
-) -> Value needs { HostBridge } fails { ExecError } {
+    is_all: bool,
+) -> StrReplacePrelude needs { HostBridge } fails { ExecError } {
     let search_v = if args.is_empty() { Value.Undefined } else { args[0] }
     let rep_v = if args.len() < 2 { Value.Undefined } else { args[1] }
     if is_js_object_like(search_v) {
+        if is_all && is_regexp_vm(mut vm, search_v)? {
+            let flags_v = get_member(mut vm, search_v, "flags")?
+            require_object_coercible(mut vm, flags_v, "String.prototype.replaceAll")?
+            let flags_s = to_string_vm(mut vm, flags_v)?
+            if !flags_s.contains("g") {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "String.prototype.replaceAll called with a non-global RegExp argument"))
+            }
+        }
         let replacer = get_member(mut vm, search_v, "\0sym:${vm.sym_replace.raw}")?
         if !(replacer is .Undefined) && !(replacer is .Null) {
-            return invoke_value(mut vm, replacer, search_v, [receiver, rep_v])?
+            return .Delegated(invoke_value(mut vm, replacer, search_v, [receiver, rep_v])?)
         }
     }
     let s = to_string_vm(mut vm, receiver)?
     let search_s = to_string_vm(mut vm, search_v)?
     let is_fn = is_callable_value(vm, rep_v)
     let rep_s = if is_fn { "" } else { to_string_vm(mut vm, rep_v)? }
-    let spec = StrReplaceSpec { full: s, search: search_s, rep_s, rep_v, is_fn }
+    .Ready(StrReplaceSpec { full: s, search: search_s, rep_s, rep_v, is_fn })
+}
+
+priv fn str_proto_replace(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let spec = match str_replace_prelude(mut vm, receiver, args, false)? {
+        .Delegated(v) => return v
+        .Ready(s) => s
+    }
     if spec.search.is_empty() {
         let piece = str_replace_eval_piece(mut vm, spec, 0, 0)?
         return .Str(vm.heap.alloc_str("$piece${spec.full}"))
@@ -137,27 +162,10 @@ priv fn str_proto_replace_all(
     receiver: Value,
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let search_v = if args.is_empty() { Value.Undefined } else { args[0] }
-    let rep_v = if args.len() < 2 { Value.Undefined } else { args[1] }
-    if is_js_object_like(search_v) {
-        if is_regexp_vm(mut vm, search_v)? {
-            let flags_v = get_member(mut vm, search_v, "flags")?
-            require_object_coercible(mut vm, flags_v, "String.prototype.replaceAll")?
-            let flags_s = to_string_vm(mut vm, flags_v)?
-            if !flags_s.contains("g") {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "String.prototype.replaceAll called with a non-global RegExp argument"))
-            }
-        }
-        let replacer = get_member(mut vm, search_v, "\0sym:${vm.sym_replace.raw}")?
-        if !(replacer is .Undefined) && !(replacer is .Null) {
-            return invoke_value(mut vm, replacer, search_v, [receiver, rep_v])?
-        }
+    let spec = match str_replace_prelude(mut vm, receiver, args, true)? {
+        .Delegated(v) => return v
+        .Ready(s) => s
     }
-    let s = to_string_vm(mut vm, receiver)?
-    let search_s = to_string_vm(mut vm, search_v)?
-    let is_fn = is_callable_value(vm, rep_v)
-    let rep_s = if is_fn { "" } else { to_string_vm(mut vm, rep_v)? }
-    let spec = StrReplaceSpec { full: s, search: search_s, rep_s, rep_v, is_fn }
     if spec.search.is_empty() {
         let chars = str_chars(spec.full)
         let out = ""
