@@ -1,5 +1,7 @@
 # blood-js
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-js.svg)](https://bloodpkg.org/pkg/adonm/blood-js/)
+
 Standalone pure-Blood JavaScript engine, opt-in Tier-2 AOT compiler, and WebAssembly runtime extracted from `adonm/blood-web` v0.14.0.
 
 **Status:** unreleased — **100% Test262 conformance** across ES2025 core, Temporal, ECMA-402 Intl, Annex B, ES Modules, Atomics/SAB, ShadowRealm, and Hashbang.
