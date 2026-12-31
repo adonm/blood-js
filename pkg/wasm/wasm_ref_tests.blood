@@ -1,454 +1,35 @@
 namespace wasm
 
-// ============================================================================
-// Wasm 2.0 Reference Types & Table Instructions — Unit & Property Tests
-// ============================================================================
-
-priv fn ref_push_uleb(mut out: Vec<u8>, val: u32) {
-    let v = val
-    while true {
-        let b = (v & 0x7F).to_u8()
-        v = v >> 7
-        if v != 0 {
-            out.push(b | 0x80)
-        } else {
-            out.push(b)
-            break
-        }
-    }
-}
-
-priv fn ref_push_sleb32(mut out: Vec<u8>, val: i32) {
-    let v = val
-    while true {
-        let b = (v & 0x7F).to_u8()
-        v = v >> 7
-        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0)
-        if done {
-            out.push(b)
-            break
-        }
-        out.push(b | 0x80)
-    }
-}
-
-priv fn ref_push_name(mut out: Vec<u8>, s: str) {
-    let bs: [u8] = s
-    ref_push_uleb(mut out, bs.len().to_u32())
-    for b in bs {
-        out.push(b)
-    }
-}
-
-priv fn ref_push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
-    out.push(id)
-    ref_push_uleb(mut out, payload.len().to_u32())
-    for b in payload {
-        out.push(b)
-    }
-}
-
-priv fn ref_push_limits(mut out: Vec<u8>, min: u32, max: Option<u32>) {
-    match max {
-        .None => {
-            out.push(0x00)
-            ref_push_uleb(mut out, min)
-        },
-        .Some(m) => {
-            out.push(0x01)
-            ref_push_uleb(mut out, min)
-            ref_push_uleb(mut out, m)
-        },
-    }
-}
-
-priv fn ref_push_vec_section(mut out: Vec<u8>, id: u8, entries: [Vec<u8>]) {
-    if entries.is_empty() {
-        return
-    }
-    let sec: Vec<u8> = []
-    ref_push_uleb(mut sec, entries.len().to_u32())
-    for entry in entries {
-        for x in entry {
-            sec.push(x)
-        }
-    }
-    ref_push_section(mut out, id, sec)
-}
-
-priv fn ref_valtype_byte(t: ValType) -> u8 {
-    match t {
-        .I32 => 0x7F,
-        .I64 => 0x7E,
-        .F32 => 0x7D,
-        .F64 => 0x7C,
-        .V128 => 0x7B,
-        .FuncRef => 0x70,
-        .ExternRef => 0x6F,
-    }
-}
-
-priv struct RefWasmBuilder {
-    priv types: Vec<FuncType>
-    priv imports: Vec<Vec<u8>>
-    priv funcs: Vec<u32>
-    priv tables: Vec<Vec<u8>>
-    priv globals: Vec<Vec<u8>>
-    priv exports: Vec<(str, u8, u32)>
-    priv start: Option<u32>
-    priv elems: Vec<Vec<u8>>
-    priv codes: Vec<Vec<u8>>
-}
-
-priv fn RefWasmBuilder.new() -> RefWasmBuilder {
-    RefWasmBuilder {
-        types: [],
-        imports: [],
-        funcs: [],
-        tables: [],
-        globals: [],
-        exports: [],
-        start: .None,
-        elems: [],
-        codes: [],
-    }
-}
-
-priv fn RefWasmBuilder.add_type(
-    mut b: RefWasmBuilder,
-    move params: Vec<ValType>,
-    move results: Vec<ValType>,
-) -> u32 {
-    let idx = b.types.len().to_u32()
-    b.types.push(FuncType { params, results })
-    idx
-}
-
-priv fn RefWasmBuilder.add_import_func(
-    mut b: RefWasmBuilder,
-    module: str,
-    name: str,
-    type_idx: u32,
-) {
-    let entry: Vec<u8> = []
-    ref_push_name(mut entry, module)
-    ref_push_name(mut entry, name)
-    entry.push(0x00)
-    ref_push_uleb(mut entry, type_idx)
-    b.imports.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_import_table(
-    mut b: RefWasmBuilder,
-    module: str,
-    name: str,
-    elem_ty: ValType,
-    min: u32,
-    max: Option<u32>,
-) {
-    let entry: Vec<u8> = []
-    ref_push_name(mut entry, module)
-    ref_push_name(mut entry, name)
-    entry.push(0x01)
-    entry.push(ref_valtype_byte(elem_ty))
-    ref_push_limits(mut entry, min, max)
-    b.imports.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_import_global(
-    mut b: RefWasmBuilder,
-    module: str,
-    name: str,
-    val_ty: ValType,
-    mutable: bool,
-) {
-    let entry: Vec<u8> = []
-    ref_push_name(mut entry, module)
-    ref_push_name(mut entry, name)
-    entry.push(0x03)
-    entry.push(ref_valtype_byte(val_ty))
-    entry.push(if mutable { 1 } else { 0 })
-    b.imports.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_func(
-    mut b: RefWasmBuilder,
-    type_idx: u32,
-    locals: [(u32, ValType)],
-    body: [u8],
-) -> u32 {
-    let fidx = b.funcs.len().to_u32()
-    b.funcs.push(type_idx)
-    let code: Vec<u8> = []
-    ref_push_uleb(mut code, locals.len().to_u32())
-    for l in locals {
-        ref_push_uleb(mut code, l.0)
-        code.push(ref_valtype_byte(l.1))
-    }
-    for byte in body {
-        code.push(byte)
-    }
-    code.push(0x0B)
-    b.codes.push(move code)
-    fidx
-}
-
-priv fn RefWasmBuilder.add_table(
-    mut b: RefWasmBuilder,
-    elem_ty: ValType,
-    min: u32,
-    max: Option<u32>,
-) {
-    let entry: Vec<u8> = [ref_valtype_byte(elem_ty)]
-    ref_push_limits(mut entry, min, max)
-    b.tables.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_global_raw(
-    mut b: RefWasmBuilder,
-    val_ty: ValType,
-    mutable: bool,
-    init_expr: [u8],
-) {
-    let entry: Vec<u8> = [ref_valtype_byte(val_ty), if mutable { 1 } else { 0 }]
-    for x in init_expr {
-        entry.push(x)
-    }
-    entry.push(0x0B)
-    b.globals.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_export(mut b: RefWasmBuilder, name: str, kind: u8, idx: u32) {
-    b.exports.push((name.clone(), kind, idx))
-}
-
-priv fn RefWasmBuilder.add_elem_raw(mut b: RefWasmBuilder, raw: [u8]) {
-    let entry: Vec<u8> = []
-    for x in raw {
-        entry.push(x)
-    }
-    b.elems.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_elem_funcidx_segment(
-    mut b: RefWasmBuilder,
-    flags: u32,
-    table_idx: Option<u32>,
-    offset: Option<i32>,
-    func_indices: [u32],
-) {
-    let entry: Vec<u8> = []
-    ref_push_uleb(mut entry, flags)
-    if table_idx is .Some(tidx) {
-        ref_push_uleb(mut entry, tidx)
-    }
-    if offset is .Some(off) {
-        entry.push(0x41)
-        ref_push_sleb32(mut entry, off)
-        entry.push(0x0B)
-    }
-    if flags == 1 || flags == 2 || flags == 3 {
-        entry.push(0x00)
-    }
-    ref_push_uleb(mut entry, func_indices.len().to_u32())
-    for fi in func_indices {
-        ref_push_uleb(mut entry, fi)
-    }
-    b.elems.push(move entry)
-}
-
-priv fn RefWasmBuilder.add_elem_expr_segment(
-    mut b: RefWasmBuilder,
-    flags: u32,
-    table_idx: Option<u32>,
-    offset: Option<i32>,
-    reftype: Option<ValType>,
-    exprs: [Vec<u8>],
-) {
-    let entry: Vec<u8> = []
-    ref_push_uleb(mut entry, flags)
-    if table_idx is .Some(tidx) {
-        ref_push_uleb(mut entry, tidx)
-    }
-    if offset is .Some(off) {
-        entry.push(0x41)
-        ref_push_sleb32(mut entry, off)
-        entry.push(0x0B)
-    }
-    if reftype is .Some(rt) {
-        entry.push(ref_valtype_byte(rt))
-    }
-    ref_push_uleb(mut entry, exprs.len().to_u32())
-    for expr in exprs {
-        for x in expr {
-            entry.push(x)
-        }
-        entry.push(0x0B)
-    }
-    b.elems.push(move entry)
-}
-
-priv fn RefWasmBuilder.finish(b: RefWasmBuilder) -> Vec<u8> {
-    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
-    if !b.types.is_empty() {
-        let sec: Vec<u8> = []
-        ref_push_uleb(mut sec, b.types.len().to_u32())
-        for ft in b.types {
-            sec.push(0x60)
-            ref_push_uleb(mut sec, ft.params.len().to_u32())
-            for p in ft.params {
-                sec.push(ref_valtype_byte(p))
-            }
-            ref_push_uleb(mut sec, ft.results.len().to_u32())
-            for r in ft.results {
-                sec.push(ref_valtype_byte(r))
-            }
-        }
-        ref_push_section(mut out, 1, sec)
-    }
-    ref_push_vec_section(mut out, 2, b.imports)
-    if !b.funcs.is_empty() {
-        let sec: Vec<u8> = []
-        ref_push_uleb(mut sec, b.funcs.len().to_u32())
-        for tidx in b.funcs {
-            ref_push_uleb(mut sec, tidx)
-        }
-        ref_push_section(mut out, 3, sec)
-    }
-    ref_push_vec_section(mut out, 4, b.tables)
-    ref_push_vec_section(mut out, 6, b.globals)
-    if !b.exports.is_empty() {
-        let sec: Vec<u8> = []
-        ref_push_uleb(mut sec, b.exports.len().to_u32())
-        for exp in b.exports {
-            ref_push_name(mut sec, exp.0)
-            sec.push(exp.1)
-            ref_push_uleb(mut sec, exp.2)
-        }
-        ref_push_section(mut out, 7, sec)
-    }
-    if b.start is .Some(sidx) {
-        let sec: Vec<u8> = []
-        ref_push_uleb(mut sec, sidx)
-        ref_push_section(mut out, 8, sec)
-    }
-    ref_push_vec_section(mut out, 9, b.elems)
-    if !b.codes.is_empty() {
-        let sec: Vec<u8> = []
-        ref_push_uleb(mut sec, b.codes.len().to_u32())
-        for code in b.codes {
-            ref_push_uleb(mut sec, code.len().to_u32())
-            for x in code {
-                sec.push(x)
-            }
-        }
-        ref_push_section(mut out, 10, sec)
-    }
-    out
-}
-
-priv fn ref_push_i32_const(mut body: Vec<u8>, v: i32) {
-    body.push(0x41)
-    ref_push_sleb32(mut body, v)
-}
-
-priv fn ref_assert_validate_err(bytes: [u8]) {
-    let r = try compile(bytes)
-    assert r is .Err(.Validate(_))
-}
-
-priv fn ref_assert_decode_err(bytes: [u8]) {
-    let r = try compile(bytes)
-    assert r is .Err(.Decode(_))
-}
-// ---------------------------------------------------------------------------
-// 1. ref.null, ref.is_null, ref.func, default ref locals, externref round-trip
-// ---------------------------------------------------------------------------
+// Wasm 2.0 Reference Types & Multi-Table Conformance + PBT Suite.
 
 test "ref: ref.null, ref.is_null, ref.func, default ref locals, and externref round-trip" {
-    let b = RefWasmBuilder.new()
-    let t_void_i32 = b.add_type([], [.I32])
-    let t_void_fref = b.add_type([], [.FuncRef])
-    let t_void_eref = b.add_type([], [.ExternRef])
-    let t_fref_i32 = b.add_type([.FuncRef], [.I32])
-    let t_eref_i32 = b.add_type([.ExternRef], [.I32])
-    let t_eref_eref = b.add_type([.ExternRef], [.ExternRef])
-    let t_i32_eref_eref = b.add_type([.I32, .ExternRef], [.ExternRef])
+    let b = wb_new()
+    let t_vi = wb_add_type(mut b, [], [.I32]); let t_vf = wb_add_type(mut b, [], [.FuncRef]); let t_ve = wb_add_type(mut b, [], [.ExternRef])
+    let t_fi = wb_add_type(mut b, [.FuncRef], [.I32]); let t_ei = wb_add_type(mut b, [.ExternRef], [.I32])
+    let t_ee = wb_add_type(mut b, [.ExternRef], [.ExternRef]); let t_iee = wb_add_type(mut b, [.I32, .ExternRef], [.ExternRef])
 
-    // Globals: mutable funcref (init ref.null), mutable externref (init ref.null), immutable funcref (init ref.func 0)
-    b.add_global_raw(.FuncRef, true, [0xD0, 0x70])
-    b.add_global_raw(.ExternRef, true, [0xD0, 0x6F])
-    b.add_global_raw(.FuncRef, false, [0xD2, 0x00])
+    wb_add_global_raw(mut b, .FuncRef, true, [0xD0, 0x70])
+    wb_add_global_raw(mut b, .ExternRef, true, [0xD0, 0x6F])
+    wb_add_global_raw(mut b, .FuncRef, false, [0xD2, 0x00])
 
-    // func 0: helper target declared via global 2 and declarative elem
-    let f_target = b.add_func(t_void_i32, [], [0x41, 42])
+    let f_target = wb_add_func(mut b, t_vi, [], [0x41, 42])
+    let _ = wb_add_exp_func(mut b, "null_f", t_vf, [], [0xD0, 0x70])
+    let _ = wb_add_exp_func(mut b, "null_e", t_ve, [], [0xD0, 0x6F])
+    let _ = wb_add_exp_func(mut b, "get_fn", t_vf, [], [0xD2, f_target.to_u8()])
+    let _ = wb_add_exp_func(mut b, "is_null_f", t_fi, [], [0x20, 0, 0xD1])
+    let _ = wb_add_exp_func(mut b, "is_null_e", t_ei, [], [0x20, 0, 0xD1])
+    let f_def = wb_add_exp_func(mut b, "def_locals", t_vi, [(1, .I32), (1, .FuncRef), (1, .I64), (1, .ExternRef)], [
+        0x20, 0, 0x45, 0x20, 1, 0xD1, 0x41, 1, 0x74, 0x72,
+        0x20, 2, 0x50, 0x41, 2, 0x74, 0x72, 0x20, 3, 0xD1, 0x41, 3, 0x74, 0x72,
+    ])
+    let _ = wb_add_exp_func(mut b, "call_def", t_vi, [], [0x10, f_def.to_u8()])
+    let _ = wb_add_exp_func(mut b, "ext_rt", t_iee, [(1, .ExternRef)], [0x20, 1, 0x24, 1, 0x20, 0, 0x04, 0x6F, 0x23, 1, 0x05, 0x20, 2, 0x0B])
+    let _ = wb_add_exp_func(mut b, "g_fn", t_vf, [], [0x23, 2])
+    let _ = wb_add_exp_func(mut b, "id_e", t_ee, [], [0x20, 0])
+    wb_add_elem_funcidx_segment(mut b, 3, .None, .None, [f_target])
 
-    // func 1: ref.null funcref
-    let f_null_f = b.add_func(t_void_fref, [], [0xD0, 0x70])
-    // func 2: ref.null externref
-    let f_null_e = b.add_func(t_void_eref, [], [0xD0, 0x6F])
-    // func 3: ref.func 0
-    let f_get_fn = b.add_func(t_void_fref, [], [0xD2, f_target.to_u8()])
-    // func 4: is_null_f(funcref) -> i32
-    let f_is_null_f = b.add_func(t_fref_i32, [], [0x20, 0, 0xD1])
-    // func 5: is_null_e(externref) -> i32
-    let f_is_null_e = b.add_func(t_eref_i32, [], [0x20, 0, 0xD1])
-
-    // func 6: default ref locals in entry call — (i32, funcref, i64, externref)
-    // Returns bitmask: (i32==0)<<0 | is_null(fref)<<1 | (i64==0)<<2 | is_null(eref)<<3
-    let f_def_locals = b.add_func(
-        t_void_i32,
-        [(1, .I32), (1, .FuncRef), (1, .I64), (1, .ExternRef)],
-        [
-            0x20, 0, 0x45,             // (local 0 == 0)
-            0x20, 1, 0xD1, 0x41, 1, 0x74, 0x72, // | (is_null(local 1) << 1)
-            0x20, 2, 0x50, 0x41, 2, 0x74, 0x72, // | ((local 2 == 0) << 2)
-            0x20, 3, 0xD1, 0x41, 3, 0x74, 0x72, // | (is_null(local 3) << 3)
-        ],
-    )
-
-    // func 7: calls f_def_locals via OP_CALL to verify callee extra_scalar_defaults init
-    let f_call_def = b.add_func(t_void_i32, [], [0x10, f_def_locals.to_u8()])
-
-    // func 8: externref global set/get + block/if result
-    let f_ext_roundtrip = b.add_func(
-        t_i32_eref_eref,
-        [(1, .ExternRef)],
-        [
-            0x20, 1, 0x24, 1,       // global.set 1
-            0x20, 0,                // if (cond)
-            0x04, 0x6F,             //   (result externref)
-            0x23, 1,                //   global.get 1
-            0x05,                   // else
-            0x20, 2,                //   local.get 2 (default null externref!)
-            0x0B,
-        ],
-    )
-
-    // func 9: global.get 2 (immutable funcref initialized with ref.func 0)
-    let f_g_fn = b.add_func(t_void_fref, [], [0x23, 2])
-
-    // func 10: identity externref
-    let f_id_e = b.add_func(t_eref_eref, [], [0x20, 0])
-
-    // Declarative elem (flag 3) declaring f_target
-    b.add_elem_funcidx_segment(3, .None, .None, [f_target])
-
-    b.add_export("null_f", 0x00, f_null_f)
-    b.add_export("null_e", 0x00, f_null_e)
-    b.add_export("get_fn", 0x00, f_get_fn)
-    b.add_export("is_null_f", 0x00, f_is_null_f)
-    b.add_export("is_null_e", 0x00, f_is_null_e)
-    b.add_export("def_locals", 0x00, f_def_locals)
-    b.add_export("call_def", 0x00, f_call_def)
-    b.add_export("ext_rt", 0x00, f_ext_roundtrip)
-    b.add_export("g_fn", 0x00, f_g_fn)
-    b.add_export("id_e", 0x00, f_id_e)
-
-    let bytes = b.finish()
-    let store = Store.new()
-    let inst = instantiate(mut store, move compile(bytes)?, [])?
-
+    let bytes = wb_finish(b)
+    let (store, inst) = instantiate_fresh(bytes.view_of())?
     assert inst.call(mut store, "null_f", [])? == [.FuncRef(.None)]
     assert inst.call(mut store, "null_e", [])? == [.ExternRef(.None)]
     assert inst.call(mut store, "get_fn", [])? == [.FuncRef(.Some(f_target))]
@@ -458,200 +39,108 @@ test "ref: ref.null, ref.is_null, ref.func, default ref locals, and externref ro
     assert inst.call(mut store, "is_null_e", [.ExternRef(.None)])? == [.I32(1)]
     assert inst.call(mut store, "is_null_e", [.ExternRef(.Some(0))])? == [.I32(0)]
     assert inst.call(mut store, "is_null_e", [.ExternRef(.Some(0xFFFF_FFFF))])? == [.I32(0)]
-
-    // Default ref locals MUST be null (0b1111 = 15) both at entry and via OP_CALL
     assert inst.call(mut store, "def_locals", [])? == [.I32(15)]
     assert inst.call(mut store, "call_def", [])? == [.I32(15)]
-
-    // Externref round-trip across boundary values (0, 777, u32::MAX, None)
     assert inst.call(mut store, "id_e", [.ExternRef(.Some(0))])? == [.ExternRef(.Some(0))]
     assert inst.call(mut store, "id_e", [.ExternRef(.Some(0xFFFF_FFFF))])? == [.ExternRef(.Some(0xFFFF_FFFF))]
     assert inst.call(mut store, "ext_rt", [.I32(1), .ExternRef(.Some(777))])? == [.ExternRef(.Some(777))]
     assert inst.call(mut store, "ext_rt", [.I32(0), .ExternRef(.Some(777))])? == [.ExternRef(.None)]
 
-    // Also verify Pure Safe Blood AOT emitter succeeds deterministically
     let cfg = EmitConfig { package_name: "ref_basic", namespace_name: "ref_basic" }
     let em1 = emit_blood_from_bytes(bytes, cfg)?
-    let em2 = emit_blood_from_bytes(bytes, cfg)?
-    assert em1 == em2
-    assert em1.manifest.contains("caps: []")
-    assert !em1.source.contains("unsafe")
+    assert em1 == emit_blood_from_bytes(bytes, cfg)? && em1.manifest.contains("caps: []") && !em1.source.contains("unsafe")
 }
 
-// ---------------------------------------------------------------------------
-// 2. Typed select (0x1C) for funcref, externref, numeric, and v128
-// ---------------------------------------------------------------------------
-
 test "ref: typed select (0x1C) for funcref, externref, i32, and v128" {
-    let b = RefWasmBuilder.new()
-    let t_fref_sel = b.add_type([.FuncRef, .FuncRef, .I32], [.FuncRef])
-    let t_eref_sel = b.add_type([.ExternRef, .ExternRef, .I32], [.ExternRef])
-    let t_i32_sel = b.add_type([.I32, .I32, .I32], [.I32])
-    let t_v128_sel = b.add_type([.V128, .V128, .I32], [.V128])
-
-    let f_sel_f = b.add_func(t_fref_sel, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x70])
-    let f_sel_e = b.add_func(t_eref_sel, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x6F])
-    let f_sel_i = b.add_func(t_i32_sel, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x7F])
-    let f_sel_v = b.add_func(t_v128_sel, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x7B])
-
-    b.add_export("sel_f", 0x00, f_sel_f)
-    b.add_export("sel_e", 0x00, f_sel_e)
-    b.add_export("sel_i", 0x00, f_sel_i)
-    b.add_export("sel_v", 0x00, f_sel_v)
-
-    let store = Store.new()
-    let inst = instantiate(mut store, move compile(b.finish())?, [])?
-
+    let b = wb_new()
+    for (name, ty) in [("sel_f", ValType.FuncRef), ("sel_e", .ExternRef), ("sel_i", .I32), ("sel_v", .V128)] {
+        let t = wb_add_type(mut b, [ty, ty, .I32], [ty])
+        let _ = wb_add_exp_func(mut b, name, t, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, valtype_byte(ty)])
+    }
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
     assert inst.call(mut store, "sel_f", [.FuncRef(.Some(1)), .FuncRef(.None), .I32(1)])? == [.FuncRef(.Some(1))]
     assert inst.call(mut store, "sel_f", [.FuncRef(.Some(1)), .FuncRef(.None), .I32(0)])? == [.FuncRef(.None)]
     assert inst.call(mut store, "sel_f", [.FuncRef(.Some(1)), .FuncRef(.Some(2)), .I32(-1)])? == [.FuncRef(.Some(1))]
-
     assert inst.call(mut store, "sel_e", [.ExternRef(.Some(10)), .ExternRef(.Some(20)), .I32(5)])? == [.ExternRef(.Some(10))]
     assert inst.call(mut store, "sel_e", [.ExternRef(.Some(10)), .ExternRef(.Some(20)), .I32(0)])? == [.ExternRef(.Some(20))]
-
     assert inst.call(mut store, "sel_i", [.I32(11), .I32(22), .I32(1)])? == [.I32(11)]
     assert inst.call(mut store, "sel_i", [.I32(11), .I32(22), .I32(0)])? == [.I32(22)]
-
-    let v1 = V128.from_u64x2(0x1111, 0x2222)
-    let v2 = V128.from_u64x2(0x3333, 0x4444)
+    let v1 = V128.from_u64x2(0x1111, 0x2222); let v2 = V128.from_u64x2(0x3333, 0x4444)
     assert inst.call(mut store, "sel_v", [.V128(v1), .V128(v2), .I32(1)])? == [.V128(v1)]
     assert inst.call(mut store, "sel_v", [.V128(v1), .V128(v2), .I32(0)])? == [.V128(v2)]
 }
 
-// ---------------------------------------------------------------------------
-// 3. table.get, table.set, table.size, table.grow (max limit & huge delta -> -1)
-// ---------------------------------------------------------------------------
-
 test "ref: table.get, table.set, table.size, table.grow with max limit and OOB traps" {
-    let b = RefWasmBuilder.new()
-    b.add_table(.ExternRef, 2, .Some(5)) // table 0: bounded externref [2..5]
-    b.add_table(.FuncRef, 1, .None)      // table 1: unbounded funcref [1..]
+    let b = wb_new()
+    wb_add_table(mut b, .ExternRef, 2, .Some(5))
+    wb_add_table(mut b, .FuncRef, 1, .None)
+    let t_sz = wb_add_type(mut b, [], [.I32]); let t_ge = wb_add_type(mut b, [.I32], [.ExternRef])
+    let t_se = wb_add_type(mut b, [.I32, .ExternRef], []); let t_gre = wb_add_type(mut b, [.ExternRef, .I32], [.I32])
+    let t_grf = wb_add_type(mut b, [.FuncRef, .I32], [.I32]); let t_gf = wb_add_type(mut b, [.I32], [.FuncRef])
 
-    let t_size = b.add_type([], [.I32])
-    let t_get_e = b.add_type([.I32], [.ExternRef])
-    let t_set_e = b.add_type([.I32, .ExternRef], [])
-    let t_grow_e = b.add_type([.ExternRef, .I32], [.I32])
-    let t_grow_f = b.add_type([.FuncRef, .I32], [.I32])
-    let t_get_f = b.add_type([.I32], [.FuncRef])
+    let f_size0 = wb_add_exp_func(mut b, "size0", t_sz, [], [0xFC, 16, 0])
+    let _ = wb_add_exp_func(mut b, "get0", t_ge, [], [0x20, 0, 0x25, 0])
+    let _ = wb_add_exp_func(mut b, "set0", t_se, [], [0x20, 0, 0x20, 1, 0x26, 0])
+    let _ = wb_add_exp_func(mut b, "grow0", t_gre, [], [0x20, 0, 0x20, 1, 0xFC, 15, 0])
+    let _ = wb_add_exp_func(mut b, "grow1", t_grf, [], [0x20, 0, 0x20, 1, 0xFC, 15, 1])
+    let _ = wb_add_exp_func(mut b, "get1", t_gf, [], [0x20, 0, 0x25, 1])
+    let _ = wb_add_exp_func(mut b, "size1", t_sz, [], [0xFC, 16, 1])
 
-    let f_size0 = b.add_func(t_size, [], [0xFC, 16, 0])
-    let f_get0 = b.add_func(t_get_e, [], [0x20, 0, 0x25, 0])
-    let f_set0 = b.add_func(t_set_e, [], [0x20, 0, 0x20, 1, 0x26, 0])
-    let f_grow0 = b.add_func(t_grow_e, [], [0x20, 0, 0x20, 1, 0xFC, 15, 0])
-    let f_grow1 = b.add_func(t_grow_f, [], [0x20, 0, 0x20, 1, 0xFC, 15, 1])
-    let f_get1 = b.add_func(t_get_f, [], [0x20, 0, 0x25, 1])
-    let f_size1 = b.add_func(t_size, [], [0xFC, 16, 1])
-
-    b.add_export("size0", 0x00, f_size0)
-    b.add_export("get0", 0x00, f_get0)
-    b.add_export("set0", 0x00, f_set0)
-    b.add_export("grow0", 0x00, f_grow0)
-    b.add_export("grow1", 0x00, f_grow1)
-    b.add_export("get1", 0x00, f_get1)
-    b.add_export("size1", 0x00, f_size1)
-
-    let store = Store.new()
-    let inst = instantiate(mut store, move compile(b.finish())?, [])?
-
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
     assert inst.call(mut store, "size0", [])? == [.I32(2)]
     assert inst.call(mut store, "get0", [.I32(0)])? == [.ExternRef(.None)]
     assert inst.call(mut store, "get0", [.I32(1)])? == [.ExternRef(.None)]
-
     let _ = inst.call(mut store, "set0", [.I32(1), .ExternRef(.Some(99))])?
     assert inst.call(mut store, "get0", [.I32(1)])? == [.ExternRef(.Some(99))]
-
-    // Grow within max: 2 -> 5, initialized to ExternRef(.Some(42))
     assert inst.call(mut store, "grow0", [.ExternRef(.Some(42)), .I32(3)])? == [.I32(2)]
     assert inst.call(mut store, "size0", [])? == [.I32(5)]
     assert inst.call(mut store, "get0", [.I32(2)])? == [.ExternRef(.Some(42))]
     assert inst.call(mut store, "get0", [.I32(4)])? == [.ExternRef(.Some(42))]
-
-    // Grow past max returns -1 and leaves size unchanged
     assert inst.call(mut store, "grow0", [.ExternRef(.None), .I32(1)])? == [.I32(-1)]
     assert inst.call(mut store, "size0", [])? == [.I32(5)]
-
-    // Grow by 0 at max succeeds and returns current size
     assert inst.call(mut store, "grow0", [.ExternRef(.None), .I32(0)])? == [.I32(5)]
-
-    // Grow unbounded table by huge delta returns -1 cleanly (no OOM)
     assert inst.call(mut store, "grow1", [.FuncRef(.Some(f_size0)), .I32(0x7FFF_FFFF)])? == [.I32(-1)]
     assert inst.call(mut store, "size1", [])? == [.I32(1)]
     assert inst.call(mut store, "grow1", [.FuncRef(.Some(f_size0)), .I32(2)])? == [.I32(1)]
     assert inst.call(mut store, "get1", [.I32(2)])? == [.FuncRef(.Some(f_size0))]
-
-    // OOB table.get / table.set trap cleanly
     assert (try inst.call(mut store, "get0", [.I32(5)])) is .Err(.Trap(_))
     assert (try inst.call(mut store, "get0", [.I32(-1)])) is .Err(.Trap(_))
     assert (try inst.call(mut store, "set0", [.I32(5), .ExternRef(.None)])) is .Err(.Trap(_))
 }
 
-// ---------------------------------------------------------------------------
-// 4. table.fill & table.copy (overlapping forward/backward, cross-table, OOB)
-// ---------------------------------------------------------------------------
-
 test "ref: table.fill and overlapping/cross-table table.copy with OOB traps" {
-    let b = RefWasmBuilder.new()
-    b.add_table(.ExternRef, 8, .Some(8)) // table 0
-    b.add_table(.ExternRef, 6, .Some(6)) // table 1
+    let b = wb_new()
+    wb_add_table(mut b, .ExternRef, 8, .Some(8)); wb_add_table(mut b, .ExternRef, 6, .Some(6))
+    let t_get = wb_add_type(mut b, [.I32], [.ExternRef]); let t_set = wb_add_type(mut b, [.I32, .ExternRef], [])
+    let t_fill = wb_add_type(mut b, [.I32, .ExternRef, .I32], []); let t_copy = wb_add_type(mut b, [.I32, .I32, .I32], [])
+    let _ = wb_add_exp_func(mut b, "get0", t_get, [], [0x20, 0, 0x25, 0])
+    let _ = wb_add_exp_func(mut b, "get1", t_get, [], [0x20, 0, 0x25, 1])
+    let _ = wb_add_exp_func(mut b, "set0", t_set, [], [0x20, 0, 0x20, 1, 0x26, 0])
+    let _ = wb_add_exp_func(mut b, "fill0", t_fill, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 17, 0])
+    let _ = wb_add_exp_func(mut b, "copy00", t_copy, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 14, 0, 0])
+    let _ = wb_add_exp_func(mut b, "copy10", t_copy, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 14, 1, 0])
 
-    let t_get = b.add_type([.I32], [.ExternRef])
-    let t_set = b.add_type([.I32, .ExternRef], [])
-    let t_fill = b.add_type([.I32, .ExternRef, .I32], [])
-    let t_copy = b.add_type([.I32, .I32, .I32], [])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    for i in 0u32..6u32 { let _ = inst.call(mut store, "set0", [.I32(i.cast_signed()), .ExternRef(.Some((i + 1) * 10))])? }
 
-    let f_get0 = b.add_func(t_get, [], [0x20, 0, 0x25, 0])
-    let f_get1 = b.add_func(t_get, [], [0x20, 0, 0x25, 1])
-    let f_set0 = b.add_func(t_set, [], [0x20, 0, 0x20, 1, 0x26, 0])
-    let f_fill0 = b.add_func(t_fill, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 17, 0])
-    let f_copy00 = b.add_func(t_copy, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 14, 0, 0])
-    let f_copy10 = b.add_func(t_copy, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 14, 1, 0])
-
-    b.add_export("get0", 0x00, f_get0)
-    b.add_export("get1", 0x00, f_get1)
-    b.add_export("set0", 0x00, f_set0)
-    b.add_export("fill0", 0x00, f_fill0)
-    b.add_export("copy00", 0x00, f_copy00)
-    b.add_export("copy10", 0x00, f_copy10)
-
-    let store = Store.new()
-    let inst = instantiate(mut store, move compile(b.finish())?, [])?
-
-    // Fill table 0 with distinct values [10, 20, 30, 40, 50, 60, None, None]
-    for i in 0u32..6u32 {
-        let _ = inst.call(mut store, "set0", [.I32(i.cast_signed()), .ExternRef(.Some((i + 1) * 10))])?
-    }
-
-    // Overlapping forward copy: dst=2, src=0, n=4 -> [10, 20, 10, 20, 30, 40, None, None]
     let _ = inst.call(mut store, "copy00", [.I32(2), .I32(0), .I32(4)])?
     let exp_fwd: [Option<u32>; 8] = [.Some(10), .Some(20), .Some(10), .Some(20), .Some(30), .Some(40), .None, .None]
-    for i in 0..8 {
-        assert inst.call(mut store, "get0", [.I32(i.to_u32().cast_signed())])? == [.ExternRef(exp_fwd[i])]
-    }
+    for i in 0..8 { assert inst.call(mut store, "get0", [.I32(i.to_u32().cast_signed())])? == [.ExternRef(exp_fwd[i])] }
 
-    // Overlapping backward copy: dst=1, src=3, n=4 -> [10, 20, 30, 40, None, 40, None, None]
     let _ = inst.call(mut store, "copy00", [.I32(1), .I32(3), .I32(4)])?
     let exp_bwd: [Option<u32>; 8] = [.Some(10), .Some(20), .Some(30), .Some(40), .None, .Some(40), .None, .None]
-    for i in 0..8 {
-        assert inst.call(mut store, "get0", [.I32(i.to_u32().cast_signed())])? == [.ExternRef(exp_bwd[i])]
-    }
+    for i in 0..8 { assert inst.call(mut store, "get0", [.I32(i.to_u32().cast_signed())])? == [.ExternRef(exp_bwd[i])] }
 
-    // Cross-table copy: table 1[1..5] = table 0[0..4]
     let _ = inst.call(mut store, "copy10", [.I32(1), .I32(0), .I32(4)])?
-    assert inst.call(mut store, "get1", [.I32(0)])? == [.ExternRef(.None)]
-    assert inst.call(mut store, "get1", [.I32(1)])? == [.ExternRef(.Some(10))]
-    assert inst.call(mut store, "get1", [.I32(2)])? == [.ExternRef(.Some(20))]
-    assert inst.call(mut store, "get1", [.I32(3)])? == [.ExternRef(.Some(30))]
-    assert inst.call(mut store, "get1", [.I32(4)])? == [.ExternRef(.Some(40))]
-    assert inst.call(mut store, "get1", [.I32(5)])? == [.ExternRef(.None)]
+    let exp_t1: [Option<u32>; 6] = [.None, .Some(10), .Some(20), .Some(30), .Some(40), .None]
+    for i in 0..6 { assert inst.call(mut store, "get1", [.I32(i.to_u32().cast_signed())])? == [.ExternRef(exp_t1[i])] }
 
-    // table.fill range [3..6) with ExternRef(.Some(999))
     let _ = inst.call(mut store, "fill0", [.I32(3), .ExternRef(.Some(999)), .I32(3)])?
     assert inst.call(mut store, "get0", [.I32(2)])? == [.ExternRef(.Some(30))]
     assert inst.call(mut store, "get0", [.I32(3)])? == [.ExternRef(.Some(999))]
     assert inst.call(mut store, "get0", [.I32(5)])? == [.ExternRef(.Some(999))]
     assert inst.call(mut store, "get0", [.I32(6)])? == [.ExternRef(.None)]
 
-    // Zero-length boundary cases succeed at len and trap past len
     let _ = inst.call(mut store, "fill0", [.I32(8), .ExternRef(.None), .I32(0)])?
     let _ = inst.call(mut store, "copy00", [.I32(8), .I32(8), .I32(0)])?
     assert (try inst.call(mut store, "fill0", [.I32(9), .ExternRef(.None), .I32(0)])) is .Err(.Trap(_))
@@ -661,71 +150,38 @@ test "ref: table.fill and overlapping/cross-table table.copy with OOB traps" {
     assert (try inst.call(mut store, "copy10", [.I32(0), .I32(6), .I32(3)])) is .Err(.Trap(_))
 }
 
-// ---------------------------------------------------------------------------
-// 5. table.init, elem.drop, active/passive/declarative elem segments (0..7)
-// ---------------------------------------------------------------------------
-
 test "ref: table.init, elem.drop, elem flags 0..7, and dropped_elems trap recovery" {
     let store = Store.new()
     let ext_g = store.add_global(Global.new(GlobalType { val_type: .ExternRef, mutable: false }, .ExternRef(.Some(555))))
 
-    let b = RefWasmBuilder.new()
-    b.add_import_global("env", "eg", .ExternRef, false) // global 0: immutable externref = Some(555)
-    b.add_table(.FuncRef, 6, .Some(6))   // table 0: funcref
-    b.add_table(.FuncRef, 4, .Some(4))   // table 1: funcref
-    b.add_table(.ExternRef, 5, .Some(5)) // table 2: externref
+    let b = wb_new()
+    wb_add_import_global(mut b, "env", "eg", .ExternRef, false)
+    wb_add_table(mut b, .FuncRef, 6, .Some(6)); wb_add_table(mut b, .FuncRef, 4, .Some(4)); wb_add_table(mut b, .ExternRef, 5, .Some(5))
+    let t_ret = wb_add_type(mut b, [], [.I32]); let t_init = wb_add_type(mut b, [.I32, .I32, .I32], [])
+    let t_void = wb_add_type(mut b, [], []); let t_gf = wb_add_type(mut b, [.I32], [.FuncRef]); let t_ge = wb_add_type(mut b, [.I32], [.ExternRef])
 
-    let t_ret = b.add_type([], [.I32])
-    let t_init = b.add_type([.I32, .I32, .I32], [])
-    let t_void = b.add_type([], [])
-    let t_get_f = b.add_type([.I32], [.FuncRef])
-    let t_get_e = b.add_type([.I32], [.ExternRef])
+    let f0 = wb_add_func(mut b, t_ret, [], [0x41, 10])
+    let f1 = wb_add_func(mut b, t_ret, [], [0x41, 20])
+    let f2 = wb_add_func(mut b, t_ret, [], [0x41, 30])
+    wb_add_elem_funcidx_segment(mut b, 0, .None, .Some(0), [f0])
+    wb_add_elem_funcidx_segment(mut b, 1, .None, .None, [f0, f1, f2])
+    wb_add_elem_funcidx_segment(mut b, 2, .Some(1), .Some(1), [f2, f1])
+    wb_add_elem_funcidx_segment(mut b, 3, .None, .None, [f1])
+    wb_add_elem_expr_segment(mut b, 4, .None, .Some(1), .None, [[0xD0, 0x70], [0xD2, f2.to_u8()]])
+    wb_add_elem_expr_segment(mut b, 5, .None, .None, .Some(.ExternRef), [[0x23, 0], [0xD0, 0x6F]])
+    wb_add_elem_expr_segment(mut b, 6, .Some(2), .Some(0), .Some(.ExternRef), [[0x23, 0]])
+    wb_add_elem_expr_segment(mut b, 7, .None, .None, .Some(.FuncRef), [[0xD2, f0.to_u8()], [0xD0, 0x70]])
 
-    let f0 = b.add_func(t_ret, [], [0x41, 10])
-    let f1 = b.add_func(t_ret, [], [0x41, 20])
-    let f2 = b.add_func(t_ret, [], [0x41, 30])
+    let _ = wb_add_exp_func(mut b, "get0", t_gf, [], [0x20, 0, 0x25, 0])
+    let _ = wb_add_exp_func(mut b, "get1", t_gf, [], [0x20, 0, 0x25, 1])
+    let _ = wb_add_exp_func(mut b, "get2", t_ge, [], [0x20, 0, 0x25, 2])
+    for (name, elem, tbl) in [("init_e1", 1u8, 0u8), ("init_e0", 0u8, 0u8), ("init_e3", 3u8, 0u8), ("init_e5", 5u8, 2u8)] {
+        let _ = wb_add_exp_func(mut b, name, t_init, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 12, elem, tbl])
+    }
+    let _ = wb_add_exp_func(mut b, "drop_e1", t_void, [], [0xFC, 13, 1])
+    let _ = wb_add_exp_func(mut b, "drop_e5", t_void, [], [0xFC, 13, 5])
 
-    // Elem 0 (flag 0): active table 0 offset 0 -> [f0]
-    b.add_elem_funcidx_segment(0, .None, .Some(0), [f0])
-    // Elem 1 (flag 1): passive funcref -> [f0, f1, f2]
-    b.add_elem_funcidx_segment(1, .None, .None, [f0, f1, f2])
-    // Elem 2 (flag 2): active table 1 offset 1 -> [f2, f1]
-    b.add_elem_funcidx_segment(2, .Some(1), .Some(1), [f2, f1])
-    // Elem 3 (flag 3): declarative funcref -> [f1]
-    b.add_elem_funcidx_segment(3, .None, .None, [f1])
-    // Elem 4 (flag 4): active table 0 offset 1 -> [ref.null funcref, ref.func f2]
-    b.add_elem_expr_segment(4, .None, .Some(1), .None, [[0xD0, 0x70], [0xD2, f2.to_u8()]])
-    // Elem 5 (flag 5): passive externref -> [global.get 0, ref.null externref]
-    b.add_elem_expr_segment(5, .None, .None, .Some(.ExternRef), [[0x23, 0], [0xD0, 0x6F]])
-    // Elem 6 (flag 6): active table 2 offset 0 -> [global.get 0]
-    b.add_elem_expr_segment(6, .Some(2), .Some(0), .Some(.ExternRef), [[0x23, 0]])
-    // Elem 7 (flag 7): declarative funcref expr -> [ref.func f0, ref.null funcref]
-    b.add_elem_expr_segment(7, .None, .None, .Some(.FuncRef), [[0xD2, f0.to_u8()], [0xD0, 0x70]])
-
-    let f_get0 = b.add_func(t_get_f, [], [0x20, 0, 0x25, 0])
-    let f_get1 = b.add_func(t_get_f, [], [0x20, 0, 0x25, 1])
-    let f_get2 = b.add_func(t_get_e, [], [0x20, 0, 0x25, 2])
-    let f_init_e1 = b.add_func(t_init, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 12, 1, 0])
-    let f_drop_e1 = b.add_func(t_void, [], [0xFC, 13, 1])
-    let f_init_e0 = b.add_func(t_init, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 12, 0, 0])
-    let f_init_e3 = b.add_func(t_init, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 12, 3, 0])
-    let f_init_e5 = b.add_func(t_init, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 12, 5, 2])
-    let f_drop_e5 = b.add_func(t_void, [], [0xFC, 13, 5])
-
-    b.add_export("get0", 0x00, f_get0)
-    b.add_export("get1", 0x00, f_get1)
-    b.add_export("get2", 0x00, f_get2)
-    b.add_export("init_e1", 0x00, f_init_e1)
-    b.add_export("drop_e1", 0x00, f_drop_e1)
-    b.add_export("init_e0", 0x00, f_init_e0)
-    b.add_export("init_e3", 0x00, f_init_e3)
-    b.add_export("init_e5", 0x00, f_init_e5)
-    b.add_export("drop_e5", 0x00, f_drop_e5)
-
-    let imports: Vec<HostImport> = [HostImport.global("env", "eg", ext_g)]
-    let inst = instantiate(mut store, move compile(b.finish())?, move imports)?
-
-    // Active elem segments ran at instantiation
+    let inst = instantiate(mut store, move compile(wb_finish(b))?, [HostImport.global("env", "eg", ext_g)])?
     assert inst.call(mut store, "get0", [.I32(0)])? == [.FuncRef(.Some(f0))]
     assert inst.call(mut store, "get0", [.I32(1)])? == [.FuncRef(.None)]
     assert inst.call(mut store, "get0", [.I32(2)])? == [.FuncRef(.Some(f2))]
@@ -734,47 +190,32 @@ test "ref: table.init, elem.drop, elem flags 0..7, and dropped_elems trap recove
     assert inst.call(mut store, "get1", [.I32(2)])? == [.FuncRef(.Some(f1))]
     assert inst.call(mut store, "get2", [.I32(0)])? == [.ExternRef(.Some(555))]
 
-    // Active (0) and declarative (3) segments are implicitly dropped at instantiation
     assert (try inst.call(mut store, "init_e0", [.I32(0), .I32(0), .I32(1)])) is .Err(.Trap(_))
     assert (try inst.call(mut store, "init_e3", [.I32(0), .I32(0), .I32(1)])) is .Err(.Trap(_))
-    // Zero-len table.init on dropped segment succeeds if d <= table.len() and s == 0
     let _ = inst.call(mut store, "init_e0", [.I32(6), .I32(0), .I32(0)])?
-
-    // Trap recovery: OOB table.init must NOT corrupt inst.dropped_elems for subsequent calls!
     assert (try inst.call(mut store, "init_e1", [.I32(4), .I32(0), .I32(3)])) is .Err(.Trap(_))
     assert (try inst.call(mut store, "init_e1", [.I32(0), .I32(2), .I32(2)])) is .Err(.Trap(_))
 
-    // Valid table.init on passive funcref segment (elem 1 -> table 0[3..6])
     let _ = inst.call(mut store, "init_e1", [.I32(3), .I32(0), .I32(3)])?
     assert inst.call(mut store, "get0", [.I32(3)])? == [.FuncRef(.Some(f0))]
     assert inst.call(mut store, "get0", [.I32(4)])? == [.FuncRef(.Some(f1))]
     assert inst.call(mut store, "get0", [.I32(5)])? == [.FuncRef(.Some(f2))]
 
-    // elem.drop makes subsequent non-zero init trap, and double drop is idempotent
-    let _ = inst.call(mut store, "drop_e1", [])?
-    let _ = inst.call(mut store, "drop_e1", [])?
+    let _ = inst.call(mut store, "drop_e1", [])?; let _ = inst.call(mut store, "drop_e1", [])?
     assert (try inst.call(mut store, "init_e1", [.I32(0), .I32(0), .I32(1)])) is .Err(.Trap(_))
     let _ = inst.call(mut store, "init_e1", [.I32(0), .I32(0), .I32(0)])?
 
-    // Passive externref segment (elem 5 -> table 2[2..4]) + elem.drop
     let _ = inst.call(mut store, "init_e5", [.I32(2), .I32(0), .I32(2)])?
     assert inst.call(mut store, "get2", [.I32(2)])? == [.ExternRef(.Some(555))]
     assert inst.call(mut store, "get2", [.I32(3)])? == [.ExternRef(.None)]
     let _ = inst.call(mut store, "drop_e5", [])?
-    assert (try inst.call(mut store, "init_e5", [.I32(2), .I32(0), .I32(1)])) is .Err(.Trap(_))
+    assert (try inst.call(mut store, "init_e5", [.I32(0), .I32(0), .I32(1)])) is .Err(.Trap(_))
 
-    // Active elem segment OOB at instantiation traps cleanly
-    let bad = RefWasmBuilder.new()
-    bad.add_table(.FuncRef, 1, .Some(1))
-    let tb = bad.add_type([], [])
-    let fb = bad.add_func(tb, [], [])
-    bad.add_elem_funcidx_segment(0, .None, .Some(1), [fb])
-    assert (try instantiate(mut store, move compile(bad.finish())?, [])) is .Err(.Trap(_))
+    let bad = wb_new(); wb_add_table(mut bad, .FuncRef, 1, .Some(1))
+    let tb = wb_add_type(mut bad, [], []); let fb = wb_add_func(mut bad, tb, [], [])
+    wb_add_elem_funcidx_segment(mut bad, 0, .None, .Some(1), [fb])
+    assert (try instantiate(mut store, move compile(wb_finish(bad))?, [])) is .Err(.Trap(_))
 }
-
-// ---------------------------------------------------------------------------
-// 6. Multi-table call_indirect (imported + defined tables, host fn, fuel mode)
-// ---------------------------------------------------------------------------
 
 priv fn ref_host_triple(mut _store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
     let .I32(x) = args[0] else { return .Err(.Host("expected i32")) }
@@ -785,251 +226,126 @@ test "ref: multi-table call_indirect with imported table, host func, ref locals,
     let store = Store.new()
     let imp_tbl = JsTable.new(mut store, JsTableDescriptor { element: .FuncRef, initial: 4, maximum: .Some(8) })?
 
-    let b = RefWasmBuilder.new()
-    let t_u1 = b.add_type([.I32], [.I32])
-    let t_u2 = b.add_type([.I32, .I32], [.I32])
-    let t_void = b.add_type([], [])
+    let b = wb_new()
+    let t_u1 = wb_add_type(mut b, [.I32], [.I32]); let t_u2 = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_void = wb_add_type(mut b, [], []); let t_3 = wb_add_type(mut b, [.I32, .I32, .I32], [.I32])
+    let _ = wb_add_import_func(mut b, "env", "triple", t_u1)
+    wb_add_import_table(mut b, "env", "tbl0", .FuncRef, 2, .Some(8))
+    wb_add_table(mut b, .FuncRef, 3, .Some(6))
 
-    // func 0: imported host function (i32 -> i32)
-    b.add_import_func("env", "triple", t_u1)
-    // table 0: imported funcref table
-    b.add_import_table("env", "tbl0", .FuncRef, 2, .Some(8))
-    // table 1: defined funcref table
-    b.add_table(.FuncRef, 3, .Some(6))
-
-    // func 1 (local 0): x -> x + 10 (with uninitialized funcref local to verify OP_CALL_INDIRECT default init!)
-    let _ = b.add_func(
-        t_u1,
-        [(1, .FuncRef)],
-        [
-            0x20, 0, 0x41, 10, 0x6A, // x + 10
-            0x20, 1, 0xD1, 0x6A,     // + ref.is_null(local 1) == +1 -> x + 11
-        ],
-    )
-    // func 2 (local 1): (a, b) -> a * b
-    let _ = b.add_func(t_u2, [], [0x20, 0, 0x20, 1, 0x6C])
-    // func 3 (local 2): init table 0[0] = ref.func 0 (host!), table 0[1] = ref.func 1
-    let _ = b.add_func(t_void, [], [
-        0x41, 0, 0xD2, 0, 0x26, 0,
-        0x41, 1, 0xD2, 1, 0x26, 0,
-    ])
-    // func 4 (local 3): call_indirect on table 0 with type t_u1
-    let _ = b.add_func(t_u2, [], [0x20, 0, 0x20, 1, 0x11, t_u1.to_u8(), 0x00])
-    // func 5 (local 4): call_indirect on table 1 with type t_u2 (a, b, idx)
-    let t_3_1 = b.add_type([.I32, .I32, .I32], [.I32])
-    let _ = b.add_func(t_3_1, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x11, t_u2.to_u8(), 0x01])
-
-    // Declare func 0 (imported!) & func 1 in declarative elem (flag 3), and put func 2 in table 1[1] via flag 2
-    b.add_elem_funcidx_segment(3, .None, .None, [0, 1])
-    b.add_elem_funcidx_segment(2, .Some(1), .Some(1), [2])
-
-    b.add_export("init", 0x00, 3)
-    b.add_export("call_t0", 0x00, 4)
-    b.add_export("call_t1", 0x00, 5)
+    let _ = wb_add_func(mut b, t_u1, [(1, .FuncRef)], [0x20, 0, 0x41, 10, 0x6A, 0x20, 1, 0xD1, 0x6A])
+    let _ = wb_add_func(mut b, t_u2, [], [0x20, 0, 0x20, 1, 0x6C])
+    let _ = wb_add_exp_func(mut b, "init", t_void, [], [0x41, 0, 0xD2, 0, 0x26, 0, 0x41, 1, 0xD2, 1, 0x26, 0])
+    let _ = wb_add_exp_func(mut b, "call_t0", t_u2, [], [0x20, 0, 0x20, 1, 0x11, t_u1.to_u8(), 0])
+    let _ = wb_add_exp_func(mut b, "call_t1", t_3, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x11, t_u2.to_u8(), 1])
+    wb_add_elem_funcidx_segment(mut b, 3, .None, .None, [0, 1])
+    wb_add_elem_funcidx_segment(mut b, 2, .Some(1), .Some(1), [2])
 
     let imports: Vec<HostImport> = [
         HostImport.func("env", "triple", [.I32], [.I32], ref_host_triple),
         HostImport.table("env", "tbl0", imp_tbl.table_addr),
     ]
-    let inst = instantiate(mut store, move compile(b.finish())?, move imports)?
+    let inst = instantiate(mut store, move compile(wb_finish(b))?, move imports)?
     let _ = inst.call(mut store, "init", [])?
-
-    // Dispatch via table 0 (imported table): slot 0 = host triple, slot 1 = local (x + 11)
     assert inst.call(mut store, "call_t0", [.I32(7), .I32(0)])? == [.I32(21)]
     assert inst.call(mut store, "call_t0", [.I32(7), .I32(1)])? == [.I32(18)]
-
-    // Dispatch via table 1 (second table): slot 1 = mul
     assert inst.call(mut store, "call_t1", [.I32(6), .I32(7), .I32(1)])? == [.I32(42)]
-
-    // Traps: uninitialized slot, OOB slot, type mismatch, host-written out-of-range funcidx
     assert (try inst.call(mut store, "call_t0", [.I32(1), .I32(2)])) is .Err(.Trap(_))
     assert (try inst.call(mut store, "call_t0", [.I32(1), .I32(99)])) is .Err(.Trap(_))
-    imp_tbl.set(mut store, 2, .FuncRef(.Some(2)))? // func 2 has type (i32, i32) -> i32, mismatch for t_u1!
+    imp_tbl.set(mut store, 2, .FuncRef(.Some(2)))?
     assert (try inst.call(mut store, "call_t0", [.I32(1), .I32(2)])) is .Err(.Trap(_))
-    imp_tbl.set(mut store, 3, .FuncRef(.Some(999)))? // out-of-range funcidx must trap, not panic!
+    imp_tbl.set(mut store, 3, .FuncRef(.Some(999)))?
     assert (try inst.call(mut store, "call_t0", [.I32(1), .I32(3)])) is .Err(.Trap(_))
 
-    // Exercise fuel-enabled dispatch loop too (including fuel accounting on trap)
-    store.fuel = 1000
-    store.fuel_enabled = true
+    store.fuel = 1000; store.fuel_enabled = true
     assert inst.call(mut store, "call_t0", [.I32(5), .I32(0)])? == [.I32(15)]
     assert inst.call(mut store, "call_t0", [.I32(5), .I32(1)])? == [.I32(16)]
     assert inst.call(mut store, "call_t1", [.I32(8), .I32(9), .I32(1)])? == [.I32(72)]
-    let fuel_before_trap = store.fuel
+    let fuel_before = store.fuel
     assert (try inst.call(mut store, "call_t0", [.I32(1), .I32(99)])) is .Err(.Trap(_))
-    assert store.fuel < fuel_before_trap
+    assert store.fuel < fuel_before
 }
 
-// ---------------------------------------------------------------------------
-// 7. Comprehensive Wasm 2.0 reference-type & table validation/decode rejections
-// ---------------------------------------------------------------------------
-
 test "ref: validation rejects undeclared ref.func (plain, start-only, import-only, unreachable)" {
-    // 7a. Undeclared local function
-    let b1 = RefWasmBuilder.new()
-    let t_v = b1.add_type([], [])
-    let t_f = b1.add_type([], [.FuncRef])
-    let f0 = b1.add_func(t_v, [], [])
-    let f1 = b1.add_func(t_f, [], [0xD2, f0.to_u8()])
-    b1.add_export("f1", 0x00, f1)
-    ref_assert_validate_err(b1.finish())
+    let b1 = wb_new(); let tv = wb_add_type(mut b1, [], []); let tf = wb_add_type(mut b1, [], [.FuncRef])
+    let f0 = wb_add_func(mut b1, tv, [], []); let _ = wb_add_exp_func(mut b1, "f1", tf, [], [0xD2, f0.to_u8()])
+    assert_validate_err(wb_finish(b1))
 
-    // 7b. Function referenced ONLY by start section is NOT declared for ref.func (Wasm 2.0 spec)
-    let b2 = RefWasmBuilder.new()
-    let t_v2 = b2.add_type([], [])
-    let t_f2 = b2.add_type([], [.FuncRef])
-    let fs = b2.add_func(t_v2, [], [])
-    let fu = b2.add_func(t_f2, [], [0xD2, fs.to_u8()])
-    b2.start = .Some(fs)
-    b2.add_export("fu", 0x00, fu)
-    ref_assert_validate_err(b2.finish())
+    let b2 = wb_new(); let tv2 = wb_add_type(mut b2, [], []); let tf2 = wb_add_type(mut b2, [], [.FuncRef])
+    let fs = wb_add_func(mut b2, tv2, [], []); let _ = wb_add_exp_func(mut b2, "fu", tf2, [], [0xD2, fs.to_u8()])
+    b2.start = .Some(fs); assert_validate_err(wb_finish(b2))
 
-    // 7c. Imported function NOT in elem/global/export is NOT declared for ref.func
-    let b3 = RefWasmBuilder.new()
-    let t_v3 = b3.add_type([], [])
-    let t_f3 = b3.add_type([], [.FuncRef])
-    b3.add_import_func("env", "imp", t_v3)
-    let _ = b3.add_func(t_f3, [], [0xD2, 0])
-    b3.add_export("use", 0x00, 1)
-    ref_assert_validate_err(b3.finish())
+    let b3 = wb_new(); let tv3 = wb_add_type(mut b3, [], []); let tf3 = wb_add_type(mut b3, [], [.FuncRef])
+    let _ = wb_add_import_func(mut b3, "env", "imp", tv3); let _ = wb_add_exp_func(mut b3, "use", tf3, [], [0xD2, 0])
+    assert_validate_err(wb_finish(b3))
 
-    // 7d. Undeclared ref.func inside unreachable code MUST still fail validation
-    let b4 = RefWasmBuilder.new()
-    let t_v4 = b4.add_type([], [])
-    let f_u = b4.add_func(t_v4, [], [])
-    let f_bad = b4.add_func(t_v4, [], [0x00, 0xD2, f_u.to_u8(), 0x1A])
-    b4.add_export("bad", 0x00, f_bad)
-    ref_assert_validate_err(b4.finish())
+    let b4 = wb_new(); let tv4 = wb_add_type(mut b4, [], [])
+    let fu = wb_add_func(mut b4, tv4, [], []); let _ = wb_add_exp_func(mut b4, "bad", tv4, [], [0x00, 0xD2, fu.to_u8(), 0x1A])
+    assert_validate_err(wb_finish(b4))
 
-    // 7e. Out-of-bounds ref.func
-    let b5 = RefWasmBuilder.new()
-    let t_f5 = b5.add_type([], [.FuncRef])
-    let _ = b5.add_func(t_f5, [], [0xD2, 9])
-    ref_assert_validate_err(b5.finish())
+    let b5 = wb_new(); let tf5 = wb_add_type(mut b5, [], [.FuncRef]); let _ = wb_add_func(mut b5, tf5, [], [0xD2, 9])
+    assert_validate_err(wb_finish(b5))
 }
 
 test "ref: validation rejects bad ref.is_null, select, table.*, and elem/global type mismatches" {
-    // ref.is_null on i32
-    let b1 = RefWasmBuilder.new()
-    let ti = b1.add_type([.I32], [.I32])
-    let _ = b1.add_func(ti, [], [0x20, 0, 0xD1])
-    ref_assert_validate_err(b1.finish())
+    let sig_cases: [(Vec<ValType>, Vec<ValType>, Vec<u8>); 6] = [
+        ([.I32], [.I32], [0x20, 0, 0xD1]),
+        ([.FuncRef, .FuncRef, .I32], [.FuncRef], [0x20, 0, 0x20, 1, 0x20, 2, 0x1B]),
+        ([.ExternRef, .ExternRef, .I32], [.ExternRef], [0x20, 0, 0x20, 1, 0x20, 2, 0x1B]),
+        ([.I32, .I32, .I32], [.I32], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x00]),
+        ([.I32, .I32, .I32], [.I32], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x02, 0x7F, 0x7F]),
+        ([.ExternRef, .ExternRef, .I32], [.FuncRef], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x70]),
+    ]
+    for (ps, rs, body) in sig_cases {
+        let b = wb_new(); let t = wb_add_type(mut b, ps.view_of(), rs.view_of())
+        let _ = wb_add_func(mut b, t, [], body.view_of()); assert_validate_err(wb_finish(b))
+    }
+    let tbl_cases: [(ValType, Vec<ValType>, Vec<ValType>, Vec<u8>); 4] = [
+        (.FuncRef, [.I32, .ExternRef], [], [0x20, 0, 0x20, 1, 0x26, 0]),
+        (.ExternRef, [.FuncRef, .I32], [.I32], [0x20, 0, 0x20, 1, 0xFC, 15, 0]),
+        (.ExternRef, [.I32, .FuncRef, .I32], [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 17, 0]),
+        (.ExternRef, [], [], [0x41, 0, 0x11, 0, 0]),
+    ]
+    for (tty, ps, rs, body) in tbl_cases {
+        let b = wb_new(); wb_add_table(mut b, tty, 1, .None)
+        let t = wb_add_type(mut b, ps.view_of(), rs.view_of()); let _ = wb_add_func(mut b, t, [], body.view_of())
+        assert_validate_err(wb_finish(b))
+    }
 
-    // Untyped select (0x1B) on funcref and externref
-    let b2 = RefWasmBuilder.new()
-    let tf = b2.add_type([.FuncRef, .FuncRef, .I32], [.FuncRef])
-    let _ = b2.add_func(tf, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1B])
-    ref_assert_validate_err(b2.finish())
+    let b10 = wb_new(); wb_add_table(mut b10, .FuncRef, 2, .None); wb_add_table(mut b10, .ExternRef, 2, .None)
+    let t10 = wb_add_type(mut b10, [], []); let _ = wb_add_func(mut b10, t10, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 14, 0, 1])
+    assert_validate_err(wb_finish(b10))
 
-    let b3 = RefWasmBuilder.new()
-    let te = b3.add_type([.ExternRef, .ExternRef, .I32], [.ExternRef])
-    let _ = b3.add_func(te, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1B])
-    ref_assert_validate_err(b3.finish())
+    let b11 = wb_new(); wb_add_table(mut b11, .ExternRef, 2, .None); let t11 = wb_add_type(mut b11, [], [])
+    let f11 = wb_add_func(mut b11, t11, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 12, 0, 0])
+    wb_add_elem_funcidx_segment(mut b11, 1, .None, .None, [f11]); assert_validate_err(wb_finish(b11))
 
-    // Typed select (0x1C) with arity 0 or arity 2 or mismatched operand type
-    let b4 = RefWasmBuilder.new()
-    let ts0 = b4.add_type([.I32, .I32, .I32], [.I32])
-    let _ = b4.add_func(ts0, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x00])
-    ref_assert_validate_err(b4.finish())
+    let b12 = wb_new(); wb_add_table(mut b12, .FuncRef, 2, .None); let t12 = wb_add_type(mut b12, [], [])
+    let _ = wb_add_func(mut b12, t12, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 12, 0, 0])
+    wb_add_elem_expr_segment(mut b12, 5, .None, .None, .Some(.ExternRef), [[0xD0, 0x6F]]); assert_validate_err(wb_finish(b12))
 
-    let b5 = RefWasmBuilder.new()
-    let ts2 = b5.add_type([.I32, .I32, .I32], [.I32])
-    let _ = b5.add_func(ts2, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x02, 0x7F, 0x7F])
-    ref_assert_validate_err(b5.finish())
+    let b14 = wb_new(); wb_add_table(mut b14, .FuncRef, 2, .None)
+    wb_add_elem_expr_segment(mut b14, 6, .Some(0), .Some(0), .Some(.ExternRef), [[0xD0, 0x6F]]); assert_validate_err(wb_finish(b14))
 
-    let b6 = RefWasmBuilder.new()
-    let tsm = b6.add_type([.ExternRef, .ExternRef, .I32], [.FuncRef])
-    let _ = b6.add_func(tsm, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x1C, 0x01, 0x70])
-    ref_assert_validate_err(b6.finish())
+    let b15 = wb_new()
+    wb_add_elem_expr_segment(mut b15, 5, .None, .None, .Some(.FuncRef), [[0xD0, 0x6F]]); assert_validate_err(wb_finish(b15))
 
-    // table.set / table.grow / table.fill wrong ref type
-    let b7 = RefWasmBuilder.new()
-    b7.add_table(.FuncRef, 1, .None)
-    let t_se = b7.add_type([.I32, .ExternRef], [])
-    let _ = b7.add_func(t_se, [], [0x20, 0, 0x20, 1, 0x26, 0])
-    ref_assert_validate_err(b7.finish())
-
-    let b8 = RefWasmBuilder.new()
-    b8.add_table(.ExternRef, 1, .None)
-    let t_gf = b8.add_type([.FuncRef, .I32], [.I32])
-    let _ = b8.add_func(t_gf, [], [0x20, 0, 0x20, 1, 0xFC, 15, 0])
-    ref_assert_validate_err(b8.finish())
-
-    let b9 = RefWasmBuilder.new()
-    b9.add_table(.ExternRef, 1, .None)
-    let t_ff = b9.add_type([.I32, .FuncRef, .I32], [])
-    let _ = b9.add_func(t_ff, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 17, 0])
-    ref_assert_validate_err(b9.finish())
-
-    // table.copy mismatched table element types (funcref <-> externref)
-    let b10 = RefWasmBuilder.new()
-    b10.add_table(.FuncRef, 2, .None)
-    b10.add_table(.ExternRef, 2, .None)
-    let t_cp = b10.add_type([], [])
-    let _ = b10.add_func(t_cp, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 14, 0, 1])
-    ref_assert_validate_err(b10.finish())
-
-    // table.init mismatched table & elem segment types (externref table + funcref elem)
-    let b11 = RefWasmBuilder.new()
-    b11.add_table(.ExternRef, 2, .None)
-    let t_v11 = b11.add_type([], [])
-    let f11 = b11.add_func(t_v11, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 12, 0, 0])
-    b11.add_elem_funcidx_segment(1, .None, .None, [f11])
-    ref_assert_validate_err(b11.finish())
-
-    // table.init mismatched (funcref table + externref elem)
-    let b12 = RefWasmBuilder.new()
-    b12.add_table(.FuncRef, 2, .None)
-    let t_v12 = b12.add_type([], [])
-    let _ = b12.add_func(t_v12, [], [0x41, 0, 0x41, 0, 0x41, 1, 0xFC, 12, 0, 0])
-    b12.add_elem_expr_segment(5, .None, .None, .Some(.ExternRef), [[0xD0, 0x6F]])
-    ref_assert_validate_err(b12.finish())
-
-    // call_indirect on externref table
-    let b13 = RefWasmBuilder.new()
-    b13.add_table(.ExternRef, 1, .None)
-    let t_v13 = b13.add_type([], [])
-    let _ = b13.add_func(t_v13, [], [0x41, 0, 0x11, t_v13.to_u8(), 0x00])
-    ref_assert_validate_err(b13.finish())
-
-    // Active elem segment type mismatch (externref elem -> funcref table)
-    let b14 = RefWasmBuilder.new()
-    b14.add_table(.FuncRef, 2, .None)
-    b14.add_elem_expr_segment(6, .Some(0), .Some(0), .Some(.ExternRef), [[0xD0, 0x6F]])
-    ref_assert_validate_err(b14.finish())
-
-    // Elem item init expr type mismatch (ref.null externref in funcref elem)
-    let b15 = RefWasmBuilder.new()
-    b15.add_elem_expr_segment(5, .None, .None, .Some(.FuncRef), [[0xD0, 0x6F]])
-    ref_assert_validate_err(b15.finish())
-
-    // Decode errors: ref.null with non-reftype (0x7F), invalid elem flag 8, invalid elemkind 0x01
-    let bd1 = RefWasmBuilder.new()
-    let td1 = bd1.add_type([], [.I32])
-    let _ = bd1.add_func(td1, [], [0xD0, 0x7F])
-    ref_assert_decode_err(bd1.finish())
-
-    let bd2 = RefWasmBuilder.new()
-    bd2.add_elem_raw([0x08, 0x00])
-    ref_assert_decode_err(bd2.finish())
-
-    let bd3 = RefWasmBuilder.new()
-    bd3.add_elem_raw([0x01, 0x01, 0x00])
-    ref_assert_decode_err(bd3.finish())
+    let bd1 = wb_new(); let td1 = wb_add_type(mut bd1, [], [.I32]); let _ = wb_add_func(mut bd1, td1, [], [0xD0, 0x7F])
+    assert_decode_err(wb_finish(bd1))
+    let bad_elems: [Vec<u8>; 2] = [[0x08, 0x00], [0x01, 0x01, 0x00]]
+    for bad_elem in bad_elems {
+        let bd = wb_new(); wb_add_elem_raw(mut bd, bad_elem.view_of()); assert_decode_err(wb_finish(bd))
+    }
 }
-
-// ---------------------------------------------------------------------------
-// 8. Property-based test: random table operations match pure reference model
-// ---------------------------------------------------------------------------
 
 priv fn ref_model_copy(mut tbl: Vec<u64>, d: u64, s: u64, n: u64) {
     let snap: Vec<u64> = Vec.with_capacity(n)
-    for k in 0..n {
-        snap.push(tbl[s + k])
-    }
-    for k in 0..n {
-        tbl[d + k] = snap[k]
-    }
+    for k in 0..n { snap.push(tbl[s + k]) }
+    for k in 0..n { tbl[d + k] = snap[k] }
+}
+
+priv fn ref_push_val(mut body: Vec<u8>, mut t: std.Tape) -> u64 {
+    if t.bool() { push_bytes(mut body, [0x23, 0]); 777u64 } else { push_bytes(mut body, [0xD0, 0x6F]); REF_NULL }
 }
 
 @tag("pbt")
@@ -1040,120 +356,62 @@ test "pbt ref: random table.set/grow/fill/copy/init/drop match reference model" 
     let model: Vec<u64> = Vec.filled(init_sz.to_u64(), REF_NULL)
     let elem_vals: [u64; 4] = [REF_NULL, 777u64, REF_NULL, 777u64]
     let elem_dropped = false
-
     let body: Vec<u8> = []
-    let steps = t.uint_span(3, 10)
-    for _ in 0..steps {
+
+    for _ in 0..t.uint_span(3, 10) {
         let op = t.pick(5)
         let cur_len = model.len().to_u32()
         if op == 0 && cur_len > 0 {
-            // table.set 0 (idx, val)
             let idx = t.pick(cur_len.to_u64()).to_u32()
-            ref_push_i32_const(mut body, idx.cast_signed())
-            if t.bool() {
-                body.push(0x23); body.push(0) // global.get 0 (= Some(777))
-                model[idx.to_u64()] = 777u64
-            } else {
-                body.push(0xD0); body.push(0x6F) // ref.null externref
-                model[idx.to_u64()] = REF_NULL
-            }
-            body.push(0x26); body.push(0)
+            push_i32_const(mut body, idx.cast_signed())
+            model[idx.to_u64()] = ref_push_val(mut body, mut t)
+            push_bytes(mut body, [0x26, 0])
         } else if op == 1 {
-            // table.grow 0 (init, delta)
             let delta = t.uint_span(0, 4).to_u32()
-            let init_v = if t.bool() {
-                body.push(0x23); body.push(0)
-                777u64
-            } else {
-                body.push(0xD0); body.push(0x6F)
-                REF_NULL
-            }
-            ref_push_i32_const(mut body, delta.cast_signed())
-            body.push(0xFC); body.push(15); body.push(0)
-            body.push(0x1A) // drop prev size
-            if cur_len + delta <= max_sz {
-                for _ in 0..delta.to_u64() {
-                    model.push(init_v)
-                }
-            }
+            let init_v = ref_push_val(mut body, mut t)
+            push_i32_const(mut body, delta.cast_signed()); push_bytes(mut body, [0xFC, 15, 0, 0x1A])
+            if cur_len + delta <= max_sz { for _ in 0..delta.to_u64() { model.push(init_v) } }
         } else if op == 2 && cur_len > 0 {
-            // table.fill 0 (d, val, n)
-            let d = t.pick(cur_len.to_u64()).to_u32()
-            let n = t.pick((cur_len - d + 1).to_u64()).to_u32()
-            ref_push_i32_const(mut body, d.cast_signed())
-            let fill_v = if t.bool() {
-                body.push(0x23); body.push(0)
-                777u64
-            } else {
-                body.push(0xD0); body.push(0x6F)
-                REF_NULL
-            }
-            ref_push_i32_const(mut body, n.cast_signed())
-            body.push(0xFC); body.push(17); body.push(0)
-            for k in 0..n.to_u64() {
-                model[d.to_u64() + k] = fill_v
-            }
+            let d = t.pick(cur_len.to_u64()).to_u32(); let n = t.pick((cur_len - d + 1).to_u64()).to_u32()
+            push_i32_const(mut body, d.cast_signed())
+            let fill_v = ref_push_val(mut body, mut t)
+            push_i32_const(mut body, n.cast_signed()); push_bytes(mut body, [0xFC, 17, 0])
+            for k in 0..n.to_u64() { model[d.to_u64() + k] = fill_v }
         } else if op == 3 && cur_len > 0 {
-            // table.copy 0 0 (d, s, n) — exercises arbitrary overlapping ranges!
-            let d = t.pick(cur_len.to_u64()).to_u32()
-            let s = t.pick(cur_len.to_u64()).to_u32()
+            let d = t.pick(cur_len.to_u64()).to_u32(); let s = t.pick(cur_len.to_u64()).to_u32()
             let max_n = if cur_len - d < cur_len - s { cur_len - d } else { cur_len - s }
             let n = t.pick((max_n + 1).to_u64()).to_u32()
-            ref_push_i32_const(mut body, d.cast_signed())
-            ref_push_i32_const(mut body, s.cast_signed())
-            ref_push_i32_const(mut body, n.cast_signed())
-            body.push(0xFC); body.push(14); body.push(0); body.push(0)
+            push_i32_const(mut body, d.cast_signed()); push_i32_const(mut body, s.cast_signed()); push_i32_const(mut body, n.cast_signed())
+            push_bytes(mut body, [0xFC, 14, 0, 0])
             ref_model_copy(mut model, d.to_u64(), s.to_u64(), n.to_u64())
         } else if !elem_dropped && cur_len > 0 {
             if t.bool() {
-                // table.init 0 0 (d, s, n)
-                let d = t.pick(cur_len.to_u64()).to_u32()
-                let s = t.pick(4).to_u32()
-                let rem_t = cur_len - d
-                let rem_e = 4u32 - s
-                let max_n = if rem_t < rem_e { rem_t } else { rem_e }
+                let d = t.pick(cur_len.to_u64()).to_u32(); let s = t.pick(4).to_u32()
+                let max_n = if cur_len - d < 4u32 - s { cur_len - d } else { 4u32 - s }
                 let n = t.pick((max_n + 1).to_u64()).to_u32()
-                ref_push_i32_const(mut body, d.cast_signed())
-                ref_push_i32_const(mut body, s.cast_signed())
-                ref_push_i32_const(mut body, n.cast_signed())
-                body.push(0xFC); body.push(12); body.push(0); body.push(0)
-                for k in 0..n.to_u64() {
-                    model[d.to_u64() + k] = elem_vals[s.to_u64() + k]
-                }
+                push_i32_const(mut body, d.cast_signed()); push_i32_const(mut body, s.cast_signed()); push_i32_const(mut body, n.cast_signed())
+                push_bytes(mut body, [0xFC, 12, 0, 0])
+                for k in 0..n.to_u64() { model[d.to_u64() + k] = elem_vals[s.to_u64() + k] }
             } else {
-                // elem.drop 0
-                body.push(0xFC); body.push(13); body.push(0)
-                elem_dropped = true
+                push_bytes(mut body, [0xFC, 13, 0]); elem_dropped = true
             }
         }
     }
-    // Return final table.size 0
-    body.push(0xFC); body.push(16); body.push(0)
+    push_bytes(mut body, [0xFC, 16, 0])
 
-    let b = RefWasmBuilder.new()
-    b.add_import_global("env", "eg", .ExternRef, false)
-    b.add_table(.ExternRef, init_sz, .Some(max_sz))
-    b.add_elem_expr_segment(
-        5,
-        .None,
-        .None,
-        .Some(.ExternRef),
-        [[0xD0, 0x6F], [0x23, 0], [0xD0, 0x6F], [0x23, 0]],
-    )
-    let t_run = b.add_type([], [.I32])
-    let t_get = b.add_type([.I32], [.ExternRef])
-    let f_run = b.add_func(t_run, [], body)
-    let f_get = b.add_func(t_get, [], [0x20, 0, 0x25, 0])
-    b.add_export("run", 0x00, f_run)
-    b.add_export("get", 0x00, f_get)
+    let b = wb_new()
+    wb_add_import_global(mut b, "env", "eg", .ExternRef, false)
+    wb_add_table(mut b, .ExternRef, init_sz, .Some(max_sz))
+    wb_add_elem_expr_segment(mut b, 5, .None, .None, .Some(.ExternRef), [[0xD0, 0x6F], [0x23, 0], [0xD0, 0x6F], [0x23, 0]])
+    let t_run = wb_add_type(mut b, [], [.I32]); let t_get = wb_add_type(mut b, [.I32], [.ExternRef])
+    let _ = wb_add_exp_func(mut b, "run", t_run, [], body.view_of())
+    let _ = wb_add_exp_func(mut b, "get", t_get, [], [0x20, 0, 0x25, 0])
 
-    let bytes = b.finish()
     let store = Store.new()
     let eg = store.add_global(Global.new(GlobalType { val_type: .ExternRef, mutable: false }, .ExternRef(.Some(777))))
-    let inst = instantiate(mut store, move compile(bytes)?, [HostImport.global("env", "eg", eg)])?
+    let inst = instantiate(mut store, move compile(wb_finish(b))?, [HostImport.global("env", "eg", eg)])?
     assert inst.call(mut store, "run", [])? == [.I32(model.len().to_u32().cast_signed())]
     for i in 0..model.len() {
-        let want = Val.from_raw_scalar(.ExternRef, model[i])
-        assert inst.call(mut store, "get", [.I32(i.to_u32().cast_signed())])? == [want]
+        assert inst.call(mut store, "get", [.I32(i.to_u32().cast_signed())])? == [Val.from_raw_scalar(.ExternRef, model[i])]
     }
 }
