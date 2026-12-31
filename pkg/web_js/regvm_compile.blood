@@ -121,751 +121,83 @@ priv fn RegLowerer.const_smi(l: RegLowerer, ci: u32) -> Option<i32> {
     }
 }
 
-priv fn record_jump_target_sp(mut target_sp: Vec<i32>, cur_pc: u64, tgt: u32, sp_i: i32) -> bool {
-    let tu = tgt.to_u64()
-    if tu <= cur_pc {
-        target_sp[tu] == sp_i
-    } else {
-        if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i {
-            return false
-        }
-        target_sp[tu] = sp_i
-        true
-    }
+priv fn RegLowerer.emit_push(mut l: RegLowerer, dst: u16, op: RegOp) {
+    let _ = l.emit(op)
+    l.vstack.push(.Reg(dst))
 }
 
-priv fn lower_cold_jump_try_op(
-    mut l: RegLowerer,
-    op: Op,
-    pc: u64,
-    mut target_sp: Vec<i32>,
-    mut reachable: bool,
-) -> Option<bool> {
-    match op {
-        .PushTry(tgt) | .PushFinally(tgt) => {
-            if !l.flush_vstack() { return .None }
-            let cur_sp = l.vstack.len()
-            let catch_reg = l.temp_reg(cur_sp)?
-            if !record_jump_target_sp(mut target_sp, pc, tgt, (cur_sp + 1).to_i32()) { return .None }
-            let is_fin = op is .PushFinally(_)
-            let jidx = l.emit(.PushTryR(0u32, catch_reg, is_fin))
-            l.jump_patches.push((jidx, tgt))
-            .Some(true)
-        }
-        .PopTry => {
-            let _ = l.emit(.PopTryR)
-            .Some(true)
-        }
-        .Throw => {
-            let .Some(tv) = l.vstack.try_pop() else { return .None }
-            let tr = l.materialize(tv, l.vstack.len())?
-            let _ = l.emit(.ThrowR(tr))
-            l.vstack.clear()
-            reachable = false
-            .Some(true)
-        }
-        .JumpIfNullish(tgt) => {
-            if l.vstack.is_empty() || !l.flush_vstack() { return .None }
-            let top_i = l.vstack.len() - 1
-            let top_r = l.temp_reg(top_i)?
-            if !record_jump_target_sp(mut target_sp, pc, tgt, top_i.to_i32()) { return .None }
-            let jidx = l.emit(.JumpIfNullishR(top_r, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            .Some(true)
-        }
-        .JumpIfNullishPop2(tgt) => {
-            if l.vstack.len() < 2 || !l.flush_vstack() { return .None }
-            let top_i = l.vstack.len() - 1
-            let top_r = l.temp_reg(top_i)?
-            if !record_jump_target_sp(mut target_sp, pc, tgt, (l.vstack.len() - 2).to_i32()) { return .None }
-            let jidx = l.emit(.JumpIfNullishR(top_r, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            .Some(true)
-        }
-        .JumpIfNotNullishKeep(tgt) => {
-            if l.vstack.is_empty() || !l.flush_vstack() { return .None }
-            let top_i = l.vstack.len() - 1
-            let top_r = l.temp_reg(top_i)?
-            if !record_jump_target_sp(mut target_sp, pc, tgt, l.vstack.len().to_i32()) { return .None }
-            let jidx = l.emit(.JumpIfNotNullishR(top_r, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            let _ = l.vstack.try_pop()
-            .Some(true)
-        }
-        .IterNextOrJump(tgt) => {
-            if l.vstack.is_empty() || !l.flush_vstack() { return .None }
-            let cur_sp = l.vstack.len()
-            let w_r = l.temp_reg(cur_sp - 1)?
-            let dst = l.temp_reg(cur_sp)?
-            if !record_jump_target_sp(mut target_sp, pc, tgt, cur_sp.to_i32()) { return .None }
-            let jidx = l.emit(.IterNextOrJumpR(dst, w_r, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .DeleteSuper => {
-            let _ = l.emit(.DeleteSuperR)
-            l.vstack.clear()
-            reachable = false
-            .Some(true)
-        }
-        .ThrowInvalidLhs => {
-            let _ = l.emit(.ThrowInvalidLhs)
-            l.vstack.clear()
-            reachable = false
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.emit_jump(mut l: RegLowerer, op: RegOp, tgt: u32) {
+    let jidx = l.emit(op)
+    l.jump_patches.push((jidx, tgt))
 }
 
-priv fn lower_cold_arith_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .Pow | .InstanceOf | .In => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let rop: RegOp = match op {
-                .Pow => .PowRR(dst, lr, rr)
-                .InstanceOf => .InstanceOfRR(dst, lr, rr)
-                _ => .InRR(dst, lr, rr)
-            }
-            let _ = l.emit(rop)
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .ToPropKey | .ToString | .ToNumeric | .Inc | .Dec => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let sr = l.materialize(sv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let rop: RegOp = match op {
-                .ToPropKey => .ToPropKeyR(dst, sr)
-                .ToString => .ToStringR(dst, sr)
-                .ToNumeric => .ToNumericR(dst, sr)
-                .Inc => .StepNumR(dst, sr, true)
-                _ => .StepNumR(dst, sr, false)
-            }
-            let _ = l.emit(rop)
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .CheckIndexBase => {
-            if l.vstack.len() < 2 { return .None }
-            let bi = l.vstack.len() - 2
-            let br = l.materialize(l.vstack[bi], bi)?
-            l.vstack[bi] = .Reg(br)
-            let _ = l.emit(.CheckIndexBaseR(br))
-            .Some(true)
-        }
-        .RequireObj => {
-            if l.vstack.is_empty() { return .None }
-            let ti = l.vstack.len() - 1
-            let tr = l.materialize(l.vstack[ti], ti)?
-            l.vstack[ti] = .Reg(tr)
-            let _ = l.emit(.RequireObjR(tr))
-            .Some(true)
-        }
-        .UpdateVar(ni, is_inc, is_prefix) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.UpdateVarR(dst, ni.to_u16(), is_inc, is_prefix))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .UpdateVarDiscard(ni, is_inc) => {
-            let _ = l.emit(.UpdateVarDiscardR(ni.to_u16(), is_inc))
-            .Some(true)
-        }
-        .PostIncProp(ni) | .PostDecProp(ni) => {
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let or = l.materialize(ov, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.PostUpdatePropR(dst, or, ni.to_u16(), op is .PostIncProp(_)))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .PostIncIndex | .PostDecIndex => {
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let or = l.materialize(ov, base_d)?
-            let kr = l.materialize(kv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.PostUpdateIndexR(dst, or, kr, op is .PostIncIndex))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.pop_reg(mut l: RegLowerer) -> Option<u16> {
+    let .Some(v) = l.vstack.try_pop() else { return .None }
+    l.materialize(v, l.vstack.len())
 }
 
-priv fn lower_cold_scope_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .PushVarEnv => {
-            let _ = l.emit(.PushVarEnvR)
-            .Some(true)
-        }
-        .PushSimpleCatchEnv => {
-            let _ = l.emit(.PushSimpleCatchEnvR)
-            .Some(true)
-        }
-        .AnnexBHoistFn(ni) => {
-            let _ = l.emit(.AnnexBHoistFnR(ni.to_u16()))
-            .Some(true)
-        }
-        .AnnexBUpdateFn(ni) => {
-            let _ = l.emit(.AnnexBUpdateFnR(ni.to_u16()))
-            .Some(true)
-        }
-        .LoadCallIdent(ni) => {
-            let base_d = l.vstack.len()
-            let recv_dst = l.temp_reg(base_d)?
-            let fn_dst = l.temp_reg(base_d + 1)?
-            let _ = l.emit(.LoadCallIdentR(recv_dst, fn_dst, ni.to_u16()))
-            l.vstack.push(.Reg(recv_dst))
-            l.vstack.push(.Reg(fn_dst))
-            .Some(true)
-        }
-        .TypeOfVar(ni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.TypeOfVarR(dst, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .DeleteProp(ni) => {
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let or = l.materialize(ov, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.DeletePropR(dst, or, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .DeleteIndex => {
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let or = l.materialize(ov, base_d)?
-            let kr = l.materialize(kv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.DeleteIndexR(dst, or, kr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .DeleteVar(ni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.DeleteVarR(dst, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .ResolveWithRef(ni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.ResolveWithRefR(dst, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .GetWithRef(ni) => {
-            if l.vstack.is_empty() { return .None }
-            let ri = l.vstack.len() - 1
-            let rr = l.materialize(l.vstack[ri], ri)?
-            l.vstack[ri] = .Reg(rr)
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetWithRefR(dst, rr, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .PutWithRef(ni) => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let rr = l.materialize(rv, base_d)?
-            let vr = l.materialize(vv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.PutWithRefR(dst, rr, vr, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .PostUpdateWithRef(ni, is_inc) => {
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let rr = l.materialize(rv, base_d)?
-            let or = l.materialize(ov, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.PostUpdateWithRefR(dst, rr, or, ni.to_u16(), is_inc))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.pop1(mut l: RegLowerer) -> Option<(u16, u16)> {
+    let .Some(v) = l.vstack.try_pop() else { return .None }
+    let d = l.vstack.len()
+    let r = l.materialize(v, d)?
+    let dst = l.temp_reg(d)?
+    .Some((dst, r))
 }
 
-priv fn lower_cold_literal_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .DefineGetterInit(ni) | .DefineSetterInit(ni) => {
-            let .Some(fv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let oi = l.vstack.len() - 1
-            let or = l.materialize(l.vstack[oi], oi)?
-            l.vstack[oi] = .Reg(or)
-            let fr = l.materialize(fv, l.vstack.len())?
-            let _ = l.emit(.DefineAccessorInitR(or, fr, ni.to_u16(), op is .DefineSetterInit(_)))
-            .Some(true)
-        }
-        .DefineGetterComputed | .DefineSetterComputed | .SetIndexInit => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let oi = l.vstack.len() - 1
-            let or = l.materialize(l.vstack[oi], oi)?
-            l.vstack[oi] = .Reg(or)
-            let kr = l.materialize(kv, oi + 1)?
-            let vr = l.materialize(vv, oi + 2)?
-            let rop: RegOp = match op {
-                .SetIndexInit => .SetIndexInitR(or, kr, vr)
-                .DefineGetterComputed => .DefineAccessorComputedR(or, kr, vr, false)
-                _ => .DefineAccessorComputedR(or, kr, vr, true)
-            }
-            let _ = l.emit(rop)
-            .Some(true)
-        }
-        .ObjectSpread | .ArrayPush | .ArraySpread => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let oi = l.vstack.len() - 1
-            let or = l.materialize(l.vstack[oi], oi)?
-            l.vstack[oi] = .Reg(or)
-            let sr = l.materialize(sv, l.vstack.len())?
-            let rop: RegOp = match op {
-                .ObjectSpread => .ObjectSpreadR(or, sr)
-                .ArrayPush => .ArrayPushR(or, sr)
-                _ => .ArraySpreadR(or, sr)
-            }
-            let _ = l.emit(rop)
-            .Some(true)
-        }
-        .ObjectRest(excl_cnt) => {
-            if excl_cnt >= 65530 { return .None }
-            let excl_base = l.materialize_args(excl_cnt.to_u64())?
-            let .Some(src_v) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let src_r = l.materialize(src_v, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.ObjectRestR(dst, src_r, excl_base, excl_cnt.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .ArraySliceFrom => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let .Some(av) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let ar = l.materialize(av, base_d)?
-            let sr = l.materialize(sv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.ArraySliceFromR(dst, ar, sr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .ToIterable => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let sr = l.materialize(sv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.ToIterableR(dst, sr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.pop2_ri(mut l: RegLowerer) -> Option<(u16, u16, VSlot)> {
+    let .Some(rv) = l.vstack.try_pop() else { return .None }
+    let .Some(lv) = l.vstack.try_pop() else { return .None }
+    let d = l.vstack.len()
+    let dst = l.temp_reg(d)?
+    let lr = l.materialize(lv, d)?
+    .Some((dst, lr, rv))
 }
 
-priv fn lower_cold_spread_class_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .BeginArgs => {
-            let _ = l.emit(.BeginArgsR)
-            .Some(true)
-        }
-        .PushArg | .SpreadArg => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let vr = l.materialize(vv, l.vstack.len())?
-            let _ = l.emit(if op is .PushArg { .PushArgR(vr) } else { .SpreadArgR(vr) })
-            .Some(true)
-        }
-        .CallSpread | .ConstructSpread => {
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let cr = l.materialize(cv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(if op is .CallSpread { .CallSpreadR(dst, cr) } else { .ConstructSpreadR(dst, cr) })
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .CallMethodSpread(ni) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let rr = l.materialize(rv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.CallMethodSpreadR(dst, rr, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .CallBoundSpread => {
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let rr = l.materialize(rv, base_d)?
-            let cr = l.materialize(cv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.CallBoundSpreadR(dst, rr, cr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .ApplyClassDecorator(ni) => {
-            let .Some(dv) = l.vstack.try_pop() else { return .None }
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let cr = l.materialize(cv, base_d)?
-            let dr = l.materialize(dv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.ApplyClassDecoratorR(dst, cr, dr, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SetFieldInitChunk(cid_u) | .RunStaticFields(cid_u) => {
-            if l.vstack.is_empty() { return .None }
-            let ci = l.vstack.len() - 1
-            let cr = l.materialize(l.vstack[ci], ci)?
-            l.vstack[ci] = .Reg(cr)
-            let _ = l.emit(if op is .SetFieldInitChunk(_) { .SetFieldInitChunkR(cr, cid_u) } else { .RunStaticFieldsR(cr, cid_u) })
-            .Some(true)
-        }
-        .DefineClassGetter(ni, is_st) | .DefineClassSetter(ni, is_st) => {
-            let .Some(fv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let ci = l.vstack.len() - 1
-            let cr = l.materialize(l.vstack[ci], ci)?
-            l.vstack[ci] = .Reg(cr)
-            let fr = l.materialize(fv, l.vstack.len())?
-            let _ = l.emit(.DefineClassAccessorR(cr, fr, ni.to_u16(), is_st, op is .DefineClassSetter(_, _)))
-            .Some(true)
-        }
-        .DefineClassMethodComputed(is_st)
-        | .DefineClassGetterComputed(is_st)
-        | .DefineClassSetterComputed(is_st) => {
-            let .Some(fv) = l.vstack.try_pop() else { return .None }
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let ci = l.vstack.len() - 1
-            let cr = l.materialize(l.vstack[ci], ci)?
-            l.vstack[ci] = .Reg(cr)
-            let kr = l.materialize(kv, ci + 1)?
-            let fr = l.materialize(fv, ci + 2)?
-            let kind: u8 = match op {
-                .DefineClassMethodComputed(_) => 0u8
-                .DefineClassGetterComputed(_) => 1u8
-                _ => 2u8
-            }
-            let _ = l.emit(.DefineClassComputedR(cr, kr, fr, is_st, kind))
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.pop2(mut l: RegLowerer) -> Option<(u16, u16, u16)> {
+    let .Some(rv) = l.vstack.try_pop() else { return .None }
+    let .Some(lv) = l.vstack.try_pop() else { return .None }
+    let d = l.vstack.len()
+    let lr = l.materialize(lv, d)?
+    let rr = l.materialize(rv, d + 1)?
+    let dst = l.temp_reg(d)?
+    .Some((dst, lr, rr))
 }
 
-priv fn lower_cold_super_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .SuperCall(argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperCallR(dst, arg_base, argc.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperCallSpread => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperCallSpreadR(dst))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperGetProp(ni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperGetPropR(dst, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperGetIndex => {
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let kr = l.materialize(kv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.SuperGetIndexR(dst, kr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperSetProp(ni) => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let vr = l.materialize(vv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.SuperSetPropR(dst, vr, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperSetIndex => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let kr = l.materialize(kv, base_d)?
-            let vr = l.materialize(vv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.SuperSetIndexR(dst, kr, vr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperGetBase => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperGetBaseR(dst))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperGetIndexWithBase => {
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let .Some(bv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let br = l.materialize(bv, base_d)?
-            let kr = l.materialize(kv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.SuperGetIndexWithBaseR(dst, br, kr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperSetIndexWithBase => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let .Some(bv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let br = l.materialize(bv, base_d)?
-            let kr = l.materialize(kv, base_d + 1)?
-            let vr = l.materialize(vv, base_d + 2)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.SuperSetIndexWithBaseR(dst, br, kr, vr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperCheckThis => {
-            let _ = l.emit(.SuperCheckThisR)
-            .Some(true)
-        }
-        .SuperCallMethod(ni, argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperCallMethodR(dst, ni.to_u16(), arg_base, argc.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .SuperCallMethodSpread(ni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.SuperCallMethodSpreadR(dst, ni.to_u16()))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.pop3(mut l: RegLowerer) -> Option<(u16, u16, u16, u16)> {
+    let .Some(cv) = l.vstack.try_pop() else { return .None }
+    let .Some(bv) = l.vstack.try_pop() else { return .None }
+    let .Some(av) = l.vstack.try_pop() else { return .None }
+    let d = l.vstack.len()
+    let ra = l.materialize(av, d)?
+    let rb = l.materialize(bv, d + 1)?
+    let rc = l.materialize(cv, d + 2)?
+    let dst = l.temp_reg(d)?
+    .Some((dst, ra, rb, rc))
 }
 
-priv fn lower_cold_iter_erm_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .EnumKeys | .GetIterator | .IterStep | .IterRest => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let sr = l.materialize(sv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            let rop: RegOp = match op {
-                .EnumKeys => .EnumKeysR(dst, sr)
-                .GetIterator => .GetIteratorR(dst, sr)
-                .IterStep => .IterStepR(dst, sr)
-                _ => .IterRestR(dst, sr)
-            }
-            let _ = l.emit(rop)
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .EnumKeyAlive => {
-            let .Some(kv) = l.vstack.try_pop() else { return .None }
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let sr = l.materialize(sv, base_d)?
-            let kr = l.materialize(kv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            let _ = l.emit(.EnumKeyAliveR(dst, sr, kr))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .IterClose => {
-            let .Some(wv) = l.vstack.try_pop() else { return .None }
-            let wr = l.materialize(wv, l.vstack.len())?
-            let _ = l.emit(.IterCloseR(wr))
-            .Some(true)
-        }
-        .IterCloseOnThrow => {
-            let .Some(wv) = l.vstack.try_pop() else { return .None }
-            let wr = l.materialize(wv, l.vstack.len())?
-            let (thrown_r, has_thrown): (u16, bool) = if !l.vstack.is_empty() {
-                let ti = l.vstack.len() - 1
-                let tr = l.materialize(l.vstack[ti], ti)?
-                l.vstack[ti] = .Reg(tr)
-                (tr, true)
-            } else {
-                (0u16, false)
-            }
-            let _ = l.emit(.IterCloseOnThrowR(wr, thrown_r, has_thrown))
-            .Some(true)
-        }
-        .NewDisposeScope => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.NewDisposeScopeR(dst))
-            l.vstack.push(.Reg(dst))
-            .Some(true)
-        }
-        .AddDisposable(is_async) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let ri = l.vstack.len() - 1
-            let rr = l.materialize(l.vstack[ri], ri)?
-            l.vstack[ri] = .Reg(rr)
-            let sr = l.materialize(sv, l.vstack.len())?
-            let _ = l.emit(.AddDisposableR(rr, sr, is_async))
-            .Some(true)
-        }
-        .DisposeScopeSync(with_err) => {
-            if with_err {
-                let .Some(ev) = l.vstack.try_pop() else { return .None }
-                let .Some(sv) = l.vstack.try_pop() else { return .None }
-                let base_d = l.vstack.len()
-                let sr = l.materialize(sv, base_d)?
-                let er = l.materialize(ev, base_d + 1)?
-                let dst = l.temp_reg(base_d)?
-                let _ = l.emit(.DisposeScopeSyncR(dst, sr, er, true))
-                l.vstack.push(.Reg(dst))
-            } else {
-                let .Some(sv) = l.vstack.try_pop() else { return .None }
-                let sr = l.materialize(sv, l.vstack.len())?
-                let _ = l.emit(.DisposeScopeSyncR(0u16, sr, 0u16, false))
-            }
-            .Some(true)
-        }
-        _ => .Some(false)
-    }
+priv fn RegLowerer.peek_top(mut l: RegLowerer) -> Option<u16> {
+    if l.vstack.is_empty() { return .None }
+    let i = l.vstack.len() - 1
+    let r = l.materialize(l.vstack[i], i)?
+    l.vstack[i] = .Reg(r)
+    .Some(r)
 }
 
-priv fn lower_direct_call_op(mut l: RegLowerer, op: Op) -> Option<()> {
-    match op {
-        .Call(argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let callee_r = l.materialize(cv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            if argc > 250 {
-                let _ = l.emit(.BeginArgsR)
-                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
-                let _ = l.emit(.CallSpreadR(dst, callee_r))
-            } else {
-                let _ = l.emit(.CallR(dst, callee_r, arg_base, argc.to_u8()))
-            }
-            l.vstack.push(.Reg(dst))
-            .Some(())
-        }
-        .CallBound(argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let recv_r = l.materialize(rv, base_d)?
-            let callee_r = l.materialize(cv, base_d + 1)?
-            let dst = l.temp_reg(base_d)?
-            if argc > 250 {
-                let _ = l.emit(.BeginArgsR)
-                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
-                let _ = l.emit(.CallBoundSpreadR(dst, recv_r, callee_r))
-            } else {
-                let _ = l.emit(.CallBoundR(dst, recv_r, callee_r, arg_base, argc.to_u8()))
-            }
-            l.vstack.push(.Reg(dst))
-            .Some(())
-        }
-        .CallMethod(ni, argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let recv_r = l.materialize(rv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            if argc > 250 {
-                let _ = l.emit(.BeginArgsR)
-                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
-                let _ = l.emit(.CallMethodSpreadR(dst, recv_r, ni.to_u16()))
-            } else {
-                let ic = l.alloc_ic()?
-                let _ = l.emit(.CallMethodR(dst, recv_r, ni.to_u16(), arg_base, argc.to_u8(), ic))
-            }
-            l.vstack.push(.Reg(dst))
-            .Some(())
-        }
-        .Construct(argc) => {
-            if argc >= 65530 { return .None }
-            let arg_base = l.materialize_args(argc.to_u64())?
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let callee_r = l.materialize(cv, base_d)?
-            let dst = l.temp_reg(base_d)?
-            if argc > 250 {
-                let _ = l.emit(.BeginArgsR)
-                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
-                let _ = l.emit(.ConstructSpreadR(dst, callee_r))
-            } else {
-                let _ = l.emit(.ConstructR(dst, callee_r, arg_base, argc.to_u8()))
-            }
-            l.vstack.push(.Reg(dst))
-            .Some(())
-        }
-        _ => .None,
-    }
+priv fn RegLowerer.peek_pop1(mut l: RegLowerer) -> Option<(u16, u16)> {
+    let .Some(v) = l.vstack.try_pop() else { return .None }
+    let top = l.peek_top()?
+    let vr = l.materialize(v, l.vstack.len())?
+    .Some((top, vr))
 }
 
-priv fn lower_return_op(mut l: RegLowerer) -> Option<()> {
-    if l.vstack.try_pop() is .Some(rv) {
-        let r = l.materialize(rv, l.vstack.len())?
-        let _ = l.emit(.ReturnR(r))
-    } else {
-        let _ = l.emit(.ReturnUndef)
-    }
-    l.vstack.clear()
-    .Some(())
-}
-
-priv fn lower_cold_op(
-    mut l: RegLowerer,
-    op: Op,
-    pc: u64,
-    mut target_sp: Vec<i32>,
-    mut reachable: bool,
-) -> Option<bool> {
-    if lower_cold_jump_try_op(mut l, op, pc, mut target_sp, mut reachable)? { return .Some(true) }
-    if lower_cold_arith_op(mut l, op)? { return .Some(true) }
-    if lower_cold_scope_op(mut l, op)? { return .Some(true) }
-    if lower_cold_literal_op(mut l, op)? { return .Some(true) }
-    if lower_cold_spread_class_op(mut l, op)? { return .Some(true) }
-    if lower_cold_super_op(mut l, op)? { return .Some(true) }
-    lower_cold_iter_erm_op(mut l, op)
+priv fn RegLowerer.peek_pop2(mut l: RegLowerer) -> Option<(u16, u16, u16)> {
+    let .Some(v2) = l.vstack.try_pop() else { return .None }
+    let .Some(v1) = l.vstack.try_pop() else { return .None }
+    let top = l.peek_top()?
+    let d = l.vstack.len()
+    let r1 = l.materialize(v1, d)?
+    let r2 = l.materialize(v2, d + 1)?
+    .Some((top, r1, r2))
 }
 
 priv fn RegLowerer.emit_local_assign(mut l: RegLowerer, s: u16, sv: VSlot) -> Option<()> {
@@ -886,41 +218,71 @@ priv fn RegLowerer.flush_and_record_target(mut l: RegLowerer, mut target_sp: Vec
     .Some(())
 }
 
-priv fn lower_stack_const_op(mut l: RegLowerer, op: Op) -> Option<bool> {
+priv fn record_jump_target_sp(mut target_sp: Vec<i32>, cur_pc: u64, tgt: u32, sp_i: i32) -> bool {
+    let tu = tgt.to_u64()
+    if tu >= target_sp.len() { return false }
+    if tu <= cur_pc && target_sp[tu] < 0i32 { return false }
+    if target_sp[tu] >= 0i32 && target_sp[tu] != sp_i { return false }
+    target_sp[tu] = sp_i
+    true
+}
+
+priv fn lower_simple_nullary_op(mut l: RegLowerer, op: Op) -> Option<bool> {
+    match op {
+        .PushEnv => { let _ = l.emit(.PushEnvR) }
+        .PopEnv => { let _ = l.emit(.PopEnvR) }
+        .PopTry => { let _ = l.emit(.PopTryR) }
+        .PushVarEnv => { let _ = l.emit(.PushVarEnvR) }
+        .PushSimpleCatchEnv => { let _ = l.emit(.PushSimpleCatchEnvR) }
+        .BeginArgs => { let _ = l.emit(.BeginArgsR) }
+        .SuperCheckThis => { let _ = l.emit(.SuperCheckThisR) }
+        .AnnexBHoistFn(ni) => { let _ = l.emit(.AnnexBHoistFnR(ni.to_u16())) }
+        .AnnexBUpdateFn(ni) => { let _ = l.emit(.AnnexBUpdateFnR(ni.to_u16())) }
+        .DefineLetUninit(ni) => { let _ = l.emit(.DefineLetUninitR(ni.to_u16())) }
+        .DefineVarIfAbsent(ni) => { let _ = l.emit(.DefineVarIfAbsentR(ni.to_u16())) }
+        .UpdateVarDiscard(ni, is_inc) => { let _ = l.emit(.UpdateVarDiscardR(ni.to_u16(), is_inc)) }
+        .Null | .Undefined | .Hole | .True | .False | .LoadResult | .NewObject
+        | .MakeClosure(_) | .MakeRegExp(_, _) | .NewDisposeScope | .SuperCallSpread
+        | .SuperGetBase | .SuperGetProp(_) | .SuperCallMethodSpread(_)
+        | .TypeOfVar(_) | .DeleteVar(_) | .ResolveWithRef(_) | .UpdateVar(_, _, _) => {
+            let dst = l.temp_reg(l.vstack.len())?
+            let rop: RegOp = match op {
+                .Null => .LoadNull(dst)
+                .Undefined => .LoadUndef(dst)
+                .Hole => .LoadUninit(dst)
+                .True => .LoadBool(dst, true)
+                .False => .LoadBool(dst, false)
+                .LoadResult => .GetResult(dst)
+                .NewObject => .NewObjectR(dst)
+                .MakeClosure(fn_cid) => .MakeClosureR(dst, fn_cid)
+                .MakeRegExp(pni, fni) => .MakeRegExpR(dst, pni.to_u16(), fni.to_u16())
+                .NewDisposeScope => .NewDisposeScopeR(dst)
+                .SuperCallSpread => .SuperCallSpreadR(dst)
+                .SuperGetBase => .SuperGetBaseR(dst)
+                .SuperGetProp(ni) => .SuperGetPropR(dst, ni.to_u16())
+                .SuperCallMethodSpread(ni) => .SuperCallMethodSpreadR(dst, ni.to_u16())
+                .TypeOfVar(ni) => .TypeOfVarR(dst, ni.to_u16())
+                .DeleteVar(ni) => .DeleteVarR(dst, ni.to_u16())
+                .ResolveWithRef(ni) => .ResolveWithRefR(dst, ni.to_u16())
+                .UpdateVar(ni, is_inc, is_prefix) => .UpdateVarR(dst, ni.to_u16(), is_inc, is_prefix)
+                _ => return .None
+            }
+            l.emit_push(dst, rop)
+        }
+        _ => return .Some(false)
+    }
+    .Some(true)
+}
+
+priv fn lower_stack_op(mut l: RegLowerer, op: Op) -> Option<bool> {
     match op {
         .Const(ci) => {
             if l.const_smi(ci) is .Some(iv) {
                 l.vstack.push(.SmiImm(iv))
             } else {
                 let dst = l.temp_reg(l.vstack.len())?
-                let _ = l.emit(.LoadConst(dst, ci.to_u16()))
-                l.vstack.push(.Reg(dst))
+                l.emit_push(dst, .LoadConst(dst, ci.to_u16()))
             }
-        }
-        .Null => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadNull(dst))
-            l.vstack.push(.Reg(dst))
-        }
-        .Undefined => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadUndef(dst))
-            l.vstack.push(.Reg(dst))
-        }
-        .Hole => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadUninit(dst))
-            l.vstack.push(.Reg(dst))
-        }
-        .True => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadBool(dst, true))
-            l.vstack.push(.Reg(dst))
-        }
-        .False => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadBool(dst, false))
-            l.vstack.push(.Reg(dst))
         }
         .Pop => {
             if l.vstack.is_empty() { return .None }
@@ -928,64 +290,28 @@ priv fn lower_stack_const_op(mut l: RegLowerer, op: Op) -> Option<bool> {
         }
         .Dup => {
             if l.vstack.is_empty() { return .None }
-            let top = l.vstack[l.vstack.len() - 1]
-            l.vstack.push(top)
+            l.vstack.push(l.vstack[l.vstack.len() - 1])
         }
         .Dup2 => {
             if l.vstack.len() < 2 { return .None }
-            let a = l.vstack[l.vstack.len() - 2]
-            let b = l.vstack[l.vstack.len() - 1]
-            l.vstack.push(a)
-            l.vstack.push(b)
-        }
-        .PushEnv => {
-            let _ = l.emit(.PushEnvR)
-        }
-        .PopEnv => {
-            let _ = l.emit(.PopEnvR)
-        }
-        .TypeOf => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let r = l.materialize(sv, base_d)?
-            let _ = l.emit(.TypeOfR(dst, r))
-            l.vstack.push(.Reg(dst))
-        }
-        .Pos => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let r = l.materialize(sv, base_d)?
-            let _ = l.emit(.PosR(dst, r))
-            l.vstack.push(.Reg(dst))
+            let n = l.vstack.len()
+            l.vstack.push(l.vstack[n - 2])
+            l.vstack.push(l.vstack[n - 1])
         }
         .Void => {
             let .Some(_) = l.vstack.try_pop() else { return .None }
             let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.LoadUndef(dst))
-            l.vstack.push(.Reg(dst))
+            l.emit_push(dst, .LoadUndef(dst))
         }
-        .StoreResult => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
-            let _ = l.emit(.SetResult(r))
-        }
-        .LoadResult => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetResult(dst))
-            l.vstack.push(.Reg(dst))
-        }
+        .StoreResult => { let _ = l.emit(.SetResult(l.pop_reg()?)) }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-priv fn lower_local_access_op(mut l: RegLowerer, op: Op) -> Option<bool> {
+priv fn lower_local_op(mut l: RegLowerer, op: Op) -> Option<bool> {
     match op {
-        .LoadLocalFast(slot) => {
-            l.vstack.push(.Reg(slot.to_u16()))
-        }
+        .LoadLocalFast(slot) => l.vstack.push(.Reg(slot.to_u16()))
         .LoadLocal(slot) => {
             let s = slot.to_u16()
             let _ = l.emit(.CheckInit(s))
@@ -1000,20 +326,15 @@ priv fn lower_local_access_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             if !l.protect_local(s) { return .None }
             let _ = l.emit(.LoadUninit(s))
         }
-        .StoreLocal(slot, is_const) => {
-            if l.vstack.is_empty() { return .None }
+        .StoreLocal(slot, is_const) | .StoreLocalPop(slot, is_const) => {
             let s = slot.to_u16()
-            let _ = l.emit(.CheckInit(s))
-            if is_const {
-                let _ = l.emit(.ThrowConstAssign)
+            let sv = if op is .StoreLocal(_, _) {
+                if l.vstack.is_empty() { return .None }
+                l.vstack[l.vstack.len() - 1]
             } else {
-                let sv = l.vstack[l.vstack.len() - 1]
-                l.emit_local_assign(s, sv)?
+                let .Some(v) = l.vstack.try_pop() else { return .None }
+                v
             }
-        }
-        .StoreLocalPop(slot, is_const) => {
-            let s = slot.to_u16()
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
             let _ = l.emit(.CheckInit(s))
             if is_const {
                 let _ = l.emit(.ThrowConstAssign)
@@ -1028,12 +349,12 @@ priv fn lower_local_access_op(mut l: RegLowerer, op: Op) -> Option<bool> {
             let upd = if is_inc { RegOp.IncR(s) } else { RegOp.DecR(s) }
             if is_prefix {
                 let _ = l.emit(upd)
-                let _ = l.emit(.Move(dst, s))
+                l.emit_push(dst, .Move(dst, s))
             } else {
                 let _ = l.emit(.Move(dst, s))
                 let _ = l.emit(upd)
+                l.vstack.push(.Reg(dst))
             }
-            l.vstack.push(.Reg(dst))
         }
         .UpdateLocalDiscard(slot, is_inc) => {
             let s = slot.to_u16()
@@ -1042,9 +363,8 @@ priv fn lower_local_access_op(mut l: RegLowerer, op: Op) -> Option<bool> {
         }
         .AddAssignLocal(dst_s, src_s, sr) => {
             let d = dst_s.to_u16()
-            let s = src_s.to_u16()
             if !l.protect_local(d) { return .None }
-            let _ = l.emit(.AddRR(d, d, s))
+            let _ = l.emit(.AddRR(d, d, src_s.to_u16()))
             if sr { let _ = l.emit(.SetResult(d)) }
         }
         _ => return .Some(false)
@@ -1057,306 +377,146 @@ priv fn lower_var_op(mut l: RegLowerer, op: Op) -> Option<bool> {
         .LoadVar(ni) => {
             let ic = l.alloc_ic()?
             let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.GetVarR(dst, ni.to_u16(), ic))
-            l.vstack.push(.Reg(dst))
+            l.emit_push(dst, .GetVarR(dst, ni.to_u16(), ic))
         }
         .StoreVar(ni) => {
-            if l.vstack.is_empty() { return .None }
-            let idx_top = l.vstack.len() - 1
-            let r = l.materialize(l.vstack[idx_top], idx_top)?
-            l.vstack[idx_top] = .Reg(r)
+            let r = l.peek_top()?
             let ic = l.alloc_ic()?
             let _ = l.emit(.SetVarR(ni.to_u16(), r, ic, false))
         }
-        .StoreVarPop(ni) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
+        .StoreVarPop(ni) | .StoreVarResult(ni) => {
+            let r = l.pop_reg()?
             let ic = l.alloc_ic()?
-            let _ = l.emit(.SetVarR(ni.to_u16(), r, ic, false))
+            let _ = l.emit(.SetVarR(ni.to_u16(), r, ic, op is .StoreVarResult(_)))
         }
-        .StoreVarResult(ni) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
-            let ic = l.alloc_ic()?
-            let _ = l.emit(.SetVarR(ni.to_u16(), r, ic, true))
+        .DefineLet(ni) => { let _ = l.emit(.DefineLetR(ni.to_u16(), l.pop_reg()?)) }
+        .DefineConst(ni) => { let _ = l.emit(.DefineConstR(ni.to_u16(), l.pop_reg()?)) }
+        .DefineVar(ni) => { let _ = l.emit(.DefineVarR(ni.to_u16(), l.pop_reg()?)) }
+        .LoadCallIdent(ni) => {
+            let base_d = l.vstack.len()
+            let recv_dst = l.temp_reg(base_d)?
+            let fn_dst = l.temp_reg(base_d + 1)?
+            let _ = l.emit(.LoadCallIdentR(recv_dst, fn_dst, ni.to_u16()))
+            l.vstack.push(.Reg(recv_dst))
+            l.vstack.push(.Reg(fn_dst))
         }
-        .DefineLet(ni) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
-            let _ = l.emit(.DefineLetR(ni.to_u16(), r))
-        }
-        .DefineLetUninit(ni) => {
-            let _ = l.emit(.DefineLetUninitR(ni.to_u16()))
-        }
-        .DefineConst(ni) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
-            let _ = l.emit(.DefineConstR(ni.to_u16(), r))
-        }
-        .DefineVar(ni) => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let r = l.materialize(sv, l.vstack.len())?
-            let _ = l.emit(.DefineVarR(ni.to_u16(), r))
-        }
-        .DefineVarIfAbsent(ni) => {
-            let _ = l.emit(.DefineVarIfAbsentR(ni.to_u16()))
+        .GetWithRef(ni) => {
+            let rr = l.peek_top()?
+            let dst = l.temp_reg(l.vstack.len())?
+            l.emit_push(dst, .GetWithRefR(dst, rr, ni.to_u16()))
         }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-priv fn lower_arith_op(mut l: RegLowerer, op: Op) -> Option<bool> {
+priv fn lower_expr_op(mut l: RegLowerer, op: Op) -> Option<bool> {
     match op {
-        .Add => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.AddRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.AddRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .Sub => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.SubRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.SubRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .Mul => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.MulRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.MulRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .Div => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.DivRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Rem => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.RemRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        _ => return .Some(false)
-    }
-    .Some(true)
-}
-
-priv fn lower_bit_unary_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .BitAnd => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.BitAndRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.BitAndRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .BitOr => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => { let _ = l.emit(.BitOrRI(dst, lr, iv)) }
-                .Reg(rr) => { let _ = l.emit(.BitOrRR(dst, lr, rr)) }
-            }
-            l.vstack.push(.Reg(dst))
-        }
-        .BitXor => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.BitXorRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Shl => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.ShlRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Shr => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.ShrRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Ushr => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            match rv {
-                .SmiImm(iv) => {
-                    let sh = (std.i32.cast_unsigned(iv) & 31u32).to_u8()
-                    let _ = l.emit(.UshrRI(dst, lr, sh))
+        .Add | .Sub | .Mul | .BitAnd | .BitOr | .Ushr => {
+            let (dst, lr, rv) = l.pop2_ri()?
+            let rop: RegOp = match rv {
+                .SmiImm(iv) => match op {
+                    .Add => .AddRI(dst, lr, iv)
+                    .Sub => .SubRI(dst, lr, iv)
+                    .Mul => .MulRI(dst, lr, iv)
+                    .BitAnd => .BitAndRI(dst, lr, iv)
+                    .BitOr => .BitOrRI(dst, lr, iv)
+                    _ => .UshrRI(dst, lr, (std.i32.cast_unsigned(iv) & 31u32).to_u8())
                 }
-                .Reg(rr) => { let _ = l.emit(.UshrRR(dst, lr, rr)) }
+                .Reg(rr) => match op {
+                    .Add => .AddRR(dst, lr, rr)
+                    .Sub => .SubRR(dst, lr, rr)
+                    .Mul => .MulRR(dst, lr, rr)
+                    .BitAnd => .BitAndRR(dst, lr, rr)
+                    .BitOr => .BitOrRR(dst, lr, rr)
+                    _ => .UshrRR(dst, lr, rr)
+                }
             }
-            l.vstack.push(.Reg(dst))
+            l.emit_push(dst, rop)
         }
-        .Neg => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let r = l.materialize(sv, base_d)?
-            let _ = l.emit(.NegR(dst, r))
-            l.vstack.push(.Reg(dst))
+        .Div | .Rem | .BitXor | .Shl | .Shr | .Lt | .Le | .Gt | .Ge
+        | .StrictEq | .StrictNe | .Eq | .Ne | .Pow | .InstanceOf | .In
+        | .PostIncIndex | .PostDecIndex | .DeleteIndex | .PutWithRef(_)
+        | .PostUpdateWithRef(_, _) | .ArraySliceFrom | .CallBoundSpread
+        | .ApplyClassDecorator(_) | .SuperSetIndex | .SuperGetIndexWithBase
+        | .EnumKeyAlive | .SetupClass | .GetIndex => {
+            let (dst, lr, rr) = l.pop2()?
+            let rop: RegOp = match op {
+                .Div => .DivRR(dst, lr, rr)
+                .Rem => .RemRR(dst, lr, rr)
+                .BitXor => .BitXorRR(dst, lr, rr)
+                .Shl => .ShlRR(dst, lr, rr)
+                .Shr => .ShrRR(dst, lr, rr)
+                .Lt => .LtRR(dst, lr, rr)
+                .Le => .LeRR(dst, lr, rr)
+                .Gt => .GtRR(dst, lr, rr)
+                .Ge => .GeRR(dst, lr, rr)
+                .StrictEq => .StrictEqRR(dst, lr, rr)
+                .StrictNe => .StrictNeRR(dst, lr, rr)
+                .Eq => .EqRR(dst, lr, rr)
+                .Ne => .NeRR(dst, lr, rr)
+                .Pow => .PowRR(dst, lr, rr)
+                .InstanceOf => .InstanceOfRR(dst, lr, rr)
+                .In => .InRR(dst, lr, rr)
+                .PostIncIndex => .PostUpdateIndexR(dst, lr, rr, true)
+                .PostDecIndex => .PostUpdateIndexR(dst, lr, rr, false)
+                .DeleteIndex => .DeleteIndexR(dst, lr, rr)
+                .PutWithRef(ni) => .PutWithRefR(dst, lr, rr, ni.to_u16())
+                .PostUpdateWithRef(ni, is_inc) => .PostUpdateWithRefR(dst, lr, rr, ni.to_u16(), is_inc)
+                .ArraySliceFrom => .ArraySliceFromR(dst, lr, rr)
+                .CallBoundSpread => .CallBoundSpreadR(dst, lr, rr)
+                .ApplyClassDecorator(ni) => .ApplyClassDecoratorR(dst, lr, rr, ni.to_u16())
+                .SuperSetIndex => .SuperSetIndexR(dst, lr, rr)
+                .SuperGetIndexWithBase => .SuperGetIndexWithBaseR(dst, lr, rr)
+                .EnumKeyAlive => .EnumKeyAliveR(dst, lr, rr)
+                .SetupClass => .SetupClassR(dst, lr, rr)
+                _ => .GetElemR(dst, lr, rr)
+            }
+            l.emit_push(dst, rop)
         }
-        .Not => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let r = l.materialize(sv, base_d)?
-            let _ = l.emit(.NotR(dst, r))
-            l.vstack.push(.Reg(dst))
+        .Neg | .Not | .BitNot | .TypeOf | .Pos | .ToPropKey | .ToString
+        | .ToNumeric | .Inc | .Dec | .PostIncProp(_) | .PostDecProp(_)
+        | .DeleteProp(_) | .ToIterable | .CallSpread | .ConstructSpread
+        | .CallMethodSpread(_) | .SuperGetIndex | .SuperSetProp(_)
+        | .EnumKeys | .GetIterator | .IterStep | .IterRest => {
+            let (dst, r) = l.pop1()?
+            let rop: RegOp = match op {
+                .Neg => .NegR(dst, r)
+                .Not => .NotR(dst, r)
+                .BitNot => .BitNotR(dst, r)
+                .TypeOf => .TypeOfR(dst, r)
+                .Pos => .PosR(dst, r)
+                .ToPropKey => .ToPropKeyR(dst, r)
+                .ToString => .ToStringR(dst, r)
+                .ToNumeric => .ToNumericR(dst, r)
+                .Inc => .StepNumR(dst, r, true)
+                .Dec => .StepNumR(dst, r, false)
+                .PostIncProp(ni) => .PostUpdatePropR(dst, r, ni.to_u16(), true)
+                .PostDecProp(ni) => .PostUpdatePropR(dst, r, ni.to_u16(), false)
+                .DeleteProp(ni) => .DeletePropR(dst, r, ni.to_u16())
+                .ToIterable => .ToIterableR(dst, r)
+                .CallSpread => .CallSpreadR(dst, r)
+                .ConstructSpread => .ConstructSpreadR(dst, r)
+                .CallMethodSpread(ni) => .CallMethodSpreadR(dst, r, ni.to_u16())
+                .SuperGetIndex => .SuperGetIndexR(dst, r)
+                .SuperSetProp(ni) => .SuperSetPropR(dst, r, ni.to_u16())
+                .EnumKeys => .EnumKeysR(dst, r)
+                .GetIterator => .GetIteratorR(dst, r)
+                .IterStep => .IterStepR(dst, r)
+                _ => .IterRestR(dst, r)
+            }
+            l.emit_push(dst, rop)
         }
-        .BitNot => {
-            let .Some(sv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let r = l.materialize(sv, base_d)?
-            let _ = l.emit(.BitNotR(dst, r))
-            l.vstack.push(.Reg(dst))
-        }
-        _ => return .Some(false)
-    }
-    .Some(true)
-}
-
-priv fn lower_cmp_op(mut l: RegLowerer, op: Op) -> Option<bool> {
-    match op {
-        .Lt => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.LtRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Le => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.LeRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Gt => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.GtRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Ge => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.GeRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .StrictEq => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.StrictEqRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .StrictNe => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.StrictNeRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Eq => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.EqRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
-        }
-        .Ne => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let _ = l.emit(.NeRR(dst, lr, rr))
-            l.vstack.push(.Reg(dst))
+        .SuperSetIndexWithBase => {
+            let (dst, br, kr, vr) = l.pop3()?
+            l.emit_push(dst, .SuperSetIndexWithBaseR(dst, br, kr, vr))
         }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-priv fn lower_cond_jump_op(
+priv fn lower_jump_op(
     mut l: RegLowerer,
     op: Op,
     mut target_sp: Vec<i32>,
@@ -1365,244 +525,274 @@ priv fn lower_cond_jump_op(
     match op {
         .Jump(tgt) => {
             l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = l.emit(.Jump(0u32))
-            l.jump_patches.push((jidx, tgt))
+            l.emit_jump(.Jump(0u32), tgt)
             reachable = false
         }
-        .JumpIfFalse(tgt) => {
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let cr = l.materialize(cv, l.vstack.len())?
+        .JumpIfFalse(tgt) | .JumpIfTrue(tgt) => {
+            let cr = l.pop_reg()?
             l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = l.emit(.JumpIfFalse(cr, 0u32))
-            l.jump_patches.push((jidx, tgt))
+            l.emit_jump(if op is .JumpIfFalse(_) { .JumpIfFalse(cr, 0u32) } else { .JumpIfTrue(cr, 0u32) }, tgt)
         }
-        .JumpIfTrue(tgt) => {
-            let .Some(cv) = l.vstack.try_pop() else { return .None }
-            let cr = l.materialize(cv, l.vstack.len())?
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = l.emit(.JumpIfTrue(cr, 0u32))
-            l.jump_patches.push((jidx, tgt))
-        }
-        .JumpIfFalseKeep(tgt) => {
+        .JumpIfFalseKeep(tgt) | .JumpIfTrueKeep(tgt) => {
             if l.vstack.is_empty() { return .None }
             l.flush_and_record_target(mut target_sp, tgt)?
             let .Reg(cr) = l.vstack[l.vstack.len() - 1] else { return .None }
-            let jidx = l.emit(.JumpIfFalse(cr, 0u32))
-            l.jump_patches.push((jidx, tgt))
+            l.emit_jump(if op is .JumpIfFalseKeep(_) { .JumpIfFalse(cr, 0u32) } else { .JumpIfTrue(cr, 0u32) }, tgt)
             let _ = l.vstack.try_pop()
         }
-        .JumpIfTrueKeep(tgt) => {
-            if l.vstack.is_empty() { return .None }
+        .LtJumpIfFalse(tgt) | .LeJumpIfFalse(tgt) | .StrictEqJumpIfFalse(tgt) => {
+            let (tmp, lr, rv) = l.pop2_ri()?
             l.flush_and_record_target(mut target_sp, tgt)?
-            let .Reg(cr) = l.vstack[l.vstack.len() - 1] else { return .None }
-            let jidx = l.emit(.JumpIfTrue(cr, 0u32))
-            l.jump_patches.push((jidx, tgt))
-            let _ = l.vstack.try_pop()
+            let jop: RegOp = match rv {
+                .SmiImm(iv) => match op {
+                    .LtJumpIfFalse(_) => .LtRIJumpFalse(lr, iv, 0u32)
+                    .LeJumpIfFalse(_) => .LeRIJumpFalse(lr, iv, 0u32)
+                    _ => .StrictEqRIJumpFalse(lr, iv, 0u32)
+                }
+                .Reg(rr) => match op {
+                    .LtJumpIfFalse(_) => .LtRRJumpFalse(lr, rr, 0u32)
+                    .LeJumpIfFalse(_) => { let _ = l.emit(.LeRR(tmp, lr, rr)); .JumpIfFalse(tmp, 0u32) }
+                    _ => { let _ = l.emit(.StrictEqRR(tmp, lr, rr)); .JumpIfFalse(tmp, 0u32) }
+                }
+            }
+            l.emit_jump(jop, tgt)
+        }
+        .GtJumpIfFalse(tgt) | .GeJumpIfFalse(tgt) => {
+            let (tmp, lr, rr) = l.pop2()?
+            let _ = l.emit(if op is .GtJumpIfFalse(_) { .GtRR(tmp, lr, rr) } else { .GeRR(tmp, lr, rr) })
+            l.flush_and_record_target(mut target_sp, tgt)?
+            l.emit_jump(.JumpIfFalse(tmp, 0u32), tgt)
         }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-priv fn lower_cmp_jump_op(
+priv fn lower_try_nullish_op(
     mut l: RegLowerer,
     op: Op,
+    pc: u64,
     mut target_sp: Vec<i32>,
+    mut reachable: bool,
 ) -> Option<bool> {
     match op {
-        .LtJumpIfFalse(tgt) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = match rv {
-                .SmiImm(iv) => l.emit(.LtRIJumpFalse(lr, iv, 0u32))
-                .Reg(rr) => l.emit(.LtRRJumpFalse(lr, rr, 0u32))
+        .PushTry(tgt) | .PushFinally(tgt) => {
+            if !l.flush_vstack() { return .None }
+            let cur_sp = l.vstack.len()
+            let catch_reg = l.temp_reg(cur_sp)?
+            if !record_jump_target_sp(mut target_sp, pc, tgt, (cur_sp + 1).to_i32()) { return .None }
+            l.emit_jump(.PushTryR(0u32, catch_reg, op is .PushFinally(_)), tgt)
+        }
+        .Throw => {
+            let _ = l.emit(.ThrowR(l.pop_reg()?))
+            l.vstack.clear()
+            reachable = false
+        }
+        .DeleteSuper | .ThrowInvalidLhs => {
+            let _ = l.emit(if op is .DeleteSuper { .DeleteSuperR } else { .ThrowInvalidLhs })
+            l.vstack.clear()
+            reachable = false
+        }
+        .JumpIfNullish(tgt) | .JumpIfNullishPop2(tgt) | .JumpIfNotNullishKeep(tgt) => {
+            let min_sp: u64 = if op is .JumpIfNullishPop2(_) { 2 } else { 1 }
+            if l.vstack.len() < min_sp || !l.flush_vstack() { return .None }
+            let top_i = l.vstack.len() - 1
+            let top_r = l.temp_reg(top_i)?
+            let tgt_sp: u64 = match op {
+                .JumpIfNullish(_) => top_i
+                .JumpIfNullishPop2(_) => l.vstack.len() - 2
+                _ => l.vstack.len()
             }
-            l.jump_patches.push((jidx, tgt))
+            if !record_jump_target_sp(mut target_sp, pc, tgt, tgt_sp.to_i32()) { return .None }
+            let is_not = op is .JumpIfNotNullishKeep(_)
+            l.emit_jump(if is_not { .JumpIfNotNullishR(top_r, 0u32) } else { .JumpIfNullishR(top_r, 0u32) }, tgt)
+            if is_not { let _ = l.vstack.try_pop() }
         }
-        .LeJumpIfFalse(tgt) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = match rv {
-                .SmiImm(iv) => l.emit(.LeRIJumpFalse(lr, iv, 0u32))
-                .Reg(rr) => {
-                    let tmp = l.temp_reg(base_d)?
-                    let _ = l.emit(.LeRR(tmp, lr, rr))
-                    l.emit(.JumpIfFalse(tmp, 0u32))
-                }
-            }
-            l.jump_patches.push((jidx, tgt))
-        }
-        .GtJumpIfFalse(tgt) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let tmp = l.temp_reg(base_d)?
-            let _ = l.emit(.GtRR(tmp, lr, rr))
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = l.emit(.JumpIfFalse(tmp, 0u32))
-            l.jump_patches.push((jidx, tgt))
-        }
-        .GeJumpIfFalse(tgt) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            let rr = l.materialize(rv, base_d + 1)?
-            let tmp = l.temp_reg(base_d)?
-            let _ = l.emit(.GeRR(tmp, lr, rr))
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = l.emit(.JumpIfFalse(tmp, 0u32))
-            l.jump_patches.push((jidx, tgt))
-        }
-        .StrictEqJumpIfFalse(tgt) => {
-            let .Some(rv) = l.vstack.try_pop() else { return .None }
-            let .Some(lv) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let lr = l.materialize(lv, base_d)?
-            l.flush_and_record_target(mut target_sp, tgt)?
-            let jidx = match rv {
-                .SmiImm(iv) => l.emit(.StrictEqRIJumpFalse(lr, iv, 0u32))
-                .Reg(rr) => {
-                    let tmp = l.temp_reg(base_d)?
-                    let _ = l.emit(.StrictEqRR(tmp, lr, rr))
-                    l.emit(.JumpIfFalse(tmp, 0u32))
-                }
-            }
-            l.jump_patches.push((jidx, tgt))
+        .IterNextOrJump(tgt) => {
+            if l.vstack.is_empty() || !l.flush_vstack() { return .None }
+            let cur_sp = l.vstack.len()
+            let w_r = l.temp_reg(cur_sp - 1)?
+            let dst = l.temp_reg(cur_sp)?
+            if !record_jump_target_sp(mut target_sp, pc, tgt, cur_sp.to_i32()) { return .None }
+            l.emit_jump(.IterNextOrJumpR(dst, w_r, 0u32), tgt)
+            l.vstack.push(.Reg(dst))
         }
         _ => return .Some(false)
     }
     .Some(true)
 }
 
-priv fn lower_obj_prop_op(mut l: RegLowerer, op: Op) -> Option<bool> {
+priv fn lower_obj_class_misc_op(mut l: RegLowerer, op: Op) -> Option<bool> {
     match op {
-        .NewObject => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.NewObjectR(dst))
-            l.vstack.push(.Reg(dst))
+        .GetProp(ni) => {
+            let (dst, obj_r) = l.pop1()?
+            let ic = l.alloc_ic()?
+            l.emit_push(dst, .GetPropR(dst, obj_r, ni.to_u16(), ic))
+        }
+        .SetProp(ni) | .SetPropPop(ni) => {
+            let (dst, obj_r, val_r) = l.pop2()?
+            let ic = l.alloc_ic()?
+            let _ = l.emit(.SetPropR(obj_r, ni.to_u16(), val_r, ic))
+            if op is .SetProp(_) {
+                if val_r != dst { let _ = l.emit(.Move(dst, val_r)) }
+                l.vstack.push(.Reg(dst))
+            }
+        }
+        .SetIndex | .SetIndexDiscard => {
+            let (dst, obj_r, idx_r, val_r) = l.pop3()?
+            let _ = l.emit(.SetElemR(obj_r, idx_r, val_r))
+            if op is .SetIndex {
+                if val_r != dst { let _ = l.emit(.Move(dst, val_r)) }
+                l.vstack.push(.Reg(dst))
+            }
         }
         .SetPropInit(ni) => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let obj_idx = l.vstack.len() - 1
-            let obj_r = l.materialize(l.vstack[obj_idx], obj_idx)?
-            l.vstack[obj_idx] = .Reg(obj_r)
-            let val_r = l.materialize(vv, l.vstack.len())?
+            let (obj_r, val_r) = l.peek_pop1()?
             let ic = l.alloc_ic()?
             let _ = l.emit(.SetPropInitR(obj_r, ni.to_u16(), val_r, ic))
         }
-        .NewArray(cnt) => {
-            let cnt_u = cnt.to_u64()
-            if cnt_u >= 65530 { return .None }
-            let arg_base = l.materialize_args(cnt_u)?
+        .DefineGetterInit(ni) | .DefineSetterInit(ni) => {
+            let (or, fr) = l.peek_pop1()?
+            let _ = l.emit(.DefineAccessorInitR(or, fr, ni.to_u16(), op is .DefineSetterInit(_)))
+        }
+        .DefineClassMethod(ni, is_st) => {
+            let (cr, mr) = l.peek_pop1()?
+            let _ = l.emit(.DefineClassMethodR(cr, mr, ni.to_u16(), is_st))
+        }
+        .DefineClassGetter(ni, is_st) | .DefineClassSetter(ni, is_st) => {
+            let (cr, fr) = l.peek_pop1()?
+            let _ = l.emit(.DefineClassAccessorR(cr, fr, ni.to_u16(), is_st, op is .DefineClassSetter(_, _)))
+        }
+        .ObjectSpread | .ArrayPush | .ArraySpread | .AddDisposable(_) => {
+            let (or, sr) = l.peek_pop1()?
+            let rop: RegOp = match op {
+                .ObjectSpread => .ObjectSpreadR(or, sr)
+                .ArrayPush => .ArrayPushR(or, sr)
+                .ArraySpread => .ArraySpreadR(or, sr)
+                .AddDisposable(is_async) => .AddDisposableR(or, sr, is_async)
+                _ => return .None
+            }
+            let _ = l.emit(rop)
+        }
+        .DefineGetterComputed | .DefineSetterComputed | .SetIndexInit => {
+            let (or, kr, vr) = l.peek_pop2()?
+            let rop: RegOp = match op {
+                .SetIndexInit => .SetIndexInitR(or, kr, vr)
+                .DefineGetterComputed => .DefineAccessorComputedR(or, kr, vr, false)
+                _ => .DefineAccessorComputedR(or, kr, vr, true)
+            }
+            let _ = l.emit(rop)
+        }
+        .DefineClassMethodComputed(is_st)
+        | .DefineClassGetterComputed(is_st)
+        | .DefineClassSetterComputed(is_st) => {
+            let (cr, kr, fr) = l.peek_pop2()?
+            let kind: u8 = match op {
+                .DefineClassMethodComputed(_) => 0u8
+                .DefineClassGetterComputed(_) => 1u8
+                _ => 2u8
+            }
+            let _ = l.emit(.DefineClassComputedR(cr, kr, fr, is_st, kind))
+        }
+        .SetFieldInitChunk(cid_u) | .RunStaticFields(cid_u) => {
+            let cr = l.peek_top()?
+            let _ = l.emit(if op is .SetFieldInitChunk(_) { .SetFieldInitChunkR(cr, cid_u) } else { .RunStaticFieldsR(cr, cid_u) })
+        }
+        .RequireObj => { let _ = l.emit(.RequireObjR(l.peek_top()?)) }
+        .CheckIndexBase => {
+            if l.vstack.len() < 2 { return .None }
+            let bi = l.vstack.len() - 2
+            let br = l.materialize(l.vstack[bi], bi)?
+            l.vstack[bi] = .Reg(br)
+            let _ = l.emit(.CheckIndexBaseR(br))
+        }
+        .NewArray(cnt) | .SuperCall(cnt) | .SuperCallMethod(_, cnt) => {
+            if cnt >= 65530 { return .None }
+            let arg_base = l.materialize_args(cnt.to_u64())?
             let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.NewArrayR(dst, arg_base, cnt.to_u16()))
-            l.vstack.push(.Reg(dst))
+            let rop: RegOp = match op {
+                .NewArray(_) => .NewArrayR(dst, arg_base, cnt.to_u16())
+                .SuperCall(_) => .SuperCallR(dst, arg_base, cnt.to_u16())
+                .SuperCallMethod(ni, _) => .SuperCallMethodR(dst, ni.to_u16(), arg_base, cnt.to_u16())
+                _ => return .None
+            }
+            l.emit_push(dst, rop)
         }
-        .MakeClosure(fn_cid) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.MakeClosureR(dst, fn_cid))
-            l.vstack.push(.Reg(dst))
+        .ObjectRest(excl_cnt) => {
+            if excl_cnt >= 65530 { return .None }
+            let excl_base = l.materialize_args(excl_cnt.to_u64())?
+            let (dst, src_r) = l.pop1()?
+            l.emit_push(dst, .ObjectRestR(dst, src_r, excl_base, excl_cnt.to_u16()))
         }
-        .MakeRegExp(pni, fni) => {
-            let dst = l.temp_reg(l.vstack.len())?
-            let _ = l.emit(.MakeRegExpR(dst, pni.to_u16(), fni.to_u16()))
-            l.vstack.push(.Reg(dst))
+        .PushArg | .SpreadArg => {
+            let vr = l.pop_reg()?
+            let _ = l.emit(if op is .PushArg { .PushArgR(vr) } else { .SpreadArgR(vr) })
         }
-        .SetupClass => {
-            let .Some(ctor_v) = l.vstack.try_pop() else { return .None }
-            let .Some(super_v) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let sr = l.materialize(super_v, base_d)?
-            let cr = l.materialize(ctor_v, base_d + 1)?
-            let _ = l.emit(.SetupClassR(dst, sr, cr))
-            l.vstack.push(.Reg(dst))
+        .IterClose => { let _ = l.emit(.IterCloseR(l.pop_reg()?)) }
+        .IterCloseOnThrow => {
+            let wr = l.pop_reg()?
+            let (thrown_r, has_thrown): (u16, bool) = if !l.vstack.is_empty() {
+                (l.peek_top()?, true)
+            } else {
+                (0u16, false)
+            }
+            let _ = l.emit(.IterCloseOnThrowR(wr, thrown_r, has_thrown))
         }
-        .DefineClassMethod(ni, is_static) => {
-            let .Some(mv) = l.vstack.try_pop() else { return .None }
-            if l.vstack.is_empty() { return .None }
-            let ctor_idx = l.vstack.len() - 1
-            let cr = l.materialize(l.vstack[ctor_idx], ctor_idx)?
-            l.vstack[ctor_idx] = .Reg(cr)
-            let mr = l.materialize(mv, l.vstack.len())?
-            let _ = l.emit(.DefineClassMethodR(cr, mr, ni.to_u16(), is_static))
-        }
-        .GetProp(ni) => {
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let obj_r = l.materialize(ov, base_d)?
-            let ic = l.alloc_ic()?
-            let _ = l.emit(.GetPropR(dst, obj_r, ni.to_u16(), ic))
-            l.vstack.push(.Reg(dst))
-        }
-        .SetProp(ni) => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let obj_r = l.materialize(ov, base_d)?
-            let val_r = l.materialize(vv, base_d + 1)?
-            let ic = l.alloc_ic()?
-            let _ = l.emit(.SetPropR(obj_r, ni.to_u16(), val_r, ic))
-            let dst = l.temp_reg(base_d)?
-            if val_r != dst { let _ = l.emit(.Move(dst, val_r)) }
-            l.vstack.push(.Reg(dst))
-        }
-        .SetPropPop(ni) => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let obj_r = l.materialize(ov, base_d)?
-            let val_r = l.materialize(vv, base_d + 1)?
-            let ic = l.alloc_ic()?
-            let _ = l.emit(.SetPropR(obj_r, ni.to_u16(), val_r, ic))
-        }
-        .GetIndex => {
-            let .Some(iv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let dst = l.temp_reg(base_d)?
-            let obj_r = l.materialize(ov, base_d)?
-            let idx_r = l.materialize(iv, base_d + 1)?
-            let _ = l.emit(.GetElemR(dst, obj_r, idx_r))
-            l.vstack.push(.Reg(dst))
-        }
-        .SetIndex => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(iv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let obj_r = l.materialize(ov, base_d)?
-            let idx_r = l.materialize(iv, base_d + 1)?
-            let val_r = l.materialize(vv, base_d + 2)?
-            let _ = l.emit(.SetElemR(obj_r, idx_r, val_r))
-            let dst = l.temp_reg(base_d)?
-            if val_r != dst { let _ = l.emit(.Move(dst, val_r)) }
-            l.vstack.push(.Reg(dst))
-        }
-        .SetIndexDiscard => {
-            let .Some(vv) = l.vstack.try_pop() else { return .None }
-            let .Some(iv) = l.vstack.try_pop() else { return .None }
-            let .Some(ov) = l.vstack.try_pop() else { return .None }
-            let base_d = l.vstack.len()
-            let obj_r = l.materialize(ov, base_d)?
-            let idx_r = l.materialize(iv, base_d + 1)?
-            let val_r = l.materialize(vv, base_d + 2)?
-            let _ = l.emit(.SetElemR(obj_r, idx_r, val_r))
+        .DisposeScopeSync(with_err) => {
+            if with_err {
+                let (dst, sr, er) = l.pop2()?
+                l.emit_push(dst, .DisposeScopeSyncR(dst, sr, er, true))
+            } else {
+                let _ = l.emit(.DisposeScopeSyncR(0u16, l.pop_reg()?, 0u16, false))
+            }
         }
         _ => return .Some(false)
     }
     .Some(true)
+}
+
+priv fn lower_direct_call_op(mut l: RegLowerer, op: Op) -> Option<()> {
+    match op {
+        .Call(argc) | .Construct(argc) | .CallMethod(_, argc) => {
+            if argc >= 65530 { return .None }
+            let arg_base = l.materialize_args(argc.to_u64())?
+            let (dst, r) = l.pop1()?
+            if argc > 250 {
+                let _ = l.emit(.BeginArgsR)
+                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
+                let sop: RegOp = match op {
+                    .Call(_) => .CallSpreadR(dst, r)
+                    .Construct(_) => .ConstructSpreadR(dst, r)
+                    .CallMethod(ni, _) => .CallMethodSpreadR(dst, r, ni.to_u16())
+                    _ => return .None
+                }
+                l.emit_push(dst, sop)
+            } else {
+                let nop: RegOp = match op {
+                    .Call(_) => .CallR(dst, r, arg_base, argc.to_u8())
+                    .Construct(_) => .ConstructR(dst, r, arg_base, argc.to_u8())
+                    .CallMethod(ni, _) => .CallMethodR(dst, r, ni.to_u16(), arg_base, argc.to_u8(), l.alloc_ic()?)
+                    _ => return .None
+                }
+                l.emit_push(dst, nop)
+            }
+            .Some(())
+        }
+        .CallBound(argc) => {
+            if argc >= 65530 { return .None }
+            let arg_base = l.materialize_args(argc.to_u64())?
+            let (dst, recv_r, callee_r) = l.pop2()?
+            if argc > 250 {
+                let _ = l.emit(.BeginArgsR)
+                let _ = l.emit(.PushArgsRangeR(arg_base, argc.to_u16()))
+                l.emit_push(dst, .CallBoundSpreadR(dst, recv_r, callee_r))
+            } else {
+                l.emit_push(dst, .CallBoundR(dst, recv_r, callee_r, arg_base, argc.to_u8()))
+            }
+            .Some(())
+        }
+        _ => .None,
+    }
 }
 
 priv fn lower_single_op(
@@ -1612,28 +802,29 @@ priv fn lower_single_op(
     mut target_sp: Vec<i32>,
     mut reachable: bool,
 ) -> Option<()> {
-    if lower_stack_const_op(mut l, op)? { return .Some(()) }
-    if lower_local_access_op(mut l, op)? { return .Some(()) }
+    if lower_simple_nullary_op(mut l, op)? { return .Some(()) }
+    if lower_stack_op(mut l, op)? { return .Some(()) }
+    if lower_local_op(mut l, op)? { return .Some(()) }
     if lower_var_op(mut l, op)? { return .Some(()) }
-    if lower_arith_op(mut l, op)? { return .Some(()) }
-    if lower_bit_unary_op(mut l, op)? { return .Some(()) }
-    if lower_cmp_op(mut l, op)? { return .Some(()) }
-    if lower_cond_jump_op(mut l, op, mut target_sp, mut reachable)? { return .Some(()) }
-    if lower_cmp_jump_op(mut l, op, mut target_sp)? { return .Some(()) }
-    if lower_obj_prop_op(mut l, op)? { return .Some(()) }
+    if lower_expr_op(mut l, op)? { return .Some(()) }
+    if lower_jump_op(mut l, op, mut target_sp, mut reachable)? { return .Some(()) }
+    if lower_try_nullish_op(mut l, op, pc, mut target_sp, mut reachable)? { return .Some(()) }
+    if lower_obj_class_misc_op(mut l, op)? { return .Some(()) }
     match op {
         .Call(_) | .CallBound(_) | .CallMethod(_, _) | .Construct(_) => {
             lower_direct_call_op(mut l, op)?
         }
         .Return => {
-            lower_return_op(mut l)?
+            if l.vstack.try_pop() is .Some(rv) {
+                let r = l.materialize(rv, l.vstack.len())?
+                let _ = l.emit(.ReturnR(r))
+            } else {
+                let _ = l.emit(.ReturnUndef)
+            }
+            l.vstack.clear()
             reachable = false
         }
-        _ => {
-            if !lower_cold_op(mut l, op, pc, mut target_sp, mut reachable)? {
-                return .None
-            }
-        }
+        _ => return .None
     }
     .Some(())
 }
