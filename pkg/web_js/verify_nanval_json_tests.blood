@@ -567,6 +567,269 @@ test "verify es_json mutation gates: verify.breaks catches dropped PUA escape, l
     ])
 }
 
+// Wave 2: shared JSON scanner/escape/number/depth differential coverage
+
+priv fn verify_json_err_detail(e: ExecError, heap: Heap) -> str {
+    match e {
+        .VmError(err) => "VM:${err.message()}",
+        .JsThrow(v) => match v {
+            .Object(oid) => {
+                let name = match heap.get_own_prop(oid, "name") { .Some(.Str(sid)) => heap.get_str(sid), _ => "?" }
+                let msg = match heap.get_own_prop(oid, "message") { .Some(.Str(sid)) => heap.get_str(sid), _ => "?" }
+                "JS:$name|$msg"
+            }
+            _ => "JS:?",
+        },
+    }
+}
+
+priv fn verify_json_parse_fast_detail(raw: str) -> str {
+    let heap = Heap.new(); let sid = heap.alloc_str(raw)
+    match try json_parse_fast_sid(sid, mut heap) {
+        .Ok(v) => "OK:${verify_canon_stringify_on_heap(v, mut heap)}",
+        .Err(e) => verify_json_err_detail(e, heap),
+    }
+}
+
+priv fn verify_json_parse_node_detail(raw: str) -> str {
+    let heap = Heap.new()
+    match try json_parse_with_node(raw, mut heap) {
+        .Ok(node) => "OK:${verify_canon_stringify_on_heap(node.val, mut heap)}",
+        .Err(e) => verify_json_err_detail(e, heap),
+    }
+}
+
+priv fn verify_gen_json_edge(mut t: std.Tape) -> str {
+    let kind = t.pick(7u64)
+    if kind == 0u64 {
+        let depth = t.uint_span(125u64, 130u64)
+        let out = ""
+        if t.bool() {
+            for _ in 0u64..depth { out.push("{\"a\":") }
+            out.push(if t.bool() { "0" } else { "\"leaf\"" })
+            for _ in 0u64..depth { out.push("}") }
+        } else {
+            for _ in 0u64..depth { out.push("[") }
+            out.push(if t.bool() { "null" } else { "false" })
+            for _ in 0u64..depth { out.push("]") }
+        }
+        return out
+    }
+    if kind == 1u64 {
+        let pool: [str; 24] = [
+            "0", "-0", "1", "-1", "2147483647", "-2147483648", "9007199254740991", "-9007199254740991",
+            "9007199254740993", "1.0", "-0.0", "0.5", "-0.25", "123.75", "1e0", "1e+3", "1E-7", "2.5e2",
+            "1e20", "1e309", "-1e309", "12345678901234567890", "0.000001", "1.2345678901234567e-5",
+        ]
+        let n = t.uint_span(1u64, 7u64); let out = "["
+        for i in 0u64..n {
+            if i > 0u64 { out.push(if t.bool() { "," } else { " , " }) }
+            out.push(pool[t.pick(24u64)])
+        }
+        out.push("]"); return out
+    }
+    if kind == 2u64 {
+        let pool: [str; 24] = [
+            "a", "\\n", "\\t", "\\b", "\\f", "\\r", "\\\"", "\\\\", "\\/",
+            "\\u0000", "\\u001f", "\\u0022", "\\u005c", "\\u2028", "\\u2029",
+            "\\uD800", "\\uDFFF", "\\uDBFC\\uDC00", "\\uDBFD\\uDFFF", "\\uD83D\\uDE00",
+            "\\uD800\\uDC00", "\\uD800\\u0041", "\\uDC00\\uD800", "\u{10F000}",
+        ]
+        let n = t.uint_span(1u64, 5u64); let out = "\""
+        for _ in 0u64..n { out.push(pool[t.pick(24u64)]) }
+        out.push("\""); return out
+    }
+    if kind == 3u64 {
+        let pool: [str; 7] = [
+            "{\"a\":1,\"b\":2,\"a\":3}",
+            "{\"a\":1,\"a\":2,\"a\":3}",
+            "{\"x\":{\"k\":1,\"k\":[2,3]},\"k\":\"v\",\"k\":true}",
+            "{\"0\":1,\"1\":2,\"0\":3,\"01\":4}",
+            "{\"dup\":1, \"dup\" : 2 , \"nested\" : { \"dup\" : 3 , \"dup\" : 4 } }",
+            "{\"a\":1,\"b\":{\"c\":2,\"c\":3},\"a\":{\"d\":4}}",
+            "{\"empty_o\":{},\"empty_a\":[],\"empty_s\":\"\",\"empty_o\":{\"x\":1}}",
+        ]
+        let s = pool[t.pick(7u64)]
+        if t.bool() { return " \t\r\n$s \n" }
+        return s.clone()
+    }
+    if kind == 4u64 {
+        let bad: [str; 26] = [
+            "", " ", "{", "}", "[", "]", "{\"a\":}", "[1,]", "{\"a\":1,}", "01", "-01", "+1", ".5",
+            "1.", "1e", "1e+", "tru", "nul", "\"\\uD80\"", "\"\\uGGGG\"", "\"abc",
+            "{\"a\":1} trailing", "\"\\uD800\" x", "[1,,2]", "{\"a\" 1}", "{\"a\":1,\"b\":2",
+        ]
+        return bad[t.pick(26u64)].clone()
+    }
+    if kind == 5u64 {
+        let frags: [str; 23] = [
+            "{", "}", "[", "]", ":", ",", "\"", "\\", "\\u12", "\\uGGGG", "true", "false", "null",
+            "0", "-1", "\u{0001}", "\\uD800", "\\uDC00", "\\u2028", "\\u2029", "{\"a\":", "[1,2", "{\"x\":",
+        ]
+        let n = t.uint_span(1u64, 10u64); let out = ""
+        for _ in 0u64..n { out.push(frags[t.pick(23u64)]) }
+        return out
+    }
+    verify_gen_json_text(mut t)
+}
+
+test "Wave 2 JSON: nesting depth boundary is exactly 128 for fast and reviver paths" {
+    for depth in [127u64, 128u64] {
+        let raw = ""
+        for _ in 0u64..depth { raw.push("[") }
+        raw.push("0")
+        for _ in 0u64..depth { raw.push("]") }
+        let fast = verify_json_parse_fast_detail(raw)
+        let node = verify_json_parse_node_detail(raw)
+        assert fast.starts_with("OK:") && fast == node
+    }
+    for depth in [129u64, 130u64] {
+        let raw = ""
+        for _ in 0u64..depth { raw.push("{\"a\":") }
+        raw.push("1")
+        for _ in 0u64..depth { raw.push("}") }
+        let fast = verify_json_parse_fast_detail(raw)
+        let node = verify_json_parse_node_detail(raw)
+        assert fast.contains("RangeError") && fast.contains("JSON: nesting too deep") && fast == node
+    }
+}
+
+test "verify es_json differential: shared scanner edges, nesting depth 128 boundary, escapes, duplicates, numbers, and malformed errors" {
+    verify.compare<str, str>(
+        verify.TrialOptions { name: "es_json_shared_edges_detail", seed: 0x4A53_4F4E_0011u64, trials: 280u64, shrink_replays: 64u64 },
+        { mut t => verify_gen_json_edge(mut t) },
+        { raw => verify_json_parse_fast_detail(raw) },
+        { raw => verify_json_parse_node_detail(raw) },
+    )
+}
+
+priv fn verify_wave2_json_pua_roundtrip(mut vm: Vm, id_fn: Value) -> bool {
+    let real_two = "a\u{10F000}b"; let real_max = "x\u{10F7FF}y"; let lone_two = "a\u{10F000}b"
+    let real_sid = vm.heap.alloc_str_real_unicode(real_two)
+    let real_max_sid = vm.heap.alloc_str_real_unicode(real_max)
+    let lone_sid = vm.heap.alloc_str(lone_two)
+    let pair_esc = "\"\\uDBFC\\uDC00\""
+    let maxpair_esc = "\"\\uDBFD\\uDFFF\""
+    let lone_esc = "\"\\uD800\""
+    let raw_marked_real = vm.heap.alloc_str_real_unicode("\"a\u{10F000}b\"")
+    let raw_unmarked_lone = vm.heap.alloc_str("\"a\u{10F000}b\"")
+    let ok = provide { HostBridge.None } {
+        vm.instructions = 0u64
+        let .Ok(.Str(fast_real)) = try json_stringify_full(mut vm, [.Str(real_sid)]) else { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(spec_real)) = try json_stringify_full(mut vm, [.Str(real_sid), id_fn]) else { return false }
+        if vm.heap.get_str(fast_real) != "\"a\u{10F000}b\"" || vm.heap.get_str(spec_real) != vm.heap.get_str(fast_real) { return false }
+        if !vm.heap.str_real_unicode.contains(fast_real.raw) || !vm.heap.str_real_unicode.contains(spec_real.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(fast_max)) = try json_stringify_full(mut vm, [.Str(real_max_sid)]) else { return false }
+        if vm.heap.get_str(fast_max) != "\"x\u{10F7FF}y\"" || !vm.heap.str_real_unicode.contains(fast_max.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(fast_lone)) = try json_stringify_full(mut vm, [.Str(lone_sid)]) else { return false }
+        if vm.heap.get_str(fast_lone) != "\"a\\ud800b\"" || vm.heap.str_real_unicode.contains(fast_lone.raw) { return false }
+
+        let pair_sid = vm.heap.alloc_str(pair_esc)
+        vm.instructions = 0u64
+        let .Ok(.Str(pair_fast)) = try json_parse_full(mut vm, [.Str(pair_sid)]) else { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(pair_rev)) = try json_parse_full(mut vm, [.Str(pair_sid), id_fn]) else { return false }
+        let pu = vm.heap.utf16_units_of_str(pair_fast)
+        if pu.len() != 2u64 || pu[0] != 0xDBFCu16 || pu[1] != 0xDC00u16 || !vm.heap.str_real_unicode.contains(pair_fast.raw) { return false }
+        if vm.heap.get_str(pair_fast) != "\u{10F000}" || vm.heap.get_str(pair_rev) != "\u{10F000}" || !vm.heap.str_real_unicode.contains(pair_rev.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(pair_out)) = try json_stringify_full(mut vm, [.Str(pair_fast)]) else { return false }
+        if vm.heap.get_str(pair_out) != "\"\u{10F000}\"" || !vm.heap.str_real_unicode.contains(pair_out.raw) { return false }
+
+        let maxpair_sid = vm.heap.alloc_str(maxpair_esc)
+        vm.instructions = 0u64
+        let .Ok(.Str(maxpair_out)) = try json_parse_full(mut vm, [.Str(maxpair_sid)]) else { return false }
+        let mu = vm.heap.utf16_units_of_str(maxpair_out)
+        if mu.len() != 2u64 || mu[0] != 0xDBFDu16 || mu[1] != 0xDFFFu16 || vm.heap.get_str(maxpair_out) != "\u{10F7FF}" { return false }
+        if !vm.heap.str_real_unicode.contains(maxpair_out.raw) { return false }
+
+        let lone_esc_sid = vm.heap.alloc_str(lone_esc)
+        vm.instructions = 0u64
+        let .Ok(.Str(lone_fast)) = try json_parse_full(mut vm, [.Str(lone_esc_sid)]) else { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(lone_rev)) = try json_parse_full(mut vm, [.Str(lone_esc_sid), id_fn]) else { return false }
+        let lu = vm.heap.utf16_units_of_str(lone_fast)
+        if lu.len() != 1u64 || lu[0] != 0xD800u16 || vm.heap.str_real_unicode.contains(lone_fast.raw) { return false }
+        if vm.heap.get_str(lone_fast) != "\u{10F000}" || vm.heap.get_str(lone_rev) != "\u{10F000}" || vm.heap.str_real_unicode.contains(lone_rev.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(lone_out)) = try json_stringify_full(mut vm, [.Str(lone_fast)]) else { return false }
+        if vm.heap.get_str(lone_out) != "\"\\ud800\"" || vm.heap.str_real_unicode.contains(lone_out.raw) { return false }
+
+        vm.instructions = 0u64
+        let .Ok(.Str(raw_real_val)) = try json_parse_full(mut vm, [.Str(raw_marked_real)]) else { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(raw_real_rev)) = try json_parse_full(mut vm, [.Str(raw_marked_real), id_fn]) else { return false }
+        if vm.heap.get_str(raw_real_val) != "a\u{10F000}b" || !vm.heap.str_real_unicode.contains(raw_real_val.raw) { return false }
+        if vm.heap.get_str(raw_real_rev) != "a\u{10F000}b" || !vm.heap.str_real_unicode.contains(raw_real_rev.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(raw_lone_val)) = try json_parse_full(mut vm, [.Str(raw_unmarked_lone)]) else { return false }
+        if vm.heap.utf16_len_of_str(raw_lone_val) != 3u64 || vm.heap.str_real_unicode.contains(raw_lone_val.raw) { return false }
+        vm.instructions = 0u64
+        let .Ok(.Str(raw_lone_out)) = try json_stringify_full(mut vm, [.Str(raw_lone_val)]) else { return false }
+        if vm.heap.get_str(raw_lone_out) != "\"a\\ud800b\"" { return false }
+        true
+    }
+    ok
+}
+
+test "Wave 2 JSON: genuine PUA and lone surrogate classification survives parse and stringify" {
+    let vm = Vm.new(); let id_fn = vm.eval_standalone("(k, v) => v")?
+    assert verify_wave2_json_pua_roundtrip(mut vm, id_fn)
+}
+
+@derive(Copy, Eq) priv enum JsonRealPuaMutant { Sound, DropRealPuaFlag, EscapeRealPua }
+priv fn verify_json_real_pua_mutant_trial(mut t: std.Tape, mutant: JsonRealPuaMutant) -> bool {
+    let vm = Vm.new()
+    let cp = 0x10F000u32 + t.uint_span(0u64, 0x7FFu64).to_u32()
+    let s = "x"; std.text.push_scalar(mut s, cp); s.push("y")
+    let sid = vm.heap.alloc_str_real_unicode(s)
+    let expected = "\""; expected.push(s); expected.push("\"")
+    provide { HostBridge.None } {
+        vm.instructions = 0u64
+        let .Ok(.Str(out)) = try json_stringify_full(mut vm, [.Str(sid)]) else { return false }
+        let out_s = vm.heap.get_str(out)
+        let real_ok = vm.heap.str_real_unicode.contains(out.raw) && out_s == expected
+        let parsed_ok = if mutant == .DropRealPuaFlag { false } else {
+            vm.instructions = 0u64
+            match try json_parse_full(mut vm, [.Str(out)]) {
+                .Ok(.Str(psid)) => vm.heap.str_real_unicode.contains(psid.raw) && vm.heap.get_str(psid) == s,
+                _ => false,
+            }
+        }
+        if mutant == .DropRealPuaFlag { out_s == expected && !vm.heap.str_real_unicode.contains(out.raw) }
+        else if mutant == .EscapeRealPua { out_s.contains("\\u") && parsed_ok }
+        else { real_ok && parsed_ok }
+    }
+}
+
+test "verify property: JSON real PUA roundtrip (ReachTracker) and mutation gate" {
+    verify.property(verify.TrialOptions { name: "es_json_real_pua_roundtrip", seed: 0x4A53_4F4E_0012u64, trials: 60u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "real_pua_roundtrip_and_literal")
+        let ok = verify_json_real_pua_mutant_trial(mut t, .Sound)
+        let _ = rt.always("real_pua_roundtrip_and_literal", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+    let sound = verify.check(verify.TrialOptions { name: "es_json_real_pua_sound", seed: 0x4A53_4D55_0011u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_real_pua_mutant_trial(mut t, .Sound)
+    }
+    let drop = verify.check(verify.TrialOptions { name: "es_json_real_pua_drop_mut", seed: 0x4A53_4D55_0012u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_real_pua_mutant_trial(mut t, .DropRealPuaFlag)
+    }
+    let escaped = verify.check(verify.TrialOptions { name: "es_json_real_pua_escape_mut", seed: 0x4A53_4D55_0013u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_real_pua_mutant_trial(mut t, .EscapeRealPua)
+    }
+    assert verify.breaks("es_json_real_pua_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    verify.assert_all_break([
+        verify.breaks("json_drops_real_pua_flag", drop, .{}),
+        verify.breaks("json_escapes_real_pua", escaped, .{}),
+    ])
+}
 // 3. bc_lexer / bc_parser_expr precedence, round-trip & panic-freedom suite
 
 @derive(Copy, Eq) priv enum GenUnOp { Neg, Pos, Not, BitNot, TypeOf, Void }
