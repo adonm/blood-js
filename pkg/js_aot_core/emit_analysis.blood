@@ -270,14 +270,7 @@ priv fn analyze_cfg(blocks: [Block]) -> CfgInfo {
 priv struct UsageInfo {
     r_read: Set<u32>
     r_write: Set<u32>
-    i_used: Set<u32>
-    i_write: Set<u32>
-    f_used: Set<u32>
-    f_write: Set<u32>
     vec_i32_ids: Set<u32>
-    map_ids: Set<u32>
-    set_ids: Set<u32>
-    strbuf_ids: Set<u32>
     map_writebacks: Vec<(u32, u32, u32)>
     set_writebacks: Vec<(u32, u32, u32)>
     uses_slots_read: bool
@@ -288,33 +281,13 @@ priv struct UsageInfo {
     uses_regs_write: bool
     has_call_self: bool
     all_call_self_i32_fast: bool
-    need_box_i32: bool
-    need_unbox_i32: bool
-    need_is_i32: bool
-    need_box_f64: bool
-    need_is_f64: bool
-    need_is_obj: bool
-    need_obj_base: bool
-    need_bit_and: bool
-    need_bit_or: bool
-    need_bit_xor: bool
-    need_shl: bool
-    need_shr: bool
-    need_truthy: bool
 }
 
 priv fn usage_info_new() -> UsageInfo {
     UsageInfo {
         r_read: Set.new()
         r_write: Set.new()
-        i_used: Set.new()
-        i_write: Set.new()
-        f_used: Set.new()
-        f_write: Set.new()
         vec_i32_ids: Set.new()
-        map_ids: Set.new()
-        set_ids: Set.new()
-        strbuf_ids: Set.new()
         map_writebacks: []
         set_writebacks: []
         uses_slots_read: false
@@ -325,34 +298,6 @@ priv fn usage_info_new() -> UsageInfo {
         uses_regs_write: false
         has_call_self: false
         all_call_self_i32_fast: true
-        need_box_i32: false
-        need_unbox_i32: false
-        need_is_i32: false
-        need_box_f64: false
-        need_is_f64: false
-        need_is_obj: false
-        need_obj_base: false
-        need_bit_and: false
-        need_bit_or: false
-        need_bit_xor: false
-        need_shl: false
-        need_shr: false
-        need_truthy: false
-    }
-}
-
-priv fn usage_record_guards(mut u: UsageInfo, guards: [IcGuard]) {
-    for g in guards {
-        u.r_read.insert(g.reg)
-        match g.kind {
-            .Int32 => u.need_is_i32 = true
-            .Float64 => u.need_is_f64 = true
-            .Shape { .. } | .HostBrand { .. } => {
-                u.need_is_obj = true
-                u.need_obj_base = true
-                u.uses_slots_read = true
-            }
-        }
     }
 }
 
@@ -360,16 +305,11 @@ priv fn mark_u32(mut s: Set<u32>, v: u32) {
     let _ = s.insert(v)
 }
 
-priv fn usage_record_reg_kind(mut u: UsageInfo, reg: u32, kind: ReturnKind) {
-    match kind {
-        .Tagged => mark_u32(mut u.r_read, reg)
-        .Int32 => {
-            mark_u32(mut u.i_used, reg)
-            u.need_box_i32 = true
-        }
-        .Float64 => {
-            mark_u32(mut u.f_used, reg)
-            u.need_box_f64 = true
+priv fn usage_record_guards(mut u: UsageInfo, guards: [IcGuard]) {
+    for g in guards {
+        u.r_read.insert(g.reg)
+        if g.kind is .Shape { .. } || g.kind is .HostBrand { .. } {
+            u.uses_slots_read = true
         }
     }
 }
@@ -378,13 +318,7 @@ priv fn usage_record_call(mut u: UsageInfo, dst: u32, arg_regs: [u32], i32_fast:
     if is_self {
         u.has_call_self = true
     }
-    if i32_fast {
-        mark_u32(mut u.i_used, dst)
-        mark_u32(mut u.i_write, dst)
-        for a in arg_regs {
-            mark_u32(mut u.i_used, a)
-        }
-    } else {
+    if !i32_fast {
         if is_self {
             u.all_call_self_i32_fast = false
         }
@@ -409,9 +343,6 @@ priv fn usage_record_writeback(
 }
 
 priv fn usage_record_vec_plan(mut u: UsageInfo, plan: VecPlan) {
-    mark_u32(mut u.i_used, plan.iv_reg)
-    mark_u32(mut u.i_write, plan.iv_reg)
-    mark_u32(mut u.i_used, plan.bound_reg)
     if plan.lane_kind == .F64 {
         u.uses_f64_read = true
         if !plan.stores.is_empty() {
@@ -419,27 +350,8 @@ priv fn usage_record_vec_plan(mut u: UsageInfo, plan: VecPlan) {
         }
     } else {
         u.uses_slots_read = true
-        u.need_is_i32 = true
-        u.need_unbox_i32 = true
         if !plan.stores.is_empty() {
             u.uses_slots_write = true
-            u.need_box_i32 = true
-        }
-    }
-    for n in plan.nodes {
-        match n {
-            .SplatF64Reg { reg } => mark_u32(mut u.f_used, reg)
-            .SplatI32Reg { reg } => mark_u32(mut u.i_used, reg)
-            _ => {}
-        }
-    }
-    for r in plan.reductions {
-        if r.kind == .SumF64 {
-            mark_u32(mut u.f_used, r.acc_reg)
-            mark_u32(mut u.f_write, r.acc_reg)
-        } else {
-            mark_u32(mut u.i_used, r.acc_reg)
-            mark_u32(mut u.i_write, r.acc_reg)
         }
     }
 }
@@ -451,250 +363,53 @@ priv fn usage_record_op(
     op: Op,
 ) {
     match op {
-        .ConstI32 { dst, .. } => { mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst) }
-        .ConstF64 { dst, .. } => { mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst) }
-        .ConstTagged { dst, .. } => { mark_u32(mut u.r_write, dst) }
+        .ConstTagged { dst, .. } | .BoxInt32 { dst, .. } | .BoxFloat64 { dst, .. } => mark_u32(mut u.r_write, dst)
         .Move { dst, src } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.r_read, src) }
-        .MoveI32 { dst, src }
-        | .NegI32Ovf { dst, src, .. }
-        | .NotI32 { dst, src }
-        | .AbsI32Ovf { dst, src, .. }
-        | .Clz32 { dst, src } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, src)
+        .GuardInt32 { reg, .. } | .GuardFloat64 { reg, .. } => mark_u32(mut u.r_read, reg)
+        .UnboxInt32 { src, .. } | .UnboxFloat64 { src, .. } => mark_u32(mut u.r_read, src)
+        .GuardShape { obj_reg, .. } | .CheckShape { obj_reg, .. } => { mark_u32(mut u.r_read, obj_reg); u.uses_slots_read = true }
+        .LoadSlot { dst, obj_reg, .. } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.r_read, obj_reg); u.uses_slots_read = true }
+        .StoreSlot { obj_reg, src, .. } => { mark_u32(mut u.r_read, obj_reg); mark_u32(mut u.r_read, src); u.uses_slots_write = true }
+        .LoadSlotIndexed { dst, .. } => { mark_u32(mut u.r_write, dst); u.uses_slots_read = true }
+        .StoreSlotIndexed { src, .. } => { mark_u32(mut u.r_read, src); u.uses_slots_write = true }
+        .AllocObjSlots { dst, .. } => { mark_u32(mut u.r_write, dst); u.uses_slots_write = true }
+        .LoadTypedF64 { .. } | .LoadTypedF64Unchecked { .. } | .VecF64Dot { .. }
+        | .VecF64StridedDot { .. } | .GuardTypedF64Range { .. } => { u.uses_f64_read = true }
+        .StoreTypedF64 { .. } | .StoreTypedF64Unchecked { .. } => { u.uses_f64_write = true }
+        .VecF64Saxpy { .. } | .VecF64DotAdd { .. } | .VecSlpF64x4 { .. } => { u.uses_f64_read = true; u.uses_f64_write = true }
+        .VecI32Sum { .. } => { u.uses_slots_read = true }
+        .VecU8AddMask { .. } | .MapLoadFromSlots { .. } | .SetLoadFromSlots { .. } => { u.uses_slots_read = true; u.uses_slots_write = true }
+        .VecI32Reset { arr_id } | .VecI32Push { arr_id, .. } | .VecI32Len { arr_id, .. }
+        | .VecI32Get { arr_id, .. } | .VecI32Set { arr_id, .. } => mark_u32(mut u.vec_i32_ids, arr_id)
+        .VecI32LoadFromSlots { arr_id, .. } => { mark_u32(mut u.vec_i32_ids, arr_id); u.uses_slots_read = true }
+        .VecI32WriteToSlots { arr_id, .. } => { mark_u32(mut u.vec_i32_ids, arr_id); u.uses_slots_write = true }
+        .BytesLen { .. } | .LoadByteAt { .. } | .LoadCharAtByte { .. } => { u.uses_bytes_read = true }
+        .MapWriteToSlots { map_id, base_offset, cap_entries, .. } => {
+            u.uses_slots_write = true
+            usage_record_writeback(mut seen_map_wb, mut u.map_writebacks, map_id, base_offset, cap_entries)
         }
-        .BitNotI32 { dst, src } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, src); u.need_bit_xor = true
+        .SetWriteToSlots { set_id, base_offset, cap_entries, .. } => {
+            u.uses_slots_write = true
+            usage_record_writeback(mut seen_set_wb, mut u.set_writebacks, set_id, base_offset, cap_entries)
         }
-        .MoveF64 { dst, src }
-        | .NegF64 { dst, src }
-        | .AbsF64 { dst, src }
-        | .FloorF64 { dst, src }
-        | .CeilF64 { dst, src }
-        | .TruncF64 { dst, src }
-        | .SqrtF64 { dst, src } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.f_used, src)
-        }
-        .Int32ToF64 { dst, src } => { mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.i_used, src) }
-        .FloorF64ToI32 { dst, src, .. }
-        | .NotF64 { dst, src }
-        | .F64ToI32Wrap { dst, src } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.f_used, src)
-        }
-        .GuardInt32 { reg, .. } => { mark_u32(mut u.r_read, reg); u.need_is_i32 = true }
-        .GuardFloat64 { reg, .. } => { mark_u32(mut u.r_read, reg); u.need_is_f64 = true }
-        .GuardShape { obj_reg, .. } => {
-            mark_u32(mut u.r_read, obj_reg); u.need_is_obj = true; u.need_obj_base = true; u.uses_slots_read = true
-        }
-        .BoxInt32 { dst, src } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.i_used, src); u.need_box_i32 = true }
-        .UnboxInt32 { dst, src, .. } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.r_read, src)
-            u.need_is_i32 = true; u.need_unbox_i32 = true
-        }
-        .BoxFloat64 { dst, src } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.f_used, src); u.need_box_f64 = true }
-        .UnboxFloat64 { dst, src, .. } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.r_read, src); u.need_is_f64 = true
-        }
-        .AddI32Ovf { dst, lhs, rhs, .. }
-        | .SubI32Ovf { dst, lhs, rhs, .. }
-        | .MulI32Ovf { dst, lhs, rhs, .. }
-        | .AddI32Wrap { dst, lhs, rhs }
-        | .SubI32Wrap { dst, lhs, rhs }
-        | .MulI32Wrap { dst, lhs, rhs }
-        | .Ushr { dst, lhs, rhs }
-        | .LtI32 { dst, lhs, rhs }
-        | .LeI32 { dst, lhs, rhs }
-        | .EqI32 { dst, lhs, rhs }
-        | .NeI32 { dst, lhs, rhs }
-        | .RemI32Ovf { dst, lhs, rhs, .. }
-        | .RemI32Unchecked { dst, lhs, rhs }
-        | .MinI32 { dst, lhs, rhs }
-        | .MaxI32 { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs)
-        }
-        .AddF64 { dst, lhs, rhs }
-        | .SubF64 { dst, lhs, rhs }
-        | .MulF64 { dst, lhs, rhs }
-        | .DivF64 { dst, lhs, rhs }
-        | .RemF64 { dst, lhs, rhs }
-        | .MinF64 { dst, lhs, rhs }
-        | .MaxF64 { dst, lhs, rhs } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.f_used, lhs); mark_u32(mut u.f_used, rhs)
-        }
-        .LtF64 { dst, lhs, rhs }
-        | .LeF64 { dst, lhs, rhs }
-        | .EqF64 { dst, lhs, rhs }
-        | .NeF64 { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.f_used, lhs); mark_u32(mut u.f_used, rhs)
-        }
-        .BitAnd { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs); u.need_bit_and = true
-        }
-        .BitOr { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs); u.need_bit_or = true
-        }
-        .BitXor { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs); u.need_bit_xor = true
-        }
-        .Shl { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs); u.need_shl = true
-        }
-        .Shr { dst, lhs, rhs } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, lhs); mark_u32(mut u.i_used, rhs); u.need_shr = true
-        }
-        .LoadSlot { dst, obj_reg, .. } => {
-            mark_u32(mut u.r_write, dst); mark_u32(mut u.r_read, obj_reg)
-            u.need_is_obj = true; u.need_obj_base = true; u.uses_slots_read = true
-        }
-        .StoreSlot { obj_reg, src, .. } => {
-            mark_u32(mut u.r_read, obj_reg); mark_u32(mut u.r_read, src)
-            u.need_is_obj = true; u.need_obj_base = true; u.uses_slots_write = true
-        }
-        .LoadSlotIndexed { dst, idx_reg, .. } => {
-            mark_u32(mut u.r_write, dst); mark_u32(mut u.i_used, idx_reg); u.uses_slots_read = true
-        }
-        .StoreSlotIndexed { idx_reg, src, .. } => {
-            mark_u32(mut u.i_used, idx_reg); mark_u32(mut u.r_read, src); u.uses_slots_write = true
-        }
-        .CheckShape { dst, obj_reg, .. } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.r_read, obj_reg)
-            u.need_is_obj = true; u.need_obj_base = true; u.uses_slots_read = true
-        }
-        .LoadTypedF64 { dst, idx_reg, .. } | .LoadTypedF64Unchecked { dst, idx_reg, .. } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.i_used, idx_reg); u.uses_f64_read = true
-        }
-        .StoreTypedF64 { idx_reg, src, .. } | .StoreTypedF64Unchecked { idx_reg, src, .. } => {
-            mark_u32(mut u.i_used, idx_reg); mark_u32(mut u.f_used, src); u.uses_f64_write = true
-        }
+        .StrBufWriteBytesToSlots { .. } => { u.uses_slots_write = true }
         .CallSelf { dst, arg_regs, i32_fast, .. } => usage_record_call(mut u, dst, arg_regs, i32_fast, true)
         .CallFn { dst, arg_regs, i32_fast, .. } => usage_record_call(mut u, dst, arg_regs, i32_fast, false)
         .CallHostDirect { dst, receiver_reg, inline_slot, .. } => {
-            mark_u32(mut u.r_read, receiver_reg); u.need_is_obj = true; u.need_obj_base = true; u.uses_slots_read = true
+            mark_u32(mut u.r_read, receiver_reg)
+            u.uses_slots_read = true
             if inline_slot is .Some(_) {
                 mark_u32(mut u.r_write, dst)
             }
         }
         .WriteBackReg { reg, kind } => {
             u.uses_regs_write = true
-            usage_record_reg_kind(mut u, reg, kind)
-        }
-        .VecF64Dot { dst, len_reg, .. } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.i_used, len_reg); u.uses_f64_read = true
-        }
-        .VecF64Saxpy { dst, len_reg, alpha_reg, .. } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, len_reg); mark_u32(mut u.f_used, alpha_reg)
-            u.uses_f64_read = true; u.uses_f64_write = true
-        }
-        .VecF64DotAdd { dst, len_reg, delta_reg, .. } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst); mark_u32(mut u.i_used, len_reg); mark_u32(mut u.f_used, delta_reg)
-            u.uses_f64_read = true; u.uses_f64_write = true
-        }
-        .VecI32Sum { dst, len_reg, .. } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, len_reg)
-            u.need_is_i32 = true; u.need_unbox_i32 = true; u.uses_slots_read = true
-        }
-        .VecF64StridedDot { dst, len_reg, x_off_reg, x_stride_reg, y_off_reg, y_stride_reg, .. } => {
-            mark_u32(mut u.f_used, dst); mark_u32(mut u.f_write, dst)
-            mark_u32(mut u.i_used, len_reg); mark_u32(mut u.i_used, x_off_reg); mark_u32(mut u.i_used, x_stride_reg)
-            mark_u32(mut u.i_used, y_off_reg); mark_u32(mut u.i_used, y_stride_reg); u.uses_f64_read = true
-        }
-        .VecU8AddMask { len_reg, .. } => {
-            mark_u32(mut u.i_used, len_reg); u.uses_slots_read = true; u.uses_slots_write = true
-            u.need_is_i32 = true; u.need_unbox_i32 = true; u.need_box_i32 = true; u.need_bit_and = true
-        }
-        .VecI32Reset { arr_id } => { mark_u32(mut u.vec_i32_ids, arr_id) }
-        .VecI32Push { dst, arr_id, val_reg } => {
-            mark_u32(mut u.vec_i32_ids, arr_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, val_reg)
-        }
-        .VecI32Len { dst, arr_id } => { mark_u32(mut u.vec_i32_ids, arr_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst) }
-        .VecI32Get { dst, arr_id, idx_reg, .. } => {
-            mark_u32(mut u.vec_i32_ids, arr_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, idx_reg)
-        }
-        .VecI32Set { arr_id, idx_reg, val_reg, .. } => {
-            mark_u32(mut u.vec_i32_ids, arr_id); mark_u32(mut u.i_used, idx_reg); mark_u32(mut u.i_used, val_reg)
-        }
-        .VecI32LoadFromSlots { arr_id, len_reg, .. } => {
-            mark_u32(mut u.vec_i32_ids, arr_id); mark_u32(mut u.i_used, len_reg)
-            u.uses_slots_read = true; u.need_is_i32 = true; u.need_unbox_i32 = true
-        }
-        .VecI32WriteToSlots { arr_id, .. } => {
-            mark_u32(mut u.vec_i32_ids, arr_id); u.uses_slots_write = true; u.need_box_i32 = true
-        }
-        .GuardAscii { flag_reg, .. } => { mark_u32(mut u.i_used, flag_reg) }
-        .BytesLen { dst } => { mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); u.uses_bytes_read = true }
-        .LoadByteAt { dst, idx_reg, .. } | .LoadCharAtByte { dst, idx_reg } => {
-            mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, idx_reg); u.uses_bytes_read = true
-        }
-        .MapLoadFromSlots { map_id, .. } => {
-            mark_u32(mut u.map_ids, map_id); u.uses_slots_read = true; u.uses_slots_write = true
-            u.need_is_i32 = true; u.need_unbox_i32 = true
-        }
-        .MapWriteToSlots { map_id, base_offset, cap_entries, .. } => {
-            mark_u32(mut u.map_ids, map_id); u.uses_slots_write = true; u.need_box_i32 = true
-            usage_record_writeback(mut seen_map_wb, mut u.map_writebacks, map_id, base_offset, cap_entries)
-        }
-        .MapSetI32 { map_id, key_reg, val_reg, .. } => {
-            mark_u32(mut u.map_ids, map_id); mark_u32(mut u.i_used, key_reg); mark_u32(mut u.i_used, val_reg)
-        }
-        .MapGetI32 { dst, map_id, key_reg, .. }
-        | .MapHasI32 { dst, map_id, key_reg, .. }
-        | .MapDeleteI32 { dst, map_id, key_reg, .. } => {
-            mark_u32(mut u.map_ids, map_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, key_reg)
-        }
-        .MapSizeI32 { dst, map_id } => { mark_u32(mut u.map_ids, map_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst) }
-        .SetLoadFromSlots { set_id, .. } => {
-            mark_u32(mut u.set_ids, set_id); u.uses_slots_read = true; u.uses_slots_write = true
-        }
-        .SetWriteToSlots { set_id, base_offset, cap_entries, .. } => {
-            mark_u32(mut u.set_ids, set_id); u.uses_slots_write = true
-            usage_record_writeback(mut seen_set_wb, mut u.set_writebacks, set_id, base_offset, cap_entries)
-        }
-        .SetAddI32 { set_id, key_reg, .. } => { mark_u32(mut u.set_ids, set_id); mark_u32(mut u.i_used, key_reg) }
-        .SetHasI32 { dst, set_id, key_reg, .. } | .SetDeleteI32 { dst, set_id, key_reg, .. } => {
-            mark_u32(mut u.set_ids, set_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, key_reg)
-        }
-        .SetSizeI32 { dst, set_id } => { mark_u32(mut u.set_ids, set_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst) }
-        .StrBufClear { buf_id } | .StrBufPushLit { buf_id, .. } => { mark_u32(mut u.strbuf_ids, buf_id) }
-        .StrBufPushI32 { buf_id, val_reg } => { mark_u32(mut u.strbuf_ids, buf_id); mark_u32(mut u.i_used, val_reg) }
-        .StrBufSlice { dst_buf_id, src_buf_id, start_reg, end_reg } => {
-            mark_u32(mut u.strbuf_ids, dst_buf_id); mark_u32(mut u.strbuf_ids, src_buf_id)
-            mark_u32(mut u.i_used, start_reg); mark_u32(mut u.i_used, end_reg)
-        }
-        .StrBufLen { dst, buf_id } => { mark_u32(mut u.strbuf_ids, buf_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst) }
-        .StrBufByteAt { dst, buf_id, idx_reg, .. } => {
-            mark_u32(mut u.strbuf_ids, buf_id); mark_u32(mut u.i_used, dst); mark_u32(mut u.i_write, dst); mark_u32(mut u.i_used, idx_reg)
-        }
-        .StrBufPushByte { buf_id, byte_reg } => { mark_u32(mut u.strbuf_ids, buf_id); mark_u32(mut u.i_used, byte_reg) }
-        .StrBufWriteBytesToSlots { buf_id, .. } => { mark_u32(mut u.strbuf_ids, buf_id); u.uses_slots_write = true }
-        .GuardTypedF64Range { len_reg, .. } => { mark_u32(mut u.i_used, len_reg); u.uses_f64_read = true }
-        .AllocObjSlots { dst, .. } => { mark_u32(mut u.r_write, dst); u.uses_slots_write = true }
-        .VecPlanLoop { plan } => usage_record_vec_plan(mut u, plan)
-        .VecSlpF64x4 { idx_reg, .. } => { mark_u32(mut u.i_used, idx_reg); u.uses_f64_read = true; u.uses_f64_write = true }
-    }
-}
-
-priv fn usage_record_term(mut u: UsageInfo, term: Term) {
-    match term {
-        .Jump { .. } | .Deopt { .. } => {}
-        .Branch { cond_reg, cond_is_i32, .. } => {
-            if cond_is_i32 {
-                mark_u32(mut u.i_used, cond_reg)
-            } else {
-                mark_u32(mut u.r_read, cond_reg)
-                u.need_truthy = true
+            if kind == .Tagged {
+                mark_u32(mut u.r_read, reg)
             }
         }
-        .Return { reg, kind } => usage_record_reg_kind(mut u, reg, kind)
-    }
-}
-
-priv fn usage_record_deopt_maps(mut u: UsageInfo, deopt_maps: [DeoptSiteMap]) {
-    for dm in deopt_maps {
-        if !dm.spills.is_empty() {
-            u.uses_regs_write = true
-        }
-        for sp in dm.spills {
-            usage_record_reg_kind(mut u, sp.src_reg, sp.kind)
-        }
+        .VecPlanLoop { plan } => usage_record_vec_plan(mut u, plan)
+        _ => {}
     }
 }
 
@@ -765,36 +480,6 @@ priv fn spec_can_deopt(spec: FnSpec) -> bool {
     }
     false
 }
-
-priv fn usage_finalize_deopt_needs(mut u: UsageInfo, spec: FnSpec) {
-    if !spec_can_deopt(spec) {
-        return
-    }
-    if u.vec_i32_ids.contains(0u32) {
-        u.uses_slots_write = true
-        u.need_box_i32 = true
-    }
-    if !u.map_writebacks.is_empty() || !u.set_writebacks.is_empty() {
-        u.uses_slots_write = true
-        if !u.map_writebacks.is_empty() {
-            u.need_box_i32 = true
-        }
-    }
-    if u.has_call_self {
-        return
-    }
-    for k in 0u32..spec.reg_count {
-        if u.r_write.contains(k) {
-            continue
-        }
-        if u.i_write.contains(k) && !u.f_write.contains(k) {
-            u.need_box_i32 = true
-        } else if u.f_write.contains(k) && !u.i_write.contains(k) {
-            u.need_box_f64 = true
-        }
-    }
-}
-
 priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
     let u = usage_info_new()
     let seen_map_wb: Set<u32> = Set.new()
@@ -804,10 +489,27 @@ priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
         for op in b.ops {
             usage_record_op(mut u, mut seen_map_wb, mut seen_set_wb, op)
         }
-        usage_record_term(mut u, b.term)
+        match b.term {
+            .Branch { cond_reg, cond_is_i32, .. } if !cond_is_i32 => mark_u32(mut u.r_read, cond_reg)
+            .Return { reg, kind: .Tagged } => mark_u32(mut u.r_read, reg)
+            _ => {}
+        }
     }
-    usage_record_deopt_maps(mut u, spec.deopt_maps)
-    usage_finalize_deopt_needs(mut u, spec)
+    for dm in spec.deopt_maps {
+        if !dm.spills.is_empty() {
+            u.uses_regs_write = true
+        }
+        for sp in dm.spills {
+            if sp.kind == .Tagged {
+                mark_u32(mut u.r_read, sp.src_reg)
+            }
+        }
+    }
+    if spec_can_deopt(spec)
+        && (u.vec_i32_ids.contains(0u32) || !u.map_writebacks.is_empty() || !u.set_writebacks.is_empty())
+    {
+        u.uses_slots_write = true
+    }
     u.all_call_self_i32_fast = u.has_call_self && u.all_call_self_i32_fast
     u
 }

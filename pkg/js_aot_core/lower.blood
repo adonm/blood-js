@@ -989,33 +989,32 @@ priv fn find_slot_for_shape(arms: [PolyShapeArm], shape: u64) -> Option<u32> {
     .None
 }
 
+priv fn resolve_snap_target(target_pc: u32, orig_to_snap: [u32]) -> u32 {
+    if (target_pc & 0xFFFF_0000u32) == 0x7FFF_0000u32 {
+        target_pc & 0x0000_FFFFu32
+    } else if target_pc.to_u64() < orig_to_snap.len {
+        orig_to_snap[target_pc.to_u64()]
+    } else {
+        target_pc
+    }
+}
+
 priv fn patch_snapshot_jumps(mut instrs: Vec<RegInstr>, orig_to_snap: [u32]) {
-    let n = orig_to_snap.len
     for i in 0u64..instrs.len() {
         match instrs[i] {
             .Jump { target_pc } => {
-                let tu = target_pc.to_u64()
-                if tu < n {
-                    instrs[i] = .Jump { target_pc: orig_to_snap[tu] }
-                }
+                instrs[i] = .Jump { target_pc: resolve_snap_target(target_pc, orig_to_snap) }
             }
             .JumpIfFalse { cond_reg, cond_is_i32, target_pc } => {
-                let tu = target_pc.to_u64()
-                if tu < n {
-                    instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: orig_to_snap[tu] }
-                }
+                instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: resolve_snap_target(target_pc, orig_to_snap) }
             }
             .JumpIfTrue { cond_reg, cond_is_i32, target_pc } => {
-                let tu = target_pc.to_u64()
-                if tu < n {
-                    instrs[i] = .JumpIfTrue { cond_reg, cond_is_i32, target_pc: orig_to_snap[tu] }
-                }
+                instrs[i] = .JumpIfTrue { cond_reg, cond_is_i32, target_pc: resolve_snap_target(target_pc, orig_to_snap) }
             }
             _ => {}
         }
     }
 }
-
 
 priv fn is_supported_t2_math_method(name: str, argc: u8) -> bool {
     if argc == 1u8 {
@@ -1076,6 +1075,17 @@ priv fn reg_op_ord_cmp_dst(op: web_js.RegOp) -> Option<u32> {
     match op {
         .LtRR(d, _, _) | .LeRR(d, _, _) | .GtRR(d, _, _) | .GeRR(d, _, _)
         | .StrictEqRR(d, _, _) | .StrictNeRR(d, _, _) => .Some(d.to_u32())
+        _ => .None
+    }
+}
+
+priv fn reg_op_i32_clear_dst(op: web_js.RegOp, allow_add_rr: bool) -> Option<u32> {
+    if !allow_add_rr && op is .AddRR(_, _, _) { return .None }
+    if reg_op_arith_dst(op) is .Some(d) { return .Some(d) }
+    if reg_op_bit_dst(op) is .Some(d) { return .Some(d) }
+    if reg_op_ord_cmp_dst(op) is .Some(d) { return .Some(d) }
+    match op {
+        .LoadSmi(d, _) | .NotR(d, _) => .Some(d.to_u32())
         _ => .None
     }
 }
@@ -1561,174 +1571,64 @@ priv struct LoopEmitTemps {
     tmp_cmp: u32
 }
 
-priv fn emit_i32_arith_op(
-    mut instrs: Vec<RegInstr>,
-    op: web_js.RegOp,
-    temps: LoopEmitTemps,
-    pc32: u32,
-) -> Option<u32> {
+priv fn emit_op_dst(mut instrs: Vec<RegInstr>, dst: u16, op: Op) -> Option<u32> {
+    instrs.push(.EmitOp { op: op.clone() })
+    .Some(dst.to_u32())
+}
+
+priv fn emit_imm_op_dst(mut instrs: Vec<RegInstr>, tmp: u32, imm: i32, dst: u16, op: Op) -> Option<u32> {
+    instrs.push(.EmitOp { op: .ConstI32 { dst: tmp, val: imm } })
+    emit_op_dst(mut instrs, dst, op)
+}
+
+priv fn emit_i32_arith_op(mut instrs: Vec<RegInstr>, op: web_js.RegOp, temps: LoopEmitTemps, pc32: u32) -> Option<u32> {
+    let t0 = temps.tmp_imm0
     match op {
-        .AddRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
-            .Some(du)
+        .AddRR(d, a, b) => emit_op_dst(mut instrs, d, .AddI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 })
+        .AddRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .AddI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0, deopt_pc: pc32 })
+        .AddI32RR(d, a, b) => emit_op_dst(mut instrs, d, .AddI32Wrap { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .AddI32RI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .AddI32Wrap { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0 })
+        .MulAddI32RI(d, a, k1, k2) => {
+            let du = d.to_u32()
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: k1 } })
+            instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: a.to_u32(), rhs: t0 } })
+            emit_imm_op_dst(mut instrs, temps.tmp_imm1, k2, d, .AddI32Wrap { dst: du, lhs: du, rhs: temps.tmp_imm1 })
         }
-        .AddRI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
-            .Some(du)
-        }
-        .AddI32RR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .AddI32RI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            .Some(du)
-        }
-        .MulAddI32RI(dst, a, k1, k2) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: k1 } })
-            instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm1, val: k2 } })
-            instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: du, rhs: temps.tmp_imm1 } })
-            .Some(du)
-        }
-        .SubRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
-            .Some(du)
-        }
-        .SubRI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
-            .Some(du)
-        }
-        .MulRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
-            .Some(du)
-        }
-        .MulRI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
-            .Some(du)
-        }
-        .NegR(dst, src) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .NegI32Ovf { dst: du, src: src.to_u32(), deopt_pc: pc32 } })
-            .Some(du)
-        }
+        .SubRR(d, a, b) => emit_op_dst(mut instrs, d, .SubI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 })
+        .SubRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .SubI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0, deopt_pc: pc32 })
+        .MulRR(d, a, b) => emit_op_dst(mut instrs, d, .MulI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 })
+        .MulRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .MulI32Ovf { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0, deopt_pc: pc32 })
+        .NegR(d, s) => emit_op_dst(mut instrs, d, .NegI32Ovf { dst: d.to_u32(), src: s.to_u32(), deopt_pc: pc32 })
         _ => .None
     }
 }
 
-priv fn emit_i32_bit_op(
-    mut instrs: Vec<RegInstr>,
-    op: web_js.RegOp,
-    temps: LoopEmitTemps,
-) -> Option<u32> {
+priv fn emit_i32_bit_op(mut instrs: Vec<RegInstr>, op: web_js.RegOp, temps: LoopEmitTemps) -> Option<u32> {
+    let t0 = temps.tmp_imm0
     match op {
-        .BitAndRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .BitAndRI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            .Some(du)
-        }
-        .BitOrRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .BitOrRI(dst, a, imm) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            .Some(du)
-        }
-        .BitXorRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .BitXor { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .ShlRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .Shl { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .ShrRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .Shr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .UshrRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .Ushr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .UshrRI(dst, a, sh) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: sh.to_i32() } })
-            instrs.push(.EmitOp { op: .Ushr { dst: du, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            .Some(du)
-        }
-        .BitNotR(dst, src) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .BitNotI32 { dst: du, src: src.to_u32() } })
-            .Some(du)
-        }
+        .BitAndRR(d, a, b) => emit_op_dst(mut instrs, d, .BitAnd { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .BitAndRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .BitAnd { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0 })
+        .BitOrRR(d, a, b) => emit_op_dst(mut instrs, d, .BitOr { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .BitOrRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm, d, .BitOr { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0 })
+        .BitXorRR(d, a, b) => emit_op_dst(mut instrs, d, .BitXor { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .ShlRR(d, a, b) => emit_op_dst(mut instrs, d, .Shl { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .ShrRR(d, a, b) => emit_op_dst(mut instrs, d, .Shr { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .UshrRR(d, a, b) => emit_op_dst(mut instrs, d, .Ushr { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .UshrRI(d, a, imm) => emit_imm_op_dst(mut instrs, t0, imm.to_i32(), d, .Ushr { dst: d.to_u32(), lhs: a.to_u32(), rhs: t0 })
+        .BitNotR(d, s) => emit_op_dst(mut instrs, d, .BitNotI32 { dst: d.to_u32(), src: s.to_u32() })
         _ => .None
     }
 }
 
 priv fn emit_i32_cmp_op(mut instrs: Vec<RegInstr>, op: web_js.RegOp) -> Option<u32> {
     match op {
-        .LtRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .LtI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .LeRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .LeI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .GtRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .LtI32 { dst: du, lhs: b.to_u32(), rhs: a.to_u32() } })
-            .Some(du)
-        }
-        .GeRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .LeI32 { dst: du, lhs: b.to_u32(), rhs: a.to_u32() } })
-            .Some(du)
-        }
-        .StrictEqRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .EqI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .StrictNeRR(dst, a, b) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .NeI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
-            .Some(du)
-        }
-        .NotR(dst, src) => {
-            let du = dst.to_u32()
-            instrs.push(.EmitOp { op: .NotI32 { dst: du, src: src.to_u32() } })
-            .Some(du)
-        }
+        .LtRR(d, a, b) => emit_op_dst(mut instrs, d, .LtI32 { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .LeRR(d, a, b) => emit_op_dst(mut instrs, d, .LeI32 { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .GtRR(d, a, b) => emit_op_dst(mut instrs, d, .LtI32 { dst: d.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() })
+        .GeRR(d, a, b) => emit_op_dst(mut instrs, d, .LeI32 { dst: d.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() })
+        .StrictEqRR(d, a, b) => emit_op_dst(mut instrs, d, .EqI32 { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .StrictNeRR(d, a, b) => emit_op_dst(mut instrs, d, .NeI32 { dst: d.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() })
+        .NotR(d, s) => emit_op_dst(mut instrs, d, .NotI32 { dst: d.to_u32(), src: s.to_u32() })
         _ => .None
     }
 }
@@ -1773,69 +1673,55 @@ priv fn emit_loop_branch_op(
     rel_pc: u64,
     pc32: u32,
 ) -> bool {
+    let t0 = temps.tmp_imm0
+    let tc = temps.tmp_cmp
     match op {
-        .Jump(t) => {
-            instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
-        }
-        .JumpIfFalse(c, t) => {
-            instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
-        }
-        .JumpIfTrue(c, t) => {
-            instrs.push(.JumpIfTrue { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
-        }
+        .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+        .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+        .JumpIfTrue(c, t) => instrs.push(.JumpIfTrue { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
         .LtRIJumpFalse(a, imm, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .LtI32 { dst: temps.tmp_cmp, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: imm } })
+            instrs.push(.EmitOp { op: .LtI32 { dst: tc, lhs: a.to_u32(), rhs: t0 } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
         }
         .LeRIJumpFalse(a, imm, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .LeI32 { dst: temps.tmp_cmp, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: imm } })
+            instrs.push(.EmitOp { op: .LeI32 { dst: tc, lhs: a.to_u32(), rhs: t0 } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
         }
         .LtRRJumpFalse(a, b, t) => {
-            instrs.push(.EmitOp { op: .LtI32 { dst: temps.tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
+            instrs.push(.EmitOp { op: .LtI32 { dst: tc, lhs: a.to_u32(), rhs: b.to_u32() } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
         }
         .StrictEqRIJumpFalse(a, imm, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: imm } })
-            instrs.push(.EmitOp { op: .EqI32 { dst: temps.tmp_cmp, lhs: a.to_u32(), rhs: temps.tmp_imm0 } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: imm } })
+            instrs.push(.EmitOp { op: .EqI32 { dst: tc, lhs: a.to_u32(), rhs: t0 } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
         }
         .IncRJump(r, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: 1i32 } })
-            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: 1i32 } })
+            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: t0, deopt_pc: pc32 } })
             instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
         }
         .IncRLtRIJump(r, lim, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: 1i32 } })
-            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: 1i32 } })
+            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: t0, deopt_pc: pc32 } })
             instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm1, val: lim } })
-            instrs.push(.EmitOp { op: .LtI32 { dst: temps.tmp_cmp, lhs: r.to_u32(), rhs: temps.tmp_imm1 } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (rel_pc + 1u64).to_u32() })
+            instrs.push(.EmitOp { op: .LtI32 { dst: tc, lhs: r.to_u32(), rhs: temps.tmp_imm1 } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (rel_pc + 1u64).to_u32() })
             instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
         }
         .IncRLtRRJump(r, lim_r, t) => {
-            instrs.push(.EmitOp { op: .ConstI32 { dst: temps.tmp_imm0, val: 1i32 } })
-            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: temps.tmp_imm0, deopt_pc: pc32 } })
-            instrs.push(.EmitOp { op: .LtI32 { dst: temps.tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
-            instrs.push(.JumpIfFalse { cond_reg: temps.tmp_cmp, cond_is_i32: true, target_pc: (rel_pc + 1u64).to_u32() })
+            instrs.push(.EmitOp { op: .ConstI32 { dst: t0, val: 1i32 } })
+            instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: t0, deopt_pc: pc32 } })
+            instrs.push(.EmitOp { op: .LtI32 { dst: tc, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+            instrs.push(.JumpIfFalse { cond_reg: tc, cond_is_i32: true, target_pc: (rel_pc + 1u64).to_u32() })
             instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
-            true
         }
-        _ => false
+        _ => return false
     }
+    true
 }
-
 priv fn emit_i32_common_op(
     mut instrs: Vec<RegInstr>,
     op: web_js.RegOp,
@@ -1848,6 +1734,12 @@ priv fn emit_i32_common_op(
     if emit_i32_alu_op(mut instrs, op, temps, pc32).is_some() { return true }
     if emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) { return true }
     emit_loop_branch_op(mut instrs, op, temps, header_pc, rel_pc, pc32)
+}
+
+priv fn insert_reg_range(mut s: Set<u32>, base: u16, count: u32) {
+    for k in 0u32..count {
+        let _ = s.insert(base.to_u32() + k)
+    }
 }
 
 priv fn reg_op_io_regs(op: web_js.RegOp, mut reads: Set<u32>, mut writes: Set<u32>) {
@@ -1863,14 +1755,14 @@ priv fn reg_op_io_regs(op: web_js.RegOp, mut reads: Set<u32>, mut writes: Set<u3
             let _ = writes.insert(d2.to_u32())
         }
         .Move(d, s) | .NegR(d, s) | .NotR(d, s) | .BitNotR(d, s) | .PosR(d, s) | .TypeOfR(d, s)
-        | .GetPropR(d, s, _, _) | .CallVar1SubRI(d, s, _, _, _)
+        | .GetPropR(d, s, _, _) | .CallVar1SubRI(d, s, _, _, _) | .AddRI(d, s, _) | .AddI32RI(d, s, _)
+        | .MulAddI32RI(d, s, _, _) | .SubRI(d, s, _) | .MulRI(d, s, _) | .BitAndRI(d, s, _) | .BitOrRI(d, s, _) | .UshrRI(d, s, _)
         | .ToPropKeyR(d, s) | .ToStringR(d, s) | .ToNumericR(d, s) | .StepNumR(d, s, _)
         | .PostUpdatePropR(d, s, _, _) | .DeletePropR(d, s, _) | .GetWithRefR(d, s, _) | .ToIterableR(d, s)
         | .CallSpreadR(d, s) | .CallMethodSpreadR(d, s, _) | .ConstructSpreadR(d, s)
         | .SuperGetIndexR(d, s) | .SuperSetPropR(d, s, _) | .EnumKeysR(d, s)
         | .GetIteratorR(d, s) | .IterStepR(d, s) | .IterNextOrJumpR(d, s, _) | .IterRestR(d, s) => {
-            let _ = reads.insert(s.to_u32())
-            let _ = writes.insert(d.to_u32())
+            let _ = reads.insert(s.to_u32()); let _ = writes.insert(d.to_u32())
         }
         .AddRR(d, a, b) | .AddI32RR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) | .DivRR(d, a, b) | .RemRR(d, a, b)
         | .BitAndRR(d, a, b) | .BitOrRR(d, a, b) | .BitXorRR(d, a, b) | .ShlRR(d, a, b) | .ShrRR(d, a, b) | .UshrRR(d, a, b)
@@ -1879,50 +1771,32 @@ priv fn reg_op_io_regs(op: web_js.RegOp, mut reads: Set<u32>, mut writes: Set<u3
         | .PostUpdateIndexR(d, a, b, _) | .DeleteIndexR(d, a, b) | .PutWithRefR(d, a, b, _) | .PostUpdateWithRefR(d, a, b, _, _) | .ArraySliceFromR(d, a, b)
         | .CallBoundSpreadR(d, a, b) | .ApplyClassDecoratorR(d, a, b, _) | .SuperSetIndexR(d, a, b)
         | .SuperGetIndexWithBaseR(d, a, b) | .EnumKeyAliveR(d, a, b) => {
-            let _ = reads.insert(a.to_u32())
-            let _ = reads.insert(b.to_u32())
-            let _ = writes.insert(d.to_u32())
+            let _ = reads.insert(a.to_u32()); let _ = reads.insert(b.to_u32()); let _ = writes.insert(d.to_u32())
         }
         .SuperSetIndexWithBaseR(d, a, b, c) => {
-            let _ = reads.insert(a.to_u32())
-            let _ = reads.insert(b.to_u32())
-            let _ = reads.insert(c.to_u32())
-            let _ = writes.insert(d.to_u32())
-        }
-        .AddRI(d, a, _) | .AddI32RI(d, a, _) | .MulAddI32RI(d, a, _, _) | .SubRI(d, a, _) | .MulRI(d, a, _)
-        | .BitAndRI(d, a, _) | .BitOrRI(d, a, _) | .UshrRI(d, a, _) => {
-            let _ = reads.insert(a.to_u32())
-            let _ = writes.insert(d.to_u32())
+            let _ = reads.insert(a.to_u32()); let _ = reads.insert(b.to_u32()); let _ = reads.insert(c.to_u32()); let _ = writes.insert(d.to_u32())
         }
         .IncR(r) | .DecR(r) | .IncRJump(r, _) | .IncRLtRIJump(r, _, _) => {
-            let _ = reads.insert(r.to_u32())
-            let _ = writes.insert(r.to_u32())
+            let _ = reads.insert(r.to_u32()); let _ = writes.insert(r.to_u32())
         }
         .IncRLtRRJump(r, lim, _) => {
-            let _ = reads.insert(r.to_u32())
-            let _ = reads.insert(lim.to_u32())
-            let _ = writes.insert(r.to_u32())
+            let _ = reads.insert(r.to_u32()); let _ = reads.insert(lim.to_u32()); let _ = writes.insert(r.to_u32())
         }
         .JumpIfFalse(c, _) | .JumpIfTrue(c, _) | .JumpIfNullishR(c, _) | .JumpIfNotNullishR(c, _)
-        | .LtRIJumpFalse(c, _, _) | .LeRIJumpFalse(c, _, _)
-        | .StrictEqRIJumpFalse(c, _, _) | .GuardLoopHoist(c, _) | .CheckInit(c) | .SetResult(c)
-        | .SetVarR(_, c, _, _) | .DefineLetR(_, c) | .DefineConstR(_, c) | .DefineVarR(_, c)
-        | .ReturnR(c) | .CheckIndexBaseR(c) | .RequireObjR(c) | .PushArgR(c) | .SpreadArgR(c)
+        | .LtRIJumpFalse(c, _, _) | .LeRIJumpFalse(c, _, _) | .StrictEqRIJumpFalse(c, _, _)
+        | .GuardLoopHoist(c, _) | .CheckInit(c) | .SetResult(c) | .SetVarR(_, c, _, _)
+        | .DefineLetR(_, c) | .DefineConstR(_, c) | .DefineVarR(_, c) | .ReturnR(c)
+        | .CheckIndexBaseR(c) | .RequireObjR(c) | .PushArgR(c) | .SpreadArgR(c)
         | .SetFieldInitChunkR(c, _) | .RunStaticFieldsR(c, _) | .IterCloseR(c) | .ThrowR(c) => {
             let _ = reads.insert(c.to_u32())
         }
         .LtRRJumpFalse(a, b, _) | .AddReturnR(a, b) | .SetPropR(a, _, b, _) | .SetPropInitR(a, _, b, _)
         | .DefineClassMethodR(a, b, _, _) | .DefineAccessorInitR(a, b, _, _) | .ObjectSpreadR(a, b)
-        | .ArrayPushR(a, b) | .ArraySpreadR(a, b) | .DefineClassAccessorR(a, b, _, _, _)
-        | .AddDisposableR(a, b, _) => {
-            let _ = reads.insert(a.to_u32())
-            let _ = reads.insert(b.to_u32())
+        | .ArrayPushR(a, b) | .ArraySpreadR(a, b) | .DefineClassAccessorR(a, b, _, _, _) | .AddDisposableR(a, b, _) => {
+            let _ = reads.insert(a.to_u32()); let _ = reads.insert(b.to_u32())
         }
-        .SetElemR(a, b, c) | .DefineAccessorComputedR(a, b, c, _) | .SetIndexInitR(a, b, c)
-        | .DefineClassComputedR(a, b, c, _, _) => {
-            let _ = reads.insert(a.to_u32())
-            let _ = reads.insert(b.to_u32())
-            let _ = reads.insert(c.to_u32())
+        .SetElemR(a, b, c) | .DefineAccessorComputedR(a, b, c, _) | .SetIndexInitR(a, b, c) | .DefineClassComputedR(a, b, c, _, _) => {
+            let _ = reads.insert(a.to_u32()); let _ = reads.insert(b.to_u32()); let _ = reads.insert(c.to_u32())
         }
         .IterCloseOnThrowR(w, t, has_t) => {
             let _ = reads.insert(w.to_u32())
@@ -1933,61 +1807,21 @@ priv fn reg_op_io_regs(op: web_js.RegOp, mut reads: Set<u32>, mut writes: Set<u3
             if with_err { let _ = reads.insert(e.to_u32()) }
             let _ = writes.insert(d.to_u32())
         }
-        .NewArrayR(d, ab, len) => {
-            for k in 0u32..len.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
+        .NewArrayR(d, ab, argc) | .SuperCallR(d, ab, argc) | .SuperCallMethodR(d, _, ab, argc) => {
+            insert_reg_range(mut reads, ab, argc.to_u32()); let _ = writes.insert(d.to_u32())
         }
-        .PushArgsRangeR(ab, argc) => {
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-        }
+        .CallVarR(d, _, ab, argc, _) => { insert_reg_range(mut reads, ab, argc.to_u32()); let _ = writes.insert(d.to_u32()) }
+        .PushArgsRangeR(ab, argc) => insert_reg_range(mut reads, ab, argc.to_u32())
         .ObjectRestR(d, src, eb, ec) => {
-            let _ = reads.insert(src.to_u32())
-            for k in 0u32..ec.to_u32() {
-                let _ = reads.insert(eb.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
+            let _ = reads.insert(src.to_u32()); insert_reg_range(mut reads, eb, ec.to_u32()); let _ = writes.insert(d.to_u32())
         }
-        .CallR(d, c, ab, argc) | .ConstructR(d, c, ab, argc) => {
-            let _ = reads.insert(c.to_u32())
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
-        }
-        .CallVarR(d, _, ab, argc, _) => {
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
-        }
-        .SuperCallR(d, ab, argc) | .SuperCallMethodR(d, _, ab, argc) => {
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
+        .CallR(d, src, eb, ec) | .ConstructR(d, src, eb, ec) | .CallMethodR(d, src, _, eb, ec, _) => {
+            let _ = reads.insert(src.to_u32()); insert_reg_range(mut reads, eb, ec.to_u32()); let _ = writes.insert(d.to_u32())
         }
         .CallBoundR(d, recv, c, ab, argc) => {
-            let _ = reads.insert(recv.to_u32())
-            let _ = reads.insert(c.to_u32())
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
+            let _ = reads.insert(recv.to_u32()); let _ = reads.insert(c.to_u32())
+            insert_reg_range(mut reads, ab, argc.to_u32()); let _ = writes.insert(d.to_u32())
         }
-        .CallMethodR(d, recv, _, ab, argc, _) => {
-            let _ = reads.insert(recv.to_u32())
-            for k in 0u32..argc.to_u32() {
-                let _ = reads.insert(ab.to_u32() + k)
-            }
-            let _ = writes.insert(d.to_u32())
-        }
-        .Jump(_) | .GuardVarMut(_, _, _) | .DefineLetUninitR(_) | .DefineVarIfAbsentR(_)
-        | .PushEnvR | .PopEnvR | .ReturnUndef | .ThrowConstAssign | .ThrowInvalidLhs | .DeleteSuperR
-        | .UpdateVarDiscardR(_, _) | .PushVarEnvR | .PushSimpleCatchEnvR | .AnnexBHoistFnR(_)
-        | .AnnexBUpdateFnR(_) | .BeginArgsR | .SuperCheckThisR | .PushTryR(_, _, _) | .PopTryR => {}
+        _ => {}
     }
 }
