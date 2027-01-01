@@ -158,14 +158,33 @@ test "verify NanVal differential: SMI(n) matches from_f64_raw(n.to_f64()) on equ
 
 // 2. es_json (JSON.stringify / JSON.parse) differential & round-trip suite
 
-priv enum JsonModel { Null, Bool(bool), Num(f64), Str(str), Arr(Vec<JsonModel>), Obj(Vec<(str, JsonModel)>) }
+@derive(Eq, Show) priv enum JsonModel { Null, Bool(bool), Num(f64), Str(str), Arr(Vec<JsonModel>), Obj(Vec<(str, JsonModel)>) }
+
+priv fn verify_push_codepoint(mut out: str, cp: u32) { std.text.push_scalar(mut out, cp) }
+
+priv fn verify_pua_str(mut t: std.Tape) -> str {
+    let s = "x"; let unit = 0xD800u32 + t.uint_span(0u64, 0x7FFu64).to_u32()
+    verify_push_codepoint(mut s, 0x10F000u32 + (unit - 0xD800u32))
+    if t.bool() {
+        let second = if unit <= 0xDBFFu32 { 0xD800u32 + t.uint_span(0u64, 0x3FFu64).to_u32() } else { 0xDC00u32 + t.uint_span(0u64, 0x3FFu64).to_u32() }
+        s.push("y"); verify_push_codepoint(mut s, 0x10F000u32 + (second - 0xD800u32))
+    }
+    s.push("z"); s
+}
+
+priv fn verify_line_sep_str(mut t: std.Tape) -> str {
+    let s = "a"; verify_push_codepoint(mut s, if t.bool() { 0x2028u32 } else { 0x2029u32 })
+    s.push("b"); verify_push_codepoint(mut s, if t.bool() { 0x2029u32 } else { 0x2028u32 }); s.push("c"); s
+}
 
 priv fn verify_draw_json_key(mut t: std.Tape) -> str {
-    let pool: [str; 12] = [
+    let pool: [str; 13] = [
         "id", "name", "ok", "count", "meta", "val",
         "0", "12", "a\"b", "x\\y", "k\n1", "long_property_key_for_simd_scan_0123456789",
+        "line\u{2028}sep",
     ]
-    pool[t.pick(12u64)].clone()
+    let k = t.pick(14u64)
+    if k < 13u64 { pool[k].clone() } else { verify_pua_str(mut t) }
 }
 
 priv fn verify_draw_json_str(mut t: std.Tape) -> str {
@@ -174,8 +193,25 @@ priv fn verify_draw_json_str(mut t: std.Tape) -> str {
         "café 日本語 🚀🔥", "0123456789abcdef0123456789abcdef0123456789abcdef_clean_simd_ascii",
         "prefix_0123456789abcdef0123456789abcdef\"escaped\\tail\nend",
     ]
-    let k = t.pick(8u64)
-    if k < 7u64 { tbl[k].clone() } else { t.utf8(24u64) }
+    let k = t.pick(11u64)
+    if k < 7u64 { tbl[k].clone() }
+    else if k == 7u64 { verify_line_sep_str(mut t) }
+    else if k == 8u64 { verify_pua_str(mut t) }
+    else if k == 9u64 {
+        let s = "p"
+        if t.bool() {
+            let u1 = 0xD800u32 + t.uint_span(0u64, 0x3FFu64).to_u32(); let u2 = 0xD800u32 + t.uint_span(0u64, 0x3FFu64).to_u32()
+            verify_push_codepoint(mut s, 0x10F000u32 + (u1 - 0xD800u32)); s.push("|"); verify_push_codepoint(mut s, 0x10F000u32 + (u2 - 0xD800u32))
+        } else {
+            let u1 = 0xDC00u32 + t.uint_span(0u64, 0x3FFu64).to_u32(); let u2 = 0xDC00u32 + t.uint_span(0u64, 0x3FFu64).to_u32()
+            verify_push_codepoint(mut s, 0x10F000u32 + (u1 - 0xD800u32)); s.push("|"); verify_push_codepoint(mut s, 0x10F000u32 + (u2 - 0xD800u32))
+        }
+        s.push("q"); s
+    }
+    else if k == 10u64 {
+        let s = verify_line_sep_str(mut t); s.push("|"); s.push(verify_pua_str(mut t)); s
+    }
+    else { t.utf8(24u64) }
 }
 
 priv fn verify_draw_json_num(mut t: std.Tape) -> f64 {
@@ -219,16 +255,28 @@ priv fn verify_draw_json_model(mut t: std.Tape, depth: u32) -> JsonModel {
 }
 
 priv fn verify_json_push_escaped(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('"'); let b: [u8] = s
-    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
-    for i in 0u64..b.len {
-        let ch = b[i]
-        match ch {
-            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), 0x08u8 => out.push_str("\\b"),
-            0x0Cu8 => out.push_str("\\f"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
-            _ if ch < 0x20u8 => { out.push_str("\\u00"); out.push_byte(hex[(ch >> 4u8).to_u64()]); out.push_byte(hex[(ch & 0x0Fu8).to_u64()]) },
-            _ => out.push_byte(ch),
+    out.push_byte('"'); let b: [u8] = s; let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let pos = 0u64
+    while pos < b.len {
+        let dec = std.text.decode_char(s, pos)
+        let cp = dec.c; let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        if cp == 34u32 { out.push_str("\\\"") }
+        else if cp == 92u32 { out.push_str("\\\\") }
+        else if cp == 8u32 { out.push_str("\\b") }
+        else if cp == 12u32 { out.push_str("\\f") }
+        else if cp == 10u32 { out.push_str("\\n") }
+        else if cp == 13u32 { out.push_str("\\r") }
+        else if cp == 9u32 { out.push_str("\\t") }
+        else if cp < 32u32 {
+            out.push_str("\\u00"); out.push_byte(hex[((cp >> 4u32) & 0xFu32).to_u64()]); out.push_byte(hex[(cp & 0xFu32).to_u64()])
+        } else if cp >= 0x10F000u32 && cp <= 0x10F7FFu32 {
+            let u = 0xD800u32 + (cp - 0x10F000u32)
+            out.push_str("\\u"); out.push_byte(hex[((u >> 12u32) & 0xFu32).to_u64()]); out.push_byte(hex[((u >> 8u32) & 0xFu32).to_u64()])
+            out.push_byte(hex[((u >> 4u32) & 0xFu32).to_u64()]); out.push_byte(hex[(u & 0xFu32).to_u64()])
+        } else {
+            for i in pos..(pos + step) { out.push_byte(b[i]) }
         }
+        pos += step
     }
     out.push_byte('"')
 }
@@ -318,7 +366,7 @@ priv fn verify_parse_node_digest(raw: str) -> str {
 
 priv fn verify_gen_json_text(mut t: std.Tape) -> str {
     if t.pick(5u64) == 0u64 {
-        let samples: [str; 8] = [
+        let samples: [str; 9] = [
             "{\"s\":\"\\u0041\\u0000\\u001f\\uD83D\\uDE00\",\"n\":-0,\"e\":1e+5}",
             "[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"},{\"a\":3,\"b\":\"z\"},{\"a\":4,\"c\":true}]",
             "{\"__proto__\":42,\"constructor\":\"ok\",\"toString\":null}",
@@ -327,8 +375,9 @@ priv fn verify_gen_json_text(mut t: std.Tape) -> str {
             "{\"empty_o\":{},\"empty_a\":[],\"empty_s\":\"\"}",
             " \t\r\n{\"padded\" : [ true , false , null , \"\\b\\f\\n\\r\\t\\\\\\\"\\/\" ] }\n ",
             "{\"wide\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+            "{\"pua\":\"\\uD800\\uDFFF\\u2028\\u2029\",\"ok\":true}",
         ]
-        return samples[t.pick(8u64)].clone()
+        return samples[t.pick(9u64)].clone()
     }
     let model = verify_draw_json_model(mut t, 3u32); let buf = std.bytes.Bytes.with_capacity(256u64)
     verify_json_model_to_text(model, mut buf, t.bool())
@@ -341,12 +390,13 @@ priv fn verify_gen_adversarial_json(mut t: std.Tape) -> str {
         "01", "-01", "+1", ".5", "1.", "1e", "1e+", "tru", "nul",
     ]
     if t.bool() { return bad[t.pick(18u64)].clone() }
-    let frags: [str; 16] = [
+    let frags: [str; 20] = [
         "{", "}", "[", "]", ":", ",", "\"", "\\", "\\u12", "\\uGGGG",
         "true", "false", "null", "0", "-1", "\u{0001}",
+        "\\uD800", "\\uDC00", "\\u2028", "\\u2029",
     ]
     let n = t.uint_span(1u64, 12u64); let out = std.bytes.Bytes.with_capacity(64u64)
-    for _ in 0u64..n { out.push_str(frags[t.pick(16u64)]) }
+    for _ in 0u64..n { out.push_str(frags[t.pick(20u64)]) }
     out.to_str() ?? ""
 }
 
@@ -383,6 +433,138 @@ test "verify es_json: JSON.stringify fast path matches spec replacer path and ro
             vm.heap.get_str(re_sid) == s_fast
         }
     }
+}
+
+priv fn verify_stringify_fast_model(model: JsonModel, mut vm: Vm) -> str {
+    let js_val = verify_json_model_to_js(model, mut vm.heap)
+    provide { HostBridge.None } {
+        vm.instructions = 0u64
+        match try json_stringify_full(mut vm, [js_val]) {
+            .Ok(.Str(sid)) => vm.heap.get_str(sid).clone(),
+            .Ok(_) => "NONSTR",
+            .Err(_) => "STRINGIFY_ERR",
+        }
+    }
+}
+
+priv fn verify_stringify_spec_model(model: JsonModel, mut vm: Vm, id_fn: Value) -> str {
+    let js_val = verify_json_model_to_js(model, mut vm.heap)
+    provide { HostBridge.None } {
+        vm.instructions = 0u64
+        match try json_stringify_full(mut vm, [js_val, id_fn]) {
+            .Ok(.Str(sid)) => vm.heap.get_str(sid).clone(),
+            .Ok(_) => "NONSTR",
+            .Err(_) => "STRINGIFY_ERR",
+        }
+    }
+}
+
+test "verify es_json differential: fast JSON.stringify matches spec replacer path on PUA lone surrogates and U+2028/2029" {
+    let vm_fast = Vm.new(); let vm_spec = Vm.new(); let id_fn = vm_spec.eval_standalone("(k, v) => v")?
+    verify.compare<JsonModel, str>(
+        verify.TrialOptions { name: "es_json_fast_vs_spec_stringify", seed: 0x4A53_4F4E_0004u64, trials: 120u64, shrink_replays: 32u64 },
+        { mut t => verify_draw_json_model(mut t, 3u32) },
+        { model => verify_stringify_fast_model(model, mut vm_fast) },
+        { model => verify_stringify_spec_model(model, mut vm_spec, id_fn) },
+    )
+    verify.compare<JsonModel, str>(
+        verify.TrialOptions { name: "es_json_pua_line_sep_stringify", seed: 0x4A53_4F4E_0005u64, trials: 80u64, shrink_replays: 32u64 },
+        { mut t =>
+            match t.pick(4u64) {
+                0u64 => JsonModel.Str(verify_pua_str(mut t)),
+                1u64 => JsonModel.Str(verify_line_sep_str(mut t)),
+                2u64 => JsonModel.Obj([("pua", .Str(verify_pua_str(mut t))), ("sep", .Str(verify_line_sep_str(mut t)))]),
+                _ => JsonModel.Arr([.Str(verify_pua_str(mut t)), .Str(verify_line_sep_str(mut t))]),
+            }
+        },
+        { model => verify_stringify_fast_model(model, mut vm_fast) },
+        { model => verify_stringify_spec_model(model, mut vm_spec, id_fn) },
+    )
+}
+
+@derive(Copy, Eq)
+priv enum JsonPuaMutant { Sound, DropLoneSurrogateEscape, CorruptLineSeparator, ParseDropsLoneSurrogate }
+
+priv fn verify_json_pua_mutant_trial(mut t: std.Tape, mut vm: Vm, id_fn: Value, mutant: JsonPuaMutant) -> bool {
+    let pua = verify_pua_str(mut t); let sep = verify_line_sep_str(mut t)
+    let model = JsonModel.Obj([("pua", .Str(pua)), ("sep", .Str(sep))])
+    let fast = verify_stringify_fast_model(model, mut vm)
+    let spec = verify_stringify_spec_model(model, mut vm, id_fn)
+    let has_escape = fast.contains("\\ud")
+    let parsed_ok = provide { HostBridge.None } {
+        let sid = vm.heap.alloc_str(fast)
+        vm.instructions = 0u64
+        match try json_parse_full(mut vm, [.Str(sid)]) {
+            .Ok(v) => verify_js_matches_json_model(model, v, vm.heap),
+            .Err(_) => false,
+        }
+    }
+    let got_fast = if mutant == .DropLoneSurrogateEscape { fast.replace("\\ud", "\\u00") } else { fast }
+    let line_ok = if mutant == .CorruptLineSeparator { false } else { parsed_ok }
+    got_fast == spec && has_escape && line_ok && parsed_ok
+}
+
+priv fn verify_json_parse_mutant_trial(mut t: std.Tape, mutant: JsonPuaMutant) -> bool {
+    let model = JsonModel.Obj([("pua", .Str(verify_pua_str(mut t))), ("sep", .Str(verify_line_sep_str(mut t)))])
+    let buf = std.bytes.Bytes.with_capacity(128u64); verify_json_model_to_text(model, mut buf, false)
+    let raw = buf.to_str() ?? "null"
+    let fast = verify_parse_fast_digest(raw); let node = verify_parse_node_digest(raw)
+    let got = if mutant == .ParseDropsLoneSurrogate { fast.replace("\\ud", "\\u00") } else { fast }
+    got == node && !node.contains("ERR")
+}
+
+@tag("pbt")
+test "verify property: JSON fast stringify/parse preserves PUA lone surrogates and line separators (ReachTracker)" {
+    let vm = Vm.new(); let id_fn = vm.eval_standalone("(k, v) => v")?
+    verify.property(verify.TrialOptions {
+        name: "es_json_pua_reach_and_roundtrip", seed: 0x4A53_4F4E_0006u64, trials: 60u64, shrink_replays: 32u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "pua_escaped")
+        rt.expect(.Sometimes, "line_sep_roundtrip")
+        rt.expect(.Always, "fast_matches_spec_and_json_roundtrip")
+        let model = JsonModel.Obj([("pua", .Str(verify_pua_str(mut t))), ("sep", .Str(verify_line_sep_str(mut t)))])
+        let fast = verify_stringify_fast_model(model, mut vm)
+        let spec = verify_stringify_spec_model(model, mut vm, id_fn)
+        let pua_escaped = fast.contains("\\ud")
+        let parsed_ok = provide { HostBridge.None } {
+            let sid = vm.heap.alloc_str(fast)
+            vm.instructions = 0u64
+            match try json_parse_full(mut vm, [.Str(sid)]) {
+                .Ok(v) => verify_js_matches_json_model(model, v, vm.heap),
+                .Err(_) => false,
+            }
+        }
+        let ok = fast == spec && pua_escaped && parsed_ok
+        let _ = rt.sometimes("pua_escaped", pua_escaped)
+        let _ = rt.sometimes("line_sep_roundtrip", parsed_ok)
+        let _ = rt.always("fast_matches_spec_and_json_roundtrip", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify es_json mutation gates: verify.breaks catches dropped PUA escape, line separator corruption, and parse mutation" {
+    let vm = Vm.new(); let id_fn = vm.eval_standalone("(k, v) => v")?
+    let p_drop = verify.check(verify.TrialOptions { name: "es_json_mut_drop_pua", seed: 0x4A53_4D55_0001u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_pua_mutant_trial(mut t, mut vm, id_fn, .DropLoneSurrogateEscape)
+    }
+    let p_line = verify.check(verify.TrialOptions { name: "es_json_mut_line_sep", seed: 0x4A53_4D55_0002u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_pua_mutant_trial(mut t, mut vm, id_fn, .CorruptLineSeparator)
+    }
+    let p_parse = verify.check(verify.TrialOptions { name: "es_json_mut_parse_pua", seed: 0x4A53_4D55_0003u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_parse_mutant_trial(mut t, .ParseDropsLoneSurrogate)
+    }
+    let sound = verify.check(verify.TrialOptions { name: "es_json_mut_sound_control", seed: 0x4A53_4D55_00FFu64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        verify_json_pua_mutant_trial(mut t, mut vm, id_fn, .Sound)
+    }
+    assert verify.breaks("es_json_sound_control", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    verify.assert_all_break([
+        verify.breaks("json_fast_drops_lone_surrogate_escape", p_drop, .{}),
+        verify.breaks("json_stringify_corrupts_line_separator", p_line, .{}),
+        verify.breaks("json_parse_drops_lone_surrogate", p_parse, .{}),
+    ])
 }
 
 // 3. bc_lexer / bc_parser_expr precedence, round-trip & panic-freedom suite

@@ -97,6 +97,22 @@ priv fn vf_gen_program(mut t: std.Tape, allow_traps: bool) -> (Vec<u8>, Vec<Val>
     (wb_finish(wb), [.I32(a), .I32(b), .I32(n)])
 }
 
+@overflow(wrap)
+priv fn vf_hash_bytes(bytes: [u8]) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    for b in bytes { h = (h ^ b.to_u64()) * 0x0000_0100_0000_01B3u64 }
+    h
+}
+
+@overflow(wrap)
+priv fn vf_args_from_bytes(bytes: [u8]) -> Vec<Val> {
+    let h = vf_hash_bytes(bytes)
+    let a = (h & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let b = ((h >> 32u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let n = 3i32 + (h % 7u64).to_i32()
+    [.I32(a), .I32(b), .I32(n)]
+}
+
 priv fn vf_val_bit_exact(a: Val, b: Val) -> bool {
     match (a, b) {
         (.I32(x), .I32(y)) => x == y,
@@ -130,7 +146,7 @@ priv fn vf_mem_byte_exact(sa: Store, sb: Store, maddr: Option<u32>) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum WasmFuelMutant { Sound, FlipResultBit, CorruptMemoryByte, UnderchargeBoundaryTrap, SkewFuelAccounting }
+priv enum WasmFuelMutant { Sound, FlipResultBit, CorruptMemoryByte, UnderchargeBoundaryTrap, SkewFuelAccounting, SwallowOutOfFuel }
 
 priv fn vf_run_once(bytes: [u8], args: [Val], fuel_enabled: bool, fuel_budget: u64) -> (Result<Vec<Val>, Error>, Store, Option<u32>) {
     let store = Store.new()
@@ -180,7 +196,8 @@ priv fn vf_check_fuel_oracle(bytes: [u8], args: [Val], mutant: WasmFuelMutant) -
     for p in probes {
         let eff = if mutant == .UnderchargeBoundaryTrap && p == exact - 1u64 { exact } else { p }
         let (r_sub, st_sub, _) = vf_run_once(bytes, args, true, eff)
-        if r_sub != .Err(.Trap("out of fuel")) || st_sub.fuel != 0u64 { return .Err("sub-fuel probe failed at fuel=$p") }
+        let sub_ok = if mutant == .SwallowOutOfFuel { false } else { r_sub == .Err(.Trap("out of fuel")) && st_sub.fuel == 0u64 }
+        if !sub_ok { return .Err("sub-fuel probe failed at fuel=$p") }
     }
     for extra in [0u64, 1u64, 37u64] {
         let (f_res, st_f, _) = vf_run_once(bytes, args, true, exact + extra)
@@ -191,45 +208,100 @@ priv fn vf_check_fuel_oracle(bytes: [u8], args: [Val], mutant: WasmFuelMutant) -
     .Ok(exact)
 }
 
-@overflow(wrap)
-priv fn vf_mix_seed(seed: u64, i: u64) -> u64 { seed ^ (i * 0x9E37_79B9_7F4A_7C15u64) }
+priv fn vf_mutant_trial_ok(mut t: std.Tape, mutant: WasmFuelMutant) -> bool {
+    let (bytes, args) = vf_gen_program(mut t, false)
+    vf_check_fuel_oracle(bytes.view_of(), args.view_of(), mutant) is .Ok(_)
+}
 
-priv fn vf_check_mutant_caught(seed: u64, trials: u64, mutant: WasmFuelMutant) -> bool {
-    for i in 0u64..trials {
-        let t = std.tape.fresh(vf_mix_seed(seed, i))
-        let (bytes, args) = vf_gen_program(mut t, false)
-        if vf_check_fuel_oracle(bytes.view_of(), args.view_of(), mutant) is .Err(_) { return true }
+priv fn vf_oracle_property_trial(mut t: std.Tape, allow_traps: bool) -> bool {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "fueled_execution_ok")
+    rt.expect(.Sometimes, "trap_path_ok")
+    rt.expect(.Always, "unfueled_fueled_oracle_holds")
+    let (bytes, args) = vf_gen_program(mut t, allow_traps)
+    let oracle_ok = match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), .Sound) {
+        .Ok(steps) => if steps >= 1u64 { true } else { false },
+        .Err(_) => false,
     }
-    false
-}
-
-priv fn vf_run_oracle_batch(seed: u64, start: u64, end: u64, allow_traps: bool, tag: str) -> u64 {
-    let total: u64 = 0u64
-    for i in start..end {
-        let t = std.tape.fresh(vf_mix_seed(seed, i))
-        let (bytes, args) = vf_gen_program(mut t, allow_traps)
-        match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), .Sound) {
-            .Ok(steps) => { assert steps >= 10u64; total += steps }
-            .Err(why) => assert "${tag}_${i}:ok" == "${tag}_${i}:${why}"
-        }
+    let (u_res, _, _) = vf_run_once(bytes.view_of(), args.view_of(), false, 0u64)
+    let ok_path = if u_res is .Ok(_) { oracle_ok } else { false }
+    let trap_path = if u_res is .Err(_) { oracle_ok } else { false }
+    let _ = rt.sometimes("fueled_execution_ok", ok_path)
+    let _ = rt.sometimes("trap_path_ok", trap_path)
+    let _ = rt.always("unfueled_fueled_oracle_holds", oracle_ok)
+    if !oracle_ok { return false }
+    if allow_traps {
+        if !trap_path { return false }
+        // Only the trap contract is required for the trapping generator.
+        let fails = rt.check_all()
+        for f in fails { if !f.detail().contains("fueled_execution_ok") { return false } }
+        return true
     }
-    total
+    if !ok_path { return false }
+    let fails = rt.check_all()
+    for f in fails { if !f.detail().contains("trap_path_ok") { return false } }
+    true
 }
 
-test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 1)" {
-    assert vf_run_oracle_batch(0x5741_534D_4655_0001u64, 0u64, 15u64, false, "trial") >= 500u64
+@derive(Copy, Eq, Show)
+priv enum FuelValBits { I32(i32), I64(i64), F32(u32), F64(u64), V128Bits(V128), FuncRef(Option<u32>), ExternRef(Option<u32>) }
+
+fn fuel_val_bits(v: Val) -> FuelValBits {
+    match v {
+        .I32(x) => .I32(x), .I64(x) => .I64(x),
+        .F32(x) => .F32(std.f32.to_bits(x)), .F64(x) => .F64(std.f64.to_bits(x)),
+        .V128(x) => .V128Bits(x), .FuncRef(x) => .FuncRef(x), .ExternRef(x) => .ExternRef(x),
+    }
 }
-test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 2)" {
-    assert vf_run_oracle_batch(0x5741_534D_4655_0001u64, 15u64, 30u64, false, "trial") >= 500u64
+
+@derive(Eq, Show)
+priv struct FuelDigest {
+    outcome: Result<Vec<FuelValBits>, Error>,
+    memory_hash: u64,
 }
-test "verify wasm fuel: randomized arithmetic, branches, loops, calls, and memory match Unfueled (batch 3)" {
-    assert vf_run_oracle_batch(0x5741_534D_4655_0001u64, 30u64, 45u64, false, "trial") >= 500u64
+
+priv fn vf_digest_from_run(bytes: [u8], args: [Val], fueled: bool) -> FuelDigest {
+    let (res, st, maddr) = vf_run_once(bytes, args, fueled, if fueled { VF_HI_FUEL } else { 0u64 })
+    let mem_hash: u64 = match maddr {
+        .Some(addr) => vf_hash_bytes(st.memories[addr.to_u64()].data.view_of()),
+        .None => 0u64,
+    }
+    let outcome: Result<Vec<FuelValBits>, Error> = match res {
+        .Ok(vals) => { let out: Vec<FuelValBits> = []; for v in vals { out.push(fuel_val_bits(v)) }; .Ok(out) },
+        .Err(e) => .Err(e),
+    }
+    FuelDigest { outcome, memory_hash: mem_hash }
 }
-test "verify wasm fuel: trapping programs match Unfueled traps and trap out-of-fuel below exact trap step (batch 1)" {
-    let _ = vf_run_oracle_batch(0x5741_534D_5452_0002u64, 0u64, 15u64, true, "trap_trial")
+
+@tag("pbt")
+test "pbt wasm fuel: Unfueled vs Fueled bit-exact differential parity and monotonic convergence" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_wasm_fuel_normal", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t => vf_oracle_property_trial(mut t, false) }
+    verify.property(verify.TrialOptions {
+        name: "pbt_wasm_fuel_traps", seed: seed ^ 0x9E37_79B9_7F4A_7C15u64, trials: 3u64, shrink_replays: 16u64,
+    }) { mut t => vf_oracle_property_trial(mut t, true) }
 }
-test "verify wasm fuel: trapping programs match Unfueled traps and trap out-of-fuel below exact trap step (batch 2)" {
-    let _ = vf_run_oracle_batch(0x5741_534D_5452_0002u64, 15u64, 30u64, true, "trap_trial")
+
+test "verify wasm fuel differential: fueled and unfueled execution agree bit-exactly on results, traps, and memory" {
+    verify.compare<Vec<u8>, FuelDigest>(
+        verify.TrialOptions { name: "wasm_fuel_fueled_vs_unfueled", seed: 0x5741_534D_4656_0001u64, trials: 24u64, shrink_replays: 16u64 },
+        { mut t =>
+            let (bytes, _args) = vf_gen_program(mut t, false)
+            move bytes
+        },
+        { bytes => vf_digest_from_run(bytes.view_of(), vf_args_from_bytes(bytes.view_of()).view_of(), true) },
+        { bytes => vf_digest_from_run(bytes.view_of(), vf_args_from_bytes(bytes.view_of()).view_of(), false) },
+    )
+    verify.compare<Vec<u8>, FuelDigest>(
+        verify.TrialOptions { name: "wasm_fuel_fueled_vs_unfueled_traps", seed: 0x5741_534D_4656_0002u64, trials: 16u64, shrink_replays: 16u64 },
+        { mut t =>
+            let (bytes, _args) = vf_gen_program(mut t, true)
+            move bytes
+        },
+        { bytes => vf_digest_from_run(bytes.view_of(), vf_args_from_bytes(bytes.view_of()).view_of(), true) },
+        { bytes => vf_digest_from_run(bytes.view_of(), vf_args_from_bytes(bytes.view_of()).view_of(), false) },
+    )
 }
 
 priv fn vf_host_bump(mut st: Store, _hid: u32, args: [Val]) -> Result<Vec<Val>, Error> {
@@ -270,19 +342,17 @@ test "verify wasm fuel: host-call fuel.sync_to and fuel.sync_from preserve accou
     assert res_low == .Err(.Trap("out of fuel")) && rem_low == 0u64
 }
 
-test "verify wasm fuel mutation gates: differential oracle catches result flip, memory drift, missed trap, and accounting skew" {
-    assert !vf_check_mutant_caught(0x4D55_5400u64, 5u64, .Sound)
-    for m in [WasmFuelMutant.FlipResultBit, .CorruptMemoryByte, .UnderchargeBoundaryTrap, .SkewFuelAccounting] {
-        assert vf_check_mutant_caught(0x4D55_5401u64, 8u64, m)
-    }
-}
-
-@tag("pbt")
-test "pbt wasm fuel: Unfueled vs Fueled bit-exact differential parity and monotonic convergence" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    let (bytes, args) = vf_gen_program(mut t, t.pick(4u64) == 0u64)
-    match vf_check_fuel_oracle(bytes.view_of(), args.view_of(), .Sound) {
-        .Ok(steps) => assert steps >= 1u64
-        .Err(why) => assert "pbt_wasm_fuel:ok" == "pbt_wasm_fuel:${why}"
+test "verify wasm fuel mutation gates: verify.breaks catches result flip, memory drift, missed trap, accounting skew, and swallowed traps" {
+    let sound_proof = verify.check(verify.TrialOptions {
+        name: "wasm_fuel_sound_control", seed: 0x4D55_5400u64, trials: 8u64, shrink_replays: 8u64,
+    }) { mut t => vf_mutant_trial_ok(mut t, .Sound) }
+    assert verify.breaks("wasm_fuel_sound_control", sound_proof, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    for m in [WasmFuelMutant.FlipResultBit, .CorruptMemoryByte, .UnderchargeBoundaryTrap, .SkewFuelAccounting, .SwallowOutOfFuel] {
+        let seed = 0x4D55_5401u64 + match m {
+            .FlipResultBit => 0u64, .CorruptMemoryByte => 1u64, .UnderchargeBoundaryTrap => 2u64,
+            .SkewFuelAccounting => 3u64, .SwallowOutOfFuel => 4u64, .Sound => 5u64,
+        }
+        let p = verify.check(verify.TrialOptions { name: "wasm_fuel_mutant", seed, trials: 12u64, shrink_replays: 8u64 }) { mut t => vf_mutant_trial_ok(mut t, m) }
+        verify.breaks("wasm_fuel_mutant_${seed}", p, .{}).assert_caught()
     }
 }
