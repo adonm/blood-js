@@ -4,7 +4,7 @@ namespace web_js
 // Register VM Entry Points & Pure `caps: []` Tier-2 Session Bridge
 // ============================================================================
 
-pub fn ensure_reg_chunk(mut vm: Vm, cid: u64) -> bool {
+priv fn sync_reg_chunk_tables(mut vm: Vm) {
     let n = vm.chunks.len()
     while vm.reg_chunks.len() < n {
         vm.reg_chunks.push(RegChunk {})
@@ -12,30 +12,70 @@ pub fn ensure_reg_chunk(mut vm: Vm, cid: u64) -> bool {
         vm.chunk_hot_calls.push(0u32)
         vm.chunk_tier2_ids.push(TIER2_NONE)
     }
-    if cid >= n { return false }
+}
+
+pub fn ensure_reg_chunk(mut vm: Vm, cid: u64) -> bool {
+    sync_reg_chunk_tables(mut vm)
+    if cid >= vm.chunks.len() { return false }
     let st = vm.reg_compiled[cid]
     if st == 1u8 { return true }
     if st == 2u8 { return false }
     if vm.chunks[cid].lazy_desc.is_some() {
         if (try ensure_chunk_compiled(mut vm, cid)).is_err() { return false }
-        while vm.reg_chunks.len() < vm.chunks.len() {
-            vm.reg_chunks.push(RegChunk {})
-            vm.reg_compiled.push(0u8)
-            vm.chunk_hot_calls.push(0u32)
-            vm.chunk_tier2_ids.push(TIER2_NONE)
-        }
+        sync_reg_chunk_tables(mut vm)
     }
     match compile_chunk_to_reg(vm.chunks[cid]) {
-        .Some(rc) => {
-            vm.reg_chunks[cid] = move rc
-            vm.reg_compiled[cid] = 1u8
-            true
-        }
-        .None => {
-            vm.reg_compiled[cid] = 2u8
-            vm.chunk_tier2_ids[cid] = TIER2_INELIGIBLE
-            false
-        }
+        .Some(rc) => { vm.reg_chunks[cid] = move rc; vm.reg_compiled[cid] = 1u8; true }
+        .None => { vm.reg_compiled[cid] = 2u8; vm.chunk_tier2_ids[cid] = TIER2_INELIGIBLE; false }
+    }
+}
+
+priv fn run_reg_lite_step(
+    mut vm: Vm,
+    mut regs: Vec<NanVal>,
+    mut frames: Vec<RegFrame>,
+    mut st: LiteState,
+    max_ins: u64,
+    tier2_call_threshold: u32,
+    tier2_loop_threshold: u32,
+    skip_osr_key: u64,
+) -> LiteYield {
+    st.ins = vm.instructions
+    let cfg = LiteConfig {
+        global_obj: vm.global_obj, global_env: vm.global_env, array_proto: vm.array_proto,
+        map_proto: vm.map_proto, set_proto: vm.set_proto, string_proto: vm.string_proto,
+        regexp_proto: vm.regexp_proto, regexp_result_shape: vm.regexp_result_shape,
+        has_realms: !vm.realm_by_env.is_empty(), has_adopted_sheets: vm.has_exotic_arrays,
+        max_ins, tier2_call_threshold, tier2_loop_threshold, skip_osr_key,
+    }
+    let yld = exec_reg_lite(
+        vm.reg_chunks, vm.chunks, mut vm.heap, mut regs, mut frames,
+        mut vm.chunk_hot_calls, vm.chunk_tier2_ids, mut vm.call_depth, mut st, cfg,
+    )
+    vm.instructions = st.ins
+    vm.ic_hits += st.ic_hits
+    yld
+}
+
+priv fn grow_reg_window(mut regs: Vec<NanVal>, need: u64) {
+    let doubled = regs.len() * 2u64
+    ensure_reg_window(mut regs, if need > doubled { need } else { doubled })
+}
+
+priv fn init_entry_regs(vm: Vm, cid: u64, start_env: EnvId, init_args: Vec<Value>, mut regs: Vec<NanVal>) {
+    let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
+    if !init_args.is_empty() {
+        let copy_n = if init_args.len() < init_regs { init_args.len() } else { init_regs }
+        for i in 0..copy_n { regs[i] = init_args[i].to_nan() }
+    } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
+        regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
+    }
+}
+
+priv fn bump_chunk_hot_calls(mut vm: Vm, cid: u64) {
+    if cid < vm.chunk_hot_calls.len() {
+        vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
+        vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
     }
 }
 
@@ -50,25 +90,13 @@ pub fn exec_reg_chunk(
 ) -> Value needs { HostBridge } fails { ExecError } {
     let cid = chunk_id.to_u64()
     let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
-    if cid < vm.chunk_hot_calls.len() {
-        vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
-        vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
-    }
+    bump_chunk_hot_calls(mut vm, cid)
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
-    let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
     let sb_guard = spread_buf_enter(vm)
     defer { spread_buf_leave(move sb_guard, mut vm) }
-    let bufs = reg_buf_lease_acquire(mut vm, pre_regs)
+    let bufs = reg_buf_lease_acquire(mut vm, if init_regs < 256u64 { 256u64 } else { init_regs })
     defer { reg_buf_lease_recycle(move bufs, mut vm) }
-    let init_was_empty = init_stack.is_empty()
-    if !init_was_empty {
-        let copy_n = if init_stack.len() < init_regs { init_stack.len() } else { init_regs }
-        for i in 0..copy_n {
-            bufs.regs[i] = init_stack[i].to_nan()
-        }
-    } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
-        bufs.regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
-    }
+    init_entry_regs(vm, cid, start_env, init_stack, mut bufs.regs)
     exec_reg_chunk_loop(mut vm, mut bufs.regs, mut bufs.frames, cid, start_env, init_fn_env, entry_call_depth, entry_tf)?
 }
 
@@ -83,123 +111,20 @@ priv fn exec_reg_chunk_loop(
     entry_tf: ActiveTraceFrame,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let handlers: Vec<RegTryHandler> = []
-    let cid = init_cid
-    let pc: u64 = 0u64
-    let bp: u64 = 0u64
-    let cur_env = start_env
-    let fn_env = init_fn_env
-    let result_slot = NAN_UNDEF
+    let st = LiteState {
+        cid: init_cid, pc: 0u64, op_pc: 0u64, bp: 0u64, ops_len: 0u64,
+        cur_env: start_env, fn_env: init_fn_env, result_slot: NAN_UNDEF,
+        ins: vm.instructions, ic_hits: 0u64, loop_backedge_hits: 0u32,
+    }
     let max_ins = vm.max_instructions
-    let loop_hits: u32 = 0u32
-
     loop {
-        let has_realms = !vm.realm_by_env.is_empty()
-        let has_adopted_sheets = vm.has_exotic_arrays
-        let yld = exec_reg_lite(
-            vm.reg_chunks,
-            vm.chunks,
-            mut vm.heap,
-            mut regs,
-            mut frames,
-            mut vm.chunk_hot_calls,
-            vm.chunk_tier2_ids,
-            mut vm.call_depth,
-            vm.global_obj,
-            vm.global_env,
-            vm.array_proto,
-            vm.map_proto,
-            vm.set_proto,
-            vm.string_proto,
-            vm.regexp_proto,
-            vm.regexp_result_shape,
-            has_realms,
-            has_adopted_sheets,
-            cid,
-            pc,
-            bp,
-            cur_env,
-            fn_env,
-            result_slot,
-            vm.instructions,
-            max_ins,
-            0u32,
-            0u32,
-            loop_hits,
-            0xFFFF_FFFF_FFFF_FFFFu64,
-        )
-        match yld {
-            .Returned(rv, fin_ins, hits) => {
-                vm.instructions = fin_ins
-                vm.ic_hits += hits
-                return rv.to_value()
-            }
-            .FuelExhausted(fin_ins, hits) => {
-                vm.instructions = fin_ins
-                vm.ic_hits += hits
-                reg_unwind_on_throw(mut vm, mut frames)
-                fail ExecError.VmError(.FuelExhausted)
-            }
-            .GrowRegs { need, cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                vm.instructions = sins
-                vm.ic_hits += shits
-                cid = scid
-                pc = spc
-                bp = sbp
-                cur_env = senv
-                fn_env = sfenv
-                result_slot = sres
-                loop_hits = lh
-                let doubled = regs.len() * 2u64
-                let target = if need > doubled { need } else { doubled }
-                ensure_reg_window(mut regs, target)
-            }
-            .Tier2Call { caller_cid, resume_pc, caller_bp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh, .. } => {
-                vm.instructions = sins
-                vm.ic_hits += shits
-                cid = caller_cid
-                pc = resume_pc
-                bp = caller_bp
-                cur_env = senv
-                fn_env = sfenv
-                result_slot = sres
-                loop_hits = lh
-            }
-            .Tier2Loop { cid: scid, header_pc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh, .. } => {
-                vm.instructions = sins
-                vm.ic_hits += shits
-                cid = scid
-                pc = header_pc
-                bp = sbp
-                cur_env = senv
-                fn_env = sfenv
-                result_slot = sres
-                loop_hits = lh
-            }
-            .SlowOp { cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                vm.instructions = sins
-                vm.ic_hits += shits
-                cid = scid
-                pc = spc
-                bp = sbp
-                cur_env = senv
-                fn_env = sfenv
-                result_slot = sres
-                loop_hits = lh
-                if reg_exec_slow_step(
-                    mut vm,
-                    mut regs,
-                    mut frames,
-                    mut handlers,
-                    mut cid,
-                    mut pc,
-                    mut bp,
-                    mut cur_env,
-                    mut fn_env,
-                    mut result_slot,
-                    entry_call_depth,
-                    entry_tf,
-                    true,
-                )? is .Some(rv) {
+        match run_reg_lite_step(mut vm, mut regs, mut frames, mut st, max_ins, 0u32, 0u32, 0xFFFF_FFFF_FFFF_FFFFu64) {
+            .Returned(rv) => return rv.to_value()
+            .FuelExhausted => { reg_unwind_on_throw(mut vm, mut frames); fail ExecError.VmError(.FuelExhausted) }
+            .GrowRegs(need) => grow_reg_window(mut regs, need)
+            .Tier2Call { .. } | .Tier2Loop { .. } => {}
+            .SlowOp => {
+                if reg_exec_slow_step(mut vm, mut regs, mut frames, mut handlers, mut st, entry_call_depth, entry_tf, true)? is .Some(rv) {
                     return rv.to_value()
                 }
             }
@@ -218,34 +143,28 @@ pub fn exec_reg_chunk_1arg(
     let cid = chunk_id.to_u64()
     let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
     if cid < vm.reg_chunks.len() {
-        if vm.reg_chunks[cid].is_numeric_leaf {
-            let rc_ops = vm.reg_chunks[cid].op_tags.len()
-            if vm.instructions + rc_ops <= vm.max_instructions {
-                if try_exec_numeric_leaf(vm.reg_chunks[cid], arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8) is .Some(rv_raw) {
-                    vm.instructions += rc_ops
-                    return NanVal.from_raw(rv_raw).to_value()
-                }
-            }
-        } else if vm.reg_chunks[cid].is_inline_leaf {
-            let rc_ops = vm.reg_chunks[cid].op_tags.len()
-            if vm.instructions + rc_ops <= vm.max_instructions {
+        let rc_ops = vm.reg_chunks[cid].op_tags.len()
+        if vm.instructions + rc_ops <= vm.max_instructions {
+            let rv_opt: Option<u64> = if vm.reg_chunks[cid].is_numeric_leaf {
+                try_exec_numeric_leaf(vm.reg_chunks[cid], arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8)
+            } else if vm.reg_chunks[cid].is_inline_leaf {
                 let recv_raw = if vm.reg_chunks[cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(vm.global_obj).raw }
-                if try_exec_inline_leaf(vm.reg_chunks[cid], vm.chunks[cid], vm.heap, start_env, recv_raw, arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8, mut vm.ic_hits) is .Some(rv_raw) {
-                    vm.instructions += rc_ops
-                    return NanVal.from_raw(rv_raw).to_value()
-                }
+                try_exec_inline_leaf(vm.reg_chunks[cid], vm.chunks[cid], vm.heap, start_env, recv_raw, arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8, mut vm.ic_hits)
+            } else {
+                .None
+            }
+            if rv_opt is .Some(rv_raw) {
+                vm.instructions += rc_ops
+                return NanVal.from_raw(rv_raw).to_value()
             }
         }
     }
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
-    let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
     let sb_guard = spread_buf_enter(vm)
     defer { spread_buf_leave(move sb_guard, mut vm) }
-    let bufs = reg_buf_lease_acquire(mut vm, pre_regs)
+    let bufs = reg_buf_lease_acquire(mut vm, if init_regs < 256u64 { 256u64 } else { init_regs })
     defer { reg_buf_lease_recycle(move bufs, mut vm) }
-    if vm.reg_chunks[cid].num_params >= 1u16 {
-        bufs.regs[0] = arg0
-    }
+    if vm.reg_chunks[cid].num_params >= 1u16 { bufs.regs[0] = arg0 }
     exec_reg_chunk_loop(mut vm, mut bufs.regs, mut bufs.frames, cid, start_env, start_env, entry_call_depth, entry_tf)?
 }
 
@@ -268,87 +187,39 @@ pub struct TypedArrayMeta {
 pub enum RegStepEvent {
     Done(Value)
     NeedTier2Call {
-        caller_cid: u64
-        resume_pc: u64
-        caller_bp: u64
-        callee_cid: u64
-        dst_reg: u16
-        arg_base: u16
-        argc: u8
-        recv_nan: Option<NanVal>
-        inline_arg0: Option<NanVal>
-        callee_env: EnvId
+        caller_cid: u64, resume_pc: u64, caller_bp: u64, callee_cid: u64, dst_reg: u16,
+        arg_base: u16, argc: u8, recv_nan: Option<NanVal>, inline_arg0: Option<NanVal>, callee_env: EnvId,
     }
-    NeedTier2Loop {
-        cid: u64
-        header_pc: u64
-        backedge_pc: u64
-        exit_pc: u64
-        bp: u64
-    }
+    NeedTier2Loop { cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64, bp: u64 }
 }
 
 /// Linear Register-VM execution session driven by an external Tier-2 engine.
-/// Supports seamless Tier-0 execution, hot-call/loop promotion, and `DEOPT_AT(pc)` resume.
 /// Linear ownership statically enforces that every `Vm.start_reg_session` is closed with
 /// `Vm.finish_reg_session(move sess)`, restoring `call_depth` and recycling pooled buffers.
 pub linear struct RegSession {
     priv regs: Vec<NanVal>
     priv frames: Vec<RegFrame>
     priv handlers: Vec<RegTryHandler>
-    priv cid: u64
-    priv pc: u64
-    priv bp: u64
-    priv cur_env: EnvId
-    priv fn_env: EnvId
-    priv result_slot: NanVal
+    priv st: LiteState
     priv cd_guard: CallDepthGuard
     priv sb_guard: SpreadBufGuard
     priv tier2_call_threshold: u32
     priv tier2_loop_threshold: u32
-    priv loop_backedge_hits: u32
     priv skip_osr_key: u64
     priv entry_tf: ActiveTraceFrame
     priv finished: bool
 }
 
-/// Active lexical environment of the session's current frame.
-@inline(always)
-pub fn RegSession.cur_env(sess: RegSession) -> EnvId {
-    sess.cur_env
+@inline(always) pub fn RegSession.cur_env(sess: RegSession) -> EnvId { sess.st.cur_env }
+@inline(always) pub fn RegSession.reg_at(sess: RegSession, idx: u64) -> NanVal { sess.regs[sess.st.bp + idx] }
+@inline(always) pub fn RegSession.reg_opt(sess: RegSession, idx: u64) -> Option<NanVal> {
+    let slot = sess.st.bp + idx; if slot < sess.regs.len() { .Some(sess.regs[slot]) } else { .None }
 }
-
-/// Read frame-relative register `idx` (caller guarantees `bp + idx < regs.len()`).
-@inline(always)
-pub fn RegSession.reg_at(sess: RegSession, idx: u64) -> NanVal {
-    sess.regs[sess.bp + idx]
+@inline(always) pub fn RegSession.reg_or_undef(sess: RegSession, idx: u64) -> NanVal {
+    let slot = sess.st.bp + idx; if slot < sess.regs.len() { sess.regs[slot] } else { NAN_UNDEF }
 }
-
-/// Read frame-relative register `idx` if within the allocated register window.
-@inline(always)
-pub fn RegSession.reg_opt(sess: RegSession, idx: u64) -> Option<NanVal> {
-    let slot = sess.bp + idx
-    if slot < sess.regs.len() { .Some(sess.regs[slot]) } else { .None }
-}
-
-/// Read frame-relative register `idx`, defaulting to `NAN_UNDEF` if out of bounds.
-@inline(always)
-pub fn RegSession.reg_or_undef(sess: RegSession, idx: u64) -> NanVal {
-    let slot = sess.bp + idx
-    if slot < sess.regs.len() { sess.regs[slot] } else { NAN_UNDEF }
-}
-
-/// Record a loop OSR key to skip re-triggering Tier-2 promotion on `(cid, header_pc)`.
-@inline(always)
-pub fn RegSession.set_skip_osr_key(mut sess: RegSession, key: u64) {
-    sess.skip_osr_key = key
-}
-
-/// Update the loop backedge counter used for Tier-2 OSR promotion thresholds.
-@inline(always)
-pub fn RegSession.set_loop_backedge_hits(mut sess: RegSession, hits: u32) {
-    sess.loop_backedge_hits = hits
-}
+@inline(always) pub fn RegSession.set_skip_osr_key(mut sess: RegSession, key: u64) { sess.skip_osr_key = key }
+@inline(always) pub fn RegSession.set_loop_backedge_hits(mut sess: RegSession, hits: u32) { sess.st.loop_backedge_hits = hits }
 
 pub fn Vm.compile_script_for_tier2(mut vm: Vm, source: str) -> u32 fails { Error } {
     let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
@@ -356,214 +227,112 @@ pub fn Vm.compile_script_for_tier2(mut vm: Vm, source: str) -> u32 fails { Error
     chunk_id
 }
 
-pub fn Vm.global_env_id(vm: Vm) -> EnvId {
-    vm.global_env
-}
-
-pub fn Vm.global_lex_env_id(vm: Vm) -> EnvId {
-    vm.global_lex_env
-}
-
-pub fn Vm.chunk_hot_calls_count(vm: Vm, cid: u64) -> u32 {
-    if cid < vm.chunk_hot_calls.len() { vm.chunk_hot_calls[cid] } else { 0u32 }
-}
-
-pub fn Vm.chunk_tier2_id(vm: Vm, cid: u64) -> i32 {
-    if cid < vm.chunk_tier2_ids.len() { vm.chunk_tier2_ids[cid] } else { TIER2_NONE }
-}
-
+pub fn Vm.global_env_id(vm: Vm) -> EnvId { vm.global_env }
+pub fn Vm.global_lex_env_id(vm: Vm) -> EnvId { vm.global_lex_env }
+pub fn Vm.chunk_hot_calls_count(vm: Vm, cid: u64) -> u32 { if cid < vm.chunk_hot_calls.len() { vm.chunk_hot_calls[cid] } else { 0u32 } }
+pub fn Vm.chunk_tier2_id(vm: Vm, cid: u64) -> i32 { if cid < vm.chunk_tier2_ids.len() { vm.chunk_tier2_ids[cid] } else { TIER2_NONE } }
 pub fn Vm.set_chunk_tier2_id(mut vm: Vm, cid: u64, tier2_id: i32) {
-    if cid < vm.chunk_tier2_ids.len() {
-        vm.chunk_tier2_ids[cid] = tier2_id
-    }
-    if cid < vm.reg_chunks.len() {
-        vm.reg_chunks[cid].tier2_id = tier2_id
-    }
+    if cid < vm.chunk_tier2_ids.len() { vm.chunk_tier2_ids[cid] = tier2_id }
+    if cid < vm.reg_chunks.len() { vm.reg_chunks[cid].tier2_id = tier2_id }
 }
 
 pub fn Vm.resolve_fn_chunk(vm: Vm, fn_val: Value) -> Option<(u32, EnvId)> {
     let .Function(fid) = fn_val else { return .None }
     let fidx = fid.raw.to_u64()
-    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive {
-        return .None
-    }
-    if vm.heap.functions[fidx].is_native()
-        || vm.heap.functions[fidx].is_class_ctor
-        || vm.heap.functions[fidx].is_async
-        || vm.heap.functions[fidx].is_generator
-    {
-        return .None
-    }
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].is_plain_js() { return .None }
     .Some((vm.heap.functions[fidx].chunk_id, vm.heap.functions[fidx].env ?? vm.global_env))
 }
 
 @inline(always)
 pub fn Vm.object_is_plain_dense(vm: Vm, oid: ObjId) -> bool {
     let oidx = oid.raw.to_u64()
-    oidx < vm.heap.objects.len()
-        && vm.heap.objects[oidx].alive
-        && !vm.heap.objects[oidx].is_exotic
-        && !vm.heap.objects[oidx].has_meta
-        && vm.heap.objects[oidx].proto_proxy.is_none()
-        && vm.heap.objects[oidx].proto_arr.is_none()
-        && vm.heap.objects[oidx].proto_val.is_none()
+    oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && !vm.heap.objects[oidx].is_exotic && !vm.heap.objects[oidx].has_meta
+        && vm.heap.objects[oidx].proto_proxy.is_none() && vm.heap.objects[oidx].proto_arr.is_none() && vm.heap.objects[oidx].proto_val.is_none()
 }
 
-@inline(always)
-pub fn Vm.object_shape_raw(vm: Vm, oid: ObjId) -> u32 {
+@inline(always) pub fn Vm.object_shape_raw(vm: Vm, oid: ObjId) -> u32 {
+    let oidx = oid.raw.to_u64(); if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive { vm.heap.objects[oidx].shape.raw } else { 0u32 }
+}
+@inline(always) pub fn Vm.object_slot_count(vm: Vm, oid: ObjId) -> u64 {
+    let oidx = oid.raw.to_u64(); if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive { vm.heap.obj_slot_len(oidx) } else { 0u64 }
+}
+@inline(always) pub fn Vm.object_slot_raw(vm: Vm, oid: ObjId, slot: u64) -> u64 {
     let oidx = oid.raw.to_u64()
-    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
-        vm.heap.objects[oidx].shape.raw
-    } else {
-        0u32
-    }
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) { vm.heap.obj_slot_nan(oidx, slot).raw } else { NAN_UNDEF.raw }
 }
-
-@inline(always)
-pub fn Vm.object_slot_count(vm: Vm, oid: ObjId) -> u64 {
-    let oidx = oid.raw.to_u64()
-    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
-        vm.heap.obj_slot_len(oidx)
-    } else {
-        0u64
-    }
-}
-
-@inline(always)
-pub fn Vm.object_slot_raw(vm: Vm, oid: ObjId, slot: u64) -> u64 {
-    let oidx = oid.raw.to_u64()
-    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) {
-        vm.heap.obj_slot_nan(oidx, slot).raw
-    } else {
-        NAN_UNDEF.raw
-    }
-}
-
-@inline(always)
-pub fn Vm.object_set_slot_raw(mut vm: Vm, oid: ObjId, slot: u64, nan_raw: u64) {
+@inline(always) pub fn Vm.object_set_slot_raw(mut vm: Vm, oid: ObjId, slot: u64, nan_raw: u64) {
     let oidx = oid.raw.to_u64()
     if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) {
         let nv = NanVal.from_raw(nan_raw)
         vm.heap.write_barrier_obj_nan(oidx, nv)
         vm.heap.obj_set_slot_nan(oidx, slot, nv)
-        if vm.heap.obj_is_proto(oidx) {
-            vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32)
-        }
+        if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
     }
 }
-
-@inline(always)
-pub fn Vm.object_dense_slots_slice(vm: Vm, oid: ObjId) -> Option<[NanVal]> from { vm } {
-    vm.heap.obj_dense_slots_slice(oid.raw.to_u64())
-}
+@inline(always) pub fn Vm.object_dense_slots_slice(vm: Vm, oid: ObjId) -> Option<[NanVal]> from { vm } { vm.heap.obj_dense_slots_slice(oid.raw.to_u64()) }
 
 @inline(always)
 pub fn Vm.array_is_dense_packed(vm: Vm, aid: ArrId) -> bool {
     let aidx = aid.raw.to_u64()
-    aidx < vm.heap.arrays.len()
-        && vm.heap.arrays[aidx].alive
-        && vm.heap.arrays[aidx].virtual_len.is_none()
-        && vm.heap.arrays[aidx].sparse.is_none()
-        && vm.heap.arrays[aidx].extra_props.is_none()
-        && !vm.heap.array_proto_has_indices
+    aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && vm.heap.arrays[aidx].virtual_len.is_none()
+        && vm.heap.arrays[aidx].sparse.is_none() && vm.heap.arrays[aidx].extra_props.is_none() && !vm.heap.array_proto_has_indices
 }
-
-@inline(always)
-pub fn Vm.array_dense_len(vm: Vm, aid: ArrId) -> u64 {
-    let aidx = aid.raw.to_u64()
-    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-        vm.heap.arrays[aidx].items.len()
-    } else {
-        0u64
-    }
+@inline(always) pub fn Vm.array_dense_len(vm: Vm, aid: ArrId) -> u64 {
+    let aidx = aid.raw.to_u64(); if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive { vm.heap.arrays[aidx].items.len() } else { 0u64 }
 }
-
-@inline(always)
-pub fn Vm.array_dense_elem_raw(vm: Vm, aid: ArrId, idx: u64) -> u64 {
+@inline(always) pub fn Vm.array_dense_elem_raw(vm: Vm, aid: ArrId, idx: u64) -> u64 {
     let aidx = aid.raw.to_u64()
-    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && idx < vm.heap.arrays[aidx].items.len() {
-        vm.heap.arrays[aidx].items[idx].raw
-    } else {
-        NAN_UNDEF.raw
-    }
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && idx < vm.heap.arrays[aidx].items.len() { vm.heap.arrays[aidx].items[idx].raw } else { NAN_UNDEF.raw }
 }
 
 pub fn Vm.typed_array_meta(vm: Vm, uid: Uint8ArrayId) -> Option<TypedArrayMeta> {
     let uidx = uid.raw.to_u64()
-    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive || vm.heap.uint8_arrays[uidx].is_auto_length {
-        return .None
-    }
+    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive || vm.heap.uint8_arrays[uidx].is_auto_length { return .None }
     let ta = vm.heap.uint8_arrays[uidx]
     let bidx = ta.buffer.raw.to_u64()
-    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
-        return .None
-    }
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached { return .None }
     .Some(TypedArrayMeta { kind: ta.kind, length: ta.length, buffer: ta.buffer, byte_offset: ta.byte_offset })
 }
 
-pub fn Vm.read_f64_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<f64>) -> bool {
-    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-    if meta.kind != .Float64 { return false }
+priv fn checked_ta_buf(vm: Vm, uid: Uint8ArrayId, kind: TypedArrayKind, elem_bytes: u64, need_mut: bool) -> Option<(u64, u64, u64)> {
+    let meta = vm.typed_array_meta(uid)?
+    if meta.kind != kind { return .None }
     let bidx = meta.buffer.raw.to_u64()
-    let end_byte = meta.byte_offset + meta.length * 8u64
-    if end_byte > vm.heap.array_buffers[bidx].bytes.len() { return false }
-    dst.reserve(meta.length)
+    if (need_mut && vm.heap.array_buffers[bidx].immutable) || meta.byte_offset + meta.length * elem_bytes > vm.heap.array_buffers[bidx].bytes.len() { return .None }
+    .Some((bidx, meta.byte_offset, meta.length))
+}
+
+pub fn Vm.read_f64_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<f64>) -> bool {
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Float64, 8u64, false) else { return false }
+    dst.reserve(len)
     let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
-    let off = meta.byte_offset
-    for i in 0u64..meta.length {
-        let p = off + i * 8u64
-        let bits = std.bytes.load_u64_le(bytes, p)
-        dst.push(std.f64.from_bits(bits))
-    }
+    for i in 0u64..len { dst.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, off + i * 8u64))) }
     true
 }
 
 pub fn Vm.write_f64_typed_array_from(mut vm: Vm, uid: Uint8ArrayId, src: [f64], src_offset: u64) -> bool {
-    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-    if meta.kind != .Float64 || src_offset + meta.length > src.len { return false }
-    let bidx = meta.buffer.raw.to_u64()
-    if vm.heap.array_buffers[bidx].immutable { return false }
-    let end_byte = meta.byte_offset + meta.length * 8u64
-    if end_byte > vm.heap.array_buffers[bidx].bytes.len() { return false }
-    let off = meta.byte_offset
-    for i in 0u64..meta.length {
-        let p = off + i * 8u64
-        let bits = std.f64.to_bits(src[src_offset + i])
-        vm.heap.array_buffers[bidx].bytes.put_u64_le(p, bits)
-    }
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Float64, 8u64, true) else { return false }
+    if src_offset + len > src.len { return false }
+    for i in 0u64..len { vm.heap.array_buffers[bidx].bytes.put_u64_le(off + i * 8u64, std.f64.to_bits(src[src_offset + i])) }
     true
 }
 
 pub fn Vm.read_u8_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<u64>) -> bool {
-    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-    if meta.kind != .Uint8 { return false }
-    let bidx = meta.buffer.raw.to_u64()
-    if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
-    dst.reserve(meta.length)
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Uint8, 1u64, false) else { return false }
+    dst.reserve(len)
     let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
-    let off = meta.byte_offset
-    for i in 0u64..meta.length {
-        dst.push(bytes[off + i].to_u64())
-    }
+    for i in 0u64..len { dst.push(bytes[off + i].to_u64()) }
     true
 }
 
 pub fn Vm.write_u8_typed_array_from(mut vm: Vm, uid: Uint8ArrayId, src: [u64], src_offset: u64) -> bool {
-    let .Some(meta) = vm.typed_array_meta(uid) else { return false }
-    if meta.kind != .Uint8 || src_offset + meta.length > src.len { return false }
-    let bidx = meta.buffer.raw.to_u64()
-    if vm.heap.array_buffers[bidx].immutable { return false }
-    if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
-    let off = meta.byte_offset
-    for i in 0u64..meta.length {
-        vm.heap.array_buffers[bidx].bytes[off + i] = (src[src_offset + i] & 255u64).to_u8()
-    }
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Uint8, 1u64, true) else { return false }
+    if src_offset + len > src.len { return false }
+    for i in 0u64..len { vm.heap.array_buffers[bidx].bytes[off + i] = (src[src_offset + i] & 255u64).to_u8() }
     true
 }
 
-pub fn Vm.read_env_var_nan(vm: Vm, env: EnvId, name: str) -> Option<NanVal> {
-    vm.heap.env_get_nan(env, name)
-}
+pub fn Vm.read_env_var_nan(vm: Vm, env: EnvId, name: str) -> Option<NanVal> { vm.heap.env_get_nan(env, name) }
 
 pub fn Vm.write_env_var_nan(mut vm: Vm, env: EnvId, name: str, val: NanVal) -> bool {
     let walk: Option<EnvId> = .Some(env)
@@ -571,11 +340,8 @@ pub fn Vm.write_env_var_nan(mut vm: Vm, env: EnvId, name: str, val: NanVal) -> b
         let eidx = eid.raw.to_u64()
         if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive { return false }
         if vm.heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(slot) {
-            if val.is_gc_ref() {
-                vm.heap.write_barrier_env_nan(eid, val)
-            }
-            let vals = vm.heap.envs[eidx].bindings.values_view_mut()
-            vals[slot] = val
+            if val.is_gc_ref() { vm.heap.write_barrier_env_nan(eid, val) }
+            let vals = vm.heap.envs[eidx].bindings.values_view_mut(); vals[slot] = val
             return true
         }
         walk = vm.heap.envs[eidx].parent
@@ -583,8 +349,7 @@ pub fn Vm.write_env_var_nan(mut vm: Vm, env: EnvId, name: str, val: NanVal) -> b
     false
 }
 
-/// Start a steppable Tier-0 Register VM session for `chunk_id` with configurable
-/// hot-call and loop-backedge Tier-2 promotion thresholds.
+/// Start a steppable Tier-0 Register VM session for `chunk_id`.
 pub fn Vm.start_reg_session(
     mut vm: Vm,
     chunk_id: u32,
@@ -595,222 +360,77 @@ pub fn Vm.start_reg_session(
     tier2_loop_threshold: u32,
 ) -> Option<RegSession> {
     let cid = chunk_id.to_u64()
-    if !ensure_reg_chunk(mut vm, cid) {
-        return .None
-    }
-    if vm.call_depth >= MAX_CALL_DEPTH {
-        return .None
-    }
+    if !ensure_reg_chunk(mut vm, cid) || vm.call_depth >= MAX_CALL_DEPTH { return .None }
     let cd_guard = call_depth_enter_unchecked(mut vm)
-    if cid < vm.chunk_hot_calls.len() {
-        vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
-        vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
-    }
+    bump_chunk_hot_calls(mut vm, cid)
     let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
-    let pre_regs = if init_regs < 256u64 { 256u64 } else { init_regs }
     let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
     regs.clear()
-    ensure_reg_window(mut regs, pre_regs)
-    if !init_args.is_empty() {
-        let copy_n = if init_args.len() < init_regs { init_args.len() } else { init_regs }
-        for i in 0..copy_n {
-            regs[i] = init_args[i].to_nan()
-        }
-    } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
-        regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
-    }
+    ensure_reg_window(mut regs, if init_regs < 256u64 { 256u64 } else { init_regs })
+    init_entry_regs(vm, cid, start_env, init_args, mut regs)
     let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
     let sb_guard = spread_buf_enter(vm)
     let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
     frames.clear()
     .Some(RegSession {
-        regs: move regs
-        frames: move frames
-        handlers: []
-        cid
-        pc: 0u64
-        bp: 0u64
-        cur_env: start_env
-        fn_env
-        result_slot: NAN_UNDEF
-        cd_guard: move cd_guard
-        sb_guard: move sb_guard
-        tier2_call_threshold
-        tier2_loop_threshold
-        loop_backedge_hits: 0u32
-        skip_osr_key: 0xFFFF_FFFF_FFFF_FFFFu64
-        entry_tf
-        finished: false
+        regs: move regs, frames: move frames, handlers: [],
+        st: LiteState {
+            cid, pc: 0u64, op_pc: 0u64, bp: 0u64, ops_len: 0u64,
+            cur_env: start_env, fn_env, result_slot: NAN_UNDEF,
+            ins: vm.instructions, ic_hits: 0u64, loop_backedge_hits: 0u32,
+        },
+        cd_guard: move cd_guard, sb_guard: move sb_guard,
+        tier2_call_threshold, tier2_loop_threshold,
+        skip_osr_key: 0xFFFF_FFFF_FFFF_FFFFu64, entry_tf, finished: false,
     })
 }
 
 /// Advance a `RegSession` in Tier-0 `exec_reg_lite` until completion or a Tier-2 promotion trigger.
 pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fails { Error } {
-    if sess.finished {
-        return .Done(.Undefined)
-    }
+    if sess.finished { return .Done(.Undefined) }
     let max_ins = vm.max_instructions
     provide { HostBridge.None } {
-    loop {
-            let has_realms = !vm.realm_by_env.is_empty()
-            let has_adopted_sheets = vm.has_exotic_arrays
-            let yld = exec_reg_lite(
-                vm.reg_chunks,
-                vm.chunks,
-                mut vm.heap,
-                mut sess.regs,
-                mut sess.frames,
-                mut vm.chunk_hot_calls,
-                vm.chunk_tier2_ids,
-                mut vm.call_depth,
-                vm.global_obj,
-                vm.global_env,
-                vm.array_proto,
-                vm.map_proto,
-                vm.set_proto,
-                vm.string_proto,
-                vm.regexp_proto,
-                vm.regexp_result_shape,
-                has_realms,
-                has_adopted_sheets,
-                sess.cid,
-                sess.pc,
-                sess.bp,
-                sess.cur_env,
-                sess.fn_env,
-                sess.result_slot,
-                vm.instructions,
-                max_ins,
-                sess.tier2_call_threshold,
-                sess.tier2_loop_threshold,
-                sess.loop_backedge_hits,
-                sess.skip_osr_key,
-            )
-            match yld {
-                .Returned(rv, fin_ins, hits) => {
-                    vm.instructions = fin_ins
-                    vm.ic_hits += hits
-                    sess.finished = true
-                    return .Done(rv.to_value())
-                }
-                .FuelExhausted(fin_ins, hits) => {
-                    vm.instructions = fin_ins
-                    vm.ic_hits += hits
-                    sess.handlers.clear()
-                    reg_unwind_on_throw(mut vm, mut sess.frames)
-                    sess.finished = true
+        loop {
+            match run_reg_lite_step(mut vm, mut sess.regs, mut sess.frames, mut sess.st, max_ins, sess.tier2_call_threshold, sess.tier2_loop_threshold, sess.skip_osr_key) {
+                .Returned(rv) => { sess.finished = true; return .Done(rv.to_value()) }
+                .FuelExhausted => {
+                    sess.handlers.clear(); reg_unwind_on_throw(mut vm, mut sess.frames); sess.finished = true
                     fail Error.FuelExhausted
                 }
-                .GrowRegs { need, cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                    vm.instructions = sins
-                    vm.ic_hits += shits
-                    sess.cid = scid
-                    sess.pc = spc
-                    sess.bp = sbp
-                    sess.cur_env = senv
-                    sess.fn_env = sfenv
-                    sess.result_slot = sres
-                    sess.loop_backedge_hits = lh
-                    let doubled = sess.regs.len() * 2u64
-                    let target = if need > doubled { need } else { doubled }
-                    ensure_reg_window(mut sess.regs, target)
+                .GrowRegs(need) => grow_reg_window(mut sess.regs, need)
+                .Tier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env } => {
+                    return .NeedTier2Call { caller_cid: sess.st.cid, resume_pc: sess.st.pc, caller_bp: sess.st.bp, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env }
                 }
-                .Tier2Call { caller_cid, resume_pc, caller_bp, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                    vm.instructions = sins
-                    vm.ic_hits += shits
-                    sess.cid = caller_cid
-                    sess.pc = resume_pc
-                    sess.bp = caller_bp
-                    sess.cur_env = senv
-                    sess.fn_env = sfenv
-                    sess.result_slot = sres
-                    sess.loop_backedge_hits = lh
-                    if callee_cid < vm.reg_chunks.len() && callee_cid < vm.chunk_hot_calls.len() {
-                        vm.reg_chunks[callee_cid].hot_calls = vm.chunk_hot_calls[callee_cid]
-                    }
-                    return .NeedTier2Call {
-                        caller_cid
-                        resume_pc
-                        caller_bp
-                        callee_cid
-                        dst_reg
-                        arg_base
-                        argc
-                        recv_nan
-                        inline_arg0
-                        callee_env
-                    }
+                .Tier2Loop { header_pc, backedge_pc, exit_pc } => {
+                    if sess.st.cid < vm.reg_chunks.len() { vm.reg_chunks[sess.st.cid].hot_loop_iters = vm.reg_chunks[sess.st.cid].hot_loop_iters.wrapping_add(1u32) }
+                    return .NeedTier2Loop { cid: sess.st.cid, header_pc, backedge_pc, exit_pc, bp: sess.st.bp }
                 }
-                .Tier2Loop { cid: scid, header_pc, backedge_pc, exit_pc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                    vm.instructions = sins
-                    vm.ic_hits += shits
-                    sess.cid = scid
-                    sess.pc = header_pc
-                    sess.bp = sbp
-                    sess.cur_env = senv
-                    sess.fn_env = sfenv
-                    sess.result_slot = sres
-                    sess.loop_backedge_hits = lh
-                    if scid < vm.reg_chunks.len() {
-                        vm.reg_chunks[scid].hot_loop_iters = vm.reg_chunks[scid].hot_loop_iters.wrapping_add(1u32)
-                    }
-                    return .NeedTier2Loop {
-                        cid: scid
-                        header_pc
-                        backedge_pc
-                        exit_pc
-                        bp: sbp
-                    }
-                }
-                .SlowOp { cid: scid, pc: spc, bp: sbp, cur_env: senv, fn_env: sfenv, result_slot: sres, ins: sins, ic_hits: shits, loop_backedge_hits: lh } => {
-                    vm.instructions = sins
-                    vm.ic_hits += shits
-                    sess.cid = scid
-                    sess.pc = spc
-                    sess.bp = sbp
-                    sess.cur_env = senv
-                    sess.fn_env = sfenv
-                    sess.result_slot = sres
-                    sess.loop_backedge_hits = lh
-                    let step_res = try reg_exec_slow_step(
-                        mut vm,
-                        mut sess.regs,
-                        mut sess.frames,
-                        mut sess.handlers,
-                        mut sess.cid,
-                        mut sess.pc,
-                        mut sess.bp,
-                        mut sess.cur_env,
-                        mut sess.fn_env,
-                        mut sess.result_slot,
-                        call_depth_saved(sess.cd_guard),
-                        sess.entry_tf,
-                        sess.tier2_call_threshold == 0u32,
-                    )
+                .SlowOp => {
+                    let step_res = try reg_exec_slow_step(mut vm, mut sess.regs, mut sess.frames, mut sess.handlers, mut sess.st, call_depth_saved(sess.cd_guard), sess.entry_tf, sess.tier2_call_threshold == 0u32)
                     match move step_res {
-                        .Ok(.Some(rv)) => {
-                            sess.finished = true
-                            return .Done(rv.to_value())
-                        }
+                        .Ok(.Some(rv)) => { sess.finished = true; return .Done(rv.to_value()) }
                         .Ok(.None) => {}
-                        .Err(.VmError(e)) => {
-                            sess.finished = true
-                            fail e.clone()
-                        }
-                        .Err(.JsThrow(thrown)) => {
-                            sess.finished = true
-                            fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                        }
+                        .Err(.VmError(e)) => { sess.finished = true; fail e.clone() }
+                        .Err(.JsThrow(thrown)) => { sess.finished = true; fail Error.Runtime(format_uncaught(vm.heap, thrown)) }
                     }
                 }
             }
-    }
+        }
     }
 }
 
-/// Complete a Tier-2 call by writing `ret_nan` into `dst_reg` of the caller frame.
 pub fn RegSession.complete_tier2_call(mut sess: RegSession, dst_reg: u16, ret_nan: NanVal) {
-    sess.regs[sess.bp + dst_reg.to_u64()] = ret_nan
+    sess.regs[sess.st.bp + dst_reg.to_u64()] = ret_nan
+}
+
+priv fn push_session_call_frame(mut vm: Vm, mut sess: RegSession, new_cid: u64, new_pc: u64, new_bp: u64, dst_reg: u16, callee_env: EnvId) {
+    sess.frames.push(RegFrame {
+        cid: sess.st.cid.to_u32(), pc: sess.st.pc.to_u32(), bp: sess.st.bp.to_u32(), dst_reg,
+        cur_env: sess.st.cur_env, fn_env: sess.st.fn_env, result_slot: sess.st.result_slot, prev_realm_raw: 4294967295u32,
+    })
+    vm.call_depth += 1u32
+    sess.st.cid = new_cid; sess.st.pc = new_pc; sess.st.bp = new_bp
+    sess.st.cur_env = callee_env; sess.st.fn_env = callee_env; sess.st.result_slot = NAN_UNDEF
 }
 
 /// Fall back to Tier-0 execution for a `NeedTier2Call` event by pushing a normal `RegFrame`.
@@ -825,70 +445,33 @@ pub fn Vm.fallback_tier2_call(
     inline_arg0: Option<NanVal>,
     callee_env: EnvId,
 ) {
-    let new_bp = sess.bp + vm.reg_chunks[sess.cid].num_regs.to_u64()
-    let fn_regs = vm.reg_chunks[callee_cid].num_regs.to_u64()
-    ensure_reg_window(mut sess.regs, new_bp + fn_regs)
+    let new_bp = sess.st.bp + vm.reg_chunks[sess.st.cid].num_regs.to_u64()
+    ensure_reg_window(mut sess.regs, new_bp + vm.reg_chunks[callee_cid].num_regs.to_u64())
     let fn_params = vm.reg_chunks[callee_cid].num_params.to_u64()
-    if inline_arg0 is .Some(a0) {
-        if fn_params >= 1u64 {
-            sess.regs[new_bp] = a0
-        }
-        let start_z: u64 = if fn_params >= 1u64 { 1u64 } else { 0u64 }
-        for i in start_z..vm.reg_chunks[callee_cid].num_locals.to_u64() {
-            sess.regs[new_bp + i] = NAN_UNDEF
-        }
+    let copy_n: u64 = if inline_arg0 is .Some(a0) {
+        if fn_params >= 1u64 { sess.regs[new_bp] = a0; 1u64 } else { 0u64 }
     } else {
-        let argc_u = argc.to_u64()
-        let copy_n = if argc_u < fn_params { argc_u } else { fn_params }
-        let src_base = sess.bp + arg_base.to_u64()
-        for i in 0..copy_n {
-            sess.regs[new_bp + i] = sess.regs[src_base + i]
-        }
-        for i in copy_n..vm.reg_chunks[callee_cid].num_locals.to_u64() {
-            sess.regs[new_bp + i] = NAN_UNDEF
-        }
+        let n = if argc.to_u64() < fn_params { argc.to_u64() } else { fn_params }
+        let src_base = sess.st.bp + arg_base.to_u64()
+        for i in 0..n { sess.regs[new_bp + i] = sess.regs[src_base + i] }
+        n
     }
+    for i in copy_n..vm.reg_chunks[callee_cid].num_locals.to_u64() { sess.regs[new_bp + i] = NAN_UNDEF }
     if vm.reg_chunks[callee_cid].this_slot is .Some(ts) {
-        sess.regs[new_bp + ts.to_u64()] = match recv_nan {
-            .Some(rv) => rv
-            .None => if vm.reg_chunks[callee_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) }
-        }
+        sess.regs[new_bp + ts.to_u64()] = recv_nan ?? (if vm.reg_chunks[callee_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) })
     }
-    sess.frames.push(RegFrame {
-        cid: sess.cid.to_u32()
-        pc: sess.pc.to_u32()
-        bp: sess.bp.to_u32()
-        dst_reg
-        cur_env: sess.cur_env
-        fn_env: sess.fn_env
-        result_slot: sess.result_slot
-        prev_realm_raw: 4294967295u32
-    })
-    vm.call_depth += 1u32
-    sess.cid = callee_cid
-    sess.pc = 0u64
-    sess.bp = new_bp
-    sess.cur_env = callee_env
-    sess.fn_env = callee_env
-    sess.result_slot = NAN_UNDEF
+    push_session_call_frame(mut vm, mut sess, callee_cid, 0u64, new_bp, dst_reg, callee_env)
 }
 
 /// Complete a Tier-2 OSR loop by writing updated frame registers and advancing `pc = exit_pc`.
 pub fn RegSession.complete_tier2_loop(mut sess: RegSession, exit_pc: u64, live_nan_raws: [u64]) {
-    let lim = live_nan_raws.len
-    ensure_reg_window(mut sess.regs, sess.bp + lim)
-    for i in 0u64..lim {
-        sess.regs[sess.bp + i] = NanVal.from_raw(live_nan_raws[i])
-    }
-    sess.pc = exit_pc
-    sess.loop_backedge_hits = 0u32
+    ensure_reg_window(mut sess.regs, sess.st.bp + live_nan_raws.len)
+    for i in 0u64..live_nan_raws.len { sess.regs[sess.st.bp + i] = NanVal.from_raw(live_nan_raws[i]) }
+    sess.st.pc = exit_pc
+    sess.st.loop_backedge_hits = 0u32
 }
 
-/// Seamlessly resume Tier-0 Register VM execution at exact bytecode `resume_pc` after a Tier-2
-/// `DEOPT_AT(pc)` guard miss or overflow, restoring preserved `live_nan_raws` directly into the
-/// active register window.
-/// - When `call_dst_reg` is `.None`, resumes in-place inside the current frame (OSR loop deopt).
-/// - When `call_dst_reg` is `.Some(dst)`, pushes the caller frame and enters `resume_cid` at `resume_pc`.
+/// Seamlessly resume Tier-0 Register VM execution at exact bytecode `resume_pc` after a Tier-2 `DEOPT_AT(pc)`.
 pub fn Vm.resume_reg_frame_at_pc(
     mut vm: Vm,
     mut sess: RegSession,
@@ -900,59 +483,31 @@ pub fn Vm.resume_reg_frame_at_pc(
     skip_osr_header_pc: Option<u64>,
 ) {
     if call_dst_reg is .Some(dst_reg) {
-        let new_bp = sess.bp + vm.reg_chunks[sess.cid].num_regs.to_u64()
+        let new_bp = sess.st.bp + vm.reg_chunks[sess.st.cid].num_regs.to_u64()
         let fn_regs = vm.reg_chunks[resume_cid].num_regs.to_u64()
         let need_regs = if live_nan_raws.len > fn_regs { live_nan_raws.len } else { fn_regs }
         ensure_reg_window(mut sess.regs, new_bp + need_regs)
         for i in 0u64..need_regs {
-            sess.regs[new_bp + i] = if i < live_nan_raws.len {
-                NanVal.from_raw(live_nan_raws[i])
-            } else {
-                NAN_UNDEF
-            }
+            sess.regs[new_bp + i] = if i < live_nan_raws.len { NanVal.from_raw(live_nan_raws[i]) } else { NAN_UNDEF }
         }
-        sess.frames.push(RegFrame {
-            cid: sess.cid.to_u32()
-            pc: sess.pc.to_u32()
-            bp: sess.bp.to_u32()
-            dst_reg
-            cur_env: sess.cur_env
-            fn_env: sess.fn_env
-            result_slot: sess.result_slot
-            prev_realm_raw: 4294967295u32
-        })
-        vm.call_depth += 1u32
-        sess.cid = resume_cid
-        sess.pc = resume_pc
-        sess.bp = new_bp
-        sess.cur_env = callee_env
-        sess.fn_env = callee_env
-        sess.result_slot = NAN_UNDEF
+        push_session_call_frame(mut vm, mut sess, resume_cid, resume_pc, new_bp, dst_reg, callee_env)
     } else {
-        ensure_reg_window(mut sess.regs, sess.bp + live_nan_raws.len)
-        for i in 0u64..live_nan_raws.len {
-            sess.regs[sess.bp + i] = NanVal.from_raw(live_nan_raws[i])
-        }
-        sess.cid = resume_cid
-        sess.pc = resume_pc
+        ensure_reg_window(mut sess.regs, sess.st.bp + live_nan_raws.len)
+        for i in 0u64..live_nan_raws.len { sess.regs[sess.st.bp + i] = NanVal.from_raw(live_nan_raws[i]) }
+        sess.st.cid = resume_cid; sess.st.pc = resume_pc
     }
-    sess.loop_backedge_hits = 0u32
-    if skip_osr_header_pc is .Some(hdr) {
-        sess.skip_osr_key = (resume_cid << 32u64) | hdr
-    }
+    sess.st.loop_backedge_hits = 0u32
+    if skip_osr_header_pc is .Some(hdr) { sess.skip_osr_key = (resume_cid << 32u64) | hdr }
 }
 
 /// Recycle `RegSession` register/frame buffers back to `Vm` pools and restore `call_depth`.
 pub fn Vm.finish_reg_session(mut vm: Vm, move sess: RegSession) {
     let RegSession { regs, frames, cd_guard, sb_guard, .. } = move sess
-    if !frames.is_empty() {
-        reg_unwind_on_throw(mut vm, mut frames)
-    }
+    if !frames.is_empty() { reg_unwind_on_throw(mut vm, mut frames) }
     spread_buf_leave(move sb_guard, mut vm)
     call_depth_leave(move cd_guard, mut vm)
     recycle_reg_buffers(mut vm, move regs, move frames)
 }
-
 test "RegVM compiles hot benchmark kernels cleanly" {
     let samples: Vec<(str, str)> = [
         ("fib", "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(10);"),
