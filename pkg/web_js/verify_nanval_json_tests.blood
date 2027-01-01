@@ -1,132 +1,66 @@
 namespace web_js
 
-// ============================================================================
-// pkg/verify Property-Based & Differential Verification Suite
-// Covers:
-//   1. NanVal lossless round-trips (all 256 HostKinds, -0.0 vs +0.0,
-//      SMI/f64 boundaries, canonical NaN, SameValue/SameValueZero, SVZ hash)
-//   2. es_json (JSON.stringify / JSON.parse) differential & round-trip checks
-//      (verifying SIMD/shape-predictive parser & fast stringifier vs spec)
-//   3. bc_lexer / bc_parser_expr precedence, associativity, modern syntax,
-//      and panic-freedom on arbitrary generated trees & edge tokens
-// ============================================================================
-
-// --- Shared helpers ---
+// pkg/verify property-based & differential suite: NanVal, es_json, and bc_lexer/bc_parser_expr.
 
 priv fn verify_count_nan_tags(v: NanVal) -> u32 {
+    let flags: [bool; 24] = [
+        v.is_f64(), v.is_smi(), v.is_undef(), v.is_null(), v.is_bool(), v.is_uninit(), v.is_empty(), v.is_host(),
+        v.is_symbol(), v.is_str(), v.is_obj(), v.is_arr(), v.is_fn(), v.is_promise(), v.is_regexp(), v.is_map(),
+        v.is_set(), v.is_array_buffer(), v.is_uint8_array(), v.is_weak_map(), v.is_weak_set(), v.is_generator(),
+        v.is_bigint(), v.is_proxy(),
+    ]
     let c: u32 = 0u32
-    if v.is_f64() { c += 1u32 }
-    if v.is_smi() { c += 1u32 }
-    if v.is_undef() { c += 1u32 }
-    if v.is_null() { c += 1u32 }
-    if v.is_bool() { c += 1u32 }
-    if v.is_uninit() { c += 1u32 }
-    if v.is_empty() { c += 1u32 }
-    if v.is_host() { c += 1u32 }
-    if v.is_symbol() { c += 1u32 }
-    if v.is_str() { c += 1u32 }
-    if v.is_obj() { c += 1u32 }
-    if v.is_arr() { c += 1u32 }
-    if v.is_fn() { c += 1u32 }
-    if v.is_promise() { c += 1u32 }
-    if v.is_regexp() { c += 1u32 }
-    if v.is_map() { c += 1u32 }
-    if v.is_set() { c += 1u32 }
-    if v.is_array_buffer() { c += 1u32 }
-    if v.is_uint8_array() { c += 1u32 }
-    if v.is_weak_map() { c += 1u32 }
-    if v.is_weak_set() { c += 1u32 }
-    if v.is_generator() { c += 1u32 }
-    if v.is_bigint() { c += 1u32 }
-    if v.is_proxy() { c += 1u32 }
+    for b in flags { if b { c += 1u32 } }
     c
 }
 
 priv fn verify_draw_u32_edge(mut t: std.Tape) -> u32 {
-    match t.pick(8u64) {
-        0u64 => 0u32
-        1u64 => 1u32
-        2u64 => 255u32
-        3u64 => 0x7FFF_FFFFu32
-        4u64 => 0x8000_0000u32
-        5u64 => 0xFFFF_FFFFu32
-        6u64 => 0xDEAD_BEEFu32
-        _ => t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32()
-    }
+    let tbl: [u32; 7] = [0u32, 1u32, 255u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32, 0xDEAD_BEEFu32]
+    let k = t.pick(8u64)
+    if k < 7u64 { tbl[k] } else { t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32() }
 }
 
 priv fn verify_draw_i32_edge(mut t: std.Tape) -> i32 {
-    match t.pick(10u64) {
-        0u64 => std.i32.MIN
-        1u64 => std.i32.MIN + 1i32
-        2u64 => -1i32
-        3u64 => 0i32
-        4u64 => 1i32
-        5u64 => std.i32.MAX - 1i32
-        6u64 => std.i32.MAX
-        7u64 => t.int_span(-1024i64, 1024i64).to_i32()
-        8u64 => t.int_span(-100_000_000i64, 100_000_000i64).to_i32()
-        _ => t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
-    }
+    let tbl: [i32; 7] = [std.i32.MIN, std.i32.MIN + 1i32, -1i32, 0i32, 1i32, std.i32.MAX - 1i32, std.i32.MAX]
+    let k = t.pick(10u64)
+    if k < 7u64 { tbl[k] }
+    else if k == 7u64 { t.int_span(-1024i64, 1024i64).to_i32() }
+    else if k == 8u64 { t.int_span(-100_000_000i64, 100_000_000i64).to_i32() }
+    else { t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
 }
 
 priv fn verify_draw_non_smi_f64(mut t: std.Tape) -> f64 {
-    match t.pick(14u64) {
-        0u64 => -2147483649.0           // i32.MIN - 1
-        1u64 => 2147483648.0            // i32.MAX + 1
-        2u64 => 9007199254740991.0      // 2^53 - 1 (MAX_SAFE_INTEGER)
-        3u64 => -9007199254740991.0     // -(2^53 - 1)
-        4u64 => 9007199254740992.0      // 2^53
-        5u64 => -9007199254740992.0     // -2^53
-        6u64 => std.f64.INFINITY
-        7u64 => std.f64.NEG_INFINITY
-        8u64 => std.f64.from_bits(1u64) // smallest positive subnormal
-        9u64 => std.f64.from_bits(NEG_ZERO_BITS | 1u64)
-        10u64 => std.f64.from_bits(0x7FEF_FFFF_FFFF_FFFFu64) // f64.MAX
-        11u64 => std.f64.from_bits(0xFFEF_FFFF_FFFF_FFFFu64) // -f64.MAX
-        12u64 => t.int_span(-100_000i64, 100_000i64).to_f64() + 0.5
-        _ => {
-            let delta = t.int_span(1i64, 10_000i64).to_f64()
-            let sign = if t.bool() { 1.0 } else { -1.0 }
-            sign * (2147483648.0 + delta)
-        }
-    }
+    let tbl: [f64; 12] = [
+        -2147483649.0, 2147483648.0, 9007199254740991.0, -9007199254740991.0, 9007199254740992.0, -9007199254740992.0,
+        std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.from_bits(1u64), std.f64.from_bits(NEG_ZERO_BITS | 1u64),
+        std.f64.from_bits(0x7FEF_FFFF_FFFF_FFFFu64), std.f64.from_bits(0xFFEF_FFFF_FFFF_FFFFu64),
+    ]
+    let k = t.pick(14u64)
+    if k < 12u64 { tbl[k] }
+    else if k == 12u64 { t.int_span(-100_000i64, 100_000i64).to_f64() + 0.5 }
+    else { let d = t.int_span(1i64, 10_000i64).to_f64(); (if t.bool() { 1.0 } else { -1.0 }) * (2147483648.0 + d) }
 }
 
 priv fn verify_draw_nan_bits(mut t: std.Tape) -> u64 {
-    let payload: u64 = match t.pick(6u64) {
-        0u64 => 0x0008_0000_0000_0000u64 // canonical quiet NaN
-        1u64 => 0x0000_0000_0000_0001u64 // signaling NaN
-        2u64 => 0x000F_FFFF_FFFF_FFFFu64 // max payload
-        3u64 => 0x0008_0202_0000_0007u64 // collides with NAN_TAG_OBJECT if negative
-        4u64 => 0x0008_01FF_DEAD_BEEFu64 // collides with NAN_TAG_HOST if negative
-        _ => 1u64 | (t.uint_span(0u64, 0x000F_FFFF_FFFF_FFFEu64))
-    }
-    let sign = if t.bool() { NEG_ZERO_BITS } else { 0u64 }
-    sign | 0x7FF0_0000_0000_0000u64 | payload
+    let tbl: [u64; 5] = [
+        0x0008_0000_0000_0000u64, 0x0000_0000_0000_0001u64, 0x000F_FFFF_FFFF_FFFFu64,
+        0x0008_0202_0000_0007u64, 0x0008_01FF_DEAD_BEEFu64,
+    ]
+    let k = t.pick(6u64)
+    let payload = if k < 5u64 { tbl[k] } else { 1u64 | t.uint_span(0u64, 0x000F_FFFF_FFFF_FFFEu64) }
+    (if t.bool() { NEG_ZERO_BITS } else { 0u64 }) | 0x7FF0_0000_0000_0000u64 | payload
 }
 
-// ============================================================================
-// 1. NanVal Verification Properties & Differential Checks
-// ============================================================================
+// 1. NanVal verification properties & differential checks
 
 test "verify NanVal: lossless round-trips across all 256 HostKind values and arbitrary HostIds" {
     let heap = Heap.new()
-    // First: deterministic exhaustive sweep across all 256 HostKinds at boundary IDs
-    let boundary_ids: [u32; 4] = [0u32, 1u32, 0x7FFF_FFFFu32, 0xFFFF_FFFFu32]
-    for raw_id in boundary_ids {
+    for raw_id in [0u32, 1u32, 0x7FFF_FFFFu32, 0xFFFF_FFFFu32] {
         let id = HostId { raw: raw_id }
         for k in 0u64..256u64 {
-            let kind = HostKind { raw: k.to_u8() }
-            let nv = NanVal.from_host(kind, id)
-            assert verify_count_nan_tags(nv) == 1u32
-            assert nv.is_host()
-            assert !nv.is_number() && !nv.is_gc_ref()
-            assert nv.as_host_kind() == kind
-            assert nv.as_host_id() == id
-            let val = nv.to_value()
-            assert val == .Host(kind, id)
-            assert val.to_nan() == nv
+            let kind = HostKind { raw: k.to_u8() }; let nv = NanVal.from_host(kind, id); let val = nv.to_value()
+            assert verify_count_nan_tags(nv) == 1u32 && nv.is_host() && !nv.is_number() && !nv.is_gc_ref()
+            assert nv.as_host_kind() == kind && nv.as_host_id() == id && val == .Host(kind, id) && val.to_nan() == nv
             if k > 0u64 {
                 let prev = NanVal.from_host(HostKind { raw: (k - 1u64).to_u8() }, id)
                 assert nan_svz_hash(heap, nv) != nan_svz_hash(heap, prev)
@@ -134,182 +68,97 @@ test "verify NanVal: lossless round-trips across all 256 HostKind values and arb
             }
         }
     }
-
-    // Randomized pairwise property over all 256 HostKinds and arbitrary HostIds
     verify.property(verify.TrialOptions {
-        name: "nanval_hostkind_256_roundtrip"
-        seed: 0x484F_5354_0256u64
-        trials: 300u64
-        shrink_replays: 64u64
+        name: "nanval_hostkind_256_roundtrip", seed: 0x484F_5354_0256u64, trials: 300u64, shrink_replays: 64u64,
     }) { mut t =>
-        let k1 = HostKind { raw: t.pick(256u64).to_u8() }
-        let k2 = HostKind { raw: t.pick(256u64).to_u8() }
+        let k1 = HostKind { raw: t.pick(256u64).to_u8() }; let k2 = HostKind { raw: t.pick(256u64).to_u8() }
         let id1 = HostId { raw: verify_draw_u32_edge(mut t) }
         let id2 = if t.bool() { id1 } else { HostId { raw: verify_draw_u32_edge(mut t) } }
+        let a = NanVal.from_host(k1, id1); let b = NanVal.from_host(k2, id2)
+        t.show("k1", k1.raw); t.show("k2", k2.raw); t.show("id1", id1.raw); t.show("id2", id2.raw)
 
-        let a = NanVal.from_host(k1, id1)
-        let b = NanVal.from_host(k2, id2)
-        t.show("k1", k1.raw)
-        t.show("k2", k2.raw)
-        t.show("id1", id1.raw)
-        t.show("id2", id2.raw)
-
-        if verify_count_nan_tags(a) != 1u32 || !a.is_host() { return false }
-        if a.as_host_kind() != k1 || a.as_host_id() != id1 { return false }
-        if a.to_value().to_nan() != a { return false }
-
-        let expected_eq = k1 == k2 && id1 == id2
-        if nan_strict_eq(a, b, heap) != expected_eq { return false }
-        if nan_same_value(heap, a, b) != expected_eq { return false }
-        if nan_same_value_zero(heap, a, b) != expected_eq { return false }
-        if expected_eq && nan_svz_hash(heap, a) != nan_svz_hash(heap, b) { return false }
-        if expected_eq && heap.value_svz_hash(a.to_value()) != heap.value_svz_hash(b.to_value()) { return false }
-
-        // Must never alias with SMI, f64, primitives, or GC handles with same low u32
-        let smi_same_lo = NanVal.from_smi(std.u32.cast_signed(id1.raw))
-        let obj_same_lo = NanVal.from_obj(ObjId { raw: id1.raw })
-        let sym_same_lo = NanVal.from_symbol(SymId { raw: id1.raw })
-        if a.raw == smi_same_lo.raw || a.raw == obj_same_lo.raw || a.raw == sym_same_lo.raw {
-            return false
-        }
-        if nan_same_value_zero(heap, a, smi_same_lo)
-            || nan_same_value_zero(heap, a, obj_same_lo)
-            || nan_same_value_zero(heap, a, sym_same_lo)
-        {
-            return false
-        }
-        true
+        if verify_count_nan_tags(a) != 1u32 || !a.is_host() || a.as_host_kind() != k1 || a.as_host_id() != id1 || a.to_value().to_nan() != a { return false }
+        let eq = k1 == k2 && id1 == id2
+        if nan_strict_eq(a, b, heap) != eq || nan_same_value(heap, a, b) != eq || nan_same_value_zero(heap, a, b) != eq { return false }
+        if eq && (nan_svz_hash(heap, a) != nan_svz_hash(heap, b) || heap.value_svz_hash(a.to_value()) != heap.value_svz_hash(b.to_value())) { return false }
+        let smi_lo = NanVal.from_smi(std.u32.cast_signed(id1.raw))
+        let obj_lo = NanVal.from_obj(ObjId { raw: id1.raw }); let sym_lo = NanVal.from_symbol(SymId { raw: id1.raw })
+        a.raw != smi_lo.raw && a.raw != obj_lo.raw && a.raw != sym_lo.raw
+            && !nan_same_value_zero(heap, a, smi_lo) && !nan_same_value_zero(heap, a, obj_lo) && !nan_same_value_zero(heap, a, sym_lo)
     }
+}
+
+priv fn verify_nan_smi_and_zero(heap: Heap, n: i32) -> bool {
+    let smi = NanVal.from_smi(n); let nf = n.to_f64()
+    let raw_f = NanVal.from_f64_raw(nf); let canon = NanVal.from_f64(nf)
+    if !smi.is_smi() || smi.is_f64() || !smi.is_number() || smi.as_smi() != n || smi.as_num_f64() != nf { return false }
+    if !raw_f.is_f64() || raw_f.is_smi() || !raw_f.is_number() || raw_f.as_f64() != nf || raw_f.as_num_f64() != nf { return false }
+    if canon.raw != smi.raw || smi.to_value().to_nan().raw != smi.raw || raw_f.to_value().to_nan().raw != smi.raw { return false }
+    if !nan_strict_eq(smi, raw_f, heap) || !nan_same_value(heap, smi, raw_f) || !nan_same_value_zero(heap, smi, raw_f) { return false }
+    let h_smi = nan_svz_hash(heap, smi)
+    if h_smi != nan_svz_hash(heap, raw_f) || h_smi != heap.value_svz_hash(.Number(nf)) { return false }
+
+    let neg0_a = NanVal.from_f64(-0.0); let neg0_b = NanVal.from_f64_raw(-0.0)
+    let pos0_smi = NanVal.from_smi(0i32); let pos0_raw = NanVal.from_f64_raw(0.0)
+    if neg0_a.raw != NEG_ZERO_BITS || neg0_b.raw != NEG_ZERO_BITS || !neg0_a.is_f64() || neg0_a.is_smi() { return false }
+    if neg0_a.to_value().to_nan().raw != NEG_ZERO_BITS { return false }
+    if !nan_strict_eq(neg0_a, pos0_smi, heap) || !nan_strict_eq(neg0_a, pos0_raw, heap) { return false }
+    if nan_same_value(heap, neg0_a, pos0_smi) || nan_same_value(heap, neg0_a, pos0_raw) || !nan_same_value(heap, neg0_a, neg0_b) { return false }
+    if !nan_same_value_zero(heap, neg0_a, pos0_smi) || !nan_same_value_zero(heap, neg0_a, pos0_raw) { return false }
+    let hz = nan_svz_hash(heap, pos0_smi)
+    nan_svz_hash(heap, neg0_a) == hz && nan_svz_hash(heap, pos0_raw) == hz && heap.value_svz_hash(.Number(-0.0)) == hz
 }
 
 test "verify NanVal: SMI/f64 boundaries, -0.0 vs +0.0, +/-2^53, canonical NaN, and SVZ hash" {
     let heap = Heap.new()
     verify.property(verify.TrialOptions {
-        name: "nanval_numeric_boundaries_and_canon_nan"
-        seed: 0x4E55_4D42_0001u64
-        trials: 400u64
-        shrink_replays: 64u64
+        name: "nanval_numeric_boundaries_and_canon_nan", seed: 0x4E55_4D42_0001u64, trials: 400u64, shrink_replays: 64u64,
     }) { mut t =>
-        // A. SMI vs from_f64_raw(n.to_f64()) lossless round-trip & SVZ hash agreement
-        let n = verify_draw_i32_edge(mut t)
-        let smi = NanVal.from_smi(n)
-        let nf = n.to_f64()
-        let raw_f = NanVal.from_f64_raw(nf)
-        let canon = NanVal.from_f64(nf)
-        t.show("n", n)
+        let n = verify_draw_i32_edge(mut t); t.show("n", n)
+        if !verify_nan_smi_and_zero(heap, n) { return false }
 
-        if !smi.is_smi() || smi.is_f64() || !smi.is_number() { return false }
-        if smi.as_smi() != n || smi.as_num_f64() != nf { return false }
-        if !raw_f.is_f64() || raw_f.is_smi() || !raw_f.is_number() { return false }
-        if raw_f.as_f64() != nf || raw_f.as_num_f64() != nf { return false }
-        if canon.raw != smi.raw { return false }
-        if smi.to_value().to_nan().raw != smi.raw { return false }
-        if raw_f.to_value().to_nan().raw != smi.raw { return false }
+        let x = verify_draw_non_smi_f64(mut t); let x_bits = std.f64.to_bits(x)
+        let nx = NanVal.from_f64(x); let nx_raw = NanVal.from_f64_raw(x)
+        if !nx.is_f64() || nx.is_smi() || nx.raw != x_bits || nx_raw.raw != x_bits
+            || std.f64.to_bits(nx.as_f64()) != x_bits || nx.to_value().to_nan().raw != x_bits
+            || !nan_same_value(heap, nx, nx_raw) || nan_svz_hash(heap, nx) != heap.value_svz_hash(.Number(x)) { return false }
 
-        if !nan_strict_eq(smi, raw_f, heap) { return false }
-        if !nan_same_value(heap, smi, raw_f) { return false }
-        if !nan_same_value_zero(heap, smi, raw_f) { return false }
-        let h_smi = nan_svz_hash(heap, smi)
-        let h_raw = nan_svz_hash(heap, raw_f)
-        let h_val = heap.value_svz_hash(.Number(nf))
-        if h_smi != h_raw || h_smi != h_val { return false }
-
-        // B. -0.0 vs +0.0 distinction (SameValue false, SameValueZero true, hash equal)
-        let neg0_a = NanVal.from_f64(-0.0)
-        let neg0_b = NanVal.from_f64_raw(-0.0)
-        let pos0_smi = NanVal.from_smi(0i32)
-        let pos0_raw = NanVal.from_f64_raw(0.0)
-        if neg0_a.raw != NEG_ZERO_BITS || neg0_b.raw != NEG_ZERO_BITS { return false }
-        if !neg0_a.is_f64() || neg0_a.is_smi() { return false }
-        if neg0_a.to_value().to_nan().raw != NEG_ZERO_BITS { return false }
-        if !nan_strict_eq(neg0_a, pos0_smi, heap) || !nan_strict_eq(neg0_a, pos0_raw, heap) { return false }
-        if nan_same_value(heap, neg0_a, pos0_smi) || nan_same_value(heap, neg0_a, pos0_raw) { return false }
-        if !nan_same_value(heap, neg0_a, neg0_b) { return false }
-        if !nan_same_value_zero(heap, neg0_a, pos0_smi) || !nan_same_value_zero(heap, neg0_a, pos0_raw) { return false }
-        let hz = nan_svz_hash(heap, pos0_smi)
-        if nan_svz_hash(heap, neg0_a) != hz || nan_svz_hash(heap, pos0_raw) != hz { return false }
-        if heap.value_svz_hash(.Number(-0.0)) != hz { return false }
-
-        // C. Non-SMI f64 boundaries (+/-2^53, i32.MIN-1, i32.MAX+1, subnormals, +/-Inf)
-        let x = verify_draw_non_smi_f64(mut t)
-        let x_bits = std.f64.to_bits(x)
-        let nx = NanVal.from_f64(x)
-        let nx_raw = NanVal.from_f64_raw(x)
-        if !nx.is_f64() || nx.is_smi() || nx.raw != x_bits || nx_raw.raw != x_bits { return false }
-        if std.f64.to_bits(nx.as_f64()) != x_bits { return false }
-        if nx.to_value().to_nan().raw != x_bits { return false }
-        if !nan_same_value(heap, nx, nx_raw) { return false }
-        if nan_svz_hash(heap, nx) != heap.value_svz_hash(.Number(x)) { return false }
-
-        // D. Canonical NaN across arbitrary NaN payloads (never collides with tag space)
-        let nan_bits_a = verify_draw_nan_bits(mut t)
-        let nan_bits_b = verify_draw_nan_bits(mut t)
-        let na = NanVal.from_f64(std.f64.from_bits(nan_bits_a))
-        let nb = NanVal.from_f64_raw(std.f64.from_bits(nan_bits_b))
-        if na.raw != CANON_NAN_BITS || nb.raw != CANON_NAN_BITS { return false }
-        if !na.is_f64() || !na.is_number() || na.is_host() || na.is_obj() { return false }
-        if nan_strict_eq(na, nb, heap) { return false }
-        if !nan_same_value(heap, na, nb) || !nan_same_value_zero(heap, na, nb) { return false }
-        if nan_svz_hash(heap, na) != nan_svz_hash(heap, NAN_NAN) { return false }
-        true
+        let na = NanVal.from_f64(std.f64.from_bits(verify_draw_nan_bits(mut t)))
+        let nb = NanVal.from_f64_raw(std.f64.from_bits(verify_draw_nan_bits(mut t)))
+        na.raw == CANON_NAN_BITS && nb.raw == CANON_NAN_BITS && na.is_f64() && na.is_number() && !na.is_host() && !na.is_obj()
+            && !nan_strict_eq(na, nb, heap) && nan_same_value(heap, na, nb) && nan_same_value_zero(heap, na, nb)
+            && nan_svz_hash(heap, na) == nan_svz_hash(heap, NAN_NAN)
     }
 }
 
 @derive(Copy, Eq, Show)
 priv struct NanNumOracleDigest {
-    num_bits: u64
-    truthy: bool
-    svz_hash: u64
-    sv_neg0: bool
-    svz_neg0: bool
-    sv_zero: bool
-    sv_min: bool
-    sv_max: bool
-    eq_nan: bool
+    num_bits: u64, truthy: bool, svz_hash: u64, sv_neg0: bool, svz_neg0: bool,
+    sv_zero: bool, sv_min: bool, sv_max: bool, eq_nan: bool,
 }
 
 priv fn nan_num_digest(v: NanVal) -> NanNumOracleDigest {
-    let heap = Heap.new()
-    let neg0 = NanVal.from_f64_raw(-0.0)
+    let heap = Heap.new(); let neg0 = NanVal.from_f64_raw(-0.0)
     NanNumOracleDigest {
-        num_bits: std.f64.to_bits(v.as_num_f64())
-        truthy: nan_is_truthy(v, heap)
-        svz_hash: nan_svz_hash(heap, v)
-        sv_neg0: nan_same_value(heap, v, neg0)
-        svz_neg0: nan_same_value_zero(heap, v, neg0)
-        sv_zero: nan_same_value(heap, v, NAN_ZERO)
-        sv_min: nan_same_value(heap, v, NanVal.from_smi(std.i32.MIN))
-        sv_max: nan_same_value(heap, v, NanVal.from_smi(std.i32.MAX))
-        eq_nan: nan_strict_eq(v, NAN_NAN, heap)
+        num_bits: std.f64.to_bits(v.as_num_f64()), truthy: nan_is_truthy(v, heap), svz_hash: nan_svz_hash(heap, v),
+        sv_neg0: nan_same_value(heap, v, neg0), svz_neg0: nan_same_value_zero(heap, v, neg0),
+        sv_zero: nan_same_value(heap, v, NAN_ZERO), sv_min: nan_same_value(heap, v, NanVal.from_smi(std.i32.MIN)),
+        sv_max: nan_same_value(heap, v, NanVal.from_smi(std.i32.MAX)), eq_nan: nan_strict_eq(v, NAN_NAN, heap),
     }
 }
 
 test "verify NanVal differential: SMI(n) matches from_f64_raw(n.to_f64()) on equality, truthy, and SVZ hash" {
     verify.compare<i32, NanNumOracleDigest>(
-        verify.TrialOptions {
-            name: "nanval_smi_vs_f64_raw"
-            seed: 0x534D_4946_0001u64
-            trials: 300u64
-            shrink_replays: 64u64
-        },
+        verify.TrialOptions { name: "nanval_smi_vs_f64_raw", seed: 0x534D_4946_0001u64, trials: 300u64, shrink_replays: 64u64 },
         { mut t => verify_draw_i32_edge(mut t) },
         { n => nan_num_digest(NanVal.from_smi(n)) },
         { n => nan_num_digest(NanVal.from_f64_raw(n.to_f64())) },
     )
 }
 
-// ============================================================================
-// 2. es_json (JSON.stringify / JSON.parse) Differential & Round-Trip Suite
-// ============================================================================
+// 2. es_json (JSON.stringify / JSON.parse) differential & round-trip suite
 
-priv enum JsonModel {
-    Null
-    Bool(bool)
-    Num(f64)
-    Str(str)
-    Arr(Vec<JsonModel>)
-    Obj(Vec<(str, JsonModel)>)
-}
+priv enum JsonModel { Null, Bool(bool), Num(f64), Str(str), Arr(Vec<JsonModel>), Obj(Vec<(str, JsonModel)>) }
 
 priv fn verify_draw_json_key(mut t: std.Tape) -> str {
     let pool: [str; 12] = [
@@ -320,114 +169,65 @@ priv fn verify_draw_json_key(mut t: std.Tape) -> str {
 }
 
 priv fn verify_draw_json_str(mut t: std.Tape) -> str {
-    match t.pick(8u64) {
-        0u64 => ""
-        1u64 => "hello world"
-        2u64 => "a\"b\\c/d\u{0008}e\u{000C}f\ng\rh\ti"
-        3u64 => "\u{0000}\u{0001}\u{001F}ctrl"
-        4u64 => "café 日本語 🚀🔥"
-        5u64 => "0123456789abcdef0123456789abcdef0123456789abcdef_clean_simd_ascii"
-        6u64 => "prefix_0123456789abcdef0123456789abcdef\"escaped\\tail\nend"
-        _ => t.utf8(24u64)
-    }
+    let tbl: [str; 7] = [
+        "", "hello world", "a\"b\\c/d\u{0008}e\u{000C}f\ng\rh\ti", "\u{0000}\u{0001}\u{001F}ctrl",
+        "café 日本語 🚀🔥", "0123456789abcdef0123456789abcdef0123456789abcdef_clean_simd_ascii",
+        "prefix_0123456789abcdef0123456789abcdef\"escaped\\tail\nend",
+    ]
+    let k = t.pick(8u64)
+    if k < 7u64 { tbl[k].clone() } else { t.utf8(24u64) }
 }
 
 priv fn verify_draw_json_num(mut t: std.Tape) -> f64 {
-    match t.pick(12u64) {
-        0u64 => 0.0
-        1u64 => -0.0
-        2u64 => 1.0
-        3u64 => -1.0
-        4u64 => std.i32.MIN.to_f64()
-        5u64 => std.i32.MAX.to_f64()
-        6u64 => 9007199254740991.0
-        7u64 => -9007199254740991.0
-        8u64 => 0.5
-        9u64 => -0.25
-        10u64 => 123.75
-        _ => t.int_span(-100_000i64, 100_000i64).to_f64() / 4.0
-    }
+    let tbl: [f64; 11] = [
+        0.0, -0.0, 1.0, -1.0, std.i32.MIN.to_f64(), std.i32.MAX.to_f64(),
+        9007199254740991.0, -9007199254740991.0, 0.5, -0.25, 123.75,
+    ]
+    let k = t.pick(12u64)
+    if k < 11u64 { tbl[k] } else { t.int_span(-100_000i64, 100_000i64).to_f64() / 4.0 }
 }
 
 priv fn verify_draw_json_model(mut t: std.Tape, depth: u32) -> JsonModel {
-    let max_kind = if depth == 0u32 { 4u64 } else { 7u64 }
-    match t.pick(max_kind) {
-        0u64 => .Null
-        1u64 => .Bool(t.bool())
-        2u64 => .Num(verify_draw_json_num(mut t))
-        3u64 => .Str(verify_draw_json_str(mut t))
+    match t.pick(if depth == 0u32 { 4u64 } else { 7u64 }) {
+        0u64 => .Null, 1u64 => .Bool(t.bool()), 2u64 => .Num(verify_draw_json_num(mut t)), 3u64 => .Str(verify_draw_json_str(mut t)),
         4u64 => {
-            let n = t.uint_span(0u64, 5u64)
-            let items: Vec<JsonModel> = Vec.with_capacity(n)
-            for _ in 0u64..n {
-                items.push(verify_draw_json_model(mut t, depth - 1u32))
-            }
+            let n = t.uint_span(0u64, 5u64); let items: Vec<JsonModel> = Vec.with_capacity(n)
+            for _ in 0u64..n { items.push(verify_draw_json_model(mut t, depth - 1u32)) }
             .Arr(move items)
-        }
+        },
         5u64 => {
-            // General nested object with unique keys (order-preserving)
-            let n = t.uint_span(0u64, 5u64)
-            let entries: Vec<(str, JsonModel)> = Vec.with_capacity(n)
+            let n = t.uint_span(0u64, 5u64); let entries: Vec<(str, JsonModel)> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let k = verify_draw_json_key(mut t)
-                let dup = false
-                for e in entries {
-                    if e.0 == k {
-                        dup = true
-                        break
-                    }
-                }
-                if !dup {
-                    let v = verify_draw_json_model(mut t, depth - 1u32)
-                    entries.push((move k, move v))
-                }
+                let k = verify_draw_json_key(mut t); let dup = false
+                for e in entries { if e.0 == k { dup = true; break } }
+                if !dup { let v = verify_draw_json_model(mut t, depth - 1u32); entries.push((move k, move v)) }
             }
             .Obj(move entries)
-        }
+        },
         _ => {
-            // Homogeneous array of objects with identical shape (targets shape-predictive JSON parser!)
-            let n = t.uint_span(3u64, 8u64)
-            let rows: Vec<JsonModel> = Vec.with_capacity(n)
+            let n = t.uint_span(3u64, 8u64); let rows: Vec<JsonModel> = Vec.with_capacity(n)
             for i in 0u64..n {
                 let row: Vec<(str, JsonModel)> = [
-                    ("id", .Num(i.to_f64())),
-                    ("label", .Str(verify_draw_json_str(mut t))),
-                    ("active", .Bool(t.bool())),
-                    ("score", .Num(verify_draw_json_num(mut t))),
+                    ("id", .Num(i.to_f64())), ("label", .Str(verify_draw_json_str(mut t))),
+                    ("active", .Bool(t.bool())), ("score", .Num(verify_draw_json_num(mut t))),
                 ]
                 rows.push(.Obj(move row))
             }
             .Arr(move rows)
-        }
+        },
     }
 }
 
 priv fn verify_json_push_escaped(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('"')
-    let b: [u8] = s
+    out.push_byte('"'); let b: [u8] = s
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
     for i in 0u64..b.len {
         let ch = b[i]
-        if ch == '"' {
-            out.push_str("\\\"")
-        } else if ch == '\\' {
-            out.push_str("\\\\")
-        } else if ch == 0x08u8 {
-            out.push_str("\\b")
-        } else if ch == 0x0Cu8 {
-            out.push_str("\\f")
-        } else if ch == '\n' {
-            out.push_str("\\n")
-        } else if ch == '\r' {
-            out.push_str("\\r")
-        } else if ch == '\t' {
-            out.push_str("\\t")
-        } else if ch < 0x20u8 {
-            out.push_str("\\u00")
-            let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
-            out.push_byte(hex[(ch >> 4u8).to_u64()])
-            out.push_byte(hex[(ch & 0x0Fu8).to_u64()])
-        } else {
-            out.push_byte(ch)
+        match ch {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), 0x08u8 => out.push_str("\\b"),
+            0x0Cu8 => out.push_str("\\f"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
+            _ if ch < 0x20u8 => { out.push_str("\\u00"); out.push_byte(hex[(ch >> 4u8).to_u64()]); out.push_byte(hex[(ch & 0x0Fu8).to_u64()]) },
+            _ => out.push_byte(ch),
         }
     }
     out.push_byte('"')
@@ -435,154 +235,89 @@ priv fn verify_json_push_escaped(mut out: std.bytes.Bytes, s: str) {
 
 priv fn verify_json_model_to_text(m: JsonModel, mut out: std.bytes.Bytes, add_ws: bool) {
     match m {
-        .Null => out.push_str("null")
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Num(n) => {
-            if n == 0.0 {
-                out.push_byte('0')
-            } else {
-                out.push_str(format_js_number(n))
-            }
-        }
-        .Str(s) => verify_json_push_escaped(mut out, s)
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(n) => if n == 0.0 { out.push_byte('0') } else { out.push_str(format_js_number(n)) },
+        .Str(s) => verify_json_push_escaped(mut out, s),
         .Arr(items) => {
-            out.push_byte('[')
-            if add_ws { out.push_str(" \n\t") }
+            out.push_byte('['); if add_ws { out.push_str(" \n\t") }
             for i in 0u64..items.len() {
-                if i > 0u64 {
-                    out.push_byte(',')
-                    if add_ws { out.push_byte(' ') }
-                }
+                if i > 0u64 { out.push_byte(','); if add_ws { out.push_byte(' ') } }
                 verify_json_model_to_text(items[i], mut out, add_ws)
             }
-            if add_ws { out.push_str("\r ") }
-            out.push_byte(']')
-        }
+            if add_ws { out.push_str("\r ") }; out.push_byte(']')
+        },
         .Obj(entries) => {
-            out.push_byte('{')
-            if add_ws { out.push_str("\n ") }
+            out.push_byte('{'); if add_ws { out.push_str("\n ") }
             for i in 0u64..entries.len() {
-                if i > 0u64 {
-                    out.push_byte(',')
-                    if add_ws { out.push_byte(' ') }
-                }
-                verify_json_push_escaped(mut out, entries[i].0)
-                out.push_byte(':')
-                if add_ws { out.push_byte(' ') }
+                if i > 0u64 { out.push_byte(','); if add_ws { out.push_byte(' ') } }
+                verify_json_push_escaped(mut out, entries[i].0); out.push_byte(':'); if add_ws { out.push_byte(' ') }
                 verify_json_model_to_text(entries[i].1, mut out, add_ws)
             }
-            if add_ws { out.push_str("\t ") }
-            out.push_byte('}')
-        }
+            if add_ws { out.push_str("\t ") }; out.push_byte('}')
+        },
     }
 }
 
 priv fn verify_json_model_to_js(m: JsonModel, mut heap: Heap) -> Value {
     match m {
-        .Null => .Null
-        .Bool(b) => .Bool(b)
-        .Num(n) => .Number(n)
-        .Str(s) => .Str(heap.alloc_str(s))
+        .Null => .Null, .Bool(b) => .Bool(b), .Num(n) => .Number(n), .Str(s) => .Str(heap.alloc_str(s)),
         .Arr(items) => {
             let aid = heap.alloc_array()
-            for it in items {
-                let v = verify_json_model_to_js(it, mut heap)
-                let _ = heap.array_push(aid, v)
-            }
+            for it in items { let v = verify_json_model_to_js(it, mut heap); let _ = heap.array_push(aid, v) }
             .Array(aid)
-        }
+        },
         .Obj(entries) => {
             let oid = heap.alloc_object()
-            for e in entries {
-                let v = verify_json_model_to_js(e.1, mut heap)
-                heap.set_prop(oid, e.0, v)
-            }
+            for e in entries { let v = verify_json_model_to_js(e.1, mut heap); heap.set_prop(oid, e.0, v) }
             .Object(oid)
-        }
+        },
     }
 }
 
 priv fn verify_js_matches_json_model(m: JsonModel, v: Value, heap: Heap) -> bool {
     match m {
-        .Null => v is .Null
-        .Bool(b) => {
-            if v is .Bool(vb) { b == vb } else { false }
-        }
-        .Num(n) => {
-            if v is .Number(vn) {
-                // JSON.stringify(-0) == "0" -> parses back as +0.0
-                if n == 0.0 {
-                    vn == 0.0 && std.f64.to_bits(vn) == 0u64
-                } else {
-                    vn == n
-                }
-            } else {
-                false
-            }
-        }
-        .Str(s) => {
-            if v is .Str(sid) { heap.get_str(sid) == s } else { false }
-        }
+        .Null => v is .Null,
+        .Bool(b) => if v is .Bool(vb) { b == vb } else { false },
+        .Num(n) => if v is .Number(vn) { if n == 0.0 { vn == 0.0 && std.f64.to_bits(vn) == 0u64 } else { vn == n } } else { false },
+        .Str(s) => if v is .Str(sid) { heap.get_str(sid) == s } else { false },
         .Arr(items) => {
-            let .Array(aid) = v else { return false }
-            let aidx = aid.raw.to_u64()
-            if aidx >= heap.arrays.len() || heap.arrays[aidx].items.len() != items.len() {
-                return false
-            }
+            let .Array(aid) = v else { return false }; let aidx = aid.raw.to_u64()
+            if aidx >= heap.arrays.len() || heap.arrays[aidx].items.len() != items.len() { return false }
             for i in 0u64..items.len() {
-                let elem = heap.arrays[aidx].items[i].to_value()
-                if !verify_js_matches_json_model(items[i], elem, heap) {
-                    return false
-                }
+                if !verify_js_matches_json_model(items[i], heap.arrays[aidx].items[i].to_value(), heap) { return false }
             }
             true
-        }
+        },
         .Obj(entries) => {
             let .Object(oid) = v else { return false }
-            let keys = heap.object_keys(oid)
-            if keys.len() != entries.len() { return false }
+            if heap.object_keys(oid).len() != entries.len() { return false }
             for e in entries {
                 let .Some(got) = heap.get_own_prop(oid, e.0) else { return false }
-                if !verify_js_matches_json_model(e.1, got, heap) {
-                    return false
-                }
+                if !verify_js_matches_json_model(e.1, got, heap) { return false }
             }
             true
-        }
+        },
     }
 }
 
 priv fn verify_canon_stringify_on_heap(v: Value, mut heap: Heap) -> str {
-    let out = ""
-    let seen_o: Vec<ObjId> = []
-    let seen_a: Vec<ArrId> = []
-    match try json_stringify_val(v, mut heap, mut out, mut seen_o, mut seen_a) {
-        .Ok(_) => out
-        .Err(_) => "STRINGIFY_ERR"
-    }
+    let out = ""; let seen_o: Vec<ObjId> = []; let seen_a: Vec<ArrId> = []
+    match try json_stringify_val(v, mut heap, mut out, mut seen_o, mut seen_a) { .Ok(_) => out, .Err(_) => "STRINGIFY_ERR" }
 }
 
 priv fn verify_parse_fast_digest(raw: str) -> str {
-    let heap = Heap.new()
-    let sid = heap.alloc_str(raw)
-    match try json_parse_fast_sid(sid, mut heap) {
-        .Ok(v) => "OK:${verify_canon_stringify_on_heap(v, mut heap)}"
-        .Err(_) => "ERR"
-    }
+    let heap = Heap.new(); let sid = heap.alloc_str(raw)
+    match try json_parse_fast_sid(sid, mut heap) { .Ok(v) => "OK:${verify_canon_stringify_on_heap(v, mut heap)}", .Err(_) => "ERR" }
 }
 
 priv fn verify_parse_node_digest(raw: str) -> str {
     let heap = Heap.new()
-    match try json_parse_with_node(raw, mut heap) {
-        .Ok(node) => "OK:${verify_canon_stringify_on_heap(node.val, mut heap)}"
-        .Err(_) => "ERR"
-    }
+    match try json_parse_with_node(raw, mut heap) { .Ok(node) => "OK:${verify_canon_stringify_on_heap(node.val, mut heap)}", .Err(_) => "ERR" }
 }
 
 priv fn verify_gen_json_text(mut t: std.Tape) -> str {
-    let mode = t.pick(5u64)
-    if mode == 0u64 {
-        // Explicit unicode escape & surrogate-pair JSON text
+    if t.pick(5u64) == 0u64 {
         let samples: [str; 8] = [
             "{\"s\":\"\\u0041\\u0000\\u001f\\uD83D\\uDE00\",\"n\":-0,\"e\":1e+5}",
             "[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"},{\"a\":3,\"b\":\"z\"},{\"a\":4,\"c\":true}]",
@@ -595,10 +330,8 @@ priv fn verify_gen_json_text(mut t: std.Tape) -> str {
         ]
         return samples[t.pick(8u64)].clone()
     }
-    let model = verify_draw_json_model(mut t, 3u32)
-    let buf = std.bytes.Bytes.with_capacity(256u64)
-    let add_ws = t.bool()
-    verify_json_model_to_text(model, mut buf, add_ws)
+    let model = verify_draw_json_model(mut t, 3u32); let buf = std.bytes.Bytes.with_capacity(256u64)
+    verify_json_model_to_text(model, mut buf, t.bool())
     buf.to_str() ?? "null"
 }
 
@@ -607,718 +340,302 @@ priv fn verify_gen_adversarial_json(mut t: std.Tape) -> str {
         "", " ", "{", "}", "[", "]", "{\"a\":}", "[1,]", "{\"a\":1,}",
         "01", "-01", "+1", ".5", "1.", "1e", "1e+", "tru", "nul",
     ]
-    if t.bool() {
-        return bad[t.pick(18u64)].clone()
-    }
+    if t.bool() { return bad[t.pick(18u64)].clone() }
     let frags: [str; 16] = [
         "{", "}", "[", "]", ":", ",", "\"", "\\", "\\u12", "\\uGGGG",
         "true", "false", "null", "0", "-1", "\u{0001}",
     ]
-    let n = t.uint_span(1u64, 12u64)
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for _ in 0u64..n {
-        out.push_str(frags[t.pick(16u64)])
-    }
+    let n = t.uint_span(1u64, 12u64); let out = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..n { out.push_str(frags[t.pick(16u64)]) }
     out.to_str() ?? ""
 }
 
 test "verify es_json differential: SIMD/shape-predictive json_parse_fast matches spec json_parse_with_node" {
     verify.compare<str, str>(
-        verify.TrialOptions {
-            name: "es_json_fast_vs_node_valid"
-            seed: 0x4A53_4F4E_0001u64
-            trials: 160u64
-            shrink_replays: 48u64
-        },
+        verify.TrialOptions { name: "es_json_fast_vs_node_valid", seed: 0x4A53_4F4E_0001u64, trials: 160u64, shrink_replays: 48u64 },
         { mut t => verify_gen_json_text(mut t) },
-        { raw => verify_parse_fast_digest(raw) },
-        { raw => verify_parse_node_digest(raw) },
+        { raw => verify_parse_fast_digest(raw) }, { raw => verify_parse_node_digest(raw) },
     )
-
     verify.compare<str, str>(
-        verify.TrialOptions {
-            name: "es_json_fast_vs_node_adversarial"
-            seed: 0x4A53_4F4E_0002u64
-            trials: 140u64
-            shrink_replays: 48u64
-        },
+        verify.TrialOptions { name: "es_json_fast_vs_node_adversarial", seed: 0x4A53_4F4E_0002u64, trials: 140u64, shrink_replays: 48u64 },
         { mut t => verify_gen_adversarial_json(mut t) },
-        { raw => verify_parse_fast_digest(raw) },
-        { raw => verify_parse_node_digest(raw) },
+        { raw => verify_parse_fast_digest(raw) }, { raw => verify_parse_node_digest(raw) },
     )
 }
 
 test "verify es_json: JSON.stringify fast path matches spec replacer path and round-trips through JSON.parse" {
-    let vm = Vm.new()
-    let id_fn = vm.eval_standalone("(k, v) => v")?
-
+    let vm = Vm.new(); let id_fn = vm.eval_standalone("(k, v) => v")?
     verify.property(verify.TrialOptions {
-        name: "es_json_stringify_parse_roundtrip"
-        seed: 0x4A53_4F4E_0003u64
-        trials: 120u64
-        shrink_replays: 32u64
+        name: "es_json_stringify_parse_roundtrip", seed: 0x4A53_4F4E_0003u64, trials: 120u64, shrink_replays: 32u64,
     }) { mut t =>
         let model = verify_draw_json_model(mut t, 3u32)
         let js_val = verify_json_model_to_js(model, mut vm.heap)
-
-        let res_ok = provide { HostBridge.None } {
-            vm.instructions = 0u64
-            let fast_str_v = match try json_stringify_full(mut vm, [js_val]) {
-                .Ok(v) => v
-                .Err(_) => return false
-            }
-            vm.instructions = 0u64
-            let spec_str_v = match try json_stringify_full(mut vm, [js_val, id_fn]) {
-                .Ok(v) => v
-                .Err(_) => return false
-            }
-            let .Str(fast_sid) = fast_str_v else { return false }
-            let .Str(spec_sid) = spec_str_v else { return false }
-            let s_fast = vm.heap.get_str(fast_sid)
-            let s_spec = vm.heap.get_str(spec_sid)
-            t.show("json_fast", s_fast)
-            t.show("json_spec", s_spec)
+        provide { HostBridge.None } {
+            vm.instructions = 0u64; let .Ok(.Str(fast_sid)) = try json_stringify_full(mut vm, [js_val]) else { return false }
+            vm.instructions = 0u64; let .Ok(.Str(spec_sid)) = try json_stringify_full(mut vm, [js_val, id_fn]) else { return false }
+            let s_fast = vm.heap.get_str(fast_sid); let s_spec = vm.heap.get_str(spec_sid)
+            t.show("json_fast", s_fast); t.show("json_spec", s_spec)
             if s_fast != s_spec { return false }
-
-            // Parse via fast SIMD/shape-predictive path AND spec reviver path
-            vm.instructions = 0u64
-            let parsed_fast = match try json_parse_full(mut vm, [.Str(fast_sid)]) {
-                .Ok(v) => v
-                .Err(_) => return false
-            }
-            vm.instructions = 0u64
-            let parsed_reviver = match try json_parse_full(mut vm, [.Str(fast_sid), id_fn]) {
-                .Ok(v) => v
-                .Err(_) => return false
-            }
-            if !verify_js_matches_json_model(model, parsed_fast, vm.heap) { return false }
-            if !verify_js_matches_json_model(model, parsed_reviver, vm.heap) { return false }
-
-            // Idempotence: stringify(parse(stringify(v))) == stringify(v)
-            vm.instructions = 0u64
-            let re_v = match try json_stringify_full(mut vm, [parsed_fast]) {
-                .Ok(v) => v
-                .Err(_) => return false
-            }
-            let .Str(re_sid) = re_v else { return false }
+            vm.instructions = 0u64; let .Ok(parsed_fast) = try json_parse_full(mut vm, [.Str(fast_sid)]) else { return false }
+            vm.instructions = 0u64; let .Ok(parsed_reviver) = try json_parse_full(mut vm, [.Str(fast_sid), id_fn]) else { return false }
+            if !verify_js_matches_json_model(model, parsed_fast, vm.heap) || !verify_js_matches_json_model(model, parsed_reviver, vm.heap) { return false }
+            vm.instructions = 0u64; let .Ok(.Str(re_sid)) = try json_stringify_full(mut vm, [parsed_fast]) else { return false }
             vm.heap.get_str(re_sid) == s_fast
         }
-        res_ok
     }
 }
 
-// ============================================================================
-// 3. bc_lexer / bc_parser_expr Precedence, Round-Trip & Panic-Freedom Suite
-// ============================================================================
+// 3. bc_lexer / bc_parser_expr precedence, round-trip & panic-freedom suite
 
-@derive(Copy, Eq)
-priv enum GenUnOp { Neg, Pos, Not, BitNot, TypeOf, Void }
-
-@derive(Copy, Eq)
-priv enum GenBinOp {
-    Pow,
-    Mul, Div, Rem,
-    Add, Sub,
-    Shl, Shr, Ushr,
-    Lt, Le, Gt, Ge,
-    Eq, Ne, StrictEq, StrictNe,
-    BitAnd, BitXor, BitOr,
-    And, Or, Nullish,
+@derive(Copy, Eq) priv enum GenUnOp { Neg, Pos, Not, BitNot, TypeOf, Void }
+@derive(Copy, Eq) priv enum GenBinOp {
+    Pow, Mul, Div, Rem, Add, Sub, Shl, Shr, Ushr, Lt, Le, Gt, Ge,
+    Eq, Ne, StrictEq, StrictNe, BitAnd, BitXor, BitOr, And, Or, Nullish,
 }
-
 priv enum GenExpr {
-    Int(i32)
-    Bool(bool)
-    Null
-    Undef
-    Str(str)
-    Un { op: GenUnOp, rhs: u32 }
-    Bin { op: GenBinOp, lhs: u32, rhs: u32 }
-    Ternary { cond: u32, then_e: u32, else_e: u32 }
-    Seq { lhs: u32, rhs: u32 }
+    Int(i32), Bool(bool), Null, Undef, Str(str),
+    Un { op: GenUnOp, rhs: u32 }, Bin { op: GenBinOp, lhs: u32, rhs: u32 },
+    Ternary { cond: u32, then_e: u32, else_e: u32 }, Seq { lhs: u32, rhs: u32 },
 }
-
-priv struct GenExprArena {
-    nodes: Vec<GenExpr> = []
-}
+priv struct GenExprArena { nodes: Vec<GenExpr> = [] }
 
 priv fn gen_expr_prec(node: GenExpr) -> u32 {
     match node {
-        .Int(_) | .Bool(_) | .Null | .Undef | .Str(_) => 100u32
-        .Un { .. } => 15u32
+        .Int(_) | .Bool(_) | .Null | .Undef | .Str(_) => 100u32, .Un { .. } => 15u32,
+        .Ternary { .. } => 2u32, .Seq { .. } => 1u32,
         .Bin { op, .. } => match op {
-            .Pow => 14u32
-            .Mul | .Div | .Rem => 13u32
-            .Add | .Sub => 12u32
-            .Shl | .Shr | .Ushr => 11u32
-            .Lt | .Le | .Gt | .Ge => 10u32
-            .Eq | .Ne | .StrictEq | .StrictNe => 9u32
-            .BitAnd => 8u32
-            .BitXor => 7u32
-            .BitOr => 6u32
-            .And => 5u32
-            .Or => 4u32
-            .Nullish => 3u32
-        }
-        .Ternary { .. } => 2u32
-        .Seq { .. } => 1u32
+            .Pow => 14u32, .Mul | .Div | .Rem => 13u32, .Add | .Sub => 12u32, .Shl | .Shr | .Ushr => 11u32,
+            .Lt | .Le | .Gt | .Ge => 10u32, .Eq | .Ne | .StrictEq | .StrictNe => 9u32,
+            .BitAnd => 8u32, .BitXor => 7u32, .BitOr => 6u32, .And => 5u32, .Or => 4u32, .Nullish => 3u32,
+        },
     }
 }
 
 priv fn gen_binop_str(op: GenBinOp) -> str {
     match op {
-        .Pow => "**"
-        .Mul => "*"
-        .Div => "/"
-        .Rem => "%"
-        .Add => "+"
-        .Sub => "-"
-        .Shl => "<<"
-        .Shr => ">>"
-        .Ushr => ">>>"
-        .Lt => "<"
-        .Le => "<="
-        .Gt => ">"
-        .Ge => ">="
-        .Eq => "=="
-        .Ne => "!="
-        .StrictEq => "==="
-        .StrictNe => "!=="
-        .BitAnd => "&"
-        .BitXor => "^"
-        .BitOr => "|"
-        .And => "&&"
-        .Or => "||"
-        .Nullish => "??"
+        .Pow => "**", .Mul => "*", .Div => "/", .Rem => "%", .Add => "+", .Sub => "-",
+        .Shl => "<<", .Shr => ">>", .Ushr => ">>>", .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=",
+        .Eq => "==", .Ne => "!=", .StrictEq => "===", .StrictNe => "!==",
+        .BitAnd => "&", .BitXor => "^", .BitOr => "|", .And => "&&", .Or => "||", .Nullish => "??",
     }
 }
 
 priv fn gen_unop_str(op: GenUnOp) -> str {
-    match op {
-        .Neg => "-"
-        .Pos => "+"
-        .Not => "!"
-        .BitNot => "~"
-        .TypeOf => "typeof "
-        .Void => "void "
-    }
+    match op { .Neg => "-", .Pos => "+", .Not => "!", .BitNot => "~", .TypeOf => "typeof ", .Void => "void " }
 }
 
 priv fn gen_draw_expr(mut t: std.Tape, mut arena: GenExprArena, depth: u32) -> u32 {
     let kind = if depth == 0u32 { t.pick(5u64) } else { t.pick(12u64) }
     let node: GenExpr = match kind {
-        0u64 => .Int(t.int_span(0i64, 9i64).to_i32())
-        1u64 => .Bool(t.bool())
-        2u64 => .Null
-        3u64 => .Undef
-        4u64 => {
-            let ss: [str; 3] = ["\"\"", "\"a\"", "\"7\""]
-            .Str(ss[t.pick(3u64)].clone())
-        }
+        0u64 => .Int(t.int_span(0i64, 9i64).to_i32()), 1u64 => .Bool(t.bool()), 2u64 => .Null, 3u64 => .Undef,
+        4u64 => { let ss: [str; 3] = ["\"\"", "\"a\"", "\"7\""]; .Str(ss[t.pick(3u64)].clone()) },
         5u64 | 6u64 => {
             let uops: [GenUnOp; 6] = [.Neg, .Pos, .Not, .BitNot, .TypeOf, .Void]
             let op = uops[t.pick(6u64)]
-            let rhs = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            .Un { op, rhs }
-        }
+            .Un { op, rhs: gen_draw_expr(mut t, mut arena, depth - 1u32) }
+        },
         7u64 => {
             let cond = gen_draw_expr(mut t, mut arena, depth - 1u32)
             let then_e = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            let else_e = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            .Ternary { cond, then_e, else_e }
-        }
+            .Ternary { cond, then_e, else_e: gen_draw_expr(mut t, mut arena, depth - 1u32) }
+        },
         8u64 => {
             let lhs = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            let rhs = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            .Seq { lhs, rhs }
-        }
+            .Seq { lhs, rhs: gen_draw_expr(mut t, mut arena, depth - 1u32) }
+        },
         _ => {
             let bops: [GenBinOp; 23] = [
-                .Pow, .Mul, .Div, .Rem, .Add, .Sub,
-                .Shl, .Shr, .Ushr, .Lt, .Le, .Gt, .Ge,
-                .Eq, .Ne, .StrictEq, .StrictNe,
-                .BitAnd, .BitXor, .BitOr, .And, .Or, .Nullish,
+                .Pow, .Mul, .Div, .Rem, .Add, .Sub, .Shl, .Shr, .Ushr, .Lt, .Le, .Gt, .Ge,
+                .Eq, .Ne, .StrictEq, .StrictNe, .BitAnd, .BitXor, .BitOr, .And, .Or, .Nullish,
             ]
             let op = bops[t.pick(23u64)]
             let lhs = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            let rhs = gen_draw_expr(mut t, mut arena, depth - 1u32)
-            .Bin { op, lhs, rhs }
-        }
+            .Bin { op, lhs, rhs: gen_draw_expr(mut t, mut arena, depth - 1u32) }
+        },
     }
-    let id = arena.nodes.len().to_u32()
-    arena.nodes.push(move node)
-    id
+    let id = arena.nodes.len().to_u32(); arena.nodes.push(move node); id
 }
 
 priv fn gen_print_full(arena: GenExprArena, id: u32, mut out: std.bytes.Bytes) {
     match arena.nodes[id.to_u64()] {
-        .Int(n) => out.push_i64(n.to_i64())
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Null => out.push_str("null")
-        .Undef => out.push_str("undefined")
-        .Str(s) => out.push_str(s)
-        .Un { op, rhs } => {
-            out.push_byte('(')
-            out.push_str(gen_unop_str(op))
-            out.push_byte('(')
-            gen_print_full(arena, rhs, mut out)
-            out.push_str("))")
-        }
-        .Bin { op, lhs, rhs } => {
-            out.push_byte('(')
-            gen_print_full(arena, lhs, mut out)
-            out.push_byte(' ')
-            out.push_str(gen_binop_str(op))
-            out.push_byte(' ')
-            gen_print_full(arena, rhs, mut out)
-            out.push_byte(')')
-        }
-        .Ternary { cond, then_e, else_e } => {
-            out.push_byte('(')
-            gen_print_full(arena, cond, mut out)
-            out.push_str(" ? ")
-            gen_print_full(arena, then_e, mut out)
-            out.push_str(" : ")
-            gen_print_full(arena, else_e, mut out)
-            out.push_byte(')')
-        }
-        .Seq { lhs, rhs } => {
-            out.push_byte('(')
-            gen_print_full(arena, lhs, mut out)
-            out.push_str(" , ")
-            gen_print_full(arena, rhs, mut out)
-            out.push_byte(')')
-        }
+        .Int(n) => out.push_i64(n.to_i64()), .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Null => out.push_str("null"), .Undef => out.push_str("undefined"), .Str(s) => out.push_str(s),
+        .Un { op, rhs } => { out.push_byte('('); out.push_str(gen_unop_str(op)); out.push_byte('('); gen_print_full(arena, rhs, mut out); out.push_str("))") },
+        .Bin { op, lhs, rhs } => { out.push_byte('('); gen_print_full(arena, lhs, mut out); out.push_byte(' '); out.push_str(gen_binop_str(op)); out.push_byte(' '); gen_print_full(arena, rhs, mut out); out.push_byte(')') },
+        .Ternary { cond, then_e, else_e } => { out.push_byte('('); gen_print_full(arena, cond, mut out); out.push_str(" ? "); gen_print_full(arena, then_e, mut out); out.push_str(" : "); gen_print_full(arena, else_e, mut out); out.push_byte(')') },
+        .Seq { lhs, rhs } => { out.push_byte('('); gen_print_full(arena, lhs, mut out); out.push_str(" , "); gen_print_full(arena, rhs, mut out); out.push_byte(')') },
     }
 }
 
 priv fn gen_is_nullish_logic_conflict(parent: GenBinOp, child: GenExpr) -> bool {
     let .Bin { op: cop, .. } = child else { return false }
-    (parent == .Nullish && (cop == .And || cop == .Or))
-        || ((parent == .And || parent == .Or) && cop == .Nullish)
+    (parent == .Nullish && (cop == .And || cop == .Or)) || ((parent == .And || parent == .Or) && cop == .Nullish)
 }
 
 priv fn gen_print_min_child(arena: GenExprArena, id: u32, need_paren: bool, mut out: std.bytes.Bytes) {
-    if need_paren {
-        out.push_byte('(')
-        gen_print_min(arena, id, mut out)
-        out.push_byte(')')
-    } else {
-        gen_print_min(arena, id, mut out)
-    }
+    if need_paren { out.push_byte('('); gen_print_min(arena, id, mut out); out.push_byte(')') }
+    else { gen_print_min(arena, id, mut out) }
 }
 
 priv fn gen_print_min(arena: GenExprArena, id: u32, mut out: std.bytes.Bytes) {
     let cur = arena.nodes[id.to_u64()]
     match cur {
-        .Int(n) => out.push_i64(n.to_i64())
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Null => out.push_str("null")
-        .Undef => out.push_str("undefined")
-        .Str(s) => out.push_str(s)
+        .Int(n) => out.push_i64(n.to_i64()), .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Null => out.push_str("null"), .Undef => out.push_str("undefined"), .Str(s) => out.push_str(s),
         .Un { op, rhs } => {
-            let child = arena.nodes[rhs.to_u64()]
-            // Per ES spec, UnaryExpression binds looser than UpdateExpression but tighter than Binary
-            // EXCEPT `**` which has higher precedence than unary (`-x ** y` is SyntaxError, while `- (x ** y)` works).
-            let need_p = gen_expr_prec(child) < 15u32
+            let child = arena.nodes[rhs.to_u64()]; let need_p = gen_expr_prec(child) < 15u32
             out.push_str(gen_unop_str(op))
-            // Keep space so `- -1` or `+ +1` never lexes as `--` or `++`
-            if !need_p && child is .Un { .. } {
-                out.push_byte(' ')
-            }
+            if !need_p && child is .Un { .. } { out.push_byte(' ') }
             gen_print_min_child(arena, rhs, need_p, mut out)
-        }
+        },
         .Bin { op, lhs, rhs } => {
-            let p = gen_expr_prec(cur)
-            let lc = arena.nodes[lhs.to_u64()]
-            let rc = arena.nodes[rhs.to_u64()]
-            let lp = gen_expr_prec(lc)
-            let rp = gen_expr_prec(rc)
-            let left_paren = if op == .Pow {
-                // `**` is right-associative AND rejects bare Unary on LHS (`-a ** b` is SyntaxError)
-                lp <= p || lc is .Un { .. }
-            } else {
-                lp < p || gen_is_nullish_logic_conflict(op, lc)
-            }
-            let right_paren = if op == .Pow {
-                rp < p
-            } else {
-                rp <= p || gen_is_nullish_logic_conflict(op, rc)
-            }
-            gen_print_min_child(arena, lhs, left_paren, mut out)
-            out.push_byte(' ')
-            out.push_str(gen_binop_str(op))
-            out.push_byte(' ')
-            gen_print_min_child(arena, rhs, right_paren, mut out)
-        }
+            let p = gen_expr_prec(cur); let lc = arena.nodes[lhs.to_u64()]; let rc = arena.nodes[rhs.to_u64()]
+            let lp = gen_expr_prec(lc); let rp = gen_expr_prec(rc)
+            let left_p = if op == .Pow { lp <= p || lc is .Un { .. } } else { lp < p || gen_is_nullish_logic_conflict(op, lc) }
+            let right_p = if op == .Pow { rp < p } else { rp <= p || gen_is_nullish_logic_conflict(op, rc) }
+            gen_print_min_child(arena, lhs, left_p, mut out); out.push_byte(' '); out.push_str(gen_binop_str(op)); out.push_byte(' ')
+            gen_print_min_child(arena, rhs, right_p, mut out)
+        },
         .Ternary { cond, then_e, else_e } => {
-            let cc = arena.nodes[cond.to_u64()]
-            let tc = arena.nodes[then_e.to_u64()]
-            let ec = arena.nodes[else_e.to_u64()]
-            // Condition binds tighter than Ternary (`<= 2` needs parens); then/else accept AssignmentExpression (`< 2`)
-            gen_print_min_child(arena, cond, gen_expr_prec(cc) <= 2u32, mut out)
-            out.push_str(" ? ")
-            gen_print_min_child(arena, then_e, gen_expr_prec(tc) < 2u32, mut out)
-            out.push_str(" : ")
-            gen_print_min_child(arena, else_e, gen_expr_prec(ec) < 2u32, mut out)
-        }
+            gen_print_min_child(arena, cond, gen_expr_prec(arena.nodes[cond.to_u64()]) <= 2u32, mut out); out.push_str(" ? ")
+            gen_print_min_child(arena, then_e, gen_expr_prec(arena.nodes[then_e.to_u64()]) < 2u32, mut out); out.push_str(" : ")
+            gen_print_min_child(arena, else_e, gen_expr_prec(arena.nodes[else_e.to_u64()]) < 2u32, mut out)
+        },
         .Seq { lhs, rhs } => {
-            // Note: JS comma operator parses left-to-right into flat `Expr.Seq(Vec<ExprId>)`,
-            // so parenthesize nested Seq to compare exact binary tree structure.
-            let lc = arena.nodes[lhs.to_u64()]
-            let rc = arena.nodes[rhs.to_u64()]
-            gen_print_min_child(arena, lhs, lc is .Seq { .. }, mut out)
-            out.push_str(" , ")
-            gen_print_min_child(arena, rhs, rc is .Seq { .. }, mut out)
-        }
+            gen_print_min_child(arena, lhs, arena.nodes[lhs.to_u64()] is .Seq { .. }, mut out); out.push_str(" , ")
+            gen_print_min_child(arena, rhs, arena.nodes[rhs.to_u64()] is .Seq { .. }, mut out)
+        },
     }
 }
 
 priv fn ast_unop_tag(op: UnaryOp) -> str {
-    match op {
-        .Neg => "neg"
-        .Pos => "pos"
-        .Not => "not"
-        .BitNot => "bnot"
-        .Void => "void"
-        .Delete => "del"
-        .TypeOf => "typeof"
-        .Await => "await"
-    }
+    match op { .Neg => "neg", .Pos => "pos", .Not => "not", .BitNot => "bnot", .Void => "void", .Delete => "del", .TypeOf => "typeof", .Await => "await" }
 }
 
 priv fn ast_binop_tag(op: BinaryOp) -> str {
     match op {
-        .Add => "+"
-        .Sub => "-"
-        .Mul => "*"
-        .Div => "/"
-        .Rem => "%"
-        .Pow => "**"
-        .BitAnd => "&"
-        .BitOr => "|"
-        .BitXor => "^"
-        .Shl => "<<"
-        .Shr => ">>"
-        .Ushr => ">>>"
-        .Eq => "=="
-        .Ne => "!="
-        .StrictEq => "==="
-        .StrictNe => "!=="
-        .Lt => "<"
-        .Le => "<="
-        .Gt => ">"
-        .Ge => ">="
-        .InstanceOf => "instanceof"
-        .In => "in"
-        .And => "&&"
-        .Or => "||"
-        .Nullish => "??"
+        .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .Rem => "%", .Pow => "**",
+        .BitAnd => "&", .BitOr => "|", .BitXor => "^", .Shl => "<<", .Shr => ">>", .Ushr => ">>>",
+        .Eq => "==", .Ne => "!=", .StrictEq => "===", .StrictNe => "!==",
+        .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=", .InstanceOf => "instanceof", .In => "in",
+        .And => "&&", .Or => "||", .Nullish => "??",
     }
 }
 
 priv fn ast_expr_to_sexpr(ast: AstArena, id: ExprId, mut out: std.bytes.Bytes) {
     match ast.exprs[id.raw.to_u64()] {
-        .Number(n) => {
-            out.push_str("N(")
-            out.push_str(format_js_number(n))
-            out.push_byte(')')
-        }
-        .Bool(b) => out.push_str(if b { "B(1)" } else { "B(0)" })
-        .Null => out.push_str("NULL")
-        .Undefined => out.push_str("UNDEF")
-        .Ident(s) => {
-            out.push_str("ID(")
-            out.push_str(s)
-            out.push_byte(')')
-        }
-        .Str(s) => {
-            out.push_str("S(")
-            out.push_str(s)
-            out.push_byte(')')
-        }
-        .Unary { op, rhs } => {
-            out.push_byte('(')
-            out.push_str(ast_unop_tag(op))
-            out.push_byte(' ')
-            ast_expr_to_sexpr(ast, rhs, mut out)
-            out.push_byte(')')
-        }
-        .Binary { op, lhs, rhs } => {
-            out.push_byte('(')
-            out.push_str(ast_binop_tag(op))
-            out.push_byte(' ')
-            ast_expr_to_sexpr(ast, lhs, mut out)
-            out.push_byte(' ')
-            ast_expr_to_sexpr(ast, rhs, mut out)
-            out.push_byte(')')
-        }
-        .Ternary { cond, then_expr, else_expr } => {
-            out.push_str("(?: ")
-            ast_expr_to_sexpr(ast, cond, mut out)
-            out.push_byte(' ')
-            ast_expr_to_sexpr(ast, then_expr, mut out)
-            out.push_byte(' ')
-            ast_expr_to_sexpr(ast, else_expr, mut out)
-            out.push_byte(')')
-        }
-        .Seq(items) => {
-            out.push_str("(seq")
-            for it in items {
-                out.push_byte(' ')
-                ast_expr_to_sexpr(ast, it, mut out)
-            }
-            out.push_byte(')')
-        }
-        _ => out.push_str("OTHER")
+        .Number(n) => { out.push_str("N("); out.push_str(format_js_number(n)); out.push_byte(')') },
+        .Bool(b) => out.push_str(if b { "B(1)" } else { "B(0)" }),
+        .Null => out.push_str("NULL"), .Undefined => out.push_str("UNDEF"),
+        .Ident(s) => { out.push_str("ID("); out.push_str(s); out.push_byte(')') },
+        .Str(s) => { out.push_str("S("); out.push_str(s); out.push_byte(')') },
+        .Unary { op, rhs } => { out.push_byte('('); out.push_str(ast_unop_tag(op)); out.push_byte(' '); ast_expr_to_sexpr(ast, rhs, mut out); out.push_byte(')') },
+        .Binary { op, lhs, rhs } => { out.push_byte('('); out.push_str(ast_binop_tag(op)); out.push_byte(' '); ast_expr_to_sexpr(ast, lhs, mut out); out.push_byte(' '); ast_expr_to_sexpr(ast, rhs, mut out); out.push_byte(')') },
+        .Ternary { cond, then_expr, else_expr } => { out.push_str("(?: "); ast_expr_to_sexpr(ast, cond, mut out); out.push_byte(' '); ast_expr_to_sexpr(ast, then_expr, mut out); out.push_byte(' '); ast_expr_to_sexpr(ast, else_expr, mut out); out.push_byte(')') },
+        .Seq(items) => { out.push_str("(seq"); for it in items { out.push_byte(' '); ast_expr_to_sexpr(ast, it, mut out) }; out.push_byte(')') },
+        _ => out.push_str("OTHER"),
     }
 }
 
+priv fn verify_make_parser(src: str) -> Option<Parser> {
+    let .Ok(tokens) = try tokenize(src, true, true) else { return .None }
+    .Some(Parser { src: src.clone(), line_starts: compute_line_starts(src), tokens: move tokens, pos: 0u64 })
+}
+
 priv fn verify_parse_expr_sexpr(src: str) -> str {
-    let tokens = match try tokenize(src, true, true) {
-        .Ok(toks) => toks
-        .Err(_) => return "LEX_ERR"
-    }
-    let line_starts = compute_line_starts(src)
-    let p = Parser {
-        src: src.clone()
-        line_starts: move line_starts
-        tokens: move tokens
-        pos: 0u64
-    }
+    let .Some(p) = verify_make_parser(src) else { return "LEX_ERR" }
     let ast = AstArena {}
-    let eid = match try parse_comma_expr(mut p, mut ast) {
-        .Ok(e) => e
-        .Err(_) => return "PARSE_ERR"
-    }
-    if peek(p) != .Eof {
-        return "TRAILING_TOK"
-    }
+    let .Ok(eid) = try parse_comma_expr(mut p, mut ast) else { return "PARSE_ERR" }
+    if peek(p) != .Eof { return "TRAILING_TOK" }
     let out = std.bytes.Bytes.with_capacity(128u64)
     ast_expr_to_sexpr(ast, eid, mut out)
     out.to_str() ?? "UTF8_ERR"
 }
 
-@derive(Show)
-priv struct ExprPrecPair {
-    min_src: str
-    full_src: str
-}
+@derive(Show) priv struct ExprPrecPair { min_src: str, full_src: str }
 
 priv fn verify_gen_expr_prec_pair(mut t: std.Tape) -> ExprPrecPair {
-    let arena = GenExprArena {}
-    let root = gen_draw_expr(mut t, mut arena, 3u32)
-    let min_b = std.bytes.Bytes.with_capacity(128u64)
-    let full_b = std.bytes.Bytes.with_capacity(128u64)
-    gen_print_min(arena, root, mut min_b)
-    gen_print_full(arena, root, mut full_b)
-    ExprPrecPair {
-        min_src: min_b.to_str() ?? "0"
-        full_src: full_b.to_str() ?? "0"
-    }
+    let arena = GenExprArena {}; let root = gen_draw_expr(mut t, mut arena, 3u32)
+    let min_b = std.bytes.Bytes.with_capacity(128u64); let full_b = std.bytes.Bytes.with_capacity(128u64)
+    gen_print_min(arena, root, mut min_b); gen_print_full(arena, root, mut full_b)
+    ExprPrecPair { min_src: min_b.to_str() ?? "0", full_src: full_b.to_str() ?? "0" }
 }
 
 test "verify bc_lexer & bc_parser_expr differential: minimal-paren matches fully-parenthesized AST" {
     verify.compare<ExprPrecPair, str>(
-        verify.TrialOptions {
-            name: "bc_expr_precedence_ast"
-            seed: 0x5052_4543_0001u64
-            trials: 200u64
-            shrink_replays: 48u64
-        },
+        verify.TrialOptions { name: "bc_expr_precedence_ast", seed: 0x5052_4543_0001u64, trials: 200u64, shrink_replays: 48u64 },
         { mut t => verify_gen_expr_prec_pair(mut t) },
-        { pair => verify_parse_expr_sexpr(pair.min_src) },
-        { pair => verify_parse_expr_sexpr(pair.full_src) },
+        { pair => verify_parse_expr_sexpr(pair.min_src) }, { pair => verify_parse_expr_sexpr(pair.full_src) },
     )
+}
+
+priv fn verify_check_tagged_template(mut t: std.Tape) -> bool {
+    let subs = t.uint_span(0u64, 3u64); let use_new = t.bool()
+    let tpl = std.bytes.Bytes.with_capacity(96u64)
+    if use_new { tpl.push_str("new ") }; tpl.push_str("tag`p0")
+    for i in 0u64..subs { tpl.push_str(r"${"); tpl.push_u64(i + 1u64); tpl.push_str("}p"); tpl.push_u64(i + 1u64) }
+    tpl.push_byte('`'); let tpl_src = tpl.to_str() ?? ""; t.show("tpl_src", tpl_src)
+    let .Some(tp) = verify_make_parser(tpl_src) else { t.show("fail_at", "tpl_tokenize"); return false }
+    let tast = AstArena {}
+    let .Ok(teid) = try parse_expr(mut tp, mut tast) else { t.show("fail_at", "tpl_parse"); return false }
+    if peek(tp) != .Eof { return false }
+    let check_id = if use_new { match tast.exprs[teid.raw.to_u64()] { .New { callee, .. } => callee, _ => return false } } else { teid }
+    match tast.exprs[check_id.raw.to_u64()] {
+        .TaggedTemplate { cooked, raw, exprs, .. } => cooked.len() == subs + 1u64 && raw.len() == subs + 1u64 && exprs.len() == subs,
+        _ => false,
+    }
+}
+
+priv fn verify_check_dynamic_import(mut t: std.Tape) -> bool {
+    let imp_mode = t.pick(3u64); let has_opts = t.bool(); let trail_comma = t.bool()
+    let imp_b = std.bytes.Bytes.with_capacity(64u64)
+    imp_b.push_str(if imp_mode == 0u64 { "import(\"./m.js\"" } else if imp_mode == 1u64 { "import.defer(\"./m.js\"" } else { "import.source(\"./m.js\"" })
+    if has_opts { imp_b.push_str(", { with: { type: \"json\" } }"); if trail_comma { imp_b.push_byte(',') } }
+    else if trail_comma { imp_b.push_byte(',') }
+    imp_b.push_byte(')')
+    let .Some(ip) = verify_make_parser(imp_b.to_str() ?? "") else { return false }
+    let iast = AstArena {}
+    let .Ok(ieid) = try parse_expr(mut ip, mut iast) else { return false }
+    if peek(ip) != .Eof { return false }
+    match iast.exprs[ieid.raw.to_u64()] {
+        .DynamicImport { options, is_defer, is_source, .. } => options.is_some() == has_opts && is_defer == (imp_mode == 1u64) && is_source == (imp_mode == 2u64),
+        _ => false,
+    }
 }
 
 test "verify bc_parser_expr: precedence trees eval identically in Vm and parse tagged templates & dynamic imports" {
     let vm = Vm.new()
     verify.property(verify.TrialOptions {
-        name: "bc_expr_precedence_eval_and_modern_syntax"
-        seed: 0x5052_4543_0002u64
-        trials: 100u64
-        shrink_replays: 32u64
+        name: "bc_expr_precedence_eval_and_modern_syntax", seed: 0x5052_4543_0002u64, trials: 100u64, shrink_replays: 32u64,
     }) { mut t =>
-        // 1. Minimal-paren and fully-parenthesized expressions evaluate identically (SameValue)
         let pair = verify_gen_expr_prec_pair(mut t)
-        t.show("min_src", pair.min_src)
-        t.show("full_src", pair.full_src)
-        vm.instructions = 0u64
-        let v_min = match try vm.eval_standalone(pair.min_src) {
-            .Ok(v) => v
-            .Err(_) => return false
-        }
-        vm.instructions = 0u64
-        let v_full = match try vm.eval_standalone(pair.full_src) {
-            .Ok(v) => v
-            .Err(_) => return false
-        }
-        if !v_min.same_value(v_full, vm.heap) {
-            return false
-        }
-
-        // 2. Tagged template parsing (both postfix `tag`...`` and `new tag`...`` paths)
-        let subs = t.uint_span(0u64, 3u64)
-        let use_new = t.bool()
-        let tpl = std.bytes.Bytes.with_capacity(96u64)
-        if use_new { tpl.push_str("new ") }
-        tpl.push_str("tag`p0")
-        for i in 0u64..subs {
-            tpl.push_byte('$')
-            tpl.push_byte('{')
-            tpl.push_u64(i + 1u64)
-            tpl.push_str("}p")
-            tpl.push_u64(i + 1u64)
-        }
-        tpl.push_byte('`')
-        let tpl_src = tpl.to_str() ?? ""
-        t.show("tpl_src", tpl_src)
-        let tpl_toks = match try tokenize(tpl_src, true, true) {
-            .Ok(ts) => ts
-            .Err(_) => {
-                t.show("fail_at", "tpl_tokenize")
-                return false
-            }
-        }
-        let tp = Parser {
-            src: tpl_src.clone()
-            line_starts: compute_line_starts(tpl_src)
-            tokens: move tpl_toks
-            pos: 0u64
-        }
-        let tast = AstArena {}
-        let teid = match try parse_expr(mut tp, mut tast) {
-            .Ok(e) => e
-            .Err(_) => {
-                t.show("fail_at", "tpl_parse")
-                return false
-            }
-        }
-        if peek(tp) != .Eof { return false }
-        let check_id = if use_new {
-            match tast.exprs[teid.raw.to_u64()] {
-                .New { callee, .. } => callee
-                _ => return false
-            }
-        } else {
-            teid
-        }
-        match tast.exprs[check_id.raw.to_u64()] {
-            .TaggedTemplate { cooked, raw, exprs, .. } => {
-                if cooked.len() != subs + 1u64 || raw.len() != subs + 1u64 || exprs.len() != subs {
-                    return false
-                }
-            }
-            _ => return false
-        }
-
-        // 3. Dynamic import parsing: import(), import.defer(), import.source() with optional 2nd arg & trailing comma
-        let imp_mode = t.pick(3u64)
-        let has_opts = t.bool()
-        let trail_comma = t.bool()
-        let imp_b = std.bytes.Bytes.with_capacity(64u64)
-        if imp_mode == 0u64 {
-            imp_b.push_str("import(\"./m.js\"")
-        } else if imp_mode == 1u64 {
-            imp_b.push_str("import.defer(\"./m.js\"")
-        } else {
-            imp_b.push_str("import.source(\"./m.js\"")
-        }
-        if has_opts {
-            imp_b.push_str(", { with: { type: \"json\" } }")
-            if trail_comma { imp_b.push_byte(',') }
-        } else if trail_comma {
-            imp_b.push_byte(',')
-        }
-        imp_b.push_byte(')')
-        let imp_src = imp_b.to_str() ?? ""
-        let imp_toks = match try tokenize(imp_src, true, true) {
-            .Ok(ts) => ts
-            .Err(_) => return false
-        }
-        let ip = Parser {
-            src: imp_src.clone()
-            line_starts: compute_line_starts(imp_src)
-            tokens: move imp_toks
-            pos: 0u64
-        }
-        let iast = AstArena {}
-        let ieid = match try parse_expr(mut ip, mut iast) {
-            .Ok(e) => e
-            .Err(_) => return false
-        }
-        if peek(ip) != .Eof { return false }
-        match iast.exprs[ieid.raw.to_u64()] {
-            .DynamicImport { options, is_defer, is_source, .. } => {
-                if options.is_some() != has_opts { return false }
-                if is_defer != (imp_mode == 1u64) { return false }
-                if is_source != (imp_mode == 2u64) { return false }
-            }
-            _ => return false
-        }
-        true
+        t.show("min_src", pair.min_src); t.show("full_src", pair.full_src)
+        vm.instructions = 0u64; let .Ok(v_min) = try vm.eval_standalone(pair.min_src) else { return false }
+        vm.instructions = 0u64; let .Ok(v_full) = try vm.eval_standalone(pair.full_src) else { return false }
+        v_min.same_value(v_full, vm.heap) && verify_check_tagged_template(mut t) && verify_check_dynamic_import(mut t)
     }
 }
 
 priv fn verify_gen_edge_token_program(mut t: std.Tape) -> str {
     let toks: [str; 32] = [
-        "1_000", "0xFF_00", "0b1010_0101", "0o77_11", "1e+3", "123n",
-        "?. ", "??", "**", ">>>", "===", "=>", "...", "#priv",
-        "import(", "import.defer(", "import.source(", "import.meta",
-        "new.target", "new ", r"tag`a${", "}`", "/[a-z]+/gi", "/",
-        "/*c*/", "//c\n", "<!--", "-->", "#!/usr/bin/env node\n",
-        "\\u{1F600}", "(", ")",
+        "1_000", "0xFF_00", "0b1010_0101", "0o77_11", "1e+3", "123n", "?. ", "??", "**", ">>>", "===", "=>", "...", "#priv",
+        "import(", "import.defer(", "import.source(", "import.meta", "new.target", "new ", r"tag`a${", "}`", "/[a-z]+/gi", "/",
+        "/*c*/", "//c\n", "<!--", "-->", "#!/usr/bin/env node\n", "\\u{1F600}", "(", ")",
     ]
-    let n = t.uint_span(1u64, 28u64)
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    for _ in 0u64..n {
-        out.push_str(toks[t.pick(32u64)])
-        if t.bool() { out.push_byte(' ') }
-    }
-    if t.bool() {
-        out.push_str(t.utf8(24u64))
-    }
+    let n = t.uint_span(1u64, 28u64); let out = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0u64..n { out.push_str(toks[t.pick(32u64)]); if t.bool() { out.push_byte(' ') } }
+    if t.bool() { out.push_str(t.utf8(24u64)) }
     out.to_str() ?? ""
 }
 
 test "verify bc_lexer & bc_parser_expr: panic-freedom across edge tokens, nested expressions, and compile_source" {
     verify.property(verify.TrialOptions {
-        name: "bc_lexer_parser_edge_token_no_panic"
-        seed: 0x4C45_5850_0001u64
-        trials: 200u64
-        shrink_replays: 32u64
+        name: "bc_lexer_parser_edge_token_no_panic", seed: 0x4C45_5850_0001u64, trials: 200u64, shrink_replays: 32u64,
     }) { mut t =>
-        let src = verify_gen_edge_token_program(mut t)
-        t.show("src", src)
-
-        // 1. Direct lexer + expression parser + program parser (never panics)
-        let line_starts = compute_line_starts(src)
-        if (try tokenize(src, true, true)) is .Ok(toks1) {
-            let p1 = Parser {
-                src: src.clone()
-                line_starts: line_starts.clone()
-                tokens: move toks1
-                pos: 0u64
-            }
-            let ast1 = AstArena {}
-            let _ = try parse_comma_expr(mut p1, mut ast1)
-        }
-        if (try tokenize(src, true, true)) is .Ok(toks2) {
-            let p2 = Parser {
-                src: src.clone()
-                line_starts: move line_starts
-                tokens: move toks2
-                pos: 0u64
-            }
-            let ast2 = AstArena {}
-            let _ = try parse_program(mut p2, mut ast2)
-        }
-
-        // 2. Full compile_source pipeline (never panics)
-        let ast = AstArena {}
-        let chunks: Vec<Chunk> = []
-        let heap = Heap.new()
+        let src = verify_gen_edge_token_program(mut t); t.show("src", src)
+        if verify_make_parser(src) is .Some(p1) { let ast1 = AstArena {}; let _ = try parse_comma_expr(mut p1, mut ast1) }
+        if verify_make_parser(src) is .Some(p2) { let ast2 = AstArena {}; let _ = try parse_program(mut p2, mut ast2) }
+        let ast = AstArena {}; let chunks: Vec<Chunk> = []; let heap = Heap.new()
         let _ = try compile_source(src, mut ast, mut chunks, mut heap)
         true
     }

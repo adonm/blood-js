@@ -1,495 +1,244 @@
 namespace web_js
 
-// ============================================================================
-// pkg/verify Formal State-Machine, Reference-Model, & Mutation-Gate Suite
-// for Unified `ObjSlot` + Generational Write Barriers + Freelist Reclamation
-//
-// Covers:
-//   1. Exhaustive `verify.spec` + `explore` + `conform` model checking over
-//      all `ObjSlot` variants (`Plain`, `Date`, `UrlParams`, `Headers`,
-//      `DataView`, `Temporal`, `Wasm`), old->young write barriers, inline->
-//      overflow->delete property transitions, minor nursery GC, and full GC.
-//   2. `verify.breaks` mutation gates proving `conform` catches a real
-//      broken write barrier and a real missing dead-slot reclamation.
-//   3. Randomized multi-object stateful reference-model verification
-//      (`verify.property` / `verify.check` + `verify.breaks`) covering all
-//      `ObjSlot` kinds (including `AnnexBRegExpState`, `Wasm.Memory`,
-//      `Wasm.Table`, `Wasm.Instance`), freelist reuse without stale data,
-//      zero dangling slots, and zero premature reclamation.
-// ============================================================================
+// pkg/verify formal state-machine, reference-model, and mutation-gate suite for ObjSlot GC.
 
-priv const SLOT_KIND_PLAIN: u8 = 0u8
-priv const SLOT_KIND_DATE: u8 = 1u8
-priv const SLOT_KIND_URL_PARAMS: u8 = 2u8
-priv const SLOT_KIND_HEADERS: u8 = 3u8
-priv const SLOT_KIND_DATA_VIEW: u8 = 4u8
-priv const SLOT_KIND_TEMPORAL: u8 = 5u8
-priv const SLOT_KIND_WASM_INST: u8 = 6u8
+priv const SLOT_PLAIN: u8 = 0u8
+priv const SLOT_URL_PARAMS: u8 = 2u8
+priv const SLOT_WASM_INST: u8 = 6u8
 
-@derive(Copy, Eq, Hash)
-priv struct GcSlotState {
-    pub slot_kind: u8
-    pub is_old: bool
-    pub prop_tier: u8
-    pub dead_pending: bool
-    pub integrity_ok: bool
+@derive(Copy, Eq, Hash) priv struct GcSlotState { pub slot_kind: u8, pub is_old: bool, pub prop_tier: u8, pub dead_pending: bool, pub integrity_ok: bool }
+@derive(Copy, Eq, Hash) priv enum GcSlotAct { SetSlot(u8), GrowProps, DeleteProps, AllocDeadSlot, MinorGc, FullGc }
+@derive(Copy, Eq) priv enum GcSlotMutant { Sound, BypassWriteBarrier, BypassDeadSlotMeta }
+@derive(Copy) priv struct GcSlotModel {}
+
+priv fn gc_state(slot_kind: u8, is_old: bool, prop_tier: u8, dead_pending: bool, integrity_ok: bool) -> GcSlotState {
+    GcSlotState { slot_kind, is_old, prop_tier, dead_pending, integrity_ok }
 }
 
-@derive(Copy, Eq, Hash)
-priv enum GcSlotAct {
-    SetSlot(u8)
-    GrowProps
-    DeleteProps
-    AllocDeadSlot
-    MinorGc
-    FullGc
+priv fn gc_slot_arena_alive(h: Heap, s: ObjSlot) -> bool {
+    match s {
+        .Headers(id) => h.headers_list[id.raw.to_u64()].alive,
+        .UrlParams(id) => h.url_params[id.raw.to_u64()].alive,
+        .DataView(id) => h.data_views[id.raw.to_u64()].alive,
+        .Temporal(id) => h.temporals[id.raw.to_u64()].alive,
+        .AnnexBRegExpState(id) => h.annex_b_re_states[id.raw.to_u64()].alive,
+        .Wasm(id) => h.wasm_objs[id.raw.to_u64()].alive,
+        _ => false,
+    }
 }
 
-@derive(Copy, Eq)
-priv enum GcSlotMutant {
-    Sound
-    BypassWriteBarrier
-    BypassDeadSlotMeta
+priv fn gc_alloc_tagged(mut h: Heap, key: str, tag: f64) -> ObjId {
+    let o = h.alloc_object(); h.set_prop(o, key, .Number(tag)); o
 }
 
-@derive(Copy)
-priv struct GcSlotModel {}
+priv fn gc_check_tagged(h: Heap, o: ObjId, key: str, tag: f64) -> bool {
+    let i = o.raw.to_u64()
+    i < h.objects.len() && h.objects[i].alive && h.get_prop(o, key).to_number(h) == tag
+}
 
 impl verify.Model<GcSlotState, GcSlotAct> for GcSlotModel {
-    fn init(_m: Self, mut out: Vec<GcSlotState>) {
-        out.push(GcSlotState {
-            slot_kind: SLOT_KIND_PLAIN
-            is_old: false
-            prop_tier: 0u8
-            dead_pending: false
-            integrity_ok: true
-        })
-    }
+    fn init(_m: Self, mut out: Vec<GcSlotState>) { out.push(gc_state(SLOT_PLAIN, false, 0u8, false, true)) }
 
     fn actions(_m: Self, s: GcSlotState, mut out: Vec<GcSlotAct>) {
-        let next_kind = if s.slot_kind >= SLOT_KIND_WASM_INST { 0u8 } else { s.slot_kind + 1u8 }
-        out.push(.SetSlot(next_kind))
-        if s.slot_kind != SLOT_KIND_URL_PARAMS {
-            out.push(.SetSlot(SLOT_KIND_URL_PARAMS))
-        }
-        if s.slot_kind != SLOT_KIND_WASM_INST {
-            out.push(.SetSlot(SLOT_KIND_WASM_INST))
-        }
-        if s.prop_tier < 2u8 {
-            out.push(.GrowProps)
-        }
-        if s.prop_tier > 0u8 {
-            out.push(.DeleteProps)
-        }
-        if !s.dead_pending {
-            out.push(.AllocDeadSlot)
-        }
-        out.push(.MinorGc)
-        out.push(.FullGc)
+        out.push(.SetSlot(if s.slot_kind >= SLOT_WASM_INST { 0u8 } else { s.slot_kind + 1u8 }))
+        if s.slot_kind != SLOT_URL_PARAMS { out.push(.SetSlot(SLOT_URL_PARAMS)) }
+        if s.slot_kind != SLOT_WASM_INST { out.push(.SetSlot(SLOT_WASM_INST)) }
+        if s.prop_tier < 2u8 { out.push(.GrowProps) }
+        if s.prop_tier > 0u8 { out.push(.DeleteProps) }
+        if !s.dead_pending { out.push(.AllocDeadSlot) }
+        out.push(.MinorGc); out.push(.FullGc)
     }
 
     fn step(_m: Self, s: GcSlotState, a: GcSlotAct) -> Option<GcSlotState> {
         match a {
-            .SetSlot(k) => {
-                if k > SLOT_KIND_WASM_INST { return .None }
-                .Some(GcSlotState {
-                    slot_kind: k
-                    is_old: s.is_old
-                    prop_tier: s.prop_tier
-                    dead_pending: s.dead_pending
-                    integrity_ok: true
-                })
-            }
-            .GrowProps => {
-                if s.prop_tier >= 2u8 { return .None }
-                .Some(GcSlotState {
-                    slot_kind: s.slot_kind
-                    is_old: s.is_old
-                    prop_tier: s.prop_tier + 1u8
-                    dead_pending: s.dead_pending
-                    integrity_ok: true
-                })
-            }
-            .DeleteProps => {
-                if s.prop_tier == 0u8 { return .None }
-                .Some(GcSlotState {
-                    slot_kind: s.slot_kind
-                    is_old: s.is_old
-                    prop_tier: s.prop_tier - 1u8
-                    dead_pending: s.dead_pending
-                    integrity_ok: true
-                })
-            }
-            .AllocDeadSlot => {
-                if s.dead_pending { return .None }
-                .Some(GcSlotState {
-                    slot_kind: s.slot_kind
-                    is_old: s.is_old
-                    prop_tier: s.prop_tier
-                    dead_pending: true
-                    integrity_ok: true
-                })
-            }
-            .MinorGc => .Some(GcSlotState {
-                slot_kind: s.slot_kind
-                is_old: true
-                prop_tier: s.prop_tier
-                dead_pending: false
-                integrity_ok: true
-            })
-            .FullGc => .Some(GcSlotState {
-                slot_kind: s.slot_kind
-                is_old: true
-                prop_tier: s.prop_tier
-                dead_pending: false
-                integrity_ok: true
-            })
+            .SetSlot(k) => if k > SLOT_WASM_INST { .None } else { .Some(gc_state(k, s.is_old, s.prop_tier, s.dead_pending, true)) },
+            .GrowProps => if s.prop_tier >= 2u8 { .None } else { .Some(gc_state(s.slot_kind, s.is_old, s.prop_tier + 1u8, s.dead_pending, true)) },
+            .DeleteProps => if s.prop_tier == 0u8 { .None } else { .Some(gc_state(s.slot_kind, s.is_old, s.prop_tier - 1u8, s.dead_pending, true)) },
+            .AllocDeadSlot => if s.dead_pending { .None } else { .Some(gc_state(s.slot_kind, s.is_old, s.prop_tier, true, true)) },
+            .MinorGc | .FullGc => .Some(gc_state(s.slot_kind, true, s.prop_tier, false, true)),
         }
     }
 
     fn check(_m: Self, s: GcSlotState, mut broken: Vec<verify.FailureId>) {
-        if !s.integrity_ok {
-            broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("integrity")))
-        }
+        if !s.integrity_ok { broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("integrity"))) }
     }
 }
 
 impl verify.Named<GcSlotAct> for GcSlotModel {
     fn action_name(_m: Self, a: GcSlotAct) -> str {
         match a {
-            .SetSlot(0u8) => "set_plain"
-            .SetSlot(1u8) => "set_date"
-            .SetSlot(2u8) => "set_url_params"
-            .SetSlot(3u8) => "set_headers"
-            .SetSlot(4u8) => "set_data_view"
-            .SetSlot(5u8) => "set_temporal"
-            .SetSlot(_) => "set_wasm_inst"
-            .GrowProps => "grow_props"
-            .DeleteProps => "delete_props"
-            .AllocDeadSlot => "alloc_dead_slot"
-            .MinorGc => "minor_gc"
-            .FullGc => "full_gc"
+            .SetSlot(0u8) => "set_plain", .SetSlot(1u8) => "set_date", .SetSlot(2u8) => "set_url_params",
+            .SetSlot(3u8) => "set_headers", .SetSlot(4u8) => "set_data_view", .SetSlot(5u8) => "set_temporal",
+            .SetSlot(_) => "set_wasm_inst", .GrowProps => "grow_props", .DeleteProps => "delete_props",
+            .AllocDeadSlot => "alloc_dead_slot", .MinorGc => "minor_gc", .FullGc => "full_gc",
         }
     }
 }
 
 priv struct GcSlotHeapSut {
-    priv heap: Heap
-    priv mutant: GcSlotMutant
-    priv root: ObjId
-    priv slot_kind: u8
-    priv is_old: bool
-    priv prop_tier: u8
-    priv dead_pending: bool
-    priv seq: u32
-    // Expected backing values for the active root slot
-    priv exp_date_ms: f64
-    priv exp_child: Option<ObjId>
-    priv exp_child2: Option<ObjId>
-    priv exp_child_tag: f64
-    priv exp_hdr_val: str
-    priv exp_buf: Option<BufferId>
-    priv exp_buf_byte: u8
-    priv exp_bi: Option<BigIntId>
-    priv exp_bi_i64: i64
-    // Dead arena handles that MUST be reclaimed (`!alive`) after GC
-    priv dead_hdrs: Vec<HeadersId>
-    priv dead_ups: Vec<UrlParamsId>
-    priv dead_dvs: Vec<DataViewId>
-    priv dead_temps: Vec<TemporalId>
-    priv dead_wasms: Vec<WasmObjId>
-    priv prev_reclaimed_ok: bool
+    priv heap: Heap, priv mutant: GcSlotMutant, priv root: ObjId,
+    priv slot_kind: u8 = SLOT_PLAIN, priv is_old: bool = false, priv prop_tier: u8 = 0u8,
+    priv dead_pending: bool = false, priv seq: u32 = 1u32,
+    priv exp_date_ms: f64 = 0.0, priv exp_child: Option<ObjId> = .None, priv exp_child2: Option<ObjId> = .None,
+    priv exp_child_tag: f64 = 0.0, priv exp_hdr_val: str = "", priv exp_buf: Option<BufferId> = .None,
+    priv exp_buf_byte: u8 = 0u8, priv exp_bi: Option<BigIntId> = .None, priv exp_bi_i64: i64 = 0i64,
+    priv dead_slots: Vec<ObjSlot> = [], priv prev_reclaimed_ok: bool = true,
 }
 
 priv fn gc_slot_sut_new(mutant: GcSlotMutant) -> GcSlotHeapSut {
-    let h = Heap.new()
-    h.building_builtins = false
+    let h = Heap.new(); h.building_builtins = false
     let root = h.alloc_object()
-    GcSlotHeapSut {
-        heap: move h
-        mutant
-        root
-        slot_kind: SLOT_KIND_PLAIN
-        is_old: false
-        prop_tier: 0u8
-        dead_pending: false
-        seq: 1u32
-        exp_date_ms: 0.0
-        exp_child: .None
-        exp_child2: .None
-        exp_child_tag: 0.0
-        exp_hdr_val: ""
-        exp_buf: .None
-        exp_buf_byte: 0u8
-        exp_bi: .None
-        exp_bi_i64: 0i64
-        dead_hdrs: []
-        dead_ups: []
-        dead_dvs: []
-        dead_temps: []
-        dead_wasms: []
-        prev_reclaimed_ok: true
-    }
-}
-
-priv fn gc_slot_prop_key(i: u64) -> str {
-    let keys: [str; 10] = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"]
-    keys[i].clone()
-}
-
-priv fn gc_sut_record_prev_slot_dead(mut sut: GcSlotHeapSut) {
-    let idx = sut.root.raw.to_u64()
-    if idx >= sut.heap.objects.len() { return }
-    match sut.heap.objects[idx].slot {
-        .UrlParams(id) => sut.dead_ups.push(id)
-        .Headers(id) => sut.dead_hdrs.push(id)
-        .DataView(id) => sut.dead_dvs.push(id)
-        .Temporal(id) => sut.dead_temps.push(id)
-        .Wasm(id) => sut.dead_wasms.push(id)
-        _ => ()
-    }
+    GcSlotHeapSut { heap: move h, mutant, root }
 }
 
 priv fn gc_sut_install_slot(mut sut: GcSlotHeapSut, kind: u8) {
-    sut.seq += 1u32
-    let tag = sut.seq.to_f64()
-    gc_sut_record_prev_slot_dead(mut sut)
-    sut.exp_child = .None
-    sut.exp_child2 = .None
-    sut.exp_buf = .None
-    sut.exp_bi = .None
-
-    if kind == SLOT_KIND_PLAIN {
-        sut.heap.set_obj_slot(sut.root, .Plain)
-    } else if kind == SLOT_KIND_DATE {
-        let ms = 1_700_000_000_000.0 + tag
-        sut.exp_date_ms = ms
-        sut.heap.set_obj_date_ms(sut.root, ms)
-    } else if kind == SLOT_KIND_URL_PARAMS {
-        let owner = sut.heap.alloc_object()
-        sut.heap.set_prop(owner, "tag", .Number(tag))
-        let up = sut.heap.alloc_url_params([UrlParamPair { key: "k", value: "v${sut.seq}" }], .Some(owner))
-        sut.exp_child = .Some(owner)
-        sut.exp_child_tag = tag
-        if sut.mutant == .BypassWriteBarrier {
-            // Deliberate bug: write Object.slot directly, bypassing Heap.set_obj_slot write barrier!
-            sut.heap.objects[sut.root.raw.to_u64()].slot = .UrlParams(up)
-        } else {
-            sut.heap.set_obj_url_params(sut.root, up)
-        }
-    } else if kind == SLOT_KIND_HEADERS {
-        let val = "hdr_${sut.seq}"
-        let hid = sut.heap.alloc_headers([HeaderEntry { name: "x-id", value: val.clone() }])
-        sut.exp_hdr_val = move val
-        sut.heap.set_obj_headers_id(sut.root, hid)
-    } else if kind == SLOT_KIND_DATA_VIEW {
-        let mark = ((sut.seq & 0x7Fu32) + 1u32).to_u8()
-        let bytes: Vec<u8> = [mark, 0xAAu8, 0x55u8, 0x33u8]
-        let buf = sut.heap.alloc_array_buffer_with(move bytes)
-        let dv = sut.heap.alloc_data_view(buf, 0u64, 4u64, false)
-        sut.exp_buf = .Some(buf)
-        sut.exp_buf_byte = mark
-        sut.heap.set_obj_data_view(sut.root, dv)
-    } else if kind == SLOT_KIND_TEMPORAL {
-        let ns = 100000i64 + sut.seq.to_i64()
-        let bi = sut.heap.alloc_bigint_i64(ns)
-        let tid = sut.heap.alloc_temporal(.Instant(bi))
-        sut.exp_bi = .Some(bi)
-        sut.exp_bi_i64 = ns
-        sut.heap.set_obj_slot(sut.root, .Temporal(tid))
-    } else {
-        let exp_obj = sut.heap.alloc_object()
-        sut.heap.set_prop(exp_obj, "tag", .Number(tag))
-        let imp_obj = sut.heap.alloc_object()
-        sut.heap.set_prop(imp_obj, "tag", .Number(tag + 0.5))
-        let wid = sut.heap.alloc_wasm_instance_obj(exp_obj, [.Object(imp_obj)])
-        sut.exp_child = .Some(exp_obj)
-        sut.exp_child2 = .Some(imp_obj)
-        sut.exp_child_tag = tag
-        if sut.mutant == .BypassWriteBarrier {
-            sut.heap.objects[sut.root.raw.to_u64()].slot = .Wasm(wid)
-        } else {
-            sut.heap.set_obj_slot(sut.root, .Wasm(wid))
-        }
+    sut.seq += 1u32; let tag = sut.seq.to_f64(); let idx = sut.root.raw.to_u64()
+    if idx < sut.heap.objects.len() {
+        let prev = sut.heap.objects[idx].slot
+        if prev != .Plain && !(prev is .Date(_)) { sut.dead_slots.push(prev) }
+    }
+    sut.exp_child = .None; sut.exp_child2 = .None; sut.exp_buf = .None; sut.exp_bi = .None
+    match kind {
+        0u8 => sut.heap.set_obj_slot(sut.root, .Plain),
+        1u8 => { let ms = 1_700_000_000_000.0 + tag; sut.exp_date_ms = ms; sut.heap.set_obj_date_ms(sut.root, ms) },
+        2u8 => {
+            let owner = gc_alloc_tagged(mut sut.heap, "tag", tag)
+            let up = sut.heap.alloc_url_params([UrlParamPair { key: "k", value: "v${sut.seq}" }], .Some(owner))
+            sut.exp_child = .Some(owner); sut.exp_child_tag = tag
+            if sut.mutant == .BypassWriteBarrier { sut.heap.objects[idx].slot = .UrlParams(up) }
+            else { sut.heap.set_obj_url_params(sut.root, up) }
+        },
+        3u8 => {
+            let val = "hdr_${sut.seq}"
+            let hid = sut.heap.alloc_headers([HeaderEntry { name: "x-id", value: val.clone() }])
+            sut.exp_hdr_val = move val; sut.heap.set_obj_headers_id(sut.root, hid)
+        },
+        4u8 => {
+            let mark = ((sut.seq & 0x7Fu32) + 1u32).to_u8()
+            let buf = sut.heap.alloc_array_buffer_with([mark, 0xAAu8, 0x55u8, 0x33u8])
+            let dv = sut.heap.alloc_data_view(buf, 0u64, 4u64, false)
+            sut.exp_buf = .Some(buf); sut.exp_buf_byte = mark; sut.heap.set_obj_data_view(sut.root, dv)
+        },
+        5u8 => {
+            let ns = 100000i64 + sut.seq.to_i64(); let bi = sut.heap.alloc_bigint_i64(ns)
+            let tid = sut.heap.alloc_temporal(.Instant(bi))
+            sut.exp_bi = .Some(bi); sut.exp_bi_i64 = ns; sut.heap.set_obj_slot(sut.root, .Temporal(tid))
+        },
+        _ => {
+            let exp_o = gc_alloc_tagged(mut sut.heap, "tag", tag)
+            let imp_o = gc_alloc_tagged(mut sut.heap, "tag", tag + 0.5)
+            let wid = sut.heap.alloc_wasm_instance_obj(exp_o, [.Object(imp_o)])
+            sut.exp_child = .Some(exp_o); sut.exp_child2 = .Some(imp_o); sut.exp_child_tag = tag
+            if sut.mutant == .BypassWriteBarrier { sut.heap.objects[idx].slot = .Wasm(wid) }
+            else { sut.heap.set_obj_slot(sut.root, .Wasm(wid)) }
+        },
     }
     sut.slot_kind = kind
 }
 
 priv fn gc_sut_verify_dead_reclaimed(mut sut: GcSlotHeapSut) {
-    // Check that previously released/dead arena handles were genuinely reclaimed unless
-    // currently re-assigned to the live root via freelist reuse!
-    let live_slot = sut.heap.objects[sut.root.raw.to_u64()].slot
-    for id in sut.dead_hdrs {
-        if live_slot != .Headers(id) && sut.heap.headers_list[id.raw.to_u64()].alive {
-            sut.prev_reclaimed_ok = false
-        }
-    }
-    for id in sut.dead_ups {
-        if live_slot != .UrlParams(id) && sut.heap.url_params[id.raw.to_u64()].alive {
-            sut.prev_reclaimed_ok = false
-        }
-    }
-    for id in sut.dead_dvs {
-        if live_slot != .DataView(id) && sut.heap.data_views[id.raw.to_u64()].alive {
-            sut.prev_reclaimed_ok = false
-        }
-    }
-    for id in sut.dead_temps {
-        if live_slot != .Temporal(id) && sut.heap.temporals[id.raw.to_u64()].alive {
-            sut.prev_reclaimed_ok = false
-        }
-    }
-    for id in sut.dead_wasms {
-        if live_slot != .Wasm(id) && sut.heap.wasm_objs[id.raw.to_u64()].alive {
-            sut.prev_reclaimed_ok = false
-        }
-    }
-    sut.dead_hdrs.clear()
-    sut.dead_ups.clear()
-    sut.dead_dvs.clear()
-    sut.dead_temps.clear()
-    sut.dead_wasms.clear()
+    let live = sut.heap.objects[sut.root.raw.to_u64()].slot
+    for s in sut.dead_slots { if s != live && gc_slot_arena_alive(sut.heap, s) { sut.prev_reclaimed_ok = false } }
+    sut.dead_slots.clear()
 }
 
 priv fn gc_sut_check_slot_alive(sut: GcSlotHeapSut) -> bool {
-    let idx = sut.root.raw.to_u64()
-    if idx >= sut.heap.objects.len() || !sut.heap.objects[idx].alive { return false }
-    if sut.slot_kind == SLOT_KIND_PLAIN {
-        return sut.heap.objects[idx].slot == .Plain
+    let h = sut.heap; let idx = sut.root.raw.to_u64()
+    if idx >= h.objects.len() || !h.objects[idx].alive { return false }
+    match sut.slot_kind {
+        0u8 => h.objects[idx].slot == .Plain,
+        1u8 => h.obj_date_ms(sut.root) == .Some(sut.exp_date_ms),
+        2u8 => {
+            let .Some(upid) = h.obj_url_params(sut.root) else { return false }
+            let .Some(child) = sut.exp_child else { return false }
+            let u = upid.raw.to_u64()
+            u < h.url_params.len() && h.url_params[u].alive && h.url_params[u].owner_url == .Some(child)
+                && gc_check_tagged(h, child, "tag", sut.exp_child_tag)
+        },
+        3u8 => {
+            let .Some(hid) = h.obj_headers_id(sut.root) else { return false }
+            let hi = hid.raw.to_u64()
+            hi < h.headers_list.len() && h.headers_list[hi].alive
+                && h.headers_list[hi].entries.len() == 1u64 && h.headers_list[hi].entries[0].value == sut.exp_hdr_val
+        },
+        4u8 => {
+            let .Some(dvid) = h.obj_data_view(sut.root) else { return false }
+            let .Some(buf) = sut.exp_buf else { return false }
+            let di = dvid.raw.to_u64(); let bi = buf.raw.to_u64()
+            di < h.data_views.len() && h.data_views[di].alive && bi < h.array_buffers.len() && h.array_buffers[bi].alive
+                && h.data_views[di].buffer == buf && h.array_buffers[bi].bytes.len() == 4u64
+                && h.array_buffers[bi].bytes[0] == sut.exp_buf_byte
+        },
+        5u8 => {
+            let .Some(tid) = h.obj_temporal(sut.root) else { return false }
+            let .Some(bi) = sut.exp_bi else { return false }
+            let ti = tid.raw.to_u64()
+            ti < h.temporals.len() && h.temporals[ti].alive && h.bigints[bi.raw.to_u64()].alive
+                && h.bigint_val(bi) == std.bigint.BigInt.from_i64(sut.exp_bi_i64)
+        },
+        _ => {
+            let .Some(wid) = h.obj_wasm(sut.root) else { return false }
+            let .Some(exp_o) = sut.exp_child else { return false }
+            let .Some(imp_o) = sut.exp_child2 else { return false }
+            let wi = wid.raw.to_u64()
+            wi < h.wasm_objs.len() && h.wasm_objs[wi].alive
+                && gc_check_tagged(h, exp_o, "tag", sut.exp_child_tag)
+                && gc_check_tagged(h, imp_o, "tag", sut.exp_child_tag + 0.5)
+        },
     }
-    if sut.slot_kind == SLOT_KIND_DATE {
-        return sut.heap.obj_date_ms(sut.root) == .Some(sut.exp_date_ms)
-    }
-    if sut.slot_kind == SLOT_KIND_URL_PARAMS {
-        let .Some(upid) = sut.heap.obj_url_params(sut.root) else { return false }
-        let .Some(child) = sut.exp_child else { return false }
-        let u = upid.raw.to_u64()
-        let c = child.raw.to_u64()
-        if u >= sut.heap.url_params.len() || !sut.heap.url_params[u].alive { return false }
-        if c >= sut.heap.objects.len() || !sut.heap.objects[c].alive { return false }
-        return sut.heap.url_params[u].owner_url == .Some(child)
-            && sut.heap.get_prop(child, "tag").to_number(sut.heap) == sut.exp_child_tag
-    }
-    if sut.slot_kind == SLOT_KIND_HEADERS {
-        let .Some(hid) = sut.heap.obj_headers_id(sut.root) else { return false }
-        let hi = hid.raw.to_u64()
-        if hi >= sut.heap.headers_list.len() || !sut.heap.headers_list[hi].alive { return false }
-        return sut.heap.headers_list[hi].entries.len() == 1u64
-            && sut.heap.headers_list[hi].entries[0].value == sut.exp_hdr_val
-    }
-    if sut.slot_kind == SLOT_KIND_DATA_VIEW {
-        let .Some(dvid) = sut.heap.obj_data_view(sut.root) else { return false }
-        let .Some(buf) = sut.exp_buf else { return false }
-        let di = dvid.raw.to_u64()
-        let bi = buf.raw.to_u64()
-        if di >= sut.heap.data_views.len() || !sut.heap.data_views[di].alive { return false }
-        if bi >= sut.heap.array_buffers.len() || !sut.heap.array_buffers[bi].alive { return false }
-        return sut.heap.data_views[di].buffer == buf
-            && sut.heap.array_buffers[bi].bytes.len() == 4u64
-            && sut.heap.array_buffers[bi].bytes[0] == sut.exp_buf_byte
-    }
-    if sut.slot_kind == SLOT_KIND_TEMPORAL {
-        let .Some(tid) = sut.heap.obj_temporal(sut.root) else { return false }
-        let .Some(bi) = sut.exp_bi else { return false }
-        let ti = tid.raw.to_u64()
-        if ti >= sut.heap.temporals.len() || !sut.heap.temporals[ti].alive { return false }
-        if !sut.heap.bigints[bi.raw.to_u64()].alive { return false }
-        return sut.heap.bigint_val(bi) == std.bigint.BigInt.from_i64(sut.exp_bi_i64)
-    }
-    let .Some(wid) = sut.heap.obj_wasm(sut.root) else { return false }
-    let .Some(exp_o) = sut.exp_child else { return false }
-    let .Some(imp_o) = sut.exp_child2 else { return false }
-    let wi = wid.raw.to_u64()
-    if wi >= sut.heap.wasm_objs.len() || !sut.heap.wasm_objs[wi].alive { return false }
-    if !sut.heap.objects[exp_o.raw.to_u64()].alive || !sut.heap.objects[imp_o.raw.to_u64()].alive {
-        return false
-    }
-    sut.heap.get_prop(exp_o, "tag").to_number(sut.heap) == sut.exp_child_tag
-        && sut.heap.get_prop(imp_o, "tag").to_number(sut.heap) == sut.exp_child_tag + 0.5
 }
 
 priv fn gc_sut_check_props(sut: GcSlotHeapSut) -> bool {
     let want_n: u64 = if sut.prop_tier == 0u8 { 0u64 } else if sut.prop_tier == 1u8 { 4u64 } else { 10u64 }
     for i in 0u64..10u64 {
-        let v = sut.heap.get_prop(sut.root, gc_slot_prop_key(i))
-        if i < want_n {
-            if v != .Number((i + 1u64).to_f64()) { return false }
-        } else {
-            if v != .Undefined { return false }
-        }
+        let want: Value = if i < want_n { .Number((i + 1u64).to_f64()) } else { .Undefined }
+        if sut.heap.get_prop(sut.root, "p$i") != want { return false }
     }
     true
 }
 
 impl verify.Sut<GcSlotState, GcSlotAct> for GcSlotHeapSut {
-    fn reset(mut sut: Self) {
-        let m = sut.mutant
-        sut = gc_slot_sut_new(m)
-    }
+    fn reset(mut sut: Self) { let m = sut.mutant; sut = gc_slot_sut_new(m) }
 
     fn apply(mut sut: Self, a: GcSlotAct) fails { verify.Refused } {
         match a {
-            .SetSlot(k) => {
-                if k > SLOT_KIND_WASM_INST { fail verify.Refused {} }
-                gc_sut_install_slot(mut sut, k)
-            }
+            .SetSlot(k) => { if k > SLOT_WASM_INST { fail verify.Refused {} }; gc_sut_install_slot(mut sut, k) },
             .GrowProps => {
                 if sut.prop_tier >= 2u8 { fail verify.Refused {} }
-                let start: u64 = if sut.prop_tier == 0u8 { 0u64 } else { 4u64 }
-                let end: u64 = if sut.prop_tier == 0u8 { 4u64 } else { 10u64 }
-                for i in start..end {
-                    sut.heap.set_prop(sut.root, gc_slot_prop_key(i), .Number((i + 1u64).to_f64()))
-                }
+                let start = if sut.prop_tier == 0u8 { 0u64 } else { 4u64 }
+                let end = if sut.prop_tier == 0u8 { 4u64 } else { 10u64 }
+                for i in start..end { sut.heap.set_prop(sut.root, "p$i", .Number((i + 1u64).to_f64())) }
                 sut.prop_tier += 1u8
-            }
+            },
             .DeleteProps => {
                 if sut.prop_tier == 0u8 { fail verify.Refused {} }
-                let start: u64 = if sut.prop_tier == 2u8 { 4u64 } else { 0u64 }
-                let end: u64 = if sut.prop_tier == 2u8 { 10u64 } else { 4u64 }
-                for i in start..end {
-                    let _ = sut.heap.delete_prop(sut.root, gc_slot_prop_key(i))
-                }
+                let start = if sut.prop_tier == 2u8 { 4u64 } else { 0u64 }
+                let end = if sut.prop_tier == 2u8 { 10u64 } else { 4u64 }
+                for i in start..end { let _ = sut.heap.delete_prop(sut.root, "p$i") }
                 sut.prop_tier -= 1u8
-            }
+            },
             .AllocDeadSlot => {
                 if sut.dead_pending { fail verify.Refused {} }
                 let dead_hid = sut.heap.alloc_headers([HeaderEntry { name: "dead", value: "x" }])
                 let dead_obj = sut.heap.alloc_object()
-                if sut.mutant == .BypassDeadSlotMeta {
-                    // Deliberate bug: assign slot directly without setting OBJ_FLAG_HAS_SLOT/nursery_has_side_meta
-                    sut.heap.objects[dead_obj.raw.to_u64()].slot = .Headers(dead_hid)
-                } else {
-                    sut.heap.set_obj_headers_id(dead_obj, dead_hid)
-                }
-                sut.dead_hdrs.push(dead_hid)
-                sut.dead_pending = true
-            }
+                if sut.mutant == .BypassDeadSlotMeta { sut.heap.objects[dead_obj.raw.to_u64()].slot = .Headers(dead_hid) }
+                else { sut.heap.set_obj_headers_id(dead_obj, dead_hid) }
+                sut.dead_slots.push(.Headers(dead_hid)); sut.dead_pending = true
+            },
             .MinorGc => {
                 let _ = sut.heap.collect_minor_nursery([.Object(sut.root)], [])
-                sut.is_old = true
-                sut.dead_pending = false
-                gc_sut_verify_dead_reclaimed(mut sut)
-            }
+                sut.is_old = true; sut.dead_pending = false; gc_sut_verify_dead_reclaimed(mut sut)
+            },
             .FullGc => {
                 let _ = sut.heap.collect_garbage([.Object(sut.root)])
-                sut.is_old = true
-                sut.dead_pending = false
-                gc_sut_verify_dead_reclaimed(mut sut)
-            }
+                sut.is_old = true; sut.dead_pending = false; gc_sut_verify_dead_reclaimed(mut sut)
+            },
         }
     }
 
     fn observe(sut: Self) -> GcSlotState {
-        let ok = sut.prev_reclaimed_ok
-            && gc_sut_check_slot_alive(sut)
-            && gc_sut_check_props(sut)
-        GcSlotState {
-            slot_kind: sut.slot_kind
-            is_old: sut.is_old
-            prop_tier: sut.prop_tier
-            dead_pending: sut.dead_pending
-            integrity_ok: ok
-        }
+        gc_state(sut.slot_kind, sut.is_old, sut.prop_tier, sut.dead_pending,
+            sut.prev_reclaimed_ok && gc_sut_check_slot_alive(sut) && gc_sut_check_props(sut))
     }
 }
 
@@ -497,396 +246,193 @@ test "verify ObjSlot GC: exhaustive explore + conform proves write barriers, pro
     let sp = verify.spec<GcSlotModel, GcSlotState, GcSlotAct>(GcSlotModel {})
     let explored = sp.try_explore(.{ name: "gc_objslot_model" })
     explored.verdict.assert_proved()
-    // Must cover every slot kind x generation x prop tier x dead-pending combination
     assert explored.space.states_len() >= 60u64
-
     let sut = gc_slot_sut_new(.Sound)
-    let conf = sp.try_conform(explored.space, mut sut, .{ name: "gc_objslot_conform" })
-    conf.assert_proved()
+    sp.try_conform(explored.space, mut sut, .{ name: "gc_objslot_conform" }).assert_proved()
 }
 
 test "verify ObjSlot GC mutation gate: verify.breaks catches broken write barrier and leaked dead slot" {
     let sp = verify.spec<GcSlotModel, GcSlotState, GcSlotAct>(GcSlotModel {})
     let explored = sp.try_explore(.{ name: "gc_objslot_mut_model" })
     explored.verdict.assert_proved()
-
-    // Mutant 1: bypass old->young ObjSlot write barrier on UrlParams / Wasm.Instance
     let wb_sut = gc_slot_sut_new(.BypassWriteBarrier)
     let wb_proof = sp.try_conform(explored.space, mut wb_sut, .{ name: "gc_objslot_wb_mutant" })
-    let v_wb = verify.breaks(
-        "bypass_old_to_young_objslot_write_barrier",
-        wb_proof,
-        .{ kind: .Some(.ConformDrift) },
-    )
-
-    // Mutant 2: bypass OBJ_FLAG_HAS_SLOT / nursery_has_side_meta on dead young ObjSlot
     let meta_sut = gc_slot_sut_new(.BypassDeadSlotMeta)
     let meta_proof = sp.try_conform(explored.space, mut meta_sut, .{ name: "gc_objslot_meta_mutant" })
-    let v_meta = verify.breaks(
-        "bypass_dead_objslot_nursery_release_meta",
-        meta_proof,
-        .{ kind: .Some(.ConformDrift) },
-    )
-
-    verify.assert_all_break([v_wb, v_meta])
+    verify.assert_all_break([
+        verify.breaks("bypass_old_to_young_objslot_write_barrier", wb_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("bypass_dead_objslot_nursery_release_meta", meta_proof, .{ kind: .Some(.ConformDrift) }),
+    ])
 }
 
-// ============================================================================
-// Part 2: Randomized Multi-Object Reference-Model State Machine (`verify.property`
-// + `verify.check` + `verify.breaks`)
-// ============================================================================
+// Part 2: Randomized multi-object reference-model state machine
 
 priv enum RefSlot {
-    Plain
-    Date(f64)
-    UrlParams { id: UrlParamsId, val: str, owner: Option<(ObjId, f64)> }
-    Headers { id: HeadersId, val: str }
-    DataView { id: DataViewId, buf: BufferId, mark: u8 }
-    Temporal { id: TemporalId, bi: BigIntId, ns: i64 }
-    AnnexB { id: AnnexBReId, ctor: FnId, realm: ObjId, tag: f64 }
-    WasmMem { id: WasmObjId, buf: BufferId, mark: u8 }
-    WasmTable { id: WasmObjId, entry: Option<(ObjId, f64)> }
-    WasmInst { id: WasmObjId, exports: ObjId, exp_tag: f64, imp: ObjId, imp_tag: f64 }
+    Plain, Date(f64),
+    UrlParams { id: UrlParamsId, val: str, owner: Option<(ObjId, f64)> },
+    Headers { id: HeadersId, val: str },
+    DataView { id: DataViewId, buf: BufferId, mark: u8 },
+    Temporal { id: TemporalId, bi: BigIntId, ns: i64 },
+    AnnexB { id: AnnexBReId, ctor: FnId, realm: ObjId, tag: f64 },
+    WasmMem { id: WasmObjId, buf: BufferId, mark: u8 },
+    WasmTable { id: WasmObjId, entry: Option<(ObjId, f64)> },
+    WasmInst { id: WasmObjId, exports: ObjId, exp_tag: f64, imp: ObjId, imp_tag: f64 },
 }
 
-@derive(Copy)
-priv enum RefProp {
-    Num(f64)
-    Child(ObjId, f64)
-}
-
-priv struct RefObj {
-    pub oid: ObjId
-    pub slot: RefSlot
-    pub props: Map<str, RefProp>
-}
-
-@derive(Copy, Eq)
-priv enum RandGcMutant {
-    None
-    SkipWriteBarrierOnMutate
-    DropLiveRootBeforeGc
-}
+@derive(Copy) priv enum RefProp { Num(f64), Child(ObjId, f64) }
+priv struct RefObj { pub oid: ObjId, pub slot: RefSlot, pub props: Map<str, RefProp> }
+@derive(Copy, Eq) priv enum RandGcMutant { None, SkipWriteBarrierOnMutate, DropLiveRootBeforeGc }
 
 priv struct RandGcHarness {
-    pub heap: Heap
-    pub live: Vec<RefObj>
-    pub dropped_hdrs: Vec<HeadersId>
-    pub dropped_ups: Vec<UrlParamsId>
-    pub dropped_dvs: Vec<DataViewId>
-    pub dropped_temps: Vec<TemporalId>
-    pub dropped_annex: Vec<AnnexBReId>
-    pub dropped_wasms: Vec<WasmObjId>
-    pub seq: u32
-    pub freelist_reuse_seen: u32
-    pub seen_hdr_ids: Set<u32>
-    pub mutant: RandGcMutant
+    pub heap: Heap, pub live: Vec<RefObj> = [], pub dropped: Vec<ObjSlot> = [],
+    pub seq: u32 = 1u32, pub freelist_reuse_seen: u32 = 0u32,
+    pub seen_hdr_ids: Set<u32> = Set.new(), pub mutant: RandGcMutant,
 }
 
 priv fn rand_gc_new(mutant: RandGcMutant) -> RandGcHarness {
-    let h = Heap.new()
-    h.building_builtins = false
-    RandGcHarness {
-        heap: move h
-        live: []
-        dropped_hdrs: []
-        dropped_ups: []
-        dropped_dvs: []
-        dropped_temps: []
-        dropped_annex: []
-        dropped_wasms: []
-        seq: 1u32
-        freelist_reuse_seen: 0u32
-        seen_hdr_ids: Set.new()
-        mutant
-    }
+    let h = Heap.new(); h.building_builtins = false
+    RandGcHarness { heap: move h, mutant }
 }
 
-priv fn rand_gc_prop_key(idx: u64) -> str {
-    let keys: [str; 14] = [
-        "k0", "k1", "k2", "k3", "k4", "k5", "k6",
-        "k7", "k8", "k9", "k10", "k11", "k12", "k13",
-    ]
-    keys[idx].clone()
-}
-
-priv fn rand_gc_make_slot(mut g: RandGcHarness, kind: u64, oid: ObjId, bypass_wb: bool) -> RefSlot {
-    g.seq += 1u32
-    let tag = g.seq.to_f64()
-    if kind == 0u64 {
-        g.heap.set_obj_slot(oid, .Plain)
-        return .Plain
+priv fn ref_slot_obj_slot(s: RefSlot) -> ObjSlot {
+    match s {
+        .UrlParams { id, .. } => .UrlParams(id), .Headers { id, .. } => .Headers(id),
+        .DataView { id, .. } => .DataView(id), .Temporal { id, .. } => .Temporal(id),
+        .AnnexB { id, .. } => .AnnexBRegExpState(id),
+        .WasmMem { id, .. } | .WasmTable { id, .. } | .WasmInst { id, .. } => .Wasm(id),
+        .Plain | .Date(_) => .Plain,
     }
-    if kind == 1u64 {
-        let ms = 1_700_000_000_000.0 + tag
-        g.heap.set_obj_date_ms(oid, ms)
-        return .Date(ms)
-    }
-    if kind == 2u64 {
-        let owner = g.heap.alloc_object()
-        g.heap.set_prop(owner, "t", .Number(tag))
-        let val = "up_${g.seq}"
-        let up = g.heap.alloc_url_params([UrlParamPair { key: "q", value: val.clone() }], .Some(owner))
-        if bypass_wb {
-            g.heap.objects[oid.raw.to_u64()].slot = .UrlParams(up)
-        } else {
-            g.heap.set_obj_url_params(oid, up)
-        }
-        return .UrlParams { id: up, val, owner: .Some((owner, tag)) }
-    }
-    if kind == 3u64 {
-        let val = "h_${g.seq}"
-        let hid = g.heap.alloc_headers([HeaderEntry { name: "x-k", value: val.clone() }])
-        if g.seen_hdr_ids.contains(hid.raw) {
-            g.freelist_reuse_seen += 1u32
-        } else {
-            let _ = g.seen_hdr_ids.insert(hid.raw)
-        }
-        g.heap.set_obj_headers_id(oid, hid)
-        return .Headers { id: hid, val }
-    }
-    if kind == 4u64 {
-        let mark = ((g.seq & 0x7Fu32) + 1u32).to_u8()
-        let buf = g.heap.alloc_array_buffer_with([mark, 0x11u8, 0x22u8, 0x44u8])
-        let dv = g.heap.alloc_data_view(buf, 0u64, 4u64, false)
-        g.heap.set_obj_data_view(oid, dv)
-        return .DataView { id: dv, buf, mark }
-    }
-    if kind == 5u64 {
-        let ns = 500_000i64 + g.seq.to_i64()
-        let bi = g.heap.alloc_bigint_i64(ns)
-        let tid = g.heap.alloc_temporal(.Instant(bi))
-        g.heap.set_obj_slot(oid, .Temporal(tid))
-        return .Temporal { id: tid, bi, ns }
-    }
-    if kind == 6u64 {
-        let ctor = g.heap.alloc_host_native_fn(1u32, "RegExp")
-        let realm = g.heap.alloc_object()
-        g.heap.set_prop(realm, "t", .Number(tag))
-        let empty = g.heap.alloc_str("")
-        let ab = g.heap.alloc_annex_b_re_state(ctor, .Some(realm), empty)
-        if bypass_wb {
-            g.heap.objects[oid.raw.to_u64()].slot = .AnnexBRegExpState(ab)
-        } else {
-            g.heap.set_obj_slot(oid, .AnnexBRegExpState(ab))
-        }
-        return .AnnexB { id: ab, ctor, realm, tag }
-    }
-    if kind == 7u64 {
-        let mark = ((g.seq & 0x7Fu32) + 1u32).to_u8()
-        let buf = g.heap.alloc_array_buffer_with([mark, 0x99u8])
-        let wid = g.heap.alloc_wasm_obj(.Memory { handle: WasmMemoryHandle { raw: g.seq }, buffer: .None })
-        g.heap.set_obj_slot(oid, .Wasm(wid))
-        g.heap.set_wasm_memory_buffer_slot(oid, buf)
-        return .WasmMem { id: wid, buf, mark }
-    }
-    if kind == 8u64 {
-        let wid = g.heap.alloc_wasm_obj(.Table { handle: WasmTableHandle { raw: g.seq }, elem_type: .ExternRef })
-        g.heap.set_obj_slot(oid, .Wasm(wid))
-        let cell = g.heap.alloc_object()
-        g.heap.set_prop(cell, "t", .Number(tag))
-        g.heap.wasm_table_set_js_slot(oid, 0u32, .Object(cell))
-        return .WasmTable { id: wid, entry: .Some((cell, tag)) }
-    }
-    let exp_o = g.heap.alloc_object()
-    g.heap.set_prop(exp_o, "t", .Number(tag))
-    let imp_o = g.heap.alloc_object()
-    g.heap.set_prop(imp_o, "t", .Number(tag + 0.25))
-    let wid = g.heap.alloc_wasm_instance_obj(exp_o, [.Object(imp_o)])
-    if bypass_wb {
-        g.heap.objects[oid.raw.to_u64()].slot = .Wasm(wid)
-    } else {
-        g.heap.set_obj_slot(oid, .Wasm(wid))
-    }
-    .WasmInst { id: wid, exports: exp_o, exp_tag: tag, imp: imp_o, imp_tag: tag + 0.25 }
 }
 
 priv fn rand_gc_record_dropped_slot(mut g: RandGcHarness, slot: RefSlot) {
-    match slot {
-        .UrlParams { id, .. } => g.dropped_ups.push(id)
-        .Headers { id, .. } => g.dropped_hdrs.push(id)
-        .DataView { id, .. } => g.dropped_dvs.push(id)
-        .Temporal { id, .. } => g.dropped_temps.push(id)
-        .AnnexB { id, .. } => g.dropped_annex.push(id)
-        .WasmMem { id, .. } | .WasmTable { id, .. } | .WasmInst { id, .. } => g.dropped_wasms.push(id)
-        .Plain | .Date(_) => ()
+    let os = ref_slot_obj_slot(slot)
+    if os != .Plain { g.dropped.push(os) }
+}
+
+priv fn rand_gc_make_slot(mut g: RandGcHarness, kind: u64, oid: ObjId, bypass_wb: bool) -> RefSlot {
+    g.seq += 1u32; let tag = g.seq.to_f64(); let oidx = oid.raw.to_u64()
+    match kind {
+        0u64 => { g.heap.set_obj_slot(oid, .Plain); .Plain },
+        1u64 => { let ms = 1_700_000_000_000.0 + tag; g.heap.set_obj_date_ms(oid, ms); .Date(ms) },
+        2u64 => {
+            let owner = gc_alloc_tagged(mut g.heap, "t", tag); let val = "up_${g.seq}"
+            let up = g.heap.alloc_url_params([UrlParamPair { key: "q", value: val.clone() }], .Some(owner))
+            if bypass_wb { g.heap.objects[oidx].slot = .UrlParams(up) } else { g.heap.set_obj_url_params(oid, up) }
+            .UrlParams { id: up, val, owner: .Some((owner, tag)) }
+        },
+        3u64 => {
+            let val = "h_${g.seq}"
+            let hid = g.heap.alloc_headers([HeaderEntry { name: "x-k", value: val.clone() }])
+            if g.seen_hdr_ids.contains(hid.raw) { g.freelist_reuse_seen += 1u32 } else { let _ = g.seen_hdr_ids.insert(hid.raw) }
+            g.heap.set_obj_headers_id(oid, hid)
+            .Headers { id: hid, val }
+        },
+        4u64 => {
+            let mark = ((g.seq & 0x7Fu32) + 1u32).to_u8()
+            let buf = g.heap.alloc_array_buffer_with([mark, 0x11u8, 0x22u8, 0x44u8])
+            let dv = g.heap.alloc_data_view(buf, 0u64, 4u64, false)
+            g.heap.set_obj_data_view(oid, dv); .DataView { id: dv, buf, mark }
+        },
+        5u64 => {
+            let ns = 500_000i64 + g.seq.to_i64(); let bi = g.heap.alloc_bigint_i64(ns)
+            let tid = g.heap.alloc_temporal(.Instant(bi))
+            g.heap.set_obj_slot(oid, .Temporal(tid)); .Temporal { id: tid, bi, ns }
+        },
+        6u64 => {
+            let ctor = g.heap.alloc_host_native_fn(1u32, "RegExp")
+            let realm = gc_alloc_tagged(mut g.heap, "t", tag); let empty = g.heap.alloc_str("")
+            let ab = g.heap.alloc_annex_b_re_state(ctor, .Some(realm), empty)
+            if bypass_wb { g.heap.objects[oidx].slot = .AnnexBRegExpState(ab) } else { g.heap.set_obj_slot(oid, .AnnexBRegExpState(ab)) }
+            .AnnexB { id: ab, ctor, realm, tag }
+        },
+        7u64 => {
+            let mark = ((g.seq & 0x7Fu32) + 1u32).to_u8()
+            let buf = g.heap.alloc_array_buffer_with([mark, 0x99u8])
+            let wid = g.heap.alloc_wasm_obj(.Memory { handle: WasmMemoryHandle { raw: g.seq }, buffer: .None })
+            g.heap.set_obj_slot(oid, .Wasm(wid)); g.heap.set_wasm_memory_buffer_slot(oid, buf)
+            .WasmMem { id: wid, buf, mark }
+        },
+        8u64 => {
+            let wid = g.heap.alloc_wasm_obj(.Table { handle: WasmTableHandle { raw: g.seq }, elem_type: .ExternRef })
+            g.heap.set_obj_slot(oid, .Wasm(wid))
+            let cell = gc_alloc_tagged(mut g.heap, "t", tag)
+            g.heap.wasm_table_set_js_slot(oid, 0u32, .Object(cell))
+            .WasmTable { id: wid, entry: .Some((cell, tag)) }
+        },
+        _ => {
+            let exp_o = gc_alloc_tagged(mut g.heap, "t", tag)
+            let imp_o = gc_alloc_tagged(mut g.heap, "t", tag + 0.25)
+            let wid = g.heap.alloc_wasm_instance_obj(exp_o, [.Object(imp_o)])
+            if bypass_wb { g.heap.objects[oidx].slot = .Wasm(wid) } else { g.heap.set_obj_slot(oid, .Wasm(wid)) }
+            .WasmInst { id: wid, exports: exp_o, exp_tag: tag, imp: imp_o, imp_tag: tag + 0.25 }
+        },
     }
 }
 
 priv fn rand_gc_verify_slot(h: Heap, oid: ObjId, slot: RefSlot) -> bool {
     match slot {
-        .Plain => h.objects[oid.raw.to_u64()].slot == .Plain
-        .Date(ms) => h.obj_date_ms(oid) == .Some(ms)
+        .Plain => h.objects[oid.raw.to_u64()].slot == .Plain,
+        .Date(ms) => h.obj_date_ms(oid) == .Some(ms),
         .UrlParams { id, val, owner } => {
-            if h.obj_url_params(oid) != .Some(id) || !h.url_params[id.raw.to_u64()].alive { return false }
-            if h.url_params[id.raw.to_u64()].pairs.len() != 1u64 || h.url_params[id.raw.to_u64()].pairs[0].value != val {
-                return false
-            }
-            if owner is .Some((o, tag)) {
-                if !h.objects[o.raw.to_u64()].alive { return false }
-                if h.get_prop(o, "t").to_number(h) != tag { return false }
-            }
-            true
-        }
-        .Headers { id, val } => {
-            h.obj_headers_id(oid) == .Some(id)
-                && h.headers_list[id.raw.to_u64()].alive
-                && h.headers_list[id.raw.to_u64()].entries.len() == 1u64
-                && h.headers_list[id.raw.to_u64()].entries[0].value == val
-        }
-        .DataView { id, buf, mark } => {
-            h.obj_data_view(oid) == .Some(id)
-                && h.data_views[id.raw.to_u64()].alive
-                && h.array_buffers[buf.raw.to_u64()].alive
-                && h.array_buffers[buf.raw.to_u64()].bytes[0] == mark
-        }
-        .Temporal { id, bi, ns } => {
-            h.obj_temporal(oid) == .Some(id)
-                && h.temporals[id.raw.to_u64()].alive
-                && h.bigints[bi.raw.to_u64()].alive
-                && h.bigint_val(bi) == std.bigint.BigInt.from_i64(ns)
-        }
-        .AnnexB { id, ctor, realm, tag } => {
-            h.obj_annex_b_re(oid) == .Some(id)
-                && h.annex_b_re_states[id.raw.to_u64()].alive
-                && h.functions[ctor.raw.to_u64()].alive
-                && h.objects[realm.raw.to_u64()].alive
-                && h.get_prop(realm, "t").to_number(h) == tag
-        }
-        .WasmMem { id, buf, mark } => {
-            h.obj_wasm(oid) == .Some(id)
-                && h.wasm_objs[id.raw.to_u64()].alive
-                && h.array_buffers[buf.raw.to_u64()].alive
-                && h.array_buffers[buf.raw.to_u64()].bytes[0] == mark
-        }
+            let u = id.raw.to_u64()
+            if h.obj_url_params(oid) != .Some(id) || !h.url_params[u].alive
+                || h.url_params[u].pairs.len() != 1u64 || h.url_params[u].pairs[0].value != val { return false }
+            if owner is .Some((o, tag)) { gc_check_tagged(h, o, "t", tag) } else { true }
+        },
+        .Headers { id, val } => h.obj_headers_id(oid) == .Some(id) && h.headers_list[id.raw.to_u64()].alive
+            && h.headers_list[id.raw.to_u64()].entries.len() == 1u64 && h.headers_list[id.raw.to_u64()].entries[0].value == val,
+        .DataView { id, buf, mark } => h.obj_data_view(oid) == .Some(id) && h.data_views[id.raw.to_u64()].alive
+            && h.array_buffers[buf.raw.to_u64()].alive && h.array_buffers[buf.raw.to_u64()].bytes[0] == mark,
+        .Temporal { id, bi, ns } => h.obj_temporal(oid) == .Some(id) && h.temporals[id.raw.to_u64()].alive
+            && h.bigints[bi.raw.to_u64()].alive && h.bigint_val(bi) == std.bigint.BigInt.from_i64(ns),
+        .AnnexB { id, ctor, realm, tag } => h.obj_annex_b_re(oid) == .Some(id) && h.annex_b_re_states[id.raw.to_u64()].alive
+            && h.functions[ctor.raw.to_u64()].alive && gc_check_tagged(h, realm, "t", tag),
+        .WasmMem { id, buf, mark } => h.obj_wasm(oid) == .Some(id) && h.wasm_objs[id.raw.to_u64()].alive
+            && h.array_buffers[buf.raw.to_u64()].alive && h.array_buffers[buf.raw.to_u64()].bytes[0] == mark,
         .WasmTable { id, entry } => {
             if h.obj_wasm(oid) != .Some(id) || !h.wasm_objs[id.raw.to_u64()].alive { return false }
             if entry is .Some((cell, tag)) {
-                if !h.objects[cell.raw.to_u64()].alive { return false }
-                if h.wasm_table_get_js_slot(oid, 0u32) != .Some(.Object(cell)) { return false }
-                if h.get_prop(cell, "t").to_number(h) != tag { return false }
-            }
-            true
-        }
-        .WasmInst { id, exports, exp_tag, imp, imp_tag } => {
-            h.obj_wasm(oid) == .Some(id)
-                && h.wasm_objs[id.raw.to_u64()].alive
-                && h.objects[exports.raw.to_u64()].alive
-                && h.objects[imp.raw.to_u64()].alive
-                && h.get_prop(exports, "t").to_number(h) == exp_tag
-                && h.get_prop(imp, "t").to_number(h) == imp_tag
-        }
+                h.wasm_table_get_js_slot(oid, 0u32) == .Some(.Object(cell)) && gc_check_tagged(h, cell, "t", tag)
+            } else { true }
+        },
+        .WasmInst { id, exports, exp_tag, imp, imp_tag } => h.obj_wasm(oid) == .Some(id) && h.wasm_objs[id.raw.to_u64()].alive
+            && gc_check_tagged(h, exports, "t", exp_tag) && gc_check_tagged(h, imp, "t", imp_tag),
     }
 }
 
 priv fn rand_gc_verify_model(g: RandGcHarness) -> bool {
     for r in g.live {
         let idx = r.oid.raw.to_u64()
-        if idx >= g.heap.objects.len() || !g.heap.objects[idx].alive { return false }
-        if !rand_gc_verify_slot(g.heap, r.oid, r.slot) { return false }
+        if idx >= g.heap.objects.len() || !g.heap.objects[idx].alive || !rand_gc_verify_slot(g.heap, r.oid, r.slot) { return false }
         for k_idx in 0u64..14u64 {
-            let k = rand_gc_prop_key(k_idx)
-            let got = g.heap.get_prop(r.oid, k)
-            match r.props.lookup(k) {
-                .None => {
-                    if got != .Undefined { return false }
-                }
-                .Some(.Num(x)) => {
-                    if got != .Number(x) { return false }
-                }
-                .Some(.Child(coid, tag)) => {
-                    if got != .Object(coid) { return false }
-                    if !g.heap.objects[coid.raw.to_u64()].alive { return false }
-                    if g.heap.get_prop(coid, "t").to_number(g.heap) != tag { return false }
-                }
+            let k = "k$k_idx"; let got = g.heap.get_prop(r.oid, k)
+            let ok = match r.props.lookup(k) {
+                .None => got == .Undefined,
+                .Some(.Num(x)) => got == .Number(x),
+                .Some(.Child(coid, tag)) => got == .Object(coid) && gc_check_tagged(g.heap, coid, "t", tag),
             }
+            if !ok { return false }
         }
     }
     true
 }
 
-priv fn rand_gc_is_live_hdr(g: RandGcHarness, id: HeadersId) -> bool {
-    for r in g.live {
-        if r.slot is .Headers { id: lid, .. } && lid == id { return true }
-    }
-    false
-}
-
-priv fn rand_gc_is_live_up(g: RandGcHarness, id: UrlParamsId) -> bool {
-    for r in g.live {
-        if r.slot is .UrlParams { id: lid, .. } && lid == id { return true }
-    }
-    false
-}
-
-priv fn rand_gc_is_live_dv(g: RandGcHarness, id: DataViewId) -> bool {
-    for r in g.live {
-        if r.slot is .DataView { id: lid, .. } && lid == id { return true }
-    }
-    false
-}
-
-priv fn rand_gc_is_live_temp(g: RandGcHarness, id: TemporalId) -> bool {
-    for r in g.live {
-        if r.slot is .Temporal { id: lid, .. } && lid == id { return true }
-    }
-    false
-}
-
-priv fn rand_gc_is_live_annex(g: RandGcHarness, id: AnnexBReId) -> bool {
-    for r in g.live {
-        if r.slot is .AnnexB { id: lid, .. } && lid == id { return true }
-    }
-    false
-}
-
-priv fn rand_gc_is_live_wasm(g: RandGcHarness, id: WasmObjId) -> bool {
-    for r in g.live {
-        match r.slot {
-            .WasmMem { id: lid, .. } | .WasmTable { id: lid, .. } | .WasmInst { id: lid, .. } => {
-                if lid == id { return true }
-            }
-            _ => ()
-        }
-    }
+priv fn rand_gc_is_live_slot(g: RandGcHarness, s: ObjSlot) -> bool {
+    for r in g.live { if ref_slot_obj_slot(r.slot) == s { return true } }
     false
 }
 
 priv fn rand_gc_verify_dropped_reclaimed(mut g: RandGcHarness) -> bool {
     let ok = true
-    for id in g.dropped_hdrs {
-        if !rand_gc_is_live_hdr(g, id) && g.heap.headers_list[id.raw.to_u64()].alive { ok = false }
-    }
-    for id in g.dropped_ups {
-        if !rand_gc_is_live_up(g, id) && g.heap.url_params[id.raw.to_u64()].alive { ok = false }
-    }
-    for id in g.dropped_dvs {
-        if !rand_gc_is_live_dv(g, id) && g.heap.data_views[id.raw.to_u64()].alive { ok = false }
-    }
-    for id in g.dropped_temps {
-        if !rand_gc_is_live_temp(g, id) && g.heap.temporals[id.raw.to_u64()].alive { ok = false }
-    }
-    for id in g.dropped_annex {
-        if !rand_gc_is_live_annex(g, id) && g.heap.annex_b_re_states[id.raw.to_u64()].alive { ok = false }
-    }
-    for id in g.dropped_wasms {
-        if !rand_gc_is_live_wasm(g, id) && g.heap.wasm_objs[id.raw.to_u64()].alive { ok = false }
-    }
-    g.dropped_hdrs.clear()
-    g.dropped_ups.clear()
-    g.dropped_dvs.clear()
-    g.dropped_temps.clear()
-    g.dropped_annex.clear()
-    g.dropped_wasms.clear()
+    for s in g.dropped { if !rand_gc_is_live_slot(g, s) && gc_slot_arena_alive(g.heap, s) { ok = false } }
+    g.dropped.clear()
     ok
 }
 
 priv fn rand_gc_collect_roots(g: RandGcHarness) -> Vec<Value> {
     let roots: Vec<Value> = Vec.with_capacity(g.live.len())
     for i in 0u64..g.live.len() {
-        if g.mutant == .DropLiveRootBeforeGc && i == 0u64 && g.live.len() > 0u64 {
-            continue
-        }
+        if g.mutant == .DropLiveRootBeforeGc && i == 0u64 && g.live.len() > 0u64 { continue }
         roots.push(.Object(g.live[i].oid))
     }
     roots
@@ -897,139 +443,84 @@ priv fn rand_gc_step(mut g: RandGcHarness, mut t: std.Tape) -> bool {
     if op == 0u64 || g.live.is_empty() {
         if g.live.len() < 10u64 {
             let oid = g.heap.alloc_object()
-            let kind = t.pick(10u64)
-            let slot = rand_gc_make_slot(mut g, kind, oid, false)
+            let slot = rand_gc_make_slot(mut g, t.pick(10u64), oid, false)
             g.live.push(RefObj { oid, slot, props: Map.new() })
         }
     } else if op == 1u64 {
-        // Set/overwrite property (inline + overflow > 8 + old->young child ref!)
-        let idx = t.pick(g.live.len())
-        let k = rand_gc_prop_key(t.pick(14u64))
-        let oid = g.live[idx].oid
+        let idx = t.pick(g.live.len()); let k = "k${t.pick(14u64)}"; let oid = g.live[idx].oid
+        g.seq += 1u32; let v = g.seq.to_f64()
         if t.bool() {
-            g.seq += 1u32
-            let v = g.seq.to_f64()
-            g.heap.set_prop(oid, k, .Number(v))
-            g.live[idx].props.insert(k.clone(), .Num(v))
+            g.heap.set_prop(oid, k, .Number(v)); g.live[idx].props.insert(k.clone(), .Num(v))
         } else {
-            g.seq += 1u32
-            let tag = g.seq.to_f64()
-            let child = g.heap.alloc_object()
-            g.heap.set_prop(child, "t", .Number(tag))
-            g.heap.set_prop(oid, k, .Object(child))
-            g.live[idx].props.insert(k.clone(), .Child(child, tag))
+            let child = gc_alloc_tagged(mut g.heap, "t", v)
+            g.heap.set_prop(oid, k, .Object(child)); g.live[idx].props.insert(k.clone(), .Child(child, v))
         }
     } else if op == 2u64 {
-        // Delete property (exercises inline/overflow/dict transitions)
-        let idx = t.pick(g.live.len())
-        let k = rand_gc_prop_key(t.pick(14u64))
-        let oid = g.live[idx].oid
-        let _ = g.heap.delete_prop(oid, k)
-        let _ = g.live[idx].props.remove(k)
+        let idx = t.pick(g.live.len()); let k = "k${t.pick(14u64)}"; let oid = g.live[idx].oid
+        let _ = g.heap.delete_prop(oid, k); let _ = g.live[idx].props.remove(k)
     } else if op == 3u64 {
-        // Mutate ObjSlot on an existing (often old-gen) object -> exercises old->young write barriers & slot release
-        let idx = t.pick(g.live.len())
-        let oid = g.live[idx].oid
+        let idx = t.pick(g.live.len()); let oid = g.live[idx].oid
         let old_slot = std.mem.replace(mut g.live[idx].slot, .Plain)
         rand_gc_record_dropped_slot(mut g, old_slot)
-        let kind = if g.mutant == .SkipWriteBarrierOnMutate {
-            if t.bool() { 2u64 } else { 9u64 }
-        } else {
-            t.pick(10u64)
-        }
         let bypass = g.mutant == .SkipWriteBarrierOnMutate
+        let kind = if bypass { if t.bool() { 2u64 } else { 9u64 } } else { t.pick(10u64) }
         g.live[idx].slot = rand_gc_make_slot(mut g, kind, oid, bypass)
     } else if op == 4u64 {
-        // Unroot a live object (freelist reclamation stress)
         if g.live.len() > 1u64 {
             let idx = t.pick(g.live.len())
-            if (try g.live.remove(idx)) is .Ok(removed) {
-                rand_gc_record_dropped_slot(mut g, removed.slot)
-            }
+            if (try g.live.remove(idx)) is .Ok(removed) { rand_gc_record_dropped_slot(mut g, removed.slot) }
         }
     } else if op == 5u64 {
-        // Allocate short-lived unrooted ObjSlot garbage in nursery
         let dead_o = g.heap.alloc_object()
         let dead_slot = rand_gc_make_slot(mut g, t.pick(10u64), dead_o, false)
         rand_gc_record_dropped_slot(mut g, dead_slot)
     } else if op == 6u64 {
-        // Trigger Minor Nursery GC
-        let roots = rand_gc_collect_roots(g)
-        let _ = g.heap.collect_minor_nursery(roots, [])
+        let roots = rand_gc_collect_roots(g); let _ = g.heap.collect_minor_nursery(roots, [])
         return rand_gc_verify_model(g)
     } else {
-        // Trigger Full Mark-and-Sweep GC + assert all unrooted arena slots were reclaimed!
-        let roots = rand_gc_collect_roots(g)
-        let _ = g.heap.collect_garbage(roots)
-        if !rand_gc_verify_dropped_reclaimed(mut g) { return false }
-        return rand_gc_verify_model(g)
+        let roots = rand_gc_collect_roots(g); let _ = g.heap.collect_garbage(roots)
+        return rand_gc_verify_dropped_reclaimed(mut g) && rand_gc_verify_model(g)
     }
     true
 }
 
 priv fn rand_gc_run_trial(mut t: std.Tape, mutant: RandGcMutant, steps: u64) -> bool {
     let g = rand_gc_new(mutant)
-    for _ in 0u64..steps {
-        if !rand_gc_step(mut g, mut t) {
-            return false
-        }
-    }
-    // Always end with a minor GC followed by a full GC and full model check
-    let roots1 = rand_gc_collect_roots(g)
-    let _ = g.heap.collect_minor_nursery(roots1, [])
+    for _ in 0u64..steps { if !rand_gc_step(mut g, mut t) { return false } }
+    let r1 = rand_gc_collect_roots(g); let _ = g.heap.collect_minor_nursery(r1, [])
     if !rand_gc_verify_model(g) { return false }
-    let roots2 = rand_gc_collect_roots(g)
-    let _ = g.heap.collect_garbage(roots2)
-    if !rand_gc_verify_dropped_reclaimed(mut g) { return false }
-    rand_gc_verify_model(g)
+    let r2 = rand_gc_collect_roots(g); let _ = g.heap.collect_garbage(r2)
+    rand_gc_verify_dropped_reclaimed(mut g) && rand_gc_verify_model(g)
 }
 
 test "verify ObjSlot GC: randomized multi-object state machine matches Blood reference model" {
     verify.property(verify.TrialOptions {
-        name: "gc_objslot_rand_ref_model"
-        seed: 0x4743_534C_0001u64
-        trials: 50u64
-        shrink_replays: 32u64
-    }) { mut t =>
-        rand_gc_run_trial(mut t, .None, 40u64)
-    }
+        name: "gc_objslot_rand_ref_model", seed: 0x4743_534C_0001u64, trials: 50u64, shrink_replays: 32u64,
+    }) { mut t => rand_gc_run_trial(mut t, .None, 40u64) }
 }
 
 test "verify ObjSlot GC: freelist reuse preserves clean state with zero stale data" {
-    let g = rand_gc_new(.None)
-    let kept = g.heap.alloc_object()
+    let g = rand_gc_new(.None); let kept = g.heap.alloc_object()
     let kept_slot = rand_gc_make_slot(mut g, 3u64, kept, false)
     g.live.push(RefObj { oid: kept, slot: kept_slot, props: Map.new() })
     for round in 0u64..16u64 {
         let tmp = g.heap.alloc_object()
-        let kind = (round % 5u64) + 2u64
-        let s = rand_gc_make_slot(mut g, kind, tmp, false)
-        rand_gc_record_dropped_slot(mut g, s)
+        let ds = rand_gc_make_slot(mut g, (round % 5u64) + 2u64, tmp, false)
+        rand_gc_record_dropped_slot(mut g, ds)
         let _ = g.heap.collect_garbage([.Object(kept)])
         assert rand_gc_verify_dropped_reclaimed(mut g)
         assert rand_gc_verify_model(g)
     }
-    // Re-allocating Headers after reclamation MUST have reused freed arena slots cleanly
     assert g.freelist_reuse_seen >= 2u32
 }
 
 test "verify ObjSlot GC mutation gate: randomized reference oracle catches missing barrier and dropped root" {
     let wb_proof = verify.check(verify.TrialOptions {
-        name: "gc_rand_mut_wb"
-        seed: 0x4743_4D55_0001u64
-        trials: 40u64
-        shrink_replays: 16u64
-    }) { mut t =>
-        rand_gc_run_trial(mut t, .SkipWriteBarrierOnMutate, 30u64)
-    }
+        name: "gc_rand_mut_wb", seed: 0x4743_4D55_0001u64, trials: 40u64, shrink_replays: 16u64,
+    }) { mut t => rand_gc_run_trial(mut t, .SkipWriteBarrierOnMutate, 30u64) }
     let root_proof = verify.check(verify.TrialOptions {
-        name: "gc_rand_mut_root"
-        seed: 0x4743_4D55_0002u64
-        trials: 20u64
-        shrink_replays: 16u64
-    }) { mut t =>
-        rand_gc_run_trial(mut t, .DropLiveRootBeforeGc, 16u64)
-    }
+        name: "gc_rand_mut_root", seed: 0x4743_4D55_0002u64, trials: 20u64, shrink_replays: 16u64,
+    }) { mut t => rand_gc_run_trial(mut t, .DropLiveRootBeforeGc, 16u64) }
     verify.assert_all_break([
         verify.breaks("rand_skip_objslot_write_barrier", wb_proof, .{}),
         verify.breaks("rand_drop_live_root_before_gc", root_proof, .{}),
@@ -1057,9 +548,6 @@ test "verify ObjSlot GC: end-to-end JS Date, DataView, Temporal, and Annex B Reg
         }
         [d.getTime(), dv.getInt32(0, false), inst.epochNanoseconds.toString(), RegExp.$1].join("|");
     """
-    let got = match try vm.eval_standalone(src) {
-        .Ok(v) => v.to_display(vm.heap)
-        .Err(e) => "ERR:${e.message()}"
-    }
+    let got = match try vm.eval_standalone(src) { .Ok(v) => v.to_display(vm.heap), .Err(e) => "ERR:${e.message()}" }
     assert got == "1700000000123|305419896|123456789|keep_me"
 }
