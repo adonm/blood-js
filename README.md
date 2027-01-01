@@ -98,7 +98,7 @@ let value = vm.eval_standalone("1 + 2")?
 
 ## Verification & 4 Test Lanes
 
-Use Blood v0.0.28, Clang 16+, and bandage v0.2.1 on `PATH`.
+Use Blood v0.0.30, Clang 16+, and bandage v0.2.1 on `PATH`.
 
 ```sh
 blood pkg fetch
