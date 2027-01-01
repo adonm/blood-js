@@ -1,289 +1,100 @@
 namespace web_js
 
-// =========================================================================
-// Linear RAII Restoration Guards for Mutable VM State & Buffer Pools
-// =========================================================================
-//
-// Blood `linear struct` tokens must be consumed exactly once along every
-// control-flow path (normal return, early return, `fail` / `?`, or panic).
-// Pairing each token with `defer { *_leave(move g, mut vm) }` makes
-// unbalanced state mutation or pool leakage a compile-time error while
-// keeping zero heap allocations on hot paths (`@inline(always)`).
+priv linear struct CallDepthGuard { saved: u32 }
+@inline(always) priv fn call_depth_enter(mut vm: Vm) -> CallDepthGuard fails { ExecError } {
+    if vm.call_depth >= MAX_CALL_DEPTH { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Maximum call stack size exceeded")) }
+    let saved = vm.call_depth; vm.call_depth = saved + 1u32; CallDepthGuard { saved }
+}
+@inline(always) priv fn call_depth_enter_unchecked(mut vm: Vm) -> CallDepthGuard { let saved = vm.call_depth; vm.call_depth = saved + 1u32; CallDepthGuard { saved } }
+@inline(always) priv fn call_depth_saved(g: CallDepthGuard) -> u32 { g.saved }
+@inline(always) priv fn call_depth_leave(move g: CallDepthGuard, mut vm: Vm) { let CallDepthGuard { saved } = move g; vm.call_depth = saved }
 
-/// Linear guard for `vm.call_depth`.
-priv linear struct CallDepthGuard {
-    saved: u32
+priv linear struct PrivEnvGuard { saved: Option<EnvId>, active: bool }
+@inline(always) priv fn priv_env_enter(mut vm: Vm, env: EnvId) -> PrivEnvGuard {
+    let saved = vm.current_priv_env; vm.current_priv_env = .Some(env); PrivEnvGuard { saved, active: true }
+}
+@inline(always) priv fn priv_env_enter_if_priv(mut vm: Vm, key: str, env: EnvId) -> PrivEnvGuard {
+    if key.starts_with("\0priv:") { priv_env_enter(mut vm, env) } else { PrivEnvGuard { saved: .None, active: false } }
+}
+@inline(always) priv fn priv_env_leave(move g: PrivEnvGuard, mut vm: Vm) {
+    let PrivEnvGuard { saved, active } = move g; if active { vm.current_priv_env = saved }
 }
 
-@inline(always)
-priv fn call_depth_enter(mut vm: Vm) -> CallDepthGuard fails { ExecError } {
-    if vm.call_depth >= MAX_CALL_DEPTH {
-        let err = new_js_error(mut vm.heap, "RangeError", "Maximum call stack size exceeded")
-        fail ExecError.JsThrow(err)
-    }
-    let saved = vm.call_depth
-    vm.call_depth = saved + 1u32
-    CallDepthGuard { saved }
-}
-
-@inline(always)
-priv fn call_depth_enter_unchecked(mut vm: Vm) -> CallDepthGuard {
-    let saved = vm.call_depth
-    vm.call_depth = saved + 1u32
-    CallDepthGuard { saved }
-}
-
-@inline(always)
-priv fn call_depth_saved(g: CallDepthGuard) -> u32 {
-    g.saved
-}
-
-@inline(always)
-priv fn call_depth_leave(move g: CallDepthGuard, mut vm: Vm) {
-    let CallDepthGuard { saved } = move g
-    vm.call_depth = saved
-}
-
-/// Linear guard for `vm.current_priv_env` during private field/method/brand lookups.
-/// Restores the previous `Option<EnvId>` on both normal return and JS throws so stale
-/// private environments can never leak across exceptions or nested getter/setter calls.
-priv linear struct PrivEnvGuard {
-    saved: Option<EnvId>
-    active: bool
-}
-
-@inline(always)
-priv fn priv_env_enter(mut vm: Vm, env: EnvId) -> PrivEnvGuard {
-    let saved = vm.current_priv_env
-    vm.current_priv_env = .Some(env)
-    PrivEnvGuard { saved, active: true }
-}
-
-@inline(always)
-priv fn priv_env_enter_if_priv(mut vm: Vm, key: str, env: EnvId) -> PrivEnvGuard {
-    if key.starts_with("\0priv:") {
-        let saved = vm.current_priv_env
-        vm.current_priv_env = .Some(env)
-        PrivEnvGuard { saved, active: true }
-    } else {
-        PrivEnvGuard { saved: .None, active: false }
-    }
-}
-
-@inline(always)
-priv fn priv_env_leave(move g: PrivEnvGuard, mut vm: Vm) {
-    let PrivEnvGuard { saved, active } = move g
-    if active {
-        vm.current_priv_env = saved
-    }
-}
-
-/// Linear guard for `vm.spread_buf` nesting depth.
-/// Truncates any unpopped spread-argument frames back to `saved_depth` on exit or throw,
-/// unless explicitly disarmed before suspending a generator/async frame mid-spread.
-priv linear struct SpreadBufGuard {
-    saved_depth: u64
-    armed: bool
-}
-
-@inline(always)
-priv fn spread_buf_enter(vm: Vm) -> SpreadBufGuard {
-    SpreadBufGuard { saved_depth: vm.spread_buf.len(), armed: true }
-}
-
-@inline(always)
-priv fn spread_buf_disarm(mut g: SpreadBufGuard) {
-    g.armed = false
-}
-
-@inline(always)
-priv fn spread_buf_leave(move g: SpreadBufGuard, mut vm: Vm) {
+priv linear struct SpreadBufGuard { saved_depth: u64, armed: bool }
+@inline(always) priv fn spread_buf_enter(vm: Vm) -> SpreadBufGuard { SpreadBufGuard { saved_depth: vm.spread_buf.len(), armed: true } }
+@inline(always) priv fn spread_buf_disarm(mut g: SpreadBufGuard) { g.armed = false }
+@inline(always) priv fn spread_buf_leave(move g: SpreadBufGuard, mut vm: Vm) {
     let SpreadBufGuard { saved_depth, armed } = move g
-    if armed && vm.spread_buf.len() > saved_depth {
-        vm.spread_buf.truncate(saved_depth)
-    }
+    if armed && vm.spread_buf.len() > saved_depth { vm.spread_buf.truncate(saved_depth) }
 }
 
-/// Linear guard recycling a caller-supplied non-empty `init_stack` back into
-/// `vm.stack_pool` when `run_chunk_from` dispatches to the Register VM fast path.
-priv linear struct InitStackPoolGuard {
-    stack: Vec<Value>
-    recycle_on_leave: bool
-}
-
-@inline(always)
-priv fn init_stack_pool_wrap(move stack: Vec<Value>, recycle_on_leave: bool) -> InitStackPoolGuard {
+priv linear struct InitStackPoolGuard { stack: Vec<Value>, recycle_on_leave: bool }
+@inline(always) priv fn init_stack_pool_wrap(move stack: Vec<Value>, recycle_on_leave: bool) -> InitStackPoolGuard {
     InitStackPoolGuard { stack: move stack, recycle_on_leave }
 }
-
-@inline(always)
-priv fn init_stack_pool_recycle(move g: InitStackPoolGuard, mut vm: Vm) {
+@inline(always) priv fn init_stack_pool_recycle(move g: InitStackPoolGuard, mut vm: Vm) {
     let InitStackPoolGuard { stack, recycle_on_leave } = move g
-    if recycle_on_leave {
-        recycle_vm_stack(mut vm, move stack)
-    }
+    if recycle_on_leave { recycle_vm_stack(mut vm, move stack) }
 }
 
-/// Linear pool guard for Stack-VM `stack` and `frames` buffers in `run_chunk_from`.
-/// Guarantees both buffers return to `vm.stack_pool` / `vm.frame_pool` on normal return,
-/// early return, and exceptions (`fail` / `?`), while allowing `.Suspended`/`.Yielded`
-/// frames to move `stack` out via `std.mem.replace` without polluting `stack_pool`.
-priv linear struct RunPoolsGuard {
-    stack_taken: bool
-}
-
-@inline(always)
-priv fn run_pools_enter() -> RunPoolsGuard {
-    RunPoolsGuard { stack_taken: false }
-}
-
-@inline(always)
-priv fn run_pools_mark_stack_taken(mut g: RunPoolsGuard) {
-    g.stack_taken = true
-}
-
-@inline(always)
-priv fn run_pools_leave(
-    move g: RunPoolsGuard,
-    mut vm: Vm,
-    move stack: Vec<Value>,
-    move frames: Vec<CallFrame>,
-) {
+priv linear struct RunPoolsGuard { stack_taken: bool }
+@inline(always) priv fn run_pools_enter() -> RunPoolsGuard { RunPoolsGuard { stack_taken: false } }
+@inline(always) priv fn run_pools_mark_stack_taken(mut g: RunPoolsGuard) { g.stack_taken = true }
+@inline(always) priv fn run_pools_leave(move g: RunPoolsGuard, mut vm: Vm, move stack: Vec<Value>, move frames: Vec<CallFrame>) {
     let RunPoolsGuard { stack_taken } = move g
-    if !stack_taken {
-        recycle_vm_stack(mut vm, move stack)
-    }
+    if !stack_taken { recycle_vm_stack(mut vm, move stack) }
     recycle_vm_frames(mut vm, move frames)
 }
 
-/// Linear pool lease owning Register-VM `regs` and `frames` buffers.
-/// Ensures buffers are recycled back into `vm.reg_pool` / `vm.reg_frame_pool`
-/// along every return and failure path.
-priv linear struct RegBufLease {
-    regs: Vec<NanVal>
-    frames: Vec<RegFrame>
-}
-
-@inline(always)
-priv fn reg_buf_lease_acquire(mut vm: Vm, pre_regs: u64) -> RegBufLease {
+priv linear struct RegBufLease { regs: Vec<NanVal>, frames: Vec<RegFrame> }
+@inline(always) priv fn reg_buf_lease_acquire(mut vm: Vm, pre_regs: u64) -> RegBufLease {
     let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
-    regs.clear()
-    ensure_reg_window(mut regs, pre_regs)
+    regs.clear(); ensure_reg_window(mut regs, pre_regs)
     let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
     frames.clear()
-    RegBufLease {
-        regs: move regs
-        frames: move frames
-    }
+    RegBufLease { regs: move regs, frames: move frames }
 }
-
-@inline(always)
-priv fn reg_buf_lease_recycle(move lease: RegBufLease, mut vm: Vm) {
+@inline(always) priv fn reg_buf_lease_recycle(move lease: RegBufLease, mut vm: Vm) {
     let RegBufLease { regs, frames } = move lease
     recycle_reg_buffers(mut vm, move regs, move frames)
 }
 
-/// Linear guard for `vm.performing_microtask_checkpoint` re-entrancy lock.
-/// Releases the lock and resets the exhausted microtask ring cursor on leave.
 priv linear struct MicrotaskCheckpointGuard {}
-
-@inline(always)
-priv fn microtask_checkpoint_try_enter(mut vm: Vm) -> Option<MicrotaskCheckpointGuard> {
-    if vm.performing_microtask_checkpoint {
-        return .None
-    }
+@inline(always) priv fn microtask_checkpoint_try_enter(mut vm: Vm) -> Option<MicrotaskCheckpointGuard> {
+    if vm.performing_microtask_checkpoint { return .None }
     vm.performing_microtask_checkpoint = true
     .Some(MicrotaskCheckpointGuard {})
 }
-
-@inline(always)
-priv fn microtask_checkpoint_leave(move g: MicrotaskCheckpointGuard, mut vm: Vm) {
+@inline(always) priv fn microtask_checkpoint_leave(move g: MicrotaskCheckpointGuard, mut vm: Vm) {
     let MicrotaskCheckpointGuard {} = move g
     vm.performing_microtask_checkpoint = false
-    if microtask_ring_is_empty(vm.microtasks) {
-        microtask_ring_clear(mut vm.microtasks)
-    }
+    if microtask_ring_is_empty(vm.microtasks) { microtask_ring_clear(mut vm.microtasks) }
 }
 
-/// Linear guard for `vm.current_realm_global` save/restore.
-priv linear struct RealmGlobalGuard {
-    prev: Option<ObjId>
-    active: bool
+priv linear struct RealmGlobalGuard { prev: Option<ObjId>, active: bool }
+@inline(always) priv fn realm_global_enter(mut vm: Vm, next: Option<ObjId>) -> RealmGlobalGuard {
+    let prev = vm.current_realm_global; vm.current_realm_global = next; RealmGlobalGuard { prev, active: true }
 }
-
-@inline(always)
-priv fn realm_global_enter(mut vm: Vm, next: Option<ObjId>) -> RealmGlobalGuard {
-    let prev = vm.current_realm_global
-    vm.current_realm_global = next
-    RealmGlobalGuard { prev, active: true }
+@inline(always) priv fn realm_global_enter_if_realms(mut vm: Vm, fn_env: EnvId) -> RealmGlobalGuard {
+    if !vm.realm_by_env.is_empty() { realm_global_enter(mut vm, realm_global_of_env(vm, fn_env)) }
+    else { RealmGlobalGuard { prev: .None, active: false } }
 }
-
-@inline(always)
-priv fn realm_global_enter_if_realms(mut vm: Vm, fn_env: EnvId) -> RealmGlobalGuard {
-    if !vm.realm_by_env.is_empty() {
-        let prev = vm.current_realm_global
-        vm.current_realm_global = realm_global_of_env(vm, fn_env)
-        RealmGlobalGuard { prev, active: true }
-    } else {
-        RealmGlobalGuard { prev: .None, active: false }
-    }
-}
-
-@inline(always)
-priv fn realm_global_enter_for_callback(mut vm: Vm, cb: Value) -> RealmGlobalGuard {
+@inline(always) priv fn realm_global_enter_for_callback(mut vm: Vm, cb: Value) -> RealmGlobalGuard {
     let cb_rg = value_realm_global(vm, cb)
-    if cb_rg != vm.global_obj {
-        let prev = vm.current_realm_global
-        vm.current_realm_global = .Some(cb_rg)
-        RealmGlobalGuard { prev, active: true }
-    } else {
-        RealmGlobalGuard { prev: .None, active: false }
-    }
+    if cb_rg != vm.global_obj { realm_global_enter(mut vm, .Some(cb_rg)) }
+    else { RealmGlobalGuard { prev: .None, active: false } }
+}
+@inline(always) priv fn realm_global_leave(move g: RealmGlobalGuard, mut vm: Vm) {
+    let RealmGlobalGuard { prev, active } = move g; if active { vm.current_realm_global = prev }
 }
 
-@inline(always)
-priv fn realm_global_leave(move g: RealmGlobalGuard, mut vm: Vm) {
-    let RealmGlobalGuard { prev, active } = move g
-    if active {
-        vm.current_realm_global = prev
-    }
-}
+priv linear struct GcRootScope { saved_len: u64 }
+@inline(always) priv fn gc_root_scope_enter(vm: Vm) -> GcRootScope { GcRootScope { saved_len: vm.gc_active_roots.len() } }
+@inline(always) priv fn gc_root_scope_leave(move g: GcRootScope, mut vm: Vm) { let GcRootScope { saved_len } = move g; vm.gc_active_roots.truncate(saved_len) }
 
-/// Linear guard truncating `vm.gc_active_roots` back to `saved_len` on scope exit.
-priv linear struct GcRootScope {
-    saved_len: u64
+priv linear struct TraceFramesGuard { saved_len: u64 }
+@inline(always) priv fn trace_frames_enter(vm: Vm) -> TraceFramesGuard { TraceFramesGuard { saved_len: vm.trace_frames.len() } }
+@inline(always) priv fn trace_frames_push(mut vm: Vm, frame: ActiveTraceFrame) -> TraceFramesGuard {
+    let saved_len = vm.trace_frames.len(); vm.trace_frames.push(frame); TraceFramesGuard { saved_len }
 }
-
-@inline(always)
-priv fn gc_root_scope_enter(vm: Vm) -> GcRootScope {
-    GcRootScope { saved_len: vm.gc_active_roots.len() }
-}
-
-@inline(always)
-priv fn gc_root_scope_leave(move g: GcRootScope, mut vm: Vm) {
-    let GcRootScope { saved_len } = move g
-    vm.gc_active_roots.truncate(saved_len)
-}
-
-/// Linear guard truncating `vm.trace_frames` back to `saved_len` on scope exit.
-priv linear struct TraceFramesGuard {
-    saved_len: u64
-}
-
-@inline(always)
-priv fn trace_frames_enter(vm: Vm) -> TraceFramesGuard {
-    TraceFramesGuard { saved_len: vm.trace_frames.len() }
-}
-
-@inline(always)
-priv fn trace_frames_push(mut vm: Vm, frame: ActiveTraceFrame) -> TraceFramesGuard {
-    let saved_len = vm.trace_frames.len()
-    vm.trace_frames.push(frame)
-    TraceFramesGuard { saved_len }
-}
-
-@inline(always)
-priv fn trace_frames_leave(move g: TraceFramesGuard, mut vm: Vm) {
-    let TraceFramesGuard { saved_len } = move g
-    vm.trace_frames.truncate(saved_len)
-}
+@inline(always) priv fn trace_frames_leave(move g: TraceFramesGuard, mut vm: Vm) { let TraceFramesGuard { saved_len } = move g; vm.trace_frames.truncate(saved_len) }
