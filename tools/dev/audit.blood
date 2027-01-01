@@ -1,1245 +1,406 @@
 namespace dev
 
-// ---------------------------------------------------------------------------
-// Workspace-Wide Safety & Capability Auditor (`dev audit-safety`)
-// Pure Safe Blood — zero `unsafe`, zero FFI.
-// ---------------------------------------------------------------------------
-
-pub struct AuditConfig {
-    pub json_out: str
-    pub help: bool
-}
-
-pub struct ParsedManifest {
-    pub name: str
-    pub has_caps: bool
-    pub caps: Vec<str>
-    pub test_caps: Vec<str>
-    pub has_ffi: bool
-    pub ffi_c_sources: Vec<str>
-    pub ffi_symbols: Vec<str>
-}
-
-pub struct SourceScanResult {
-    pub loc: u64
-    pub unsafe_count: u64
-    pub extern_count: u64
-    pub unsafe_lines: Vec<u64>
-    pub extern_lines: Vec<u64>
-}
-
-pub struct PackageAuditResult {
-    pub pkg_dir: str
-    pub name: str
-    pub files: u64
-    pub loc: u64
-    pub caps: Vec<str>
-    pub has_ffi: bool
-    pub ffi_c_sources: Vec<str>
-    pub unsafe_count: u64
-    pub extern_count: u64
-    pub unsafe_sites: Vec<str>
-    pub extern_sites: Vec<str>
-    pub passed: bool
-    pub note: str
-    pub violations: Vec<str>
-}
-
-pub struct AuditReport {
-    pub ok: bool
-    pub total_packages: u64
-    pub passed_packages: u64
-    pub failed_packages: u64
-    pub pure_packages: u64
-    pub total_files: u64
-    pub total_loc: u64
-    pub total_unsafe: u64
-    pub total_extern: u64
-    pub packages: Vec<PackageAuditResult>
-}
+pub struct AuditConfig { pub json_out: str, pub help: bool }
+pub struct ParsedManifest { pub name: str, pub has_caps: bool, pub caps: Vec<str>, pub test_caps: Vec<str>, pub has_ffi: bool, pub ffi_c_sources: Vec<str>, pub ffi_symbols: Vec<str> }
+pub struct SourceScanResult { pub loc: u64, pub unsafe_count: u64, pub extern_count: u64, pub unsafe_lines: Vec<u64>, pub extern_lines: Vec<u64> }
+pub struct PackageAuditResult { pub pkg_dir: str, pub name: str, pub files: u64, pub loc: u64, pub caps: Vec<str>, pub has_ffi: bool, pub ffi_c_sources: Vec<str>, pub unsafe_count: u64, pub extern_count: u64, pub unsafe_sites: Vec<str>, pub extern_sites: Vec<str>, pub passed: bool, pub note: str, pub violations: Vec<str> }
+pub struct AuditReport { pub ok: bool, pub total_packages: u64, pub passed_packages: u64, pub failed_packages: u64, pub pure_packages: u64, pub total_files: u64, pub total_loc: u64, pub total_unsafe: u64, pub total_extern: u64, pub packages: Vec<PackageAuditResult> }
 
 priv fn audit_usage_text() -> str {
-    r#"Usage: dev audit-safety [options]
-
-Pure-Blood workspace-wide capability & unsafe/FFI security auditor.
-Scans every pkg/*/package.blood and pkg/*/*.blood and exits non-zero on regression.
-
-Options:
-  --json PATH            Write machine-readable audit report JSON to PATH
-  -h, --help             Show this help text"#
+    "Usage: dev audit-safety [options]\n\nPure-Blood workspace-wide capability & unsafe/FFI security auditor.\nScans every pkg/*/package.blood and pkg/*/*.blood and exits non-zero on regression.\n\nOptions:\n  --json PATH            Write machine-readable audit report JSON to PATH\n  -h, --help             Show this help text"
 }
 
 pub fn parse_audit_args(args: Vec<str>) -> Result<AuditConfig, str> {
-    let json_out = ""
-    let help = false
-    let i: u64 = 0
+    let json_out = ""; let help = false; let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
-            help = true
-            i += 1
-        } else if a == "--json" {
-            if i + 1u64 >= args.len() {
-                return .Err("audit-safety: missing value for --json")
-            }
-            json_out = args[i + 1u64].clone()
-            i += 2
+        if a == "-h" || a == "--help" { help = true; i += 1 }
+        else if a == "--json" {
+            if i + 1u64 >= args.len() { return .Err("audit-safety: missing value for --json") }
+            json_out = args[i + 1u64].clone(); i += 2
         } else if a.starts_with("--json=") {
             json_out = str_slice(a, 7u64, a.len())
-            if json_out.is_empty() {
-                return .Err("audit-safety: empty value for --json=")
-            }
+            if json_out.is_empty() { return .Err("audit-safety: empty value for --json=") }
             i += 1
-        } else {
-            return .Err("audit-safety: unknown option: $a")
-        }
+        } else { return .Err("audit-safety: unknown option: $a") }
     }
     .Ok(AuditConfig { json_out, help })
 }
 
-priv fn is_blood_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
-
-priv fn is_blood_ident_cont(b: u8) -> bool {
-    is_blood_ident_start(b) || (b >= '0' && b <= '9')
-}
+priv fn is_blood_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn is_blood_ident_cont(b: u8) -> bool { is_blood_ident_start(b) || (b >= '0' && b <= '9') }
+priv fn is_pair_at(raw: [u8], pos: u64, a: u8, b: u8) -> bool { pos + 1u64 < raw.len && raw[pos] == a && raw[pos + 1u64] == b }
+priv fn is_triple_quote_at(raw: [u8], pos: u64) -> bool { pos + 2u64 < raw.len && raw[pos] == '"' && raw[pos + 1u64] == '"' && raw[pos + 2u64] == '"' }
 
 priv fn count_lines_fast(src: str) -> u64 {
-    let raw: [u8] = src
-    if raw.len == 0u64 {
-        return 0u64
-    }
-    let lines: u64 = 0
-    for i in 0..raw.len {
-        if raw[i] == '\n' {
-            lines += 1u64
-        }
-    }
-    if raw[raw.len - 1u64] != '\n' {
-        lines += 1u64
-    }
-    lines
+    let raw: [u8] = src; if raw.len == 0u64 { return 0u64 }
+    let lines: u64 = 0; for i in 0..raw.len { if raw[i] == '\n' { lines += 1u64 } }
+    if raw[raw.len - 1u64] != '\n' { lines + 1u64 } else { lines }
 }
 
 priv fn skip_raw_string(raw: [u8], start_r: u64, start_line: u64) -> Option<(u64, u64)> {
-    let n = raw.len
-    let line = start_line
-    let p = start_r + 1u64
-    let hashes: u64 = 0
-    while p < n && raw[p] == '#' {
-        hashes += 1u64
-        p += 1u64
-    }
-    if p >= n || raw[p] != '"' {
-        return .None
-    }
+    let n = raw.len; let line = start_line; let p = start_r + 1u64; let hashes: u64 = 0
+    while p < n && raw[p] == '#' { hashes += 1u64; p += 1u64 }
+    if p >= n || raw[p] != '"' { return .None }
     p += 1u64
     while p < n {
-        if raw[p] == '\n' {
-            line += 1u64
-            p += 1u64
-            continue
-        }
+        if raw[p] == '\n' { line += 1u64; p += 1u64; continue }
         if raw[p] == '"' {
-            let matched = true
-            let j: u64 = 0
-            while j < hashes {
-                if p + 1u64 + j >= n || raw[p + 1u64 + j] != '#' {
-                    matched = false
-                    break
-                }
-                j += 1u64
-            }
-            if matched {
-                return .Some((p + 1u64 + hashes, line))
-            }
+            let ok = for j in 0u64..hashes { if p + 1u64 + j >= n || raw[p + 1u64 + j] != '#' { break false } } else { true }
+            if ok { return .Some((p + 1u64 + hashes, line)) }
         }
         p += 1u64
     }
     .Some((n, line))
 }
 
-priv fn skip_char_literal(raw: [u8], quote_pos: u64) -> Option<u64> {
-    let n = raw.len
-    let p = quote_pos + 1u64
-    if p >= n {
-        return .None
-    }
-    if raw[p] == '\\' {
-        p += 1u64
-        if p >= n {
-            return .None
-        }
-        // Handle \n, \t, \', \\, \xNN, \u{...}
-        p += 1u64
-        let limit = if quote_pos + 16u64 < n { quote_pos + 16u64 } else { n }
-        while p < limit {
-            if raw[p] == '\n' || raw[p] == '\r' {
-                return .None
-            }
-            if raw[p] == '\'' {
-                return .Some(p + 1u64)
-            }
-            p += 1u64
-        }
-        return .None
-    }
-    // Single UTF-8 scalar (1..=4 bytes) followed by closing '\''
-    let limit = if quote_pos + 6u64 < n { quote_pos + 6u64 } else { n }
-    while p < limit {
-        if raw[p] == '\n' || raw[p] == '\r' {
-            return .None
-        }
-        if raw[p] == '\'' && p > quote_pos + 1u64 {
-            return .Some(p + 1u64)
-        }
+priv fn skip_char_literal(raw: [u8], qpos: u64) -> Option<u64> {
+    let n = raw.len; let p = qpos + 1u64; if p >= n { return .None }
+    let is_esc = raw[p] == '\\'
+    if is_esc { p += 2u64; if p > n { return .None } }
+    let lim = std.num.min(qpos + (if is_esc { 16u64 } else { 6u64 }), n)
+    while p < lim {
+        if raw[p] == '\n' || raw[p] == '\r' { return .None }
+        if raw[p] == '\'' && (is_esc || p > qpos + 1u64) { return .Some(p + 1u64) }
         p += 1u64
     }
     .None
 }
 
-priv fn is_line_comment_at(raw: [u8], pos: u64) -> bool {
-    pos + 1u64 < raw.len && raw[pos] == '/' && raw[pos + 1u64] == '/'
-}
-
-priv fn is_block_comment_open(raw: [u8], pos: u64) -> bool {
-    pos + 1u64 < raw.len && raw[pos] == '/' && raw[pos + 1u64] == '*'
-}
-
-priv fn is_block_comment_close(raw: [u8], pos: u64) -> bool {
-    pos + 1u64 < raw.len && raw[pos] == '*' && raw[pos + 1u64] == '/'
-}
-
-priv fn is_triple_quote_at(raw: [u8], pos: u64) -> bool {
-    pos + 2u64 < raw.len && raw[pos] == '"' && raw[pos + 1u64] == '"' && raw[pos + 2u64] == '"'
-}
-
-priv fn skip_line_comment(raw: [u8], pos: u64) -> u64 {
-    let i = pos + 2u64
-    while i < raw.len && raw[i] != '\n' {
-        i += 1u64
-    }
-    i
-}
-
 priv fn skip_block_comment(raw: [u8], pos: u64, start_line: u64) -> (u64, u64) {
-    let i = pos + 2u64
-    let line = start_line
-    let depth: u64 = 1u64
+    let i = pos + 2u64; let line = start_line; let depth: u64 = 1u64
     while i < raw.len && depth > 0u64 {
-        if raw[i] == '\n' {
-            line += 1u64
-            i += 1u64
-        } else if is_block_comment_open(raw, i) {
-            depth += 1u64
-            i += 2u64
-        } else if is_block_comment_close(raw, i) {
-            depth -= 1u64
-            i += 2u64
-        } else {
-            i += 1u64
-        }
+        if raw[i] == '\n' { line += 1u64; i += 1u64 }
+        else if is_pair_at(raw, i, '/', '*') { depth += 1u64; i += 2u64 }
+        else if is_pair_at(raw, i, '*', '/') { depth -= 1u64; i += 2u64 }
+        else { i += 1u64 }
     }
     (i, line)
 }
 
-priv fn scan_quoted_string(
-    src: str,
-    raw: [u8],
-    start_pos: u64,
-    start_line: u64,
-    triple: bool,
-    mut unsafe_lines: Vec<u64>,
-    mut extern_lines: Vec<u64>,
-) -> (u64, u64) {
-    let n = raw.len
-    let i = if triple { start_pos + 3u64 } else { start_pos + 1u64 }
-    let line = start_line
+priv fn scan_quoted_string(src: str, raw: [u8], start: u64, sline: u64, triple: bool, mut uls: Vec<u64>, mut els: Vec<u64>) -> (u64, u64) {
+    let n = raw.len; let i = start + (if triple { 3u64 } else { 1u64 }); let line = sline
     while i < n {
         let b = raw[i]
-        if b == '\n' {
-            line += 1u64
-            i += 1u64
-        } else if b == '\\' && i + 1u64 < n {
-            if raw[i + 1u64] == '\n' {
-                line += 1u64
-            }
-            i += 2u64
-        } else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '$' {
-            i += 2u64
-        } else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
-            let next_st = scan_blood_region(src, raw, i + 2u64, line, true, mut unsafe_lines, mut extern_lines)
-            i = next_st.0
-            line = next_st.1
-        } else if triple && is_triple_quote_at(raw, i) {
-            return (i + 3u64, line)
-        } else if !triple && b == '"' {
-            return (i + 1u64, line)
-        } else {
-            i += 1u64
-        }
+        if b == '\n' { line += 1u64; i += 1u64 }
+        else if b == '\\' && i + 1u64 < n { if raw[i + 1u64] == '\n' { line += 1u64 }; i += 2u64 }
+        else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '$' { i += 2u64 }
+        else if b == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
+            let st = scan_blood_region(src, raw, i + 2u64, line, true, mut uls, mut els); i = st.0; line = st.1
+        } else if triple && is_triple_quote_at(raw, i) { return (i + 3u64, line) }
+        else if !triple && b == '"' { return (i + 1u64, line) }
+        else { i += 1u64 }
     }
     (i, line)
 }
 
 priv fn try_skip_prefixed_string(raw: [u8], pos: u64, line: u64) -> Option<(u64, u64)> {
     let b = raw[pos]
-    if b != 'r' && b != 'b' && b != 'c' {
-        return .None
-    }
-    if pos > 0u64 && is_blood_ident_cont(raw[pos - 1u64]) {
-        return .None
-    }
-    if b == 'r' {
-        return skip_raw_string(raw, pos, line)
-    }
-    if pos + 1u64 >= raw.len {
-        return .None
-    }
-    if raw[pos + 1u64] == 'r' {
-        return skip_raw_string(raw, pos + 1u64, line)
-    }
-    if raw[pos + 1u64] == '"' {
-        return .Some((pos + 1u64, line))
-    }
-    .None
+    if (b != 'r' && b != 'b' && b != 'c') || (pos > 0u64 && is_blood_ident_cont(raw[pos - 1u64])) { return .None }
+    if b == 'r' { return skip_raw_string(raw, pos, line) }
+    if pos + 1u64 >= raw.len { return .None }
+    if raw[pos + 1u64] == 'r' { skip_raw_string(raw, pos + 1u64, line) }
+    else if raw[pos + 1u64] == '"' { .Some((pos + 1u64, line)) } else { .None }
 }
 
-priv fn scan_ident_keyword(
-    src: str,
-    raw: [u8],
-    start: u64,
-    line: u64,
-    mut unsafe_lines: Vec<u64>,
-    mut extern_lines: Vec<u64>,
-) -> u64 {
-    let i = start + 1u64
-    while i < raw.len && is_blood_ident_cont(raw[i]) {
-        i += 1u64
-    }
-    if i - start == 6u64 {
-        let tok = str_slice(src, start, i)
-        if tok == "unsafe" {
-            unsafe_lines.push(line)
-        } else if tok == "extern" {
-            extern_lines.push(line)
-        }
-    }
-    i
-}
-
-// Scan Blood code from `pos`, stopping at `n` or (when `stop_at_rbrace` is true)
-// at the matching closing `}` of an interpolation `${ ... }`.
-priv fn scan_blood_region(
-    src: str,
-    raw: [u8],
-    start_pos: u64,
-    start_line: u64,
-    stop_at_rbrace: bool,
-    mut unsafe_lines: Vec<u64>,
-    mut extern_lines: Vec<u64>,
-) -> (u64, u64) {
-    let n = raw.len
-    let i = start_pos
-    let line = start_line
-    let brace_depth: u64 = 0
-
+priv fn scan_blood_region(src: str, raw: [u8], spos: u64, sline: u64, stop_rbrace: bool, mut uls: Vec<u64>, mut els: Vec<u64>) -> (u64, u64) {
+    let n = raw.len; let i = spos; let line = sline; let bdepth: u64 = 0
     while i < n {
         let b = raw[i]
-        if b == '\n' {
-            line += 1u64
-            i += 1u64
-        } else if is_line_comment_at(raw, i) {
-            i = skip_line_comment(raw, i)
-        } else if is_block_comment_open(raw, i) {
-            let st = skip_block_comment(raw, i, line)
-            i = st.0
-            line = st.1
-        } else if stop_at_rbrace && b == '{' {
-            brace_depth += 1u64
-            i += 1u64
-        } else if stop_at_rbrace && b == '}' {
-            if brace_depth == 0u64 {
-                return (i + 1u64, line)
+        if b == '\n' { line += 1u64; i += 1u64 }
+        else if is_pair_at(raw, i, '/', '/') { i += 2u64; while i < n && raw[i] != '\n' { i += 1u64 } }
+        else if is_pair_at(raw, i, '/', '*') { let st = skip_block_comment(raw, i, line); i = st.0; line = st.1 }
+        else if stop_rbrace && b == '{' { bdepth += 1u64; i += 1u64 }
+        else if stop_rbrace && b == '}' { if bdepth == 0u64 { return (i + 1u64, line) }; bdepth -= 1u64; i += 1u64 }
+        else if is_triple_quote_at(raw, i) { let st = scan_quoted_string(src, raw, i, line, true, mut uls, mut els); i = st.0; line = st.1 }
+        else if b == '"' { let st = scan_quoted_string(src, raw, i, line, false, mut uls, mut els); i = st.0; line = st.1 }
+        else if b == '\'' { i = skip_char_literal(raw, i) ?? (i + 1u64) }
+        else if try_skip_prefixed_string(raw, i, line) is .Some(st) { i = st.0; line = st.1 }
+        else if is_blood_ident_start(b) {
+            let st = i; i += 1u64; while i < n && is_blood_ident_cont(raw[i]) { i += 1u64 }
+            if i - st == 6u64 {
+                let tok = str_slice(src, st, i)
+                if tok == "unsafe" { uls.push(line) } else if tok == "extern" { els.push(line) }
             }
-            brace_depth -= 1u64
-            i += 1u64
-        } else if is_triple_quote_at(raw, i) {
-            let st = scan_quoted_string(src, raw, i, line, true, mut unsafe_lines, mut extern_lines)
-            i = st.0
-            line = st.1
-        } else if b == '"' {
-            let st = scan_quoted_string(src, raw, i, line, false, mut unsafe_lines, mut extern_lines)
-            i = st.0
-            line = st.1
-        } else if b == '\'' {
-            i = skip_char_literal(raw, i) ?? (i + 1u64)
-        } else if try_skip_prefixed_string(raw, i, line) is .Some(st) {
-            i = st.0
-            line = st.1
-        } else if is_blood_ident_start(b) {
-            i = scan_ident_keyword(src, raw, i, line, mut unsafe_lines, mut extern_lines)
-        } else {
-            i += 1u64
-        }
+        } else { i += 1u64 }
     }
-
     (i, line)
 }
 
-/// Lexically scan a `.blood` source file for standalone `unsafe` and `extern` keywords
-/// outside comments and string/char literals, plus accurate line count.
 pub fn scan_blood_source(src: str) -> SourceScanResult {
-    let raw: [u8] = src
-    let unsafe_lines: Vec<u64> = []
-    let extern_lines: Vec<u64> = []
-    let _ = scan_blood_region(src, raw, 0u64, 1u64, false, mut unsafe_lines, mut extern_lines)
-    SourceScanResult {
-        loc: count_lines_fast(src)
-        unsafe_count: unsafe_lines.len()
-        extern_count: extern_lines.len()
-        unsafe_lines
-        extern_lines
-    }
-}
-
-priv fn strip_block_comment(raw: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
-    let i = pos + 2u64
-    let depth: u64 = 1u64
-    while i < raw.len && depth > 0u64 {
-        if is_block_comment_open(raw, i) {
-            depth += 1u64
-            i += 2u64
-        } else if is_block_comment_close(raw, i) {
-            depth -= 1u64
-            i += 2u64
-        } else {
-            if raw[i] == '\n' {
-                out.push_byte('\n')
-            }
-            i += 1u64
-        }
-    }
-    i
-}
-
-priv fn copy_quoted_string(raw: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
-    out.push_byte(raw[pos])
-    let i = pos + 1u64
-    while i < raw.len {
-        out.push_byte(raw[i])
-        if raw[i] == '\\' && i + 1u64 < raw.len {
-            i += 1u64
-            out.push_byte(raw[i])
-            i += 1u64
-        } else if raw[i] == '"' {
-            return i + 1u64
-        } else {
-            i += 1u64
-        }
-    }
-    i
+    let raw: [u8] = src; let uls: Vec<u64> = []; let els: Vec<u64> = []
+    let _ = scan_blood_region(src, raw, 0u64, 1u64, false, mut uls, mut els)
+    SourceScanResult { loc: count_lines_fast(src), unsafe_count: uls.len(), extern_count: els.len(), unsafe_lines: uls, extern_lines: els }
 }
 
 priv fn strip_blood_comments(src: str) -> str {
-    let raw: [u8] = src
-    let n = raw.len
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let raw: [u8] = src; let n = raw.len; let out = std.bytes.Bytes.with_capacity(n); let i: u64 = 0
     while i < n {
-        if is_line_comment_at(raw, i) {
-            i = skip_line_comment(raw, i)
-        } else if is_block_comment_open(raw, i) {
-            i = strip_block_comment(raw, i, mut out)
+        if is_pair_at(raw, i, '/', '/') { i += 2u64; while i < n && raw[i] != '\n' { i += 1u64 } }
+        else if is_pair_at(raw, i, '/', '*') {
+            i += 2u64; let d: u64 = 1u64
+            while i < n && d > 0u64 {
+                if is_pair_at(raw, i, '/', '*') { d += 1u64; i += 2u64 }
+                else if is_pair_at(raw, i, '*', '/') { d -= 1u64; i += 2u64 }
+                else { if raw[i] == '\n' { out.push_byte('\n') }; i += 1u64 }
+            }
         } else if raw[i] == '"' {
-            i = copy_quoted_string(raw, i, mut out)
-        } else {
-            out.push_byte(raw[i])
-            i += 1u64
-        }
+            out.push_byte(raw[i]); i += 1u64
+            while i < n {
+                out.push_byte(raw[i])
+                if raw[i] == '\\' && i + 1u64 < n { i += 1u64; out.push_byte(raw[i]); i += 1u64 }
+                else if raw[i] == '"' { i += 1u64; break } else { i += 1u64 }
+            }
+        } else { out.push_byte(raw[i]); i += 1u64 }
     }
     out.into_str_lossy()
 }
 
-priv fn skip_ws_bytes(raw: [u8], pos: u64) -> u64 {
-    let i = pos
-    while i < raw.len && is_ascii_ws(raw[i]) {
-        i += 1u64
-    }
-    i
-}
+priv fn skip_ws_bytes(raw: [u8], pos: u64) -> u64 { let i = pos; while i < raw.len && is_ascii_ws(raw[i]) { i += 1u64 }; i }
 
 priv fn parse_quoted_str_at(src: str, raw: [u8], pos: u64) -> Option<(str, u64)> {
-    let i = skip_ws_bytes(raw, pos)
-    if i >= raw.len || raw[i] != '"' {
-        return .None
-    }
-    i += 1u64
-    let out = std.bytes.Bytes.new()
+    let i = skip_ws_bytes(raw, pos); if i >= raw.len || raw[i] != '"' { return .None }
+    i += 1u64; let out = std.bytes.Bytes.new()
     while i < raw.len {
-        if raw[i] == '\\' && i + 1u64 < raw.len {
-            out.push_byte(raw[i + 1u64])
-            i += 2u64
-        } else if raw[i] == '"' {
-            return .Some((out.into_str_lossy(), i + 1u64))
-        } else {
-            out.push_byte(raw[i])
-            i += 1u64
-        }
+        if raw[i] == '\\' && i + 1u64 < raw.len { out.push_byte(raw[i + 1u64]); i += 2u64 }
+        else if raw[i] == '"' { return .Some((out.into_str_lossy(), i + 1u64)) }
+        else { out.push_byte(raw[i]); i += 1u64 }
     }
     .Some((str_slice(src, pos, raw.len), raw.len))
 }
 
 priv fn parse_bracket_list_items(src: str, raw: [u8], pos: u64, quoted: bool) -> Option<(Vec<str>, u64)> {
-    let i = skip_ws_bytes(raw, pos)
-    if i >= raw.len || raw[i] != '[' {
-        return .None
-    }
-    i += 1u64
-    let items: Vec<str> = []
+    let i = skip_ws_bytes(raw, pos); if i >= raw.len || raw[i] != '[' { return .None }
+    i += 1u64; let items: Vec<str> = []
     while i < raw.len {
-        i = skip_ws_bytes(raw, i)
-        if i >= raw.len {
-            break
-        }
-        if raw[i] == ']' {
-            return .Some((items, i + 1u64))
-        }
-        if raw[i] == ',' {
-            i += 1u64
-            continue
-        }
+        i = skip_ws_bytes(raw, i); if i >= raw.len { break }
+        if raw[i] == ']' { return .Some((items, i + 1u64)) }
+        if raw[i] == ',' { i += 1u64; continue }
         if quoted {
-            if parse_quoted_str_at(src, raw, i) is .Some(pair) {
-                items.push(pair.0)
-                i = pair.1
-            } else {
-                i += 1u64
-            }
+            if parse_quoted_str_at(src, raw, i) is .Some(p) { items.push(p.0); i = p.1 } else { i += 1u64 }
         } else {
-            let start = i
-            while i < raw.len && raw[i] != ',' && raw[i] != ']' && !is_ascii_ws(raw[i]) {
-                i += 1u64
-            }
-            if i > start {
-                items.push(str_slice(src, start, i))
-            }
+            let st = i; while i < raw.len && raw[i] != ',' && raw[i] != ']' && !is_ascii_ws(raw[i]) { i += 1u64 }
+            if i > st { items.push(str_slice(src, st, i)) }
         }
     }
     .Some((items, i))
 }
 
 priv struct ManifestParseState {
-    pub name: str = ""
-    pub has_caps: bool = false
-    pub caps: Vec<str> = []
-    pub test_caps: Vec<str> = []
-    pub has_ffi: bool = false
-    pub ffi_c_sources: Vec<str> = []
-    pub ffi_symbols: Vec<str> = []
-    pub brace_depth: u64 = 0
-    pub bracket_depth: u64 = 0
-    pub in_ffi: bool = false
-    pub ffi_brace_depth: u64 = 0
+    pub name: str = "", pub has_caps: bool = false, pub caps: Vec<str> = [], pub test_caps: Vec<str> = [],
+    pub has_ffi: bool = false, pub ffi_c_sources: Vec<str> = [], pub ffi_symbols: Vec<str> = [],
+    pub brace_depth: u64 = 0, pub bracket_depth: u64 = 0, pub in_ffi: bool = false, pub ffi_brace_depth: u64 = 0,
 }
 
-priv fn apply_manifest_top_field(
-    mut st: ManifestParseState,
-    clean: str,
-    raw: [u8],
-    ident: str,
-    val_pos: u64,
-) -> Option<u64> {
-    if ident == "name" {
-        if parse_quoted_str_at(clean, raw, val_pos) is .Some(pair) {
-            st.name = pair.0
-            return .Some(pair.1)
-        }
-    } else if ident == "caps" {
-        st.has_caps = true
-        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
-            st.caps = pair.0
-            return .Some(pair.1)
-        }
-    } else if ident == "test_caps" {
-        if parse_bracket_list_items(clean, raw, val_pos, false) is .Some(pair) {
-            st.test_caps = pair.0
-            return .Some(pair.1)
-        }
-    } else if ident == "ffi" {
-        st.has_ffi = true
-        st.in_ffi = true
-        st.ffi_brace_depth = st.brace_depth + 1u64
-        return .Some(val_pos)
-    }
-    .None
-}
-
-priv fn apply_manifest_ffi_field(
-    mut st: ManifestParseState,
-    clean: str,
-    raw: [u8],
-    ident: str,
-    val_pos: u64,
-) -> Option<u64> {
-    if ident == "c_sources" {
-        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
-            for s in pair.0 {
-                st.ffi_c_sources.push(s.clone())
-            }
-            return .Some(pair.1)
-        }
-    } else if ident == "symbols" {
-        if parse_bracket_list_items(clean, raw, val_pos, true) is .Some(pair) {
-            for s in pair.0 {
-                st.ffi_symbols.push(s.clone())
-            }
-            return .Some(pair.1)
-        }
-    }
-    .None
-}
-
-priv fn parse_manifest_ident(
-    mut st: ManifestParseState,
-    clean: str,
-    raw: [u8],
-    start: u64,
-) -> u64 {
-    let i = start + 1u64
-    while i < raw.len && is_blood_ident_cont(raw[i]) {
-        i += 1u64
-    }
-    let ident = str_slice(clean, start, i)
-    let after_ws = skip_ws_bytes(raw, i)
-    if after_ws >= raw.len || raw[after_ws] != ':' {
-        return i
-    }
-    let val_pos = skip_ws_bytes(raw, after_ws + 1u64)
+priv fn parse_manifest_ident(mut st: ManifestParseState, clean: str, raw: [u8], start: u64) -> u64 {
+    let i = start + 1u64; while i < raw.len && is_blood_ident_cont(raw[i]) { i += 1u64 }
+    let ident = str_slice(clean, start, i); let aw = skip_ws_bytes(raw, i)
+    if aw >= raw.len || raw[aw] != ':' { return i }
+    let vp = skip_ws_bytes(raw, aw + 1u64)
     if st.brace_depth == 1u64 && st.bracket_depth == 0u64 {
-        return apply_manifest_top_field(mut st, clean, raw, ident, val_pos) ?? i
-    }
-    if st.in_ffi {
-        return apply_manifest_ffi_field(mut st, clean, raw, ident, val_pos) ?? i
+        if ident == "name" && parse_quoted_str_at(clean, raw, vp) is .Some(p) { st.name = p.0; return p.1 }
+        if ident == "caps" { st.has_caps = true; if parse_bracket_list_items(clean, raw, vp, false) is .Some(p) { st.caps = p.0; return p.1 } }
+        if ident == "test_caps" && parse_bracket_list_items(clean, raw, vp, false) is .Some(p) { st.test_caps = p.0; return p.1 }
+        if ident == "ffi" { st.has_ffi = true; st.in_ffi = true; st.ffi_brace_depth = st.brace_depth + 1u64; return vp }
+    } else if st.in_ffi {
+        if ident == "c_sources" && parse_bracket_list_items(clean, raw, vp, true) is .Some(p) { for s in p.0 { st.ffi_c_sources.push(s.clone()) }; return p.1 }
+        if ident == "symbols" && parse_bracket_list_items(clean, raw, vp, true) is .Some(p) { for s in p.0 { st.ffi_symbols.push(s.clone()) }; return p.1 }
     }
     i
 }
 
-/// Parse a `package.blood` manifest to extract package name, top-level runtime `caps`,
-/// `test_caps`, and any `ffi` block (`c_sources` and `symbols`).
 pub fn parse_package_manifest(manifest_text: str) -> ParsedManifest {
-    let clean = strip_blood_comments(manifest_text)
-    let raw: [u8] = clean
-    let n = raw.len
-    let st = ManifestParseState {}
-    let i: u64 = 0
-
-    while i < n {
+    let clean = strip_blood_comments(manifest_text); let raw: [u8] = clean; let st = ManifestParseState {}; let i: u64 = 0
+    while i < raw.len {
         let b = raw[i]
-        if b == '"' {
-            i = match parse_quoted_str_at(clean, raw, i) {
-                .Some(pair) => pair.1
-                .None => i + 1u64
-            }
-        } else if b == '{' {
-            st.brace_depth += 1u64
-            i += 1u64
-        } else if b == '}' {
-            if st.in_ffi && st.brace_depth == st.ffi_brace_depth {
-                st.in_ffi = false
-            }
-            if st.brace_depth > 0u64 {
-                st.brace_depth -= 1u64
-            }
-            i += 1u64
-        } else if b == '[' {
-            st.bracket_depth += 1u64
-            i += 1u64
-        } else if b == ']' {
-            if st.bracket_depth > 0u64 {
-                st.bracket_depth -= 1u64
-            }
-            i += 1u64
-        } else if is_blood_ident_start(b) {
-            i = parse_manifest_ident(mut st, clean, raw, i)
-        } else {
-            i += 1u64
-        }
+        if b == '"' { i = match parse_quoted_str_at(clean, raw, i) { .Some(p) => p.1, .None => i + 1u64 } }
+        else if b == '{' { st.brace_depth += 1u64; i += 1u64 }
+        else if b == '}' { if st.in_ffi && st.brace_depth == st.ffi_brace_depth { st.in_ffi = false }; if st.brace_depth > 0u64 { st.brace_depth -= 1u64 }; i += 1u64 }
+        else if b == '[' { st.bracket_depth += 1u64; i += 1u64 }
+        else if b == ']' { if st.bracket_depth > 0u64 { st.bracket_depth -= 1u64 }; i += 1u64 }
+        else if is_blood_ident_start(b) { i = parse_manifest_ident(mut st, clean, raw, i) }
+        else { i += 1u64 }
     }
-
-    ParsedManifest {
-        name: st.name
-        has_caps: st.has_caps
-        caps: st.caps
-        test_caps: st.test_caps
-        has_ffi: st.has_ffi
-        ffi_c_sources: st.ffi_c_sources
-        ffi_symbols: st.ffi_symbols
-    }
-}
-
-priv fn sorted_clone(items: Vec<str>) -> Vec<str> {
-    let out = items.clone()
-    out.sort()
-    out
+    ParsedManifest { name: st.name, has_caps: st.has_caps, caps: st.caps, test_caps: st.test_caps, has_ffi: st.has_ffi, ffi_c_sources: st.ffi_c_sources, ffi_symbols: st.ffi_symbols }
 }
 
 priv fn same_cap_set(actual: Vec<str>, expected: Vec<str>) -> bool {
-    let a = sorted_clone(actual)
-    let e = sorted_clone(expected)
-    if a.len() != e.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if a[i] != e[i] {
-            return false
-        }
-    }
+    let a = actual.clone(); a.sort(); let e = expected.clone(); e.sort()
+    if a.len() != e.len() { return false }
+    for i in 0..a.len() { if a[i] != e[i] { return false } }
     true
 }
 
-priv fn format_caps_list(caps: Vec<str>) -> str {
-    if caps.is_empty() {
-        return "[]"
-    }
-    let joined = std.text.join(caps, ", ")
-    "[$joined]"
-}
+priv fn format_caps_list(caps: Vec<str>) -> str { if caps.is_empty() { "[]" } else { "[${std.text.join(caps, ", ")}]" } }
 
 priv fn format_u64_commas(n: u64) -> str {
-    let s = "$n"
-    if s.len() <= 3u64 {
-        return s
-    }
-    let raw: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3u64)
-    let len = raw.len
-    for i in 0..len {
-        let rem = len - i
-        if i > 0u64 && (rem % 3u64) == 0u64 {
-            out.push_byte(',')
-        }
-        out.push_byte(raw[i])
-    }
+    let s = "$n"; if s.len() <= 3u64 { return s }
+    let raw: [u8] = s; let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3u64)
+    for i in 0..raw.len { if i > 0u64 && ((raw.len - i) % 3u64) == 0u64 { out.push_byte(',') }; out.push_byte(raw[i]) }
     out.into_str_lossy()
 }
 
-priv fn is_pure_library_pkg(pkg_dir: str) -> bool {
-    pkg_dir == "pkg/web_js"
-        || pkg_dir == "pkg/wasm"
-        || pkg_dir == "pkg/wasm_js"
-        || pkg_dir == "pkg/js_aot_core"
-}
-
-priv fn check_pure_pkg_policy(
-    manifest: ParsedManifest,
-    extern_sites: Vec<str>,
-    mut violations: Vec<str>,
-) {
-    if !manifest.has_caps || !manifest.caps.is_empty() {
-        let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
-        violations.push("pure library must declare caps: [] (found $got)")
-    }
-    if !extern_sites.is_empty() {
-        let sites = std.text.join(extern_sites, ", ")
-        violations.push("forbidden `extern` usage (${extern_sites.len()}): $sites")
-    }
-    if manifest.has_ffi {
-        violations.push("pure library must not declare an `ffi` block")
+priv fn require_empty_caps(m: ParsedManifest, lbl: str, mut vs: Vec<str>) {
+    if !m.has_caps || !m.caps.is_empty() {
+        vs.push("$lbl must declare caps: [] (found ${if m.has_caps { format_caps_list(m.caps) } else { "no caps declaration" }})")
     }
 }
-
-priv fn check_dl_loader_policy(
-    manifest: ParsedManifest,
-    extern_sites: Vec<str>,
-    mut violations: Vec<str>,
-) {
-    if !manifest.has_caps || !manifest.caps.is_empty() {
-        let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
-        violations.push("js_aot_dl must declare caps: [] (found $got)")
-    }
-    let bad_externs: Vec<str> = []
-    for site in extern_sites {
-        if !site.starts_with("loader.blood:") {
-            bad_externs.push(site.clone())
-        }
-    }
-    if !bad_externs.is_empty() {
-        let bad = std.text.join(bad_externs, ", ")
-        violations.push("`extern` outside explicit dl_loader boundary (loader.blood): $bad")
-    }
-    if extern_sites.len() > 1u64 {
-        violations.push("expected at most 1 `extern` boundary in loader.blood (found ${extern_sites.len()})")
-    }
-    if !manifest.has_ffi {
-        violations.push("FFI block missing required c/dl_loader.c shim")
-        return
-    }
-    let bad_c: Vec<str> = []
-    for src_file in manifest.ffi_c_sources {
-        if src_file != "c/dl_loader.c" {
-            bad_c.push(src_file.clone())
-        }
-    }
-    if !bad_c.is_empty() {
-        let bad = std.text.join(bad_c, ", ")
-        violations.push("FFI c_sources outside c/dl_loader.c: $bad")
-    }
-    if manifest.ffi_c_sources.len() != 1u64 {
-        violations.push("FFI c_sources must be exactly c/dl_loader.c")
-    }
+priv fn forbid_externs(es: Vec<str>, mut vs: Vec<str>) {
+    if !es.is_empty() { vs.push("forbidden `extern` usage (${es.len()}): ${std.text.join(es, ", ")}") }
 }
 
-priv fn check_aot_driver_policy(
-    manifest: ParsedManifest,
-    extern_sites: Vec<str>,
-    mut violations: Vec<str>,
-) {
-    let allowed: Vec<str> = [".Env", ".Fs", ".Process", ".Scheduler"]
-    if !same_cap_set(manifest.caps, allowed) {
-        let got = format_caps_list(manifest.caps)
-        let exp = format_caps_list(allowed)
-        violations.push("runtime caps mismatch: expected $exp, found $got")
-    }
-    if !extern_sites.is_empty() {
-        let sites = std.text.join(extern_sites, ", ")
-        violations.push("forbidden `extern` usage (${extern_sites.len()}): $sites")
-    }
-    if manifest.has_ffi {
-        violations.push("pkg/js_blood_aot must not declare an `ffi` block (isolated in pkg/js_aot_dl)")
-    }
+priv fn check_dl_loader_policy(m: ParsedManifest, es: Vec<str>, mut vs: Vec<str>) {
+    require_empty_caps(m, "js_aot_dl", mut vs)
+    let bad_e: Vec<str> = []; for s in es { if !s.starts_with("loader.blood:") { bad_e.push(s.clone()) } }
+    if !bad_e.is_empty() { vs.push("`extern` outside explicit dl_loader boundary (loader.blood): ${std.text.join(bad_e, ", ")}") }
+    if es.len() > 1u64 { vs.push("expected at most 1 `extern` boundary in loader.blood (found ${es.len()})") }
+    if !m.has_ffi { vs.push("FFI block missing required c/dl_loader.c shim"); return }
+    let bad_c: Vec<str> = []; for sf in m.ffi_c_sources { if sf != "c/dl_loader.c" { bad_c.push(sf.clone()) } }
+    if !bad_c.is_empty() { vs.push("FFI c_sources outside c/dl_loader.c: ${std.text.join(bad_c, ", ")}") }
+    if m.ffi_c_sources.len() != 1u64 { vs.push("FFI c_sources must be exactly c/dl_loader.c") }
 }
 
-priv fn check_wasm32_export_policy(
-    manifest: ParsedManifest,
-    extern_sites: Vec<str>,
-    mut violations: Vec<str>,
-) {
-    if !manifest.has_caps || !manifest.caps.is_empty() {
-        let got = if manifest.has_caps { format_caps_list(manifest.caps) } else { "no caps declaration" }
-        violations.push("wasm32 export package must declare caps: [] (found $got)")
-    }
-    if !extern_sites.is_empty() {
-        let sites = std.text.join(extern_sites, ", ")
-        violations.push("forbidden `extern` usage (${extern_sites.len()}): $sites")
-    }
-    if !manifest.has_ffi || manifest.ffi_symbols.is_empty() {
-        violations.push("wasm32 export package must declare ffi.symbols for @export functions")
-    }
-    if !manifest.ffi_c_sources.is_empty() {
-        let bad = std.text.join(manifest.ffi_c_sources, ", ")
-        violations.push("wasm32 export package must not declare C sources: $bad")
-    }
-}
-
-/// Evaluate the workspace security & capability policy for a single package.
 pub fn evaluate_package_policy(
-    pkg_dir: str,
-    manifest: ParsedManifest,
-    files: u64,
-    loc: u64,
-    unsafe_sites: Vec<str>,
-    extern_sites: Vec<str>,
+    pkg_dir: str, m: ParsedManifest, files: u64, loc: u64, unsafe_sites: Vec<str>, extern_sites: Vec<str>,
 ) -> PackageAuditResult {
-    let violations: Vec<str> = []
-    let note = ""
-
-    let unsafe_count = unsafe_sites.len()
-    let extern_count = extern_sites.len()
-
-    // 1. Universal zero-unsafe invariant across all packages
-    if unsafe_count > 0u64 {
-        let sites = std.text.join(unsafe_sites, ", ")
-        violations.push("forbidden `unsafe` usage ($unsafe_count): $sites")
-    }
-
-    // 2. Per-package capability & FFI boundary verification
-    if is_pure_library_pkg(pkg_dir) {
-        check_pure_pkg_policy(manifest, extern_sites, mut violations)
+    let vs: Vec<str> = []; let note = ""
+    if !unsafe_sites.is_empty() { vs.push("forbidden `unsafe` usage (${unsafe_sites.len()}): ${std.text.join(unsafe_sites, ", ")}") }
+    if pkg_dir == "pkg/web_js" || pkg_dir == "pkg/wasm" || pkg_dir == "pkg/wasm_js" || pkg_dir == "pkg/js_aot_core" {
+        require_empty_caps(m, "pure library", mut vs); forbid_externs(extern_sites, mut vs)
+        if m.has_ffi { vs.push("pure library must not declare an `ffi` block") }
     } else if pkg_dir == "pkg/js_aot_dl" {
-        check_dl_loader_policy(manifest, extern_sites, mut violations)
-        if violations.is_empty() {
-            note = "dl_loader only"
-        }
+        check_dl_loader_policy(m, extern_sites, mut vs); if vs.is_empty() { note = "dl_loader only" }
     } else if pkg_dir == "pkg/js_blood_aot" {
-        check_aot_driver_policy(manifest, extern_sites, mut violations)
-        if violations.is_empty() {
-            note = "zero FFI"
-        }
+        let allowed: Vec<str> = [".Env", ".Fs", ".Process", ".Scheduler"]
+        if !same_cap_set(m.caps, allowed) { vs.push("runtime caps mismatch: expected ${format_caps_list(allowed)}, found ${format_caps_list(m.caps)}") }
+        forbid_externs(extern_sites, mut vs)
+        if m.has_ffi { vs.push("pkg/js_blood_aot must not declare an `ffi` block (isolated in pkg/js_aot_dl)") }
+        if vs.is_empty() { note = "zero FFI" }
     } else if pkg_dir == "pkg/web_js_wasm32" {
-        check_wasm32_export_policy(manifest, extern_sites, mut violations)
-        if violations.is_empty() {
-            note = "wasm32 exports only"
-        }
+        require_empty_caps(m, "wasm32 export package", mut vs); forbid_externs(extern_sites, mut vs)
+        if !m.has_ffi || m.ffi_symbols.is_empty() { vs.push("wasm32 export package must declare ffi.symbols for @export functions") }
+        if !m.ffi_c_sources.is_empty() { vs.push("wasm32 export package must not declare C sources: ${std.text.join(m.ffi_c_sources, ", ")}") }
+        if vs.is_empty() { note = "wasm32 exports only" }
     } else {
-        if extern_count > 0u64 {
-            let sites = std.text.join(extern_sites, ", ")
-            violations.push("forbidden `extern` usage ($extern_count): $sites")
-        }
-        if manifest.has_ffi {
-            violations.push("unexpected `ffi` block in package")
-        }
+        forbid_externs(extern_sites, mut vs)
+        if m.has_ffi { vs.push("unexpected `ffi` block in package") }
     }
-
-    let pkg_name = if manifest.name.is_empty() { pkg_dir.clone() } else { manifest.name.clone() }
     PackageAuditResult {
-        pkg_dir: pkg_dir.clone()
-        name: pkg_name
-        files
-        loc
-        caps: manifest.caps.clone()
-        has_ffi: manifest.has_ffi
-        ffi_c_sources: manifest.ffi_c_sources.clone()
-        unsafe_count
-        extern_count
-        unsafe_sites: unsafe_sites.clone()
-        extern_sites: extern_sites.clone()
-        passed: violations.is_empty()
-        note
-        violations
+        pkg_dir: pkg_dir.clone(), name: if m.name.is_empty() { pkg_dir.clone() } else { m.name.clone() },
+        files, loc, caps: m.caps.clone(), has_ffi: m.has_ffi, ffi_c_sources: m.ffi_c_sources.clone(),
+        unsafe_count: unsafe_sites.len(), extern_count: extern_sites.len(),
+        unsafe_sites: unsafe_sites.clone(), extern_sites: extern_sites.clone(), passed: vs.is_empty(), note, violations: vs,
     }
 }
 
-priv fn collect_blood_files_recursive(
-    dir_abs: str,
-    rel_prefix: str,
-    mut out: Vec<(str, str)>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list(dir_abs)?
-    for ent in entries {
-        if ent.name.starts_with(".") {
-            continue
-        }
-        let child_abs = std.path.join(dir_abs, ent.name)
-        let child_rel = if rel_prefix.is_empty() {
-            ent.name.clone()
-        } else {
-            "$rel_prefix/${ent.name}"
-        }
-        if ent.kind == .Dir {
-            collect_blood_files_recursive(child_abs, child_rel, mut out)?
-        } else if ent.kind == .File && ent.name.ends_with(".blood") && child_rel != "package.blood" {
-            out.push((child_rel, child_abs))
-        }
+priv fn collect_blood_files_recursive(dir_abs: str, rel_pfx: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for ent in std.sys.Fs.list(dir_abs)? {
+        if ent.name.starts_with(".") { continue }
+        let ca = std.path.join(dir_abs, ent.name)
+        let cr = if rel_pfx.is_empty() { ent.name.clone() } else { "$rel_pfx/${ent.name}" }
+        if ent.kind == .Dir { collect_blood_files_recursive(ca, cr, mut out)? }
+        else if ent.kind == .File && ent.name.ends_with(".blood") && cr != "package.blood" { out.push((cr, ca)) }
     }
 }
 
-/// Audit a single package directory on disk.
 pub fn audit_package_dir(root: str, pkg_dir: str) -> Result<PackageAuditResult, str> needs { std.sys.Fs } {
-    let dir_abs = std.path.join(root, pkg_dir)
-    let manifest_path = std.path.join(dir_abs, "package.blood")
-    let manifest_text = read_text_lossy(manifest_path) ?? return .Err("failed to read $manifest_path")
-    let manifest = parse_package_manifest(manifest_text)
-
-    let blood_files: Vec<(str, str)> = []
-    if (try collect_blood_files_recursive(dir_abs, "", mut blood_files)).is_err() {
-        return .Err("audit-safety: failed to list sources under $dir_abs")
+    let dabs = std.path.join(root, pkg_dir); let mp = std.path.join(dabs, "package.blood")
+    let manifest = parse_package_manifest(read_text_lossy(mp) ?? return .Err("failed to read $mp"))
+    let files: Vec<(str, str)> = []
+    if (try collect_blood_files_recursive(dabs, "", mut files)).is_err() { return .Err("audit-safety: failed to list sources under $dabs") }
+    files.sort_by({ a, b => a.0.cmp(b.0) })
+    let loc: u64 = 0; let usites: Vec<str> = []; let esites: Vec<str> = []
+    for p in files {
+        let scan = scan_blood_source(read_text_lossy(p.1) ?? return .Err("audit-safety: failed to read ${p.1}"))
+        loc += scan.loc
+        for ln in scan.unsafe_lines { usites.push("${p.0}:$ln") }
+        for ln in scan.extern_lines { esites.push("${p.0}:$ln") }
     }
-    blood_files.sort_by({ a, b => a.0.cmp(b.0) })
-
-    let total_loc: u64 = 0
-    let unsafe_sites: Vec<str> = []
-    let extern_sites: Vec<str> = []
-
-    for pair in blood_files {
-        let rel = pair.0
-        let abs = pair.1
-        let src = read_text_lossy(abs) ?? return .Err("audit-safety: failed to read $abs")
-        let scan = scan_blood_source(src)
-        total_loc += scan.loc
-        for ln in scan.unsafe_lines {
-            unsafe_sites.push("$rel:$ln")
-        }
-        for ln in scan.extern_lines {
-            extern_sites.push("$rel:$ln")
-        }
-    }
-
-    .Ok(evaluate_package_policy(
-        pkg_dir,
-        manifest,
-        blood_files.len(),
-        total_loc,
-        unsafe_sites,
-        extern_sites,
-    ))
+    .Ok(evaluate_package_policy(pkg_dir, manifest, files.len(), loc, usites, esites))
 }
 
-/// Audit all `pkg/*` packages in a workspace root.
 pub fn audit_workspace(root: str) -> Result<AuditReport, str> needs { std.sys.Fs } {
-    let pkg_root = std.path.join(root, "pkg")
-    if !is_dir(pkg_root) {
-        return .Err("audit-safety: pkg/ directory not found in $root")
+    let proot = std.path.join(root, "pkg"); if !is_dir(proot) { return .Err("audit-safety: pkg/ directory not found in $root") }
+    let entries = (try std.sys.Fs.list(proot)).ok() ?? return .Err("audit-safety: failed to list $proot")
+    let pdirs: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir && !e.name.starts_with(".") && is_file(std.path.join(root, "pkg/${e.name}/package.blood")) { pdirs.push("pkg/${e.name}") }
     }
-    let entries = (try std.sys.Fs.list(pkg_root)).ok() ?? return .Err("audit-safety: failed to list $pkg_root")
-    let pkg_dirs: Vec<str> = []
-    for ent in entries {
-        if ent.kind != .Dir || ent.name.starts_with(".") {
-            continue
-        }
-        let pkg_dir = "pkg/${ent.name}"
-        if is_file(std.path.join(root, "$pkg_dir/package.blood")) {
-            pkg_dirs.push(pkg_dir)
-        }
+    pdirs.sort()
+    let res_list: Vec<PackageAuditResult> = []
+    let passed: u64 = 0; let failed: u64 = 0; let pure: u64 = 0; let files: u64 = 0; let loc: u64 = 0; let uns: u64 = 0; let ext: u64 = 0
+    for pd in pdirs {
+        let r = match audit_package_dir(root, pd) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if r.passed { passed += 1u64 } else { failed += 1u64 }
+        if r.caps.is_empty() && r.ffi_c_sources.is_empty() && r.extern_count == 0u64 { pure += 1u64 }
+        files += r.files; loc += r.loc; uns += r.unsafe_count; ext += r.extern_count; res_list.push(move r)
     }
-    pkg_dirs.sort()
-
-    let results: Vec<PackageAuditResult> = []
-    let passed_count: u64 = 0
-    let failed_count: u64 = 0
-    let pure_count: u64 = 0
-    let total_files: u64 = 0
-    let total_loc: u64 = 0
-    let total_unsafe: u64 = 0
-    let total_extern: u64 = 0
-
-    for pkg_dir in pkg_dirs {
-        let res = match audit_package_dir(root, pkg_dir) {
-            .Ok(r) => r
-            .Err(e) => return .Err(e)
-        }
-        if res.passed {
-            passed_count += 1u64
-        } else {
-            failed_count += 1u64
-        }
-        if res.caps.is_empty() && res.ffi_c_sources.is_empty() && res.extern_count == 0u64 {
-            pure_count += 1u64
-        }
-        total_files += res.files
-        total_loc += res.loc
-        total_unsafe += res.unsafe_count
-        total_extern += res.extern_count
-        results.push(move res)
-    }
-
-    .Ok(AuditReport {
-        ok: failed_count == 0u64 && !results.is_empty()
-        total_packages: results.len()
-        passed_packages: passed_count
-        failed_packages: failed_count
-        pure_packages: pure_count
-        total_files
-        total_loc
-        total_unsafe
-        total_extern
-        packages: results
-    })
+    .Ok(AuditReport { ok: failed == 0u64 && !res_list.is_empty(), total_packages: res_list.len(), passed_packages: passed, failed_packages: failed, pure_packages: pure, total_files: files, total_loc: loc, total_unsafe: uns, total_extern: ext, packages: res_list })
 }
 
-/// Render the crisp per-package capability & safety matrix for terminal output.
+priv fn push_audit_row(mut out: std.bytes.Bytes, c: [str; 7]) {
+    out.push_str("${pad_right(c[0], 20u64)} ${pad_left(c[1], 5u64)} ${pad_left(c[2], 9u64)}  ${pad_right(c[3], 26u64)} ${pad_left(c[4], 6u64)} ${pad_left(c[5], 6u64)}  ${c[6]}\n")
+}
+
 pub fn format_audit_table(report: AuditReport) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
-    let rule = "===================================================================================================="
-    let dash = "----------------------------------------------------------------------------------------------------"
-    out.push_str(rule)
-    out.push_str("\nblood-js Workspace Safety & Capability Audit (")
-    out.push_u64(report.total_packages)
-    out.push_str(" packages)\n")
-    out.push_str(rule)
-    out.push_str("\n")
-
-    out.push_str(pad_right("Package", 20u64))
-    out.push_str(" ")
-    out.push_str(pad_left("Files", 5u64))
-    out.push_str(" ")
-    out.push_str(pad_left("LoC", 9u64))
-    out.push_str("  ")
-    out.push_str(pad_right("Runtime Caps", 26u64))
-    out.push_str(" ")
-    out.push_str(pad_left("Unsafe", 6u64))
-    out.push_str(" ")
-    out.push_str(pad_left("Extern", 6u64))
-    out.push_str("  Status\n")
+    let rule = "====================================================================================================\n"
+    let dash = "----------------------------------------------------------------------------------------------------\n"
+    out.push_str("${rule}blood-js Workspace Safety & Capability Audit (${report.total_packages} packages)\n$rule")
+    push_audit_row(mut out, ["Package", "Files", "LoC", "Runtime Caps", "Unsafe", "Extern", "Status"])
     out.push_str(dash)
-    out.push_str("\n")
-
     for p in report.packages {
-        let caps_str = format_caps_list(p.caps)
-        let status_str = if p.passed {
-            if p.note.is_empty() { "PASS" } else { "PASS (${p.note})" }
-        } else {
-            "FAIL"
-        }
-        out.push_str(pad_right(p.pkg_dir, 20u64))
-        out.push_str(" ")
-        out.push_str(pad_left("${p.files}", 5u64))
-        out.push_str(" ")
-        out.push_str(pad_left(format_u64_commas(p.loc), 9u64))
-        out.push_str("  ")
-        out.push_str(pad_right(caps_str, 26u64))
-        out.push_str(" ")
-        out.push_str(pad_left("${p.unsafe_count}", 6u64))
-        out.push_str(" ")
-        out.push_str(pad_left("${p.extern_count}", 6u64))
-        out.push_str("  ")
-        out.push_str(status_str)
-        out.push_str("\n")
+        let st = if p.passed { if p.note.is_empty() { "PASS" } else { "PASS (${p.note})" } } else { "FAIL" }
+        push_audit_row(mut out, [p.pkg_dir.clone(), "${p.files}", format_u64_commas(p.loc), format_caps_list(p.caps), "${p.unsafe_count}", "${p.extern_count}", st])
     }
-
     out.push_str(dash)
-    out.push_str("\n")
-    let summary_caps = "${report.pure_packages}/${report.total_packages} pure (caps: [])"
-    let overall_status = if report.ok {
-        "PASS (${report.passed_packages}/${report.total_packages})"
-    } else {
-        "FAIL (${report.failed_packages} failed)"
-    }
-    out.push_str(pad_right("TOTAL", 20u64))
-    out.push_str(" ")
-    out.push_str(pad_left("${report.total_files}", 5u64))
-    out.push_str(" ")
-    out.push_str(pad_left(format_u64_commas(report.total_loc), 9u64))
-    out.push_str("  ")
-    out.push_str(pad_right(summary_caps, 26u64))
-    out.push_str(" ")
-    out.push_str(pad_left("${report.total_unsafe}", 6u64))
-    out.push_str(" ")
-    out.push_str(pad_left("${report.total_extern}", 6u64))
-    out.push_str("  ")
-    out.push_str(overall_status)
-    out.push_str("\n")
+    push_audit_row(mut out, ["TOTAL", "${report.total_files}", format_u64_commas(report.total_loc), "${report.pure_packages}/${report.total_packages} pure (caps: [])", "${report.total_unsafe}", "${report.total_extern}", if report.ok { "PASS (${report.passed_packages}/${report.total_packages})" } else { "FAIL (${report.failed_packages} failed)" }])
     out.push_str(rule)
-    out.push_str("\n")
-
     if !report.ok {
         out.push_str("\nViolations:\n")
-        for p in report.packages {
-            if !p.passed {
-                for v in p.violations {
-                    out.push_str("  [FAIL] ")
-                    out.push_str(p.pkg_dir)
-                    out.push_str(": ")
-                    out.push_str(v)
-                    out.push_str("\n")
-                }
-            }
-        }
+        for p in report.packages { if !p.passed { for v in p.violations { out.push_str("  [FAIL] ${p.pkg_dir}: $v\n") } } }
     }
-
     out.into_str_lossy()
 }
 
-/// Serialize an `AuditReport` into pretty-printed JSON for CI artifacts.
-pub fn audit_report_to_json(report: AuditReport) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", report.ok)
-    w.field_u64("total_packages", report.total_packages)
-    w.field_u64("passed_packages", report.passed_packages)
-    w.field_u64("failed_packages", report.failed_packages)
-    w.field_u64("pure_packages", report.pure_packages)
-    w.field_u64("total_files", report.total_files)
-    w.field_u64("total_loc", report.total_loc)
-    w.field_u64("total_unsafe", report.total_unsafe)
-    w.field_u64("total_extern", report.total_extern)
-
-    w.key("packages")
-    w.begin_array()
-    for p in report.packages {
-        w.begin_object()
-        w.field_str("package", p.pkg_dir)
-        w.field_str("name", p.name)
-        w.field_u64("files", p.files)
-        w.field_u64("loc", p.loc)
-        w.key("caps")
-        w.begin_array()
-        for c in p.caps {
-            w.str(c)
-        }
-        w.end_array()
-        w.field_bool("has_ffi", p.has_ffi)
-        w.key("ffi_c_sources")
-        w.begin_array()
-        for s in p.ffi_c_sources {
-            w.str(s)
-        }
-        w.end_array()
-        w.field_u64("unsafe_count", p.unsafe_count)
-        w.field_u64("extern_count", p.extern_count)
-        w.key("unsafe_sites")
-        w.begin_array()
-        for site in p.unsafe_sites {
-            w.str(site)
-        }
-        w.end_array()
-        w.key("extern_sites")
-        w.begin_array()
-        for site in p.extern_sites {
-            w.str(site)
-        }
-        w.end_array()
-        w.field_str("status", if p.passed { "PASS" } else { "FAIL" })
-        if !p.note.is_empty() {
-            w.field_str("note", p.note)
-        }
-        w.key("violations")
-        w.begin_array()
-        for v in p.violations {
-            w.str(v)
-        }
-        w.end_array()
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-
-    let compact = w.finish()
-    (try std.json.format_pretty(compact)).ok() ?? compact
+priv fn write_json_str_arr(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key); w.begin_array(); for s in items { w.str(s) }; w.end_array()
 }
 
-priv fn cmd_audit_safety(
-    root: str,
-    args: Vec<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let cfg = match parse_audit_args(args) {
-        .Ok(c) => c
-        .Err(e) => {
-            write_err(e)
-            return 2u8
-        }
+pub fn audit_report_to_json(report: AuditReport) -> str {
+    let w = std.json.Writer.new(); w.begin_object()
+    w.field_bool("ok", report.ok); w.field_u64("total_packages", report.total_packages)
+    w.field_u64("passed_packages", report.passed_packages); w.field_u64("failed_packages", report.failed_packages)
+    w.field_u64("pure_packages", report.pure_packages); w.field_u64("total_files", report.total_files)
+    w.field_u64("total_loc", report.total_loc); w.field_u64("total_unsafe", report.total_unsafe); w.field_u64("total_extern", report.total_extern)
+    w.key("packages"); w.begin_array()
+    for p in report.packages {
+        w.begin_object(); w.field_str("package", p.pkg_dir); w.field_str("name", p.name)
+        w.field_u64("files", p.files); w.field_u64("loc", p.loc)
+        write_json_str_arr(mut w, "caps", p.caps); w.field_bool("has_ffi", p.has_ffi)
+        write_json_str_arr(mut w, "ffi_c_sources", p.ffi_c_sources)
+        w.field_u64("unsafe_count", p.unsafe_count); w.field_u64("extern_count", p.extern_count)
+        write_json_str_arr(mut w, "unsafe_sites", p.unsafe_sites); write_json_str_arr(mut w, "extern_sites", p.extern_sites)
+        w.field_str("status", if p.passed { "PASS" } else { "FAIL" })
+        if !p.note.is_empty() { w.field_str("note", p.note) }
+        write_json_str_arr(mut w, "violations", p.violations); w.end_object()
     }
-    if cfg.help {
-        write_out("${audit_usage_text()}\n")
-        return 0u8
-    }
+    w.end_array(); w.end_object()
+    let compact = w.finish(); (try std.json.format_pretty(compact)).ok() ?? compact
+}
 
-    let report = match audit_workspace(root) {
-        .Ok(r) => r
-        .Err(e) => {
-            write_err(e)
-            return 1u8
-        }
-    }
-
+priv fn cmd_audit_safety(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = match parse_audit_args(args) { .Ok(c) => c, .Err(e) => { write_err(e); return 2u8 } }
+    if cfg.help { write_out("${audit_usage_text()}\n"); return 0u8 }
+    let report = match audit_workspace(root) { .Ok(r) => r, .Err(e) => { write_err(e); return 1u8 } }
     write_out(format_audit_table(report))
-
     if !cfg.json_out.is_empty() {
-        let json_str = audit_report_to_json(report)
-        let out_path = if cfg.json_out.starts_with("/") {
-            cfg.json_out.clone()
-        } else {
-            std.path.join(root, cfg.json_out)
+        let out_path = if cfg.json_out.starts_with("/") { cfg.json_out.clone() } else { std.path.join(root, cfg.json_out) }
+        if (try std.path.parent(out_path)).ok() is .Some(parent) && !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => { write_err("audit-safety: failed to create parent directory $parent"); return 1u8 } }
         }
-        if (try std.path.parent(out_path)).ok() is .Some(parent) {
-            if !parent.is_empty() {
-                try { std.sys.Fs.make_dir_all(parent)? } catch {
-                    std.sys.IoError { .. } => {
-                        write_err("audit-safety: failed to create parent directory $parent")
-                        return 1u8
-                    }
-                }
-            }
-        }
-        try { std.sys.write_text(out_path, "$json_str\n")? } catch {
-            std.sys.IoError { .. } => {
-                write_err("audit-safety: failed to write JSON report to $out_path")
-                return 1u8
-            }
-        }
+        try { std.sys.write_text(out_path, "${audit_report_to_json(report)}\n")? } catch { std.sys.IoError { .. } => { write_err("audit-safety: failed to write JSON report to $out_path"); return 1u8 } }
         write_out("[audit-safety] wrote JSON report -> $out_path\n")
     }
-
     if report.ok { 0u8 } else { 1u8 }
 }
