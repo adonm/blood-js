@@ -1,251 +1,98 @@
 namespace wasm_js
 
-// =========================================================================
-// Pure-Blood (`caps: []`, zero `unsafe`) W3C WebAssembly <-> JS Bridge
-// Connects `web_js.WasmBridge` to `wasm` (`decode`, `validate`, `exec`, `js_host`).
-// =========================================================================
-
 @derive(Copy)
-priv enum CallbackTarget {
-    Js(web_js.Value)
-    Wasm(u32, u32)
-}
+priv enum CallbackTarget { Js(web_js.Value), Wasm(u32, u32) }
 
 priv struct HostCallbackEntry {
-    pub target: CallbackTarget
-    pub params: Vec<wasm.ValType>
-    pub results: Vec<wasm.ValType>
+    pub target: CallbackTarget, pub params: Vec<wasm.ValType>, pub results: Vec<wasm.ValType>,
 }
 
-/// Portable representation of a `wasm.HostFunc` entry stored inside `WasmRuntime`.
-/// (`wasm.HostFuncKind.Callback(fn(...))` is non-`Portable`, whereas `wasm_js`
-/// dispatches all host imports through `HostFuncKind.Dispatch(host_id)`.)
-priv struct StoredHostFunc {
-    pub ty: wasm.FuncType
-    pub host_id: u32
-}
+priv struct StoredHostFunc { pub ty: wasm.FuncType, pub host_id: u32 }
 
-/// Portable mirror of `wasm.Store` so `WasmRuntime` satisfies `std.Portable`
-/// for `std.sync.Mutex<WasmRuntime>` with O(1) zero-copy vec moves into/out of `wasm.Store`.
 priv struct PortableStore {
-    pub memories: Vec<wasm.Memory>
-    pub tables: Vec<wasm.Table>
-    pub globals: Vec<wasm.Global>
-    pub host_funcs: Vec<StoredHostFunc>
-    pub host_log: Vec<i64>
-    pub max_call_depth: u32
-    pub fuel: u64
-    pub fuel_enabled: bool
-    pub stack: Vec<u64>
-    pub vstack: Vec<wasm.V128>
+    pub memories: Vec<wasm.Memory>, pub tables: Vec<wasm.Table>, pub globals: Vec<wasm.Global>,
+    pub host_funcs: Vec<StoredHostFunc>, pub host_log: Vec<i64>,
+    pub max_call_depth: u32, pub fuel: u64, pub fuel_enabled: bool,
+    pub stack: Vec<u64>, pub vstack: Vec<wasm.V128>,
+}
+
+priv fn to_stored_hfs(hfs: [wasm.HostFunc]) -> Vec<StoredHostFunc> {
+    let out: Vec<StoredHostFunc> = Vec.with_capacity(hfs.len())
+    for hf in hfs {
+        let hid: u32 = match hf.kind { .Dispatch(id) => id, .Callback(_) => 0u32 }
+        out.push(StoredHostFunc { ty: hf.ty.clone(), host_id: hid })
+    }
+    out
+}
+
+priv fn drain_wasm_store(mut s: wasm.Store) -> PortableStore {
+    let hfs = to_stored_hfs(s.host_funcs); s.host_funcs.clear()
+    PortableStore {
+        memories: std.mem.replace(mut s.memories, []), tables: std.mem.replace(mut s.tables, []),
+        globals: std.mem.replace(mut s.globals, []), host_funcs: move hfs,
+        host_log: std.mem.replace(mut s.host_log, []), max_call_depth: s.max_call_depth,
+        fuel: s.fuel, fuel_enabled: s.fuel_enabled,
+        stack: std.mem.replace(mut s.stack, []), vstack: std.mem.replace(mut s.vstack, []),
+    }
 }
 
 priv fn PortableStore.new() -> PortableStore {
     let s = wasm.Store.new()
-    let wasm.Store {
-        memories,
-        tables,
-        globals,
-        host_funcs: _,
-        host_log,
-        max_call_depth,
-        fuel,
-        fuel_enabled,
-        stack,
-        vstack,
-    } = move s
-    PortableStore {
-        memories: move memories,
-        tables: move tables,
-        globals: move globals,
-        host_funcs: [],
-        host_log: move host_log,
-        max_call_depth,
-        fuel,
-        fuel_enabled,
-        stack: move stack,
-        vstack: move vstack,
-    }
-}
-
-priv fn drain_wasm_store(mut s: wasm.Store) -> PortableStore {
-    let memories = std.mem.replace(mut s.memories, [])
-    let tables = std.mem.replace(mut s.tables, [])
-    let globals = std.mem.replace(mut s.globals, [])
-    let host_log = std.mem.replace(mut s.host_log, [])
-    let stack = std.mem.replace(mut s.stack, [])
-    let vstack = std.mem.replace(mut s.vstack, [])
-    let host_funcs: Vec<StoredHostFunc> = Vec.with_capacity(s.host_funcs.len())
-    for hf in s.host_funcs {
-        let hid: u32 = match hf.kind {
-            .Dispatch(id) => id
-            .Callback(_) => 0u32
-        }
-        host_funcs.push(StoredHostFunc {
-            ty: hf.ty.clone(),
-            host_id: hid,
-        })
-    }
-    s.host_funcs.clear()
-    PortableStore {
-        memories: move memories,
-        tables: move tables,
-        globals: move globals,
-        host_funcs: move host_funcs,
-        host_log: move host_log,
-        max_call_depth: s.max_call_depth,
-        fuel: s.fuel,
-        fuel_enabled: s.fuel_enabled,
-        stack: move stack,
-        vstack: move vstack,
-    }
+    drain_wasm_store(mut s)
 }
 
 priv fn take_wasm_store(mut ps: PortableStore) -> wasm.Store {
-    let memories = std.mem.replace(mut ps.memories, [])
-    let tables = std.mem.replace(mut ps.tables, [])
-    let globals = std.mem.replace(mut ps.globals, [])
-    let host_log = std.mem.replace(mut ps.host_log, [])
-    let stack = std.mem.replace(mut ps.stack, [])
-    let vstack = std.mem.replace(mut ps.vstack, [])
-    let host_funcs: Vec<wasm.HostFunc> = Vec.with_capacity(ps.host_funcs.len())
-    for hf in ps.host_funcs {
-        host_funcs.push(wasm.HostFunc {
-            ty: hf.ty.clone(),
-            kind: .Dispatch(hf.host_id),
-        })
-    }
+    let hfs: Vec<wasm.HostFunc> = Vec.with_capacity(ps.host_funcs.len())
+    for hf in ps.host_funcs { hfs.push(wasm.HostFunc { ty: hf.ty.clone(), kind: .Dispatch(hf.host_id) }) }
     wasm.Store {
-        memories: move memories,
-        tables: move tables,
-        globals: move globals,
-        host_funcs: move host_funcs,
-        host_log: move host_log,
-        max_call_depth: ps.max_call_depth,
-        fuel: ps.fuel,
-        fuel_enabled: ps.fuel_enabled,
-        stack: move stack,
-        vstack: move vstack,
+        memories: std.mem.replace(mut ps.memories, []), tables: std.mem.replace(mut ps.tables, []),
+        globals: std.mem.replace(mut ps.globals, []), host_funcs: move hfs,
+        host_log: std.mem.replace(mut ps.host_log, []), max_call_depth: ps.max_call_depth,
+        fuel: ps.fuel, fuel_enabled: ps.fuel_enabled,
+        stack: std.mem.replace(mut ps.stack, []), vstack: std.mem.replace(mut ps.vstack, []),
     }
 }
 
 priv fn put_wasm_store(mut ps: PortableStore, move s: wasm.Store) {
-    let wasm.Store {
-        memories,
-        tables,
-        globals,
-        host_funcs,
-        host_log,
-        max_call_depth,
-        fuel,
-        fuel_enabled,
-        stack,
-        vstack,
-    } = move s
-    ps.memories = move memories
-    ps.tables = move tables
-    ps.globals = move globals
-    ps.host_log = move host_log
-    ps.max_call_depth = max_call_depth
-    ps.fuel = fuel
-    ps.fuel_enabled = fuel_enabled
-    ps.stack = move stack
-    ps.vstack = move vstack
-    ps.host_funcs.clear()
-    for hf in host_funcs {
-        let hid: u32 = match hf.kind {
-            .Dispatch(id) => id
-            .Callback(_) => 0u32
-        }
-        ps.host_funcs.push(StoredHostFunc {
-            ty: hf.ty.clone(),
-            host_id: hid,
-        })
-    }
+    let drained = drain_wasm_store(mut s)
+    ps = move drained
 }
 
 priv const MAX_REENTRANT_DEPTH: u32 = 16u32
 
 priv struct StoredModule {
-    pub bytes: Vec<u8>
-    pub customs: Vec<wasm.CustomSection>
-    pub func_sigs: Vec<wasm.FuncType>
+    pub bytes: Vec<u8>, pub customs: Vec<wasm.CustomSection>, pub func_sigs: Vec<wasm.FuncType>,
 }
 
 priv struct InstanceRecipe {
-    pub mod_id: u32
-    pub func_targets: Vec<wasm.FuncTarget>
-    pub table_addrs: Vec<u32>
-    pub mem_addrs: Vec<u32>
-    pub global_addrs: Vec<u32>
-    pub dropped_elems: Vec<bool>
-    pub dropped_datas: Vec<bool>
+    pub mod_id: u32, pub func_targets: Vec<wasm.FuncTarget>,
+    pub table_addrs: Vec<u32>, pub mem_addrs: Vec<u32>, pub global_addrs: Vec<u32>,
+    pub dropped_elems: Vec<bool>, pub dropped_datas: Vec<bool>,
 }
 
 priv fn capture_instance_recipe(mod_id: u32, inst: wasm.Instance) -> InstanceRecipe {
-    let func_targets: Vec<wasm.FuncTarget> = Vec.with_capacity(inst.func_targets.len())
-    for ft in inst.func_targets { func_targets.push(ft) }
-    let table_addrs: Vec<u32> = Vec.with_capacity(inst.table_addrs.len())
-    for a in inst.table_addrs { table_addrs.push(a) }
-    let mem_addrs: Vec<u32> = Vec.with_capacity(inst.mem_addrs.len())
-    for a in inst.mem_addrs { mem_addrs.push(a) }
-    let global_addrs: Vec<u32> = Vec.with_capacity(inst.global_addrs.len())
-    for a in inst.global_addrs { global_addrs.push(a) }
-    let dropped_elems: Vec<bool> = Vec.with_capacity(inst.dropped_elems.len())
-    for b in inst.dropped_elems { dropped_elems.push(b) }
-    let dropped_datas: Vec<bool> = Vec.with_capacity(inst.dropped_datas.len())
-    for b in inst.dropped_datas { dropped_datas.push(b) }
     InstanceRecipe {
-        mod_id,
-        func_targets: move func_targets,
-        table_addrs: move table_addrs,
-        mem_addrs: move mem_addrs,
-        global_addrs: move global_addrs,
-        dropped_elems: move dropped_elems,
-        dropped_datas: move dropped_datas,
+        mod_id, func_targets: inst.func_targets.clone(), table_addrs: inst.table_addrs.clone(),
+        mem_addrs: inst.mem_addrs.clone(), global_addrs: inst.global_addrs.clone(),
+        dropped_elems: inst.dropped_elems.clone(), dropped_datas: inst.dropped_datas.clone(),
     }
 }
 
 priv fn reconstruct_instance(recipe: InstanceRecipe, bytes: [u8]) -> Result<wasm.Instance, web_js.WasmBridgeError> {
-    let cm = match try wasm.compile(bytes) {
-        .Ok(c) => c
-        .Err(e) => return .Err(map_wasm_err(e))
-    }
+    let cm = match try wasm.compile(bytes) { .Ok(c) => c, .Err(e) => return .Err(map_wasm_err(e)) }
     let export_map: Map<str, (wasm.ExportKind, u32)> = Map.new()
-    for e in cm.exports {
-        export_map.insert(e.name.clone(), (e.kind, e.idx))
-    }
-    let func_targets: Vec<wasm.FuncTarget> = Vec.with_capacity(recipe.func_targets.len())
-    for ft in recipe.func_targets { func_targets.push(ft) }
-    let table_addrs: Vec<u32> = Vec.with_capacity(recipe.table_addrs.len())
-    for a in recipe.table_addrs { table_addrs.push(a) }
-    let mem_addrs: Vec<u32> = Vec.with_capacity(recipe.mem_addrs.len())
-    for a in recipe.mem_addrs { mem_addrs.push(a) }
-    let global_addrs: Vec<u32> = Vec.with_capacity(recipe.global_addrs.len())
-    for a in recipe.global_addrs { global_addrs.push(a) }
-    let dropped_elems: Vec<bool> = Vec.with_capacity(recipe.dropped_elems.len())
-    for b in recipe.dropped_elems { dropped_elems.push(b) }
-    let dropped_datas: Vec<bool> = Vec.with_capacity(recipe.dropped_datas.len())
-    for b in recipe.dropped_datas { dropped_datas.push(b) }
+    for e in cm.exports { export_map.insert(e.name.clone(), (e.kind, e.idx)) }
     .Ok(wasm.Instance {
-        module: move cm,
-        func_targets: move func_targets,
-        table_addrs: move table_addrs,
-        mem_addrs: move mem_addrs,
-        global_addrs: move global_addrs,
-        dropped_elems: move dropped_elems,
-        dropped_datas: move dropped_datas,
-        export_map: move export_map,
+        module: move cm, func_targets: recipe.func_targets.clone(),
+        table_addrs: recipe.table_addrs.clone(), mem_addrs: recipe.mem_addrs.clone(),
+        global_addrs: recipe.global_addrs.clone(), dropped_elems: recipe.dropped_elems.clone(),
+        dropped_datas: recipe.dropped_datas.clone(), export_map: move export_map,
     })
 }
 
 priv fn merge_dropped_flags(mut dst: Vec<bool>, src: [bool]) {
     let n = if dst.len() < src.len() { dst.len() } else { src.len() }
-    for i in 0..n {
-        if src[i] {
-            dst[i] = true
-        }
-    }
+    for i in 0..n { if src[i] { dst[i] = true } }
 }
 
 priv fn build_stored_module(bytes: [u8], move cm: wasm.CompiledModule) -> StoredModule {
@@ -253,408 +100,204 @@ priv fn build_stored_module(bytes: [u8], move cm: wasm.CompiledModule) -> Stored
     for b in bytes { saved_bytes.push(b) }
     let func_sigs: Vec<wasm.FuncType> = Vec.with_capacity(cm.func_types.len())
     for tidx in cm.func_types {
-        let ti = tidx.to_u64()
-        if ti < cm.types.len() {
-            func_sigs.push(cm.types[ti].clone())
-        }
+        if tidx.to_u64() < cm.types.len() { func_sigs.push(cm.types[tidx.to_u64()].clone()) }
     }
     let customs = std.mem.replace(mut cm.customs, [])
-    StoredModule {
-        bytes: move saved_bytes,
-        customs: move customs,
-        func_sigs: move func_sigs,
-    }
+    StoredModule { bytes: move saved_bytes, customs: move customs, func_sigs: move func_sigs }
 }
 
-/// Canonical ownership state for each Wasm linear memory's backing `Vec<u8>`.
-///
-/// Invariant:
-/// - While control is in JS (idle or inside a JS host callback), every memory is
-///   either `.Store` (never exposed via `.buffer`; `store.memories[i].data` owns
-///   the `Vec<u8>`) or `.Js(bid, byte_len)` (`vm.heap.array_buffers[bid].bytes`
-///   owns the `Vec<u8>` and `store.memories[i].data` is empty).
-/// - While control is in Wasm (`instantiate` / `call_export`), every JS-owned
-///   memory is moved into `store.memories[i].data` in O(1) via `std.mem.replace`
-///   and marked `.LentToStore(bid, orig_byte_len)`. It is always returned in O(1)
-///   on normal exit, trap/exception, or before invoking any Wasm -> JS callback.
 @derive(Copy, Eq)
-priv enum MemoryOwner {
-    Store
-    Js(web_js.BufferId, u64)
-    LentToStore(web_js.BufferId, u64)
-}
-
-priv enum LendBufferPrep {
-    AlreadyJs(web_js.BufferId, u64)
-    FromStore(Vec<u8>)
-}
-
-priv enum GrowJsOutcome {
-    Grown(u32, Vec<u8>)
-    Failed(Vec<u8>, web_js.WasmBridgeError)
-}
+priv enum MemoryOwner { Store, Js(web_js.BufferId, u64), LentToStore(web_js.BufferId, u64) }
+priv enum LendBufferPrep { AlreadyJs(web_js.BufferId, u64), FromStore(Vec<u8>) }
+priv enum GrowJsOutcome { Grown(u32, Vec<u8>), Failed(Vec<u8>, web_js.WasmBridgeError) }
 
 /// Live WebAssembly runtime state owned per JS VM / session.
 pub struct WasmRuntime {
-    priv store: PortableStore
-    priv mem_owners: Vec<MemoryOwner>
-    priv modules: Vec<StoredModule>
-    priv instances: Vec<Option<wasm.Instance>>
-    priv instance_recipes: Vec<InstanceRecipe>
-    priv host_callbacks: Vec<HostCallbackEntry>
-    priv call_depth: u32
+    priv store: PortableStore, priv mem_owners: Vec<MemoryOwner>, priv modules: Vec<StoredModule>,
+    priv instances: Vec<Option<wasm.Instance>>, priv instance_recipes: Vec<InstanceRecipe>,
+    priv host_callbacks: Vec<HostCallbackEntry>, priv call_depth: u32,
 }
 
 pub fn WasmRuntime.new() -> WasmRuntime {
     WasmRuntime {
-        store: PortableStore.new(),
-        mem_owners: [],
-        modules: [],
-        instances: [],
-        instance_recipes: [],
-        host_callbacks: [],
-        call_depth: 0u32,
+        store: PortableStore.new(), mem_owners: [], modules: [], instances: [],
+        instance_recipes: [], host_callbacks: [], call_depth: 0u32,
     }
 }
-
-// -------------------------------------------------------------------------
-// Value & Error Conversions
-// -------------------------------------------------------------------------
 
 priv fn to_wasm_valtype(t: web_js.WasmValType) -> wasm.ValType {
-    match t {
-        .I32 => .I32
-        .I64 => .I64
-        .F32 => .F32
-        .F64 => .F64
-        .FuncRef => .FuncRef
-        .ExternRef => .ExternRef
-    }
+    match t { .I32 => .I32, .I64 => .I64, .F32 => .F32, .F64 => .F64, .FuncRef => .FuncRef, .ExternRef => .ExternRef }
 }
-
 priv fn from_wasm_valtype(t: wasm.ValType) -> web_js.WasmValType {
-    match t {
-        .I32 => .I32
-        .I64 => .I64
-        .F32 => .F32
-        .F64 => .F64
-        .FuncRef => .FuncRef
-        .ExternRef => .ExternRef
-        .V128 => .I32
-    }
+    match t { .I32 | .V128 => .I32, .I64 => .I64, .F32 => .F32, .F64 => .F64, .FuncRef => .FuncRef, .ExternRef => .ExternRef }
 }
-
 priv fn to_wasm_val(v: web_js.WasmVal) -> wasm.Val {
-    match v {
-        .I32(x) => .I32(x)
-        .I64(x) => .I64(x)
-        .F32(x) => .F32(x)
-        .F64(x) => .F64(x)
-        .FuncRef(opt) => .FuncRef(opt)
-        .ExternRef(opt) => .ExternRef(opt)
-    }
+    match v { .I32(x) => .I32(x), .I64(x) => .I64(x), .F32(x) => .F32(x), .F64(x) => .F64(x), .FuncRef(o) => .FuncRef(o), .ExternRef(o) => .ExternRef(o) }
 }
-
 priv fn from_wasm_val(v: wasm.Val) -> web_js.WasmVal {
-    match v {
-        .I32(x) => .I32(x)
-        .I64(x) => .I64(x)
-        .F32(x) => .F32(x)
-        .F64(x) => .F64(x)
-        .FuncRef(opt) => .FuncRef(opt)
-        .ExternRef(opt) => .ExternRef(opt)
-        .V128(_) => .I32(0i32)
-    }
+    match v { .I32(x) => .I32(x), .I64(x) => .I64(x), .F32(x) => .F32(x), .F64(x) => .F64(x), .FuncRef(o) => .FuncRef(o), .ExternRef(o) => .ExternRef(o), .V128(_) => .I32(0i32) }
 }
-
 priv fn from_wasm_export_kind(k: wasm.ExportKind) -> web_js.WasmExternKind {
-    match k {
-        .Func => .Function
-        .Table => .Table
-        .Mem => .Memory
-        .Global => .Global
-    }
+    match k { .Func => .Function, .Table => .Table, .Mem => .Memory, .Global => .Global }
 }
-
 priv fn map_wasm_err(err: wasm.Error) -> web_js.WasmBridgeError {
-    match err {
-        .Decode(m) => .CompileError(m.clone())
-        .Validate(m) => .CompileError(m.clone())
-        .Link(m) => .LinkError(m.clone())
-        .Trap(m) => .RuntimeError(m.clone())
-        .Host(m) => .RuntimeError(m.clone())
-    }
+    match err { .Decode(m) | .Validate(m) => .CompileError(m.clone()), .Link(m) => .LinkError(m.clone()), .Trap(m) | .Host(m) => .RuntimeError(m.clone()) }
 }
-
 priv fn map_wasm_range_err(err: wasm.Error) -> web_js.WasmBridgeError {
-    match err {
-        .Decode(m) => .CompileError(m.clone())
-        .Validate(m) => .RangeError(m.clone())
-        .Link(m) => .LinkError(m.clone())
-        .Trap(m) => .RangeError(m.clone())
-        .Host(m) => .RuntimeError(m.clone())
-    }
+    match err { .Decode(m) => .CompileError(m.clone()), .Validate(m) | .Trap(m) => .RangeError(m.clone()), .Link(m) => .LinkError(m.clone()), .Host(m) => .RuntimeError(m.clone()) }
 }
-
-// -------------------------------------------------------------------------
-// O(1) Zero-Copy Memory Ownership Lending (std.mem.replace)
-// -------------------------------------------------------------------------
+priv fn unwrap_bridge<T>(move res: Result<T, web_js.WasmBridgeError>) -> T fails { web_js.WasmBridgeError } {
+    match move res { .Ok(v) => v, .Err(e) => fail e }
+}
 
 priv fn ensure_mem_owners(mut owners: Vec<MemoryOwner>, mem_count: u64) {
     if owners.len() < mem_count {
         owners.reserve(mem_count - owners.len())
-        while owners.len() < mem_count {
-            owners.push(.Store)
-        }
+        while owners.len() < mem_count { owners.push(.Store) }
     }
 }
 
-/// Moves every JS-owned `ArrayBuffer.bytes` `Vec<u8>` into `store.memories[i].data`
-/// in O(1) via `std.mem.replace` before entering Wasm execution.
-priv fn lend_js_memories_to_store(
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) {
+priv fn is_live_js_buf(vm: web_js.Vm, bidx: u64) -> bool {
+    bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive && !vm.heap.array_buffers[bidx].detached
+}
+
+priv fn lend_js_memories_to_store(mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) {
     let owners = runtime.with { mut rt =>
         ensure_mem_owners(mut rt.mem_owners, store.memories.len())
         std.mem.replace(mut rt.mem_owners, [])
     }
     let n = if owners.len() < store.memories.len() { owners.len() } else { store.memories.len() }
     for i in 0..n {
-        let owner = owners[i]
-        if owner is .Js(bid, byte_len) {
+        if owners[i] is .Js(bid, byte_len) {
             let bidx = bid.raw.to_u64()
-            if bidx < vm.heap.array_buffers.len()
-                && vm.heap.array_buffers[bidx].alive
-                && !vm.heap.array_buffers[bidx].detached
-            {
+            if is_live_js_buf(vm, bidx) {
                 let buf = std.mem.replace(mut vm.heap.array_buffers[bidx].bytes, [])
-                let actual_len = buf.len()
-                store.memories[i].data = move buf
-                owners[i] = .LentToStore(bid, actual_len)
+                let alen = buf.len()
+                store.memories[i].data = move buf; owners[i] = .LentToStore(bid, alen)
             } else {
-                store.memories[i].data = Vec.zeroed_u8(byte_len)
-                owners[i] = .Store
+                store.memories[i].data = Vec.zeroed_u8(byte_len); owners[i] = .Store
             }
         }
     }
-    runtime.with { mut rt =>
-        rt.mem_owners = move owners
-    }
+    runtime.with { mut rt => rt.mem_owners = move owners }
 }
 
-/// Linear RAII token proving that every JS `ArrayBuffer` lent to `wasm.Store`
-/// via `WasmMemLendGuard.lend` is returned via `WasmMemLendGuard.restore` on
-/// every exit path (normal return, Wasm trap, JS throw, or early `?` error).
-priv linear struct WasmMemLendGuard {}
-
-@inline(always)
-priv fn WasmMemLendGuard.lend(
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) -> WasmMemLendGuard {
-    lend_js_memories_to_store(mut vm, mut store, runtime)
-    WasmMemLendGuard {}
-}
-
-@inline(always)
-priv fn WasmMemLendGuard.restore(
-    move g: WasmMemLendGuard,
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) {
-    let WasmMemLendGuard {} = move g
-    return_lent_memories_to_js(mut vm, mut store, runtime)
-}
-
-/// Linear RAII guard for pausing an active Wasm invocation while dispatching a
-/// Wasm -> JS host callback: returns lent memories to JS and parks `store`
-/// into `runtime` on entry, then restores `store`/stacks and re-lends memories
-/// on every exit path via `defer`.
-priv linear struct WasmHostPauseGuard {
-    saved_stack: Vec<u64>
-    saved_vstack: Vec<wasm.V128>
-}
-
-priv fn WasmHostPauseGuard.enter(
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) -> WasmHostPauseGuard {
-    return_lent_memories_to_js(mut vm, mut store, runtime)
-    let saved_stack = std.mem.replace(mut store.stack, [])
-    let saved_vstack = std.mem.replace(mut store.vstack, [])
-    let ps_out = drain_wasm_store(mut store)
-    runtime.with { mut rt =>
-        rt.store = move ps_out
-    }
-    WasmHostPauseGuard {
-        saved_stack: move saved_stack
-        saved_vstack: move saved_vstack
-    }
-}
-
-priv fn WasmHostPauseGuard.resume(
-    move g: WasmHostPauseGuard,
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) {
-    let WasmHostPauseGuard { saved_stack, saved_vstack } = move g
-    let restored = runtime.with { mut rt =>
-        take_wasm_store(mut rt.store)
-    }
-    store = move restored
-    store.stack = move saved_stack
-    store.vstack = move saved_vstack
-    lend_js_memories_to_store(mut vm, mut store, runtime)
-}
-
-/// Returns every lent `store.memories[i].data` `Vec<u8>` back to its JS `ArrayBuffer`
-/// in O(1) via `std.mem.replace` on Wasm exit, trap/exception, or before invoking a
-/// Wasm -> JS host callback. If Wasm grew a memory (`cur_len != orig_len`), detaches
-/// the old JS `ArrayBuffer` per W3C spec and attaches the grown `Vec<u8>` to a fresh one.
-priv fn return_lent_memories_to_js(
-    mut vm: web_js.Vm,
-    mut store: wasm.Store,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-) {
+priv fn return_lent_memories_to_js(mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) {
     let owners = runtime.with { mut rt =>
         ensure_mem_owners(mut rt.mem_owners, store.memories.len())
         std.mem.replace(mut rt.mem_owners, [])
     }
     let n = if owners.len() < store.memories.len() { owners.len() } else { store.memories.len() }
     for i in 0..n {
-        let owner = owners[i]
-        if owner is .LentToStore(bid, orig_len) {
-            let cur_len = store.memories[i].data.len()
-            let bidx = bid.raw.to_u64()
-            if cur_len == orig_len
-                && bidx < vm.heap.array_buffers.len()
-                && vm.heap.array_buffers[bidx].alive
-                && !vm.heap.array_buffers[bidx].detached
-            {
-                let buf = std.mem.replace(mut store.memories[i].data, [])
-                vm.heap.array_buffers[bidx].bytes = move buf
+        if owners[i] is .LentToStore(bid, orig_len) {
+            let cur_len = store.memories[i].data.len(); let bidx = bid.raw.to_u64()
+            if cur_len == orig_len && is_live_js_buf(vm, bidx) {
+                vm.heap.array_buffers[bidx].bytes = std.mem.replace(mut store.memories[i].data, [])
                 owners[i] = .Js(bid, cur_len)
             } else {
                 if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
-                    vm.heap.array_buffers[bidx].detached = true
-                    vm.heap.array_buffers[bidx].bytes.clear()
+                    vm.heap.array_buffers[bidx].detached = true; vm.heap.array_buffers[bidx].bytes.clear()
                 }
-                let grown = std.mem.replace(mut store.memories[i].data, [])
-                let new_bid = vm.heap.alloc_array_buffer_with(move grown)
+                let new_bid = vm.heap.alloc_array_buffer_with(std.mem.replace(mut store.memories[i].data, []))
                 web_js.wasm_set_memory_buffer(mut vm, web_js.WasmMemoryHandle { raw: i.to_u32() }, new_bid)
                 owners[i] = .Js(new_bid, cur_len)
             }
         }
     }
-    runtime.with { mut rt =>
-        rt.mem_owners = move owners
+    runtime.with { mut rt => rt.mem_owners = move owners }
+}
+
+priv linear struct WasmMemLendGuard {}
+
+@inline(always)
+priv fn WasmMemLendGuard.lend(mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) -> WasmMemLendGuard {
+    lend_js_memories_to_store(mut vm, mut store, runtime); WasmMemLendGuard {}
+}
+
+@inline(always)
+priv fn WasmMemLendGuard.restore(move g: WasmMemLendGuard, mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) {
+    let WasmMemLendGuard {} = move g; return_lent_memories_to_js(mut vm, mut store, runtime)
+}
+
+priv linear struct WasmHostPauseGuard { saved_stack: Vec<u64>, saved_vstack: Vec<wasm.V128> }
+
+priv fn WasmHostPauseGuard.enter(mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) -> WasmHostPauseGuard {
+    return_lent_memories_to_js(mut vm, mut store, runtime)
+    let saved_stack = std.mem.replace(mut store.stack, []); let saved_vstack = std.mem.replace(mut store.vstack, [])
+    let ps_out = drain_wasm_store(mut store)
+    runtime.with { mut rt => rt.store = move ps_out }
+    WasmHostPauseGuard { saved_stack: move saved_stack, saved_vstack: move saved_vstack }
+}
+
+priv fn WasmHostPauseGuard.resume(move g: WasmHostPauseGuard, mut vm: web_js.Vm, mut store: wasm.Store, runtime: view std.sync.Mutex<WasmRuntime>) {
+    let WasmHostPauseGuard { saved_stack, saved_vstack } = move g
+    store = runtime.with { mut rt => take_wasm_store(mut rt.store) }
+    store.stack = move saved_stack; store.vstack = move saved_vstack
+    lend_js_memories_to_store(mut vm, mut store, runtime)
+}
+
+priv fn checkout_instance_in(mut rt: WasmRuntime, idx: u64, invalid_msg: str) -> Result<(wasm.Instance, bool), wasm.Error> {
+    if idx >= rt.instances.len() || idx >= rt.instance_recipes.len() { return .Err(.Host(invalid_msg.clone())) }
+    if rt.call_depth >= MAX_REENTRANT_DEPTH { return .Err(.Trap("call stack exhausted")) }
+    rt.call_depth += 1u32
+    match std.mem.replace(mut rt.instances[idx], .None) {
+        .Some(ti) => .Ok((move ti, false)),
+        .None => {
+            let midx = rt.instance_recipes[idx].mod_id.to_u64()
+            match reconstruct_instance(rt.instance_recipes[idx], rt.modules[midx].bytes) {
+                .Ok(ti) => .Ok((move ti, true)),
+                .Err(_) => { rt.call_depth -= 1u32; .Err(.Host("failed to reconstruct re-entrant wasm instance")) },
+            }
+        },
     }
 }
 
-// -------------------------------------------------------------------------
-// Re-entrant Host JS & Cross-Instance Import Callback Dispatcher
-// -------------------------------------------------------------------------
+priv fn checkin_instance_in(mut rt: WasmRuntime, idx: u64, move inst: wasm.Instance, is_reentrant: bool) {
+    if rt.call_depth > 0u32 { rt.call_depth -= 1u32 }
+    merge_dropped_flags(mut rt.instance_recipes[idx].dropped_elems, inst.dropped_elems)
+    merge_dropped_flags(mut rt.instance_recipes[idx].dropped_datas, inst.dropped_datas)
+    if !is_reentrant {
+        merge_dropped_flags(mut inst.dropped_elems, rt.instance_recipes[idx].dropped_elems)
+        merge_dropped_flags(mut inst.dropped_datas, rt.instance_recipes[idx].dropped_datas)
+        rt.instances[idx] = .Some(move inst)
+    }
+}
 
-/// Dynamic service indirection breaks the static inline-callback specialization
-/// cycle when an imported Wasm function invokes another Wasm instance that
-/// itself calls host/cross-instance imports.
 priv service CrossWasmDispatch {
     fn call_wasm(
-        mut vm: web_js.Vm,
-        runtime: view std.sync.Mutex<WasmRuntime>,
-        mut store: wasm.Store,
-        src_inst_id: u32,
-        src_fidx: u32,
-        args: [wasm.Val],
-        mut thrown_out: Option<web_js.Value>,
+        mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
+        src_inst_id: u32, src_fidx: u32, args: [wasm.Val], mut thrown_out: Option<web_js.Value>,
     ) -> Result<Vec<wasm.Val>, wasm.Error> from {}
 }
 
 priv layer LiveCrossWasmDispatch: CrossWasmDispatch {
     fn call_wasm(
-        mut vm: web_js.Vm,
-        runtime: view std.sync.Mutex<WasmRuntime>,
-        mut store: wasm.Store,
-        src_inst_id: u32,
-        src_fidx: u32,
-        args: [wasm.Val],
-        mut thrown_out: Option<web_js.Value>,
+        mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
+        src_inst_id: u32, src_fidx: u32, args: [wasm.Val], mut thrown_out: Option<web_js.Value>,
     ) -> Result<Vec<wasm.Val>, wasm.Error> {
         let si_idx = src_inst_id.to_u64()
-        let taken_res: Result<(wasm.Instance, bool), wasm.Error> = runtime.with { mut rt =>
-            if si_idx >= rt.instances.len() || si_idx >= rt.instance_recipes.len() {
-                return .Err(.Host("invalid cross-instance wasm function target"))
-            }
-            if rt.call_depth >= MAX_REENTRANT_DEPTH {
-                return .Err(.Trap("call stack exhausted"))
-            }
-            rt.call_depth += 1u32
-            let taken = std.mem.replace(mut rt.instances[si_idx], .None)
-            match move taken {
-                .Some(ti) => .Ok((move ti, false))
-                .None => {
-                    let midx = rt.instance_recipes[si_idx].mod_id.to_u64()
-                    match reconstruct_instance(rt.instance_recipes[si_idx], rt.modules[midx].bytes) {
-                        .Ok(ti) => .Ok((move ti, true))
-                        .Err(_) => {
-                            rt.call_depth -= 1u32
-                            .Err(.Host("failed to reconstruct re-entrant wasm instance"))
-                        }
-                    }
-                }
-            }
+        let (target_inst, is_reentrant) = match (runtime.with { mut rt => checkout_instance_in(mut rt, si_idx, "invalid cross-instance wasm function target") }) {
+            .Ok(pair) => pair, .Err(e) => return .Err(e),
         }
-        let (target_inst, is_reentrant) = match move taken_res {
-            .Ok(pair) => pair
-            .Err(e) => return .Err(e)
-        }
-        let saved_stack = std.mem.replace(mut store.stack, [])
-        let saved_vstack = std.mem.replace(mut store.vstack, [])
+        let saved_stack = std.mem.replace(mut store.stack, []); let saved_vstack = std.mem.replace(mut store.vstack, [])
         let res = try target_inst.call_func_idx_with_host(mut store, src_fidx, args) { mut s2, hid2, a2 =>
             dispatch_host_js_callback(mut vm, runtime, mut s2, hid2, a2, mut thrown_out)
         }
-        store.stack = move saved_stack
-        store.vstack = move saved_vstack
-        runtime.with { mut rt =>
-            if rt.call_depth > 0u32 {
-                rt.call_depth -= 1u32
-            }
-            merge_dropped_flags(mut rt.instance_recipes[si_idx].dropped_elems, target_inst.dropped_elems)
-            merge_dropped_flags(mut rt.instance_recipes[si_idx].dropped_datas, target_inst.dropped_datas)
-            if !is_reentrant {
-                merge_dropped_flags(mut target_inst.dropped_elems, rt.instance_recipes[si_idx].dropped_elems)
-                merge_dropped_flags(mut target_inst.dropped_datas, rt.instance_recipes[si_idx].dropped_datas)
-                rt.instances[si_idx] = .Some(move target_inst)
-            }
-        }
+        store.stack = move saved_stack; store.vstack = move saved_vstack
+        runtime.with { mut rt => checkin_instance_in(mut rt, si_idx, move target_inst, is_reentrant) }
         res
     }
 }
 
 priv fn convert_js_callback_result(
-    mut vm: web_js.Vm,
-    js_ret: web_js.Value,
-    result_types: [wasm.ValType],
-    mut thrown_out: Option<web_js.Value>,
+    mut vm: web_js.Vm, js_ret: web_js.Value, result_types: [wasm.ValType], mut thrown_out: Option<web_js.Value>,
 ) -> Result<Vec<wasm.Val>, wasm.Error> needs { web_js.HostBridge } {
-    if result_types.is_empty() {
-        return .Ok([])
-    }
+    if result_types.is_empty() { return .Ok([]) }
     if result_types.len() == 1 {
-        let wt = from_wasm_valtype(result_types[0])
-        return match try web_js.wasm_js_to_val(mut vm, js_ret, wt) {
-            .Ok(wv) => .Ok([to_wasm_val(wv)])
-            .Err(.JsThrow(thrown)) => {
-                thrown_out = .Some(thrown)
-                .Err(.Host("__js_throw__"))
-            }
-            .Err(.VmError(e)) => .Err(.Host("$e"))
+        return match try web_js.wasm_js_to_val(mut vm, js_ret, from_wasm_valtype(result_types[0])) {
+            .Ok(wv) => .Ok([to_wasm_val(wv)]),
+            .Err(.JsThrow(t)) => { thrown_out = .Some(t); .Err(.Host("__js_throw__")) },
+            .Err(.VmError(e)) => .Err(.Host("$e")),
         }
     }
     let .Array(aid) = js_ret else {
@@ -668,178 +311,96 @@ priv fn convert_js_callback_result(
     }
     let out: Vec<wasm.Val> = Vec.with_capacity(result_types.len())
     for i in 0..result_types.len() {
-        let item_val = vm.heap.array_get(aid, i)
-        let wt = from_wasm_valtype(result_types[i])
-        match try web_js.wasm_js_to_val(mut vm, item_val, wt) {
-            .Ok(wv) => out.push(to_wasm_val(wv))
-            .Err(.JsThrow(thrown)) => {
-                thrown_out = .Some(thrown)
-                return .Err(.Host("__js_throw__"))
-            }
-            .Err(.VmError(e)) => return .Err(.Host("$e"))
+        match try web_js.wasm_js_to_val(mut vm, vm.heap.array_get(aid, i), from_wasm_valtype(result_types[i])) {
+            .Ok(wv) => out.push(to_wasm_val(wv)),
+            .Err(.JsThrow(t)) => { thrown_out = .Some(t); return .Err(.Host("__js_throw__")) },
+            .Err(.VmError(e)) => return .Err(.Host("$e")),
         }
     }
     .Ok(move out)
 }
 
 priv fn dispatch_host_js_callback(
-    mut vm: web_js.Vm,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-    mut store: wasm.Store,
-    host_id: u32,
-    args: [wasm.Val],
-    mut thrown_out: Option<web_js.Value>,
+    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
+    host_id: u32, args: [wasm.Val], mut thrown_out: Option<web_js.Value>,
 ) -> Result<Vec<wasm.Val>, wasm.Error> {
     let cb_opt: Option<HostCallbackEntry> = runtime.with { mut rt =>
-        let hidx = host_id.to_u64()
-        if hidx < rt.host_callbacks.len() {
-            let e = rt.host_callbacks[hidx]
-            .Some(HostCallbackEntry {
-                target: e.target,
-                params: e.params.clone(),
-                results: e.results.clone(),
-            })
-        } else {
-            .None
-        }
+        let h = host_id.to_u64()
+        if h < rt.host_callbacks.len() {
+            let e = rt.host_callbacks[h]
+            .Some(HostCallbackEntry { target: e.target, params: e.params.clone(), results: e.results.clone() })
+        } else { .None }
     }
-    let .Some(cb) = move cb_opt else {
-        return .Err(.Host("invalid host callback id"))
-    }
+    let .Some(cb) = move cb_opt else { return .Err(.Host("invalid host callback id")) }
     match cb.target {
-        .Wasm(src_inst_id, src_fidx) => {
-            return provide { LiveCrossWasmDispatch } {
-                CrossWasmDispatch.call_wasm(mut vm, runtime, mut store, src_inst_id, src_fidx, args, mut thrown_out)
-            }
-        }
+        .Wasm(src_inst_id, src_fidx) => provide { LiveCrossWasmDispatch } {
+            CrossWasmDispatch.call_wasm(mut vm, runtime, mut store, src_inst_id, src_fidx, args, mut thrown_out)
+        },
         .Js(js_fn) => {
             let pause_guard = WasmHostPauseGuard.enter(mut vm, mut store, runtime)
             defer { WasmHostPauseGuard.resume(move pause_guard, mut vm, mut store, runtime) }
             let js_args: Vec<web_js.Value> = []
-            for av in args {
-                js_args.push(web_js.wasm_val_to_js(mut vm, from_wasm_val(av)))
-            }
+            for av in args { js_args.push(web_js.wasm_val_to_js(mut vm, from_wasm_val(av))) }
             provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
                 provide { web_js.WasmHostBridge } {
                     match try web_js.invoke_value(mut vm, js_fn, .Undefined, js_args) {
-                        .Err(.JsThrow(thrown)) => {
-                            thrown_out = .Some(thrown)
-                            .Err(.Host("__js_throw__"))
-                        }
-                        .Err(.VmError(e)) => .Err(.Host("$e"))
-                        .Ok(js_ret) => convert_js_callback_result(mut vm, js_ret, cb.results, mut thrown_out)
+                        .Err(.JsThrow(t)) => { thrown_out = .Some(t); .Err(.Host("__js_throw__")) },
+                        .Err(.VmError(e)) => .Err(.Host("$e")),
+                        .Ok(js_ret) => convert_js_callback_result(mut vm, js_ret, cb.results, mut thrown_out),
                     }
                 }
             }
-        }
+        },
     }
 }
 
-// -------------------------------------------------------------------------
-// Module Inspection & Import/Export Building Helpers
-// -------------------------------------------------------------------------
-
 priv fn build_compiled_module_desc(handle_id: u32, cm: wasm.CompiledModule) -> web_js.WasmCompiledModule {
     let exports: Vec<web_js.WasmExportDesc> = []
-    for e in cm.exports {
-        exports.push(web_js.WasmExportDesc {
-            name: e.name.clone(),
-            kind: from_wasm_export_kind(e.kind),
-            idx: e.idx,
-        })
-    }
+    for e in cm.exports { exports.push(web_js.WasmExportDesc { name: e.name.clone(), kind: from_wasm_export_kind(e.kind), idx: e.idx }) }
     let imports: Vec<web_js.WasmImportDesc> = []
     for imp in cm.imports {
-        let kind = from_wasm_export_kind(wasm.import_desc_kind(imp.desc))
-        let vt: web_js.WasmValType = match imp.desc {
-            .Global(gt) => from_wasm_valtype(gt.val_type)
-            .Table(tt) => from_wasm_valtype(tt.elem_type)
-            _ => .I32
-        }
-        let is_mut: bool = match imp.desc {
-            .Global(gt) => gt.mutable
-            _ => false
-        }
-        imports.push(web_js.WasmImportDesc {
-            module: imp.module.clone(),
-            name: imp.name.clone(),
-            kind,
-            val_type: vt,
-            mutable: is_mut,
-        })
+        let vt: web_js.WasmValType = match imp.desc { .Global(gt) => from_wasm_valtype(gt.val_type), .Table(tt) => from_wasm_valtype(tt.elem_type), _ => .I32 }
+        let is_mut = match imp.desc { .Global(gt) => gt.mutable, _ => false }
+        imports.push(web_js.WasmImportDesc { module: imp.module.clone(), name: imp.name.clone(), kind: from_wasm_export_kind(wasm.import_desc_kind(imp.desc)), val_type: vt, mutable: is_mut })
     }
-    web_js.WasmCompiledModule {
-        handle: web_js.WasmModuleHandle { raw: handle_id },
-        imports: move imports,
-        exports: move exports,
-    }
+    web_js.WasmCompiledModule { handle: web_js.WasmModuleHandle { raw: handle_id }, imports: move imports, exports: move exports }
 }
 
 priv fn find_func_import_sig(cm: wasm.CompiledModule, module: str, name: str) -> Option<wasm.FuncType> {
     for imp in cm.imports {
-        if imp.module == module && imp.name == name {
-            if imp.desc is .Func(tidx) {
-                let ti = tidx.to_u64()
-                if ti < cm.types.len() {
-                    return .Some(cm.types[ti].clone())
-                }
-            }
+        if imp.module == module && imp.name == name && imp.desc is .Func(tidx) && tidx.to_u64() < cm.types.len() {
+            return .Some(cm.types[tidx.to_u64()].clone())
         }
     }
     .None
 }
 
-priv fn build_js_imports(
-    mut rt: WasmRuntime,
-    cm: wasm.CompiledModule,
-    imports: Vec<web_js.WasmImportBinding>,
-) -> Result<wasm.JsImports, web_js.WasmBridgeError> {
+priv fn register_func_import(
+    mut rt: WasmRuntime, mut out: wasm.JsImports, cm: wasm.CompiledModule, module: str, name: str, target: CallbackTarget,
+) -> Result<(), web_js.WasmBridgeError> {
+    let .Some(ft) = find_func_import_sig(cm, module, name) else { return .Err(.LinkError("unexpected function import: $module.$name")) }
+    if target is .Wasm(src_raw, src_fidx) {
+        let si = src_raw.to_u64()
+        if si >= rt.instance_recipes.len() { return .Err(.LinkError("invalid imported wasm function instance")) }
+        let sm = rt.instance_recipes[si].mod_id.to_u64()
+        if sm >= rt.modules.len() || src_fidx.to_u64() >= rt.modules[sm].func_sigs.len() { return .Err(.LinkError("invalid imported wasm function index")) }
+        if rt.modules[sm].func_sigs[src_fidx.to_u64()] != ft { return .Err(.LinkError("imported function signature mismatch: $module.$name")) }
+    }
+    let hid = rt.host_callbacks.len().to_u32()
+    rt.host_callbacks.push(HostCallbackEntry { target, params: ft.params.clone(), results: ft.results.clone() })
+    out.add_dispatch_func(module, name, ft.params.clone(), ft.results.clone(), hid)
+    .Ok(())
+}
+
+priv fn build_js_imports(mut rt: WasmRuntime, cm: wasm.CompiledModule, imports: Vec<web_js.WasmImportBinding>) -> Result<wasm.JsImports, web_js.WasmBridgeError> {
     let out = wasm.JsImports.new()
     for imp in imports {
         match imp.val {
-            .HostFunc(js_fn) => {
-                let .Some(ft) = find_func_import_sig(cm, imp.module, imp.name) else {
-                    return .Err(.LinkError("unexpected function import: ${imp.module}.${imp.name}"))
-                }
-                let hid = rt.host_callbacks.len().to_u32()
-                let p_copy = ft.params.clone()
-                let r_copy = ft.results.clone()
-                rt.host_callbacks.push(HostCallbackEntry {
-                    target: .Js(js_fn),
-                    params: ft.params.clone(),
-                    results: ft.results.clone(),
-                })
-                out.add_dispatch_func(imp.module, imp.name, move p_copy, move r_copy, hid)
-            }
-            .WasmFunc(src_inst, src_fidx) => {
-                let .Some(ft) = find_func_import_sig(cm, imp.module, imp.name) else {
-                    return .Err(.LinkError("unexpected function import: ${imp.module}.${imp.name}"))
-                }
-                let src_idx = src_inst.raw.to_u64()
-                if src_idx >= rt.instance_recipes.len() {
-                    return .Err(.LinkError("invalid imported wasm function instance"))
-                }
-                let src_midx = rt.instance_recipes[src_idx].mod_id.to_u64()
-                if src_midx >= rt.modules.len() || src_fidx.to_u64() >= rt.modules[src_midx].func_sigs.len() {
-                    return .Err(.LinkError("invalid imported wasm function index"))
-                }
-                let src_ft = rt.modules[src_midx].func_sigs[src_fidx.to_u64()]
-                if src_ft != ft {
-                    return .Err(.LinkError("imported function signature mismatch: ${imp.module}.${imp.name}"))
-                }
-                let hid = rt.host_callbacks.len().to_u32()
-                let p_copy = ft.params.clone()
-                let r_copy = ft.results.clone()
-                rt.host_callbacks.push(HostCallbackEntry {
-                    target: .Wasm(src_inst.raw, src_fidx),
-                    params: ft.params.clone(),
-                    results: ft.results.clone(),
-                })
-                out.add_dispatch_func(imp.module, imp.name, move p_copy, move r_copy, hid)
-            }
-            .Memory(mh) => out.add_memory(imp.module, imp.name, wasm.JsMemory.from_addr(mh.raw))
-            .Table(th) => out.add_table(imp.module, imp.name, wasm.JsTable.from_addr(th.raw))
-            .Global(gh) => out.add_global(imp.module, imp.name, wasm.JsGlobal { global_addr: gh.raw })
+            .HostFunc(js_fn) => if register_func_import(mut rt, mut out, cm, imp.module, imp.name, .Js(js_fn)) is .Err(e) { return .Err(e) },
+            .WasmFunc(si, sf) => if register_func_import(mut rt, mut out, cm, imp.module, imp.name, .Wasm(si.raw, sf)) is .Err(e) { return .Err(e) },
+            .Memory(mh) => out.add_memory(imp.module, imp.name, wasm.JsMemory.from_addr(mh.raw)),
+            .Table(th) => out.add_table(imp.module, imp.name, wasm.JsTable.from_addr(th.raw)),
+            .Global(gh) => out.add_global(imp.module, imp.name, wasm.JsGlobal { global_addr: gh.raw }),
         }
     }
     .Ok(move out)
@@ -850,95 +411,50 @@ priv fn build_export_bindings(inst: wasm.Instance, store: wasm.Store) -> Vec<web
     for e in inst.module.exports {
         match e.kind {
             .Func => {
-                let fidx = e.idx.to_u64()
-                let param_types: Vec<web_js.WasmValType> = []
-                let result_types: Vec<web_js.WasmValType> = []
-                if fidx < inst.module.func_types.len() {
-                    let tidx = inst.module.func_types[fidx].to_u64()
-                    if tidx < inst.module.types.len() {
-                        for p in inst.module.types[tidx].params {
-                            param_types.push(from_wasm_valtype(p))
-                        }
-                        for r in inst.module.types[tidx].results {
-                            result_types.push(from_wasm_valtype(r))
-                        }
+                let ps: Vec<web_js.WasmValType> = []; let rs: Vec<web_js.WasmValType> = []
+                if e.idx.to_u64() < inst.module.func_types.len() {
+                    let ti = inst.module.func_types[e.idx.to_u64()].to_u64()
+                    if ti < inst.module.types.len() {
+                        for p in inst.module.types[ti].params { ps.push(from_wasm_valtype(p)) }
+                        for r in inst.module.types[ti].results { rs.push(from_wasm_valtype(r)) }
                     }
                 }
-                out.push(web_js.WasmExportBinding {
-                    name: e.name.clone(),
-                    kind: .Function,
-                    handle: e.idx,
-                    param_types: move param_types,
-                    result_types: move result_types,
-                })
-            }
-            .Mem => {
-                let addr = inst.mem_addrs[e.idx.to_u64()]
-                out.push(web_js.WasmExportBinding {
-                    name: e.name.clone(),
-                    kind: .Memory,
-                    handle: addr,
-                })
-            }
+                out.push(web_js.WasmExportBinding { name: e.name.clone(), kind: .Function, handle: e.idx, param_types: move ps, result_types: move rs })
+            },
+            .Mem => out.push(web_js.WasmExportBinding { name: e.name.clone(), kind: .Memory, handle: inst.mem_addrs[e.idx.to_u64()] }),
             .Table => {
                 let addr = inst.table_addrs[e.idx.to_u64()]
-                let vt = from_wasm_valtype(store.tables[addr.to_u64()].elem_type)
-                out.push(web_js.WasmExportBinding {
-                    name: e.name.clone(),
-                    kind: .Table,
-                    handle: addr,
-                    val_type: vt,
-                })
-            }
+                out.push(web_js.WasmExportBinding { name: e.name.clone(), kind: .Table, handle: addr, val_type: from_wasm_valtype(store.tables[addr.to_u64()].elem_type) })
+            },
             .Global => {
-                let addr = inst.global_addrs[e.idx.to_u64()]
-                let gt = store.globals[addr.to_u64()].ty
-                out.push(web_js.WasmExportBinding {
-                    name: e.name.clone(),
-                    kind: .Global,
-                    handle: addr,
-                    val_type: from_wasm_valtype(gt.val_type),
-                    mutable: gt.mutable,
-                })
-            }
+                let addr = inst.global_addrs[e.idx.to_u64()]; let gt = store.globals[addr.to_u64()].ty
+                out.push(web_js.WasmExportBinding { name: e.name.clone(), kind: .Global, handle: addr, val_type: from_wasm_valtype(gt.val_type), mutable: gt.mutable })
+            },
         }
     }
     out
 }
 
 priv fn do_instantiate(
-    mut vm: web_js.Vm,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-    mod_handle: web_js.WasmModuleHandle,
-    imports: Vec<web_js.WasmImportBinding>,
+    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>,
+    mod_handle: web_js.WasmModuleHandle, imports: Vec<web_js.WasmImportBinding>,
 ) -> Result<web_js.WasmInstantiated, web_js.WasmBridgeError> {
     let prep: Result<(wasm.CompiledModule, wasm.JsImports, wasm.Store), web_js.WasmBridgeError> = runtime.with { mut rt =>
         let midx = mod_handle.raw.to_u64()
-        if midx >= rt.modules.len() {
-            return .Err(.TypeError("invalid WebAssembly.Module handle"))
-        }
-        let cm = match try wasm.compile(rt.modules[midx].bytes) {
-            .Ok(c) => c
-            .Err(e) => return .Err(map_wasm_err(e))
-        }
-        let js_imps = match build_js_imports(mut rt, cm, imports) {
-            .Ok(i) => i
-            .Err(e) => return .Err(e)
-        }
-        let store = take_wasm_store(mut rt.store)
-        .Ok((move cm, move js_imps, move store))
+        if midx >= rt.modules.len() { return .Err(.TypeError("invalid WebAssembly.Module handle")) }
+        let cm = match try wasm.compile(rt.modules[midx].bytes) { .Ok(c) => c, .Err(e) => return .Err(map_wasm_err(e)) }
+        let js_imps = match build_js_imports(mut rt, cm, imports) { .Ok(i) => i, .Err(e) => return .Err(e) }
+        .Ok((move cm, move js_imps, take_wasm_store(mut rt.store)))
     }
-    let (cm, js_imps, store) = match move prep {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
-    }
+    let (cm, js_imps, store) = match move prep { .Ok(p) => p, .Err(e) => return .Err(e) }
     let thrown_js: Option<web_js.Value> = .None
     let inst_res = {
         let mem_guard = WasmMemLendGuard.lend(mut vm, mut store, runtime)
         defer { WasmMemLendGuard.restore(move mem_guard, mut vm, mut store, runtime) }
-        try wasm.instantiate_with_host(mut store, move cm, move js_imps.entries) { mut s, host_id, h_args =>
-            dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+        let r = try wasm.instantiate_with_host(mut store, move cm, move js_imps.entries) { mut s, hid, hargs =>
+            dispatch_host_js_callback(mut vm, runtime, mut s, hid, hargs, mut thrown_js)
         }
+        r
     }
     match move inst_res {
         .Ok(inst) => {
@@ -947,313 +463,160 @@ priv fn do_instantiate(
             let inst_id = runtime.with { mut rt =>
                 put_wasm_store(mut rt.store, move store)
                 let id = rt.instances.len().to_u32()
-                rt.instances.push(.Some(move inst))
-                rt.instance_recipes.push(move recipe)
-                id
+                rt.instances.push(.Some(move inst)); rt.instance_recipes.push(move recipe); id
             }
-            .Ok(web_js.WasmInstantiated {
-                handle: web_js.WasmInstanceHandle { raw: inst_id },
-                exports: move exports,
-            })
-        }
+            .Ok(web_js.WasmInstantiated { handle: web_js.WasmInstanceHandle { raw: inst_id }, exports: move exports })
+        },
         .Err(e) => {
-            runtime.with { mut rt =>
-                put_wasm_store(mut rt.store, move store)
-            }
-            if thrown_js is .Some(tv) {
-                return .Err(.JsThrow(tv))
-            }
+            runtime.with { mut rt => put_wasm_store(mut rt.store, move store) }
+            if thrown_js is .Some(tv) { return .Err(.JsThrow(tv)) }
             .Err(map_wasm_err(e))
-        }
+        },
     }
 }
 
 priv fn do_call_export(
-    mut vm: web_js.Vm,
-    runtime: view std.sync.Mutex<WasmRuntime>,
-    inst_handle: web_js.WasmInstanceHandle,
-    export_idx: u32,
-    w_args: [wasm.Val],
+    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>,
+    inst_handle: web_js.WasmInstanceHandle, export_idx: u32, w_args: [wasm.Val],
 ) -> Result<Vec<web_js.WasmVal>, web_js.WasmBridgeError> {
     let iidx = inst_handle.raw.to_u64()
     let prep: Result<(wasm.Instance, wasm.Store, bool), web_js.WasmBridgeError> = runtime.with { mut rt =>
-        if iidx >= rt.instances.len() || iidx >= rt.instance_recipes.len() {
-            return .Err(.RuntimeError("invalid WebAssembly.Instance handle"))
-        }
-        if rt.call_depth >= MAX_REENTRANT_DEPTH {
-            return .Err(.RuntimeError("call stack exhausted"))
-        }
-        rt.call_depth += 1u32
-        let taken = std.mem.replace(mut rt.instances[iidx], .None)
-        match move taken {
-            .Some(inst) => {
-                let store = take_wasm_store(mut rt.store)
-                .Ok((move inst, move store, false))
-            }
-            .None => {
-                let midx = rt.instance_recipes[iidx].mod_id.to_u64()
-                match reconstruct_instance(rt.instance_recipes[iidx], rt.modules[midx].bytes) {
-                    .Ok(inst) => {
-                        let store = take_wasm_store(mut rt.store)
-                        .Ok((move inst, move store, true))
-                    }
-                    .Err(e) => {
-                        rt.call_depth -= 1u32
-                        .Err(e)
-                    }
-                }
-            }
+        match checkout_instance_in(mut rt, iidx, "invalid WebAssembly.Instance handle") {
+            .Ok((inst, reent)) => .Ok((move inst, take_wasm_store(mut rt.store), reent)),
+            .Err(e) => .Err(map_wasm_err(e)),
         }
     }
-    let (inst, store, is_reentrant) = match move prep {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
-    }
+    let (inst, store, is_reentrant) = match move prep { .Ok(p) => p, .Err(e) => return .Err(e) }
     let thrown_js: Option<web_js.Value> = .None
     let call_res = {
         let mem_guard = WasmMemLendGuard.lend(mut vm, mut store, runtime)
         defer { WasmMemLendGuard.restore(move mem_guard, mut vm, mut store, runtime) }
-        try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, host_id, h_args =>
-            dispatch_host_js_callback(mut vm, runtime, mut s, host_id, h_args, mut thrown_js)
+        let r = try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, hid, hargs =>
+            dispatch_host_js_callback(mut vm, runtime, mut s, hid, hargs, mut thrown_js)
         }
+        r
     }
     runtime.with { mut rt =>
-        if rt.call_depth > 0u32 {
-            rt.call_depth -= 1u32
-        }
         put_wasm_store(mut rt.store, move store)
-        merge_dropped_flags(mut rt.instance_recipes[iidx].dropped_elems, inst.dropped_elems)
-        merge_dropped_flags(mut rt.instance_recipes[iidx].dropped_datas, inst.dropped_datas)
-        if !is_reentrant {
-            merge_dropped_flags(mut inst.dropped_elems, rt.instance_recipes[iidx].dropped_elems)
-            merge_dropped_flags(mut inst.dropped_datas, rt.instance_recipes[iidx].dropped_datas)
-            rt.instances[iidx] = .Some(move inst)
-        }
+        checkin_instance_in(mut rt, iidx, move inst, is_reentrant)
     }
     match move call_res {
-        .Ok(res_vals) => {
-            let out: Vec<web_js.WasmVal> = Vec.with_capacity(res_vals.len())
-            for rv in res_vals {
-                out.push(from_wasm_val(rv))
-            }
+        .Ok(rvs) => {
+            let out: Vec<web_js.WasmVal> = Vec.with_capacity(rvs.len())
+            for rv in rvs { out.push(from_wasm_val(rv)) }
             .Ok(move out)
-        }
-        .Err(e) => {
-            if thrown_js is .Some(tv) {
-                return .Err(.JsThrow(tv))
-            }
-            .Err(map_wasm_err(e))
-        }
+        },
+        .Err(e) => if thrown_js is .Some(tv) { .Err(.JsThrow(tv)) } else { .Err(map_wasm_err(e)) },
     }
 }
 
-// -------------------------------------------------------------------------
-// Live `web_js.WasmBridge` Layer Backed by `pkg/wasm`
-// -------------------------------------------------------------------------
+priv fn grow_js_owned_memory(
+    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, handle: web_js.WasmMemoryHandle,
+    idx: u64, delta: u32, old_bid: web_js.BufferId, old_len: u64,
+) -> u32 fails { web_js.WasmBridgeError } {
+    let old_bidx = old_bid.raw.to_u64()
+    let ok = is_live_js_buf(vm, old_bidx)
+    let incoming = if ok { std.mem.replace(mut vm.heap.array_buffers[old_bidx].bytes, []) } else { Vec.zeroed_u8(old_len) }
+    let outcome = runtime.with { mut rt =>
+        rt.store.memories[idx].data = move incoming
+        let prev = rt.store.memories[idx].grow(delta)
+        let vb = std.mem.replace(mut rt.store.memories[idx].data, [])
+        if prev < 0 { GrowJsOutcome.Failed(move vb, .RangeError("WebAssembly.Memory.grow: failed to grow memory")) }
+        else { GrowJsOutcome.Grown(prev.cast_unsigned(), move vb) }
+    }
+    match move outcome {
+        .Failed(unchanged, err) => {
+            if ok { vm.heap.array_buffers[old_bidx].bytes = move unchanged }
+            else { runtime.with { mut rt => rt.store.memories[idx].data = move unchanged; rt.mem_owners[idx] = .Store } }
+            fail err
+        },
+        .Grown(prev, grown) => {
+            if old_bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[old_bidx].alive {
+                vm.heap.array_buffers[old_bidx].detached = true; vm.heap.array_buffers[old_bidx].bytes.clear()
+            }
+            let new_len = grown.len()
+            let new_bid = vm.heap.alloc_array_buffer_with(move grown)
+            web_js.wasm_set_memory_buffer(mut vm, handle, new_bid)
+            runtime.with { mut rt => rt.mem_owners[idx] = .Js(new_bid, new_len) }
+            prev
+        },
+    }
+}
 
 /// Live `web_js.WasmBridge` implementation backed by `pkg/wasm`.
 pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.WasmBridge {
-    fn wasm_validate(bytes: [u8]) -> bool {
-        wasm.validate_bytes(bytes)
-    }
+    fn wasm_validate(bytes: [u8]) -> bool { wasm.validate_bytes(bytes) }
 
     fn wasm_compile(bytes: [u8]) -> web_js.WasmCompiledModule fails { web_js.WasmBridgeError } {
-        let cm = match try wasm.compile(bytes) {
-            .Ok(c) => c
-            .Err(e) => fail map_wasm_err(e)
-        }
+        let cm = match try wasm.compile(bytes) { .Ok(c) => c, .Err(e) => fail map_wasm_err(e) }
         let desc = build_compiled_module_desc(0u32, cm)
         let stored = build_stored_module(bytes, move cm)
-        let id = runtime.with { mut rt =>
-            let idx = rt.modules.len().to_u32()
-            rt.modules.push(move stored)
-            idx
-        }
-        web_js.WasmCompiledModule {
-            handle: web_js.WasmModuleHandle { raw: id },
-            imports: move desc.imports,
-            exports: move desc.exports,
-        }
+        let id = runtime.with { mut rt => let idx = rt.modules.len().to_u32(); rt.modules.push(move stored); idx }
+        web_js.WasmCompiledModule { handle: web_js.WasmModuleHandle { raw: id }, imports: move desc.imports, exports: move desc.exports }
     }
 
     fn wasm_custom_sections(handle: web_js.WasmModuleHandle, section_name: str) -> Vec<Vec<u8>> fails { web_js.WasmBridgeError } {
-        let res: Result<Vec<Vec<u8>>, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.modules.len() {
-                return .Err(.TypeError("invalid WebAssembly.Module handle"))
-            }
+            if idx >= rt.modules.len() { return .Err(.TypeError("invalid WebAssembly.Module handle")) }
             let out: Vec<Vec<u8>> = []
-            for cs in rt.modules[idx].customs {
-                if cs.name == section_name {
-                    let copy: Vec<u8> = Vec.with_capacity(cs.data.len())
-                    for b in cs.data {
-                        copy.push(b)
-                    }
-                    out.push(move copy)
-                }
-            }
+            for cs in rt.modules[idx].customs { if cs.name == section_name { out.push(cs.data.clone()) } }
             .Ok(move out)
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
-    fn wasm_instantiate(
-        mut vm: web_js.Vm,
-        mod_handle: web_js.WasmModuleHandle,
-        imports: Vec<web_js.WasmImportBinding>,
-    ) -> web_js.WasmInstantiated fails { web_js.WasmBridgeError } {
+    fn wasm_instantiate(mut vm: web_js.Vm, mod_handle: web_js.WasmModuleHandle, imports: Vec<web_js.WasmImportBinding>) -> web_js.WasmInstantiated fails { web_js.WasmBridgeError } {
         let js_fns: Vec<web_js.Value> = []
-        for imp in imports {
-            if imp.val is .HostFunc(js_fn) {
-                js_fns.push(js_fn)
-            }
-        }
-        match do_instantiate(mut vm, runtime, mod_handle, imports) {
-            .Ok(v) => {
-                for f in js_fns {
-                    let _ = vm.pin_host_root(f)
-                }
-                v
-            }
-            .Err(e) => fail e
-        }
+        for imp in imports { if imp.val is .HostFunc(js_fn) { js_fns.push(js_fn) } }
+        let v = unwrap_bridge(do_instantiate(mut vm, runtime, mod_handle, imports))?
+        for f in js_fns { let _ = vm.pin_host_root(f) }
+        v
     }
 
-    fn wasm_call_export(
-        mut vm: web_js.Vm,
-        inst_handle: web_js.WasmInstanceHandle,
-        export_idx: u32,
-        args: Vec<web_js.WasmVal>,
-    ) -> Vec<web_js.WasmVal> fails { web_js.WasmBridgeError } {
+    fn wasm_call_export(mut vm: web_js.Vm, inst_handle: web_js.WasmInstanceHandle, export_idx: u32, args: Vec<web_js.WasmVal>) -> Vec<web_js.WasmVal> fails { web_js.WasmBridgeError } {
         let w_args: Vec<wasm.Val> = Vec.with_capacity(args.len())
-        for a in args {
-            w_args.push(to_wasm_val(a))
-        }
-        match do_call_export(mut vm, runtime, inst_handle, export_idx, w_args) {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        for a in args { w_args.push(to_wasm_val(a)) }
+        unwrap_bridge(do_call_export(mut vm, runtime, inst_handle, export_idx, w_args))?
     }
 
     fn wasm_memory_new(initial: u32, maximum: Option<u32>) -> web_js.WasmMemoryHandle fails { web_js.WasmBridgeError } {
-        let res: Result<web_js.WasmMemoryHandle, web_js.WasmBridgeError> = runtime.with { mut rt =>
-            let mem = match try wasm.Memory.new(initial, maximum) {
-                .Ok(m) => m
-                .Err(e) => return .Err(map_wasm_range_err(e))
-            }
+        unwrap_bridge(runtime.with { mut rt =>
+            let mem = match try wasm.Memory.new(initial, maximum) { .Ok(m) => m, .Err(e) => return .Err(map_wasm_range_err(e)) }
             ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             let addr = rt.store.memories.len().to_u32()
-            rt.store.memories.push(move mem)
-            rt.mem_owners.push(.Store)
+            rt.store.memories.push(move mem); rt.mem_owners.push(.Store)
             .Ok(web_js.WasmMemoryHandle { raw: addr })
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
     fn wasm_memory_byte_length(handle: web_js.WasmMemoryHandle) -> u64 fails { web_js.WasmBridgeError } {
-        let res: Result<u64, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.memories.len() {
-                return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle"))
+            if idx >= rt.store.memories.len() { return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle")) }
+            match rt.mem_owners[idx] {
+                .Store => .Ok(rt.store.memories[idx].data.len()),
+                .Js(_, bl) => .Ok(bl),
+                .LentToStore(_, ol) => { let c = rt.store.memories[idx].data.len(); .Ok(if c > 0 { c } else { ol }) },
             }
-            let owner = rt.mem_owners[idx]
-            match owner {
-                .Store => .Ok(rt.store.memories[idx].data.len())
-                .Js(_, byte_len) => .Ok(byte_len)
-                .LentToStore(_, orig_len) => {
-                    let cur = rt.store.memories[idx].data.len()
-                    .Ok(if cur > 0 { cur } else { orig_len })
-                }
-            }
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
     fn wasm_memory_grow(mut vm: web_js.Vm, handle: web_js.WasmMemoryHandle, delta: u32) -> u32 fails { web_js.WasmBridgeError } {
         let idx = handle.raw.to_u64()
         let owner_res: Result<MemoryOwner, web_js.WasmBridgeError> = runtime.with { mut rt =>
             ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
-            if idx >= rt.store.memories.len() {
-                return .Err(.RuntimeError("WebAssembly.Memory.grow: invalid memory handle"))
-            }
+            if idx >= rt.store.memories.len() { return .Err(.RuntimeError("WebAssembly.Memory.grow: invalid memory handle")) }
             .Ok(rt.mem_owners[idx])
         }
-        let owner = match move owner_res {
-            .Ok(o) => o
-            .Err(e) => fail e
-        }
+        let owner = unwrap_bridge(move owner_res)?
         match owner {
-            .Store => {
-                let res: Result<u32, web_js.WasmBridgeError> = runtime.with { mut rt =>
-                    let prev = rt.store.memories[idx].grow(delta)
-                    if prev < 0 {
-                        return .Err(.RangeError("WebAssembly.Memory.grow: failed to grow memory"))
-                    }
-                    .Ok(prev.cast_unsigned())
-                }
-                match move res {
-                    .Ok(v) => v
-                    .Err(e) => fail e
-                }
-            }
-            .Js(old_bid, old_len) => {
-                let old_bidx = old_bid.raw.to_u64()
-                let js_buf_ok = old_bidx < vm.heap.array_buffers.len()
-                    && vm.heap.array_buffers[old_bidx].alive
-                    && !vm.heap.array_buffers[old_bidx].detached
-                let incoming: Vec<u8> = if js_buf_ok {
-                    std.mem.replace(mut vm.heap.array_buffers[old_bidx].bytes, [])
-                } else {
-                    Vec.zeroed_u8(old_len)
-                }
-                let outcome = runtime.with { mut rt =>
-                    rt.store.memories[idx].data = move incoming
-                    let prev = rt.store.memories[idx].grow(delta)
-                    let vec_back = std.mem.replace(mut rt.store.memories[idx].data, [])
-                    if prev < 0 {
-                        GrowJsOutcome.Failed(move vec_back, .RangeError("WebAssembly.Memory.grow: failed to grow memory"))
-                    } else {
-                        GrowJsOutcome.Grown(prev.cast_unsigned(), move vec_back)
-                    }
-                }
-                match move outcome {
-                    .Failed(unchanged, err) => {
-                        if js_buf_ok {
-                            vm.heap.array_buffers[old_bidx].bytes = move unchanged
-                        } else {
-                            runtime.with { mut rt =>
-                                rt.store.memories[idx].data = move unchanged
-                                rt.mem_owners[idx] = .Store
-                            }
-                        }
-                        fail err
-                    }
-                    .Grown(prev, grown) => {
-                        if old_bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[old_bidx].alive {
-                            vm.heap.array_buffers[old_bidx].detached = true
-                            vm.heap.array_buffers[old_bidx].bytes.clear()
-                        }
-                        let new_len = grown.len()
-                        let new_bid = vm.heap.alloc_array_buffer_with(move grown)
-                        web_js.wasm_set_memory_buffer(mut vm, handle, new_bid)
-                        runtime.with { mut rt =>
-                            rt.mem_owners[idx] = .Js(new_bid, new_len)
-                        }
-                        prev
-                    }
-                }
-            }
-            .LentToStore(_, _) => fail .RuntimeError("WebAssembly.Memory.grow: memory is currently lent to Wasm")
+            .Store => unwrap_bridge(runtime.with { mut rt =>
+                let prev = rt.store.memories[idx].grow(delta)
+                if prev < 0 { .Err(.RangeError("WebAssembly.Memory.grow: failed to grow memory")) } else { .Ok(prev.cast_unsigned()) }
+            })?,
+            .Js(old_bid, old_len) => grow_js_owned_memory(mut vm, runtime, handle, idx, delta, old_bid, old_len)?,
+            .LentToStore(_, _) => fail .RuntimeError("WebAssembly.Memory.grow: memory is currently lent to Wasm"),
         }
     }
 
@@ -1261,224 +624,118 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
         let idx = handle.raw.to_u64()
         let prep_res: Result<LendBufferPrep, web_js.WasmBridgeError> = runtime.with { mut rt =>
             ensure_mem_owners(mut rt.mem_owners, rt.store.memories.len())
-            if idx >= rt.store.memories.len() {
-                return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle"))
-            }
-            let owner = rt.mem_owners[idx]
-            match owner {
-                .Store => {
-                    let bytes = std.mem.replace(mut rt.store.memories[idx].data, [])
-                    .Ok(.FromStore(move bytes))
-                }
-                .Js(bid, byte_len) => .Ok(.AlreadyJs(bid, byte_len))
-                .LentToStore(_, _) => .Err(.RuntimeError("WebAssembly.Memory: buffer is currently lent to Wasm"))
+            if idx >= rt.store.memories.len() { return .Err(.RuntimeError("WebAssembly.Memory: invalid memory handle")) }
+            match rt.mem_owners[idx] {
+                .Store => .Ok(.FromStore(std.mem.replace(mut rt.store.memories[idx].data, []))),
+                .Js(bid, bl) => .Ok(.AlreadyJs(bid, bl)),
+                .LentToStore(_, _) => .Err(.RuntimeError("WebAssembly.Memory: buffer is currently lent to Wasm")),
             }
         }
-        let prep = match move prep_res {
-            .Ok(p) => p
-            .Err(e) => fail e
-        }
+        let prep = unwrap_bridge(move prep_res)?
         match move prep {
-            .AlreadyJs(bid, byte_len) => {
-                let bidx = bid.raw.to_u64()
-                if bidx < vm.heap.array_buffers.len()
-                    && vm.heap.array_buffers[bidx].alive
-                    && !vm.heap.array_buffers[bidx].detached
-                {
-                    return bid
-                }
-                let new_bid = vm.heap.alloc_array_buffer_with(Vec.zeroed_u8(byte_len))
-                runtime.with { mut rt =>
-                    rt.mem_owners[idx] = .Js(new_bid, byte_len)
-                }
-                new_bid
-            }
+            .AlreadyJs(bid, bl) => {
+                if is_live_js_buf(vm, bid.raw.to_u64()) { return bid }
+                let nb = vm.heap.alloc_array_buffer_with(Vec.zeroed_u8(bl))
+                runtime.with { mut rt => rt.mem_owners[idx] = .Js(nb, bl) }; nb
+            },
             .FromStore(bytes) => {
-                let byte_len = bytes.len()
-                let new_bid = vm.heap.alloc_array_buffer_with(move bytes)
-                runtime.with { mut rt =>
-                    rt.mem_owners[idx] = .Js(new_bid, byte_len)
-                }
-                new_bid
-            }
+                let bl = bytes.len(); let nb = vm.heap.alloc_array_buffer_with(move bytes)
+                runtime.with { mut rt => rt.mem_owners[idx] = .Js(nb, bl) }; nb
+            },
         }
     }
 
     fn wasm_table_new(element: web_js.WasmValType, initial: u32, maximum: Option<u32>) -> web_js.WasmTableHandle fails { web_js.WasmBridgeError } {
-        let res: Result<web_js.WasmTableHandle, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let elem = to_wasm_valtype(element)
-            if !elem.is_ref() {
-                return .Err(.TypeError("WebAssembly.Table: element must be funcref or externref"))
-            }
-            if maximum is .Some(mx) {
-                if mx < initial {
-                    return .Err(.RangeError("WebAssembly.Table: maximum smaller than initial"))
-                }
-            }
-            let tbl = wasm.Table.new(wasm.TableType {
-                elem_type: elem,
-                limits: wasm.Limits { min: initial, max: maximum },
-            })
-            let addr = rt.store.tables.len().to_u32()
-            rt.store.tables.push(move tbl)
+            if !elem.is_ref() { return .Err(.TypeError("WebAssembly.Table: element must be funcref or externref")) }
+            if maximum is .Some(mx) && mx < initial { return .Err(.RangeError("WebAssembly.Table: maximum smaller than initial")) }
+            let tbl = wasm.Table.new(wasm.TableType { elem_type: elem, limits: wasm.Limits { min: initial, max: maximum } })
+            let addr = rt.store.tables.len().to_u32(); rt.store.tables.push(move tbl)
             .Ok(web_js.WasmTableHandle { raw: addr })
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
     fn wasm_table_length(handle: web_js.WasmTableHandle) -> u32 fails { web_js.WasmBridgeError } {
-        let res: Result<u32, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.tables.len() {
-                return .Err(.RuntimeError("WebAssembly.Table.length: invalid table handle"))
-            }
-            .Ok(rt.store.tables[idx].size())
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+            if idx >= rt.store.tables.len() { .Err(.RuntimeError("WebAssembly.Table.length: invalid table handle")) }
+            else { .Ok(rt.store.tables[idx].size()) }
+        })?
     }
 
     fn wasm_table_get(handle: web_js.WasmTableHandle, index: u32) -> web_js.WasmVal fails { web_js.WasmBridgeError } {
-        let res: Result<web_js.WasmVal, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.tables.len() {
-                return .Err(.RangeError("WebAssembly.Table.get: invalid table handle"))
-            }
-            let tbl = rt.store.tables[idx]
-            let slot = index.to_u64()
-            if slot >= tbl.elements.len() {
-                return .Err(.RangeError("WebAssembly.Table.get: index out of bounds"))
-            }
+            if idx >= rt.store.tables.len() { return .Err(.RangeError("WebAssembly.Table.get: invalid table handle")) }
+            let tbl = rt.store.tables[idx]; let slot = index.to_u64()
+            if slot >= tbl.elements.len() { return .Err(.RangeError("WebAssembly.Table.get: index out of bounds")) }
             .Ok(from_wasm_val(wasm.Val.from_raw_scalar(tbl.elem_type, tbl.elements[slot])))
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
     fn wasm_table_set(handle: web_js.WasmTableHandle, index: u32, val: web_js.WasmVal) fails { web_js.WasmBridgeError } {
-        let res: Result<(), web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.tables.len() {
-                return .Err(.RangeError("WebAssembly.Table.set: invalid table handle"))
-            }
+            if idx >= rt.store.tables.len() { return .Err(.RangeError("WebAssembly.Table.set: invalid table handle")) }
             let wv = to_wasm_val(val)
-            let elem_ty = rt.store.tables[idx].elem_type
-            if wv.val_type() != elem_ty {
-                return .Err(.TypeError("WebAssembly.Table.set: element type mismatch"))
-            }
+            if wv.val_type() != rt.store.tables[idx].elem_type { return .Err(.TypeError("WebAssembly.Table.set: element type mismatch")) }
             let slot = index.to_u64()
-            if slot >= rt.store.tables[idx].elements.len() {
-                return .Err(.RangeError("WebAssembly.Table.set: index out of bounds"))
-            }
-            rt.store.tables[idx].elements[slot] = wv.to_raw_scalar()
-            .Ok(())
-        }
-        if res is .Err(e) {
-            fail e
-        }
+            if slot >= rt.store.tables[idx].elements.len() { return .Err(.RangeError("WebAssembly.Table.set: index out of bounds")) }
+            rt.store.tables[idx].elements[slot] = wv.to_raw_scalar(); .Ok(())
+        })?
     }
 
     fn wasm_table_grow(handle: web_js.WasmTableHandle, delta: u32, init_val: web_js.WasmVal) -> u32 fails { web_js.WasmBridgeError } {
-        let res: Result<u32, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.tables.len() {
-                return .Err(.RangeError("WebAssembly.Table.grow: invalid table handle"))
-            }
+            if idx >= rt.store.tables.len() { return .Err(.RangeError("WebAssembly.Table.grow: invalid table handle")) }
             let wv = to_wasm_val(init_val)
-            let elem_ty = rt.store.tables[idx].elem_type
-            if wv.val_type() != elem_ty {
-                return .Err(.TypeError("WebAssembly.Table.grow: element type mismatch"))
-            }
+            if wv.val_type() != rt.store.tables[idx].elem_type { return .Err(.TypeError("WebAssembly.Table.grow: element type mismatch")) }
             let prev = rt.store.tables[idx].grow(wv.to_raw_scalar(), delta)
-            if prev < 0 {
-                return .Err(.RangeError("WebAssembly.Table.grow: failed to grow table"))
-            }
-            .Ok(prev.cast_unsigned())
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+            if prev < 0 { .Err(.RangeError("WebAssembly.Table.grow: failed to grow table")) } else { .Ok(prev.cast_unsigned()) }
+        })?
     }
 
     fn wasm_global_new(val_type: web_js.WasmValType, mutable: bool, init_val: web_js.WasmVal) -> web_js.WasmGlobalHandle fails { web_js.WasmBridgeError } {
-        let res: Result<web_js.WasmGlobalHandle, web_js.WasmBridgeError> = runtime.with { mut rt =>
-            let vt = to_wasm_valtype(val_type)
-            let wv = to_wasm_val(init_val)
-            if wv.val_type() != vt {
-                return .Err(.TypeError("WebAssembly.Global: initial value type mismatch"))
-            }
-            let g = wasm.Global.new(wasm.GlobalType { val_type: vt, mutable }, wv)
+        unwrap_bridge(runtime.with { mut rt =>
+            let vt = to_wasm_valtype(val_type); let wv = to_wasm_val(init_val)
+            if wv.val_type() != vt { return .Err(.TypeError("WebAssembly.Global: initial value type mismatch")) }
             let addr = rt.store.globals.len().to_u32()
-            rt.store.globals.push(g)
+            rt.store.globals.push(wasm.Global.new(wasm.GlobalType { val_type: vt, mutable }, wv))
             .Ok(web_js.WasmGlobalHandle { raw: addr })
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+        })?
     }
 
     fn wasm_global_get(handle: web_js.WasmGlobalHandle) -> web_js.WasmVal fails { web_js.WasmBridgeError } {
-        let res: Result<web_js.WasmVal, web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.globals.len() {
-                return .Err(.RuntimeError("WebAssembly.Global.get: invalid global handle"))
-            }
-            .Ok(from_wasm_val(rt.store.globals[idx].get()))
-        }
-        match move res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+            if idx >= rt.store.globals.len() { .Err(.RuntimeError("WebAssembly.Global.get: invalid global handle")) }
+            else { .Ok(from_wasm_val(rt.store.globals[idx].get())) }
+        })?
     }
 
     fn wasm_global_set(handle: web_js.WasmGlobalHandle, val: web_js.WasmVal) fails { web_js.WasmBridgeError } {
-        let res: Result<(), web_js.WasmBridgeError> = runtime.with { mut rt =>
+        unwrap_bridge(runtime.with { mut rt =>
             let idx = handle.raw.to_u64()
-            if idx >= rt.store.globals.len() {
-                return .Err(.RuntimeError("WebAssembly.Global.set: invalid global handle"))
-            }
+            if idx >= rt.store.globals.len() { return .Err(.RuntimeError("WebAssembly.Global.set: invalid global handle")) }
             if (try rt.store.globals[idx].set(to_wasm_val(val))) is .Err(e) {
-                match e {
-                    .Trap(m) => return .Err(.TypeError(m.clone()))
-                    _ => return .Err(map_wasm_err(e))
-                }
+                return .Err(match e { .Trap(m) => .TypeError(m.clone()), _ => map_wasm_err(e) })
             }
             .Ok(())
-        }
-        if res is .Err(e) {
-            fail e
-        }
+        })?
     }
 
     fn wasm_collect_gc_roots(mut roots: Vec<web_js.Value>) {
         runtime.with { rt =>
-            for cb in rt.host_callbacks {
-                if cb.target is .Js(js_fn) {
-                    roots.push(js_fn)
-                }
-            }
+            for cb in rt.host_callbacks { if cb.target is .Js(js_fn) { roots.push(js_fn) } }
         }
     }
 }
 
-// -------------------------------------------------------------------------
-// Ergonomic Entrypoints
-// -------------------------------------------------------------------------
-
 /// Evaluate JS source on `vm` with a live `pkg/wasm` runtime attached.
 pub fn eval_with_wasm(mut vm: web_js.Vm, rt: view std.sync.Mutex<WasmRuntime>, source: str) -> web_js.Value fails { web_js.Error } {
-    provide { LiveWasmBridge(rt) } {
-        vm.eval_with_wasm(source)?
-    }
+    provide { LiveWasmBridge(rt) } { vm.eval_with_wasm(source)? }
 }
 
 /// Evaluate JS source in a fresh VM with a fresh live `pkg/wasm` runtime and return display string.
@@ -1486,6 +743,5 @@ pub fn eval_wasm_str(source: str) -> str fails { web_js.Error } {
     let rt = std.sync.Mutex.new(WasmRuntime.new())
     defer { let _ = rt.into_inner() }
     let vm = web_js.Vm.new()
-    let val = eval_with_wasm(mut vm, rt, source)?
-    val.to_display(vm.heap)
+    eval_with_wasm(mut vm, rt, source)?.to_display(vm.heap)
 }

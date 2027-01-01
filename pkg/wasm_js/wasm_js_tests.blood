@@ -1,397 +1,138 @@
 namespace wasm_js
 
-// =========================================================================
-// End-to-End W3C WebAssembly JS API Tests (Real `pkg/wasm` + `pkg/web_js`)
-// =========================================================================
-
 priv fn push_uleb(mut out: Vec<u8>, val: u32) {
     let v = val
-    while true {
-        let b = (v & 0x7Fu32).to_u8()
-        v = v >> 7u32
-        if v != 0u32 {
-            out.push(b | 0x80u8)
-        } else {
-            out.push(b)
-            break
-        }
+    loop {
+        let b = (v & 0x7Fu32).to_u8(); v = v >> 7u32
+        if v != 0u32 { out.push(b | 0x80u8) } else { out.push(b); break }
     }
 }
-
 priv fn push_name(mut out: Vec<u8>, s: str) {
-    let bs: [u8] = s
-    push_uleb(mut out, bs.len().to_u32())
-    for b in bs {
-        out.push(b)
-    }
+    let bs: [u8] = s; push_uleb(mut out, bs.len().to_u32())
+    for b in bs { out.push(b) }
 }
-
-priv fn push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
-    out.push(id)
-    push_uleb(mut out, payload.len().to_u32())
-    for b in payload {
-        out.push(b)
-    }
+priv fn push_sec(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id); push_uleb(mut out, payload.len().to_u32())
+    for b in payload { out.push(b) }
 }
-
-priv fn push_custom_section(mut out: Vec<u8>, name: str, data: [u8]) {
-    let payload: Vec<u8> = []
-    push_name(mut payload, name)
-    for b in data {
-        payload.push(b)
-    }
-    push_section(mut out, 0u8, payload)
+priv fn push_custom(mut out: Vec<u8>, name: str, data: [u8]) {
+    let p: Vec<u8> = []; push_name(mut p, name); for b in data { p.push(b) }; push_sec(mut out, 0u8, p)
 }
-
-priv fn wasm_header() -> Vec<u8> {
-    [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+priv fn push_exps(mut out: Vec<u8>, items: [(str, u8, u8)]) {
+    let p: Vec<u8> = [items.len().to_u8()]
+    for it in items { push_name(mut p, it.0); p.push(it.1); p.push(it.2) }
+    push_sec(mut out, 7u8, p)
 }
+priv fn push_codes(mut out: Vec<u8>, bodies: [Vec<u8>]) {
+    let p: Vec<u8> = [bodies.len().to_u8()]
+    for body in bodies { push_uleb(mut p, body.len().to_u32()); for b in body { p.push(b) } }
+    push_sec(mut out, 10u8, p)
+}
+priv fn push_imps(mut out: Vec<u8>, items: [(str, str, Vec<u8>)]) {
+    let p: Vec<u8> = [items.len().to_u8()]
+    for it in items { push_name(mut p, it.0); push_name(mut p, it.1); for b in it.2 { p.push(b) } }
+    push_sec(mut out, 2u8, p)
+}
+priv fn wasm_hdr() -> Vec<u8> { [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8] }
 
 priv fn bytes_to_js_u8(bytes: [u8]) -> str {
-    let body: str = ""
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        body = if i == 0 { "$b" } else { "$body,$b" }
-    }
-    "new Uint8Array([$body])"
+    let buf = std.bytes.Bytes.with_capacity(bytes.len() * 4 + 24)
+    buf.push_str("new Uint8Array([")
+    for i in 0..bytes.len() { if i > 0 { buf.push_str(",") }; buf.push_str("${bytes[i]}") }
+    buf.push_str("])"); buf.into_str_lossy()
 }
 
-/// Builds a rich standalone arithmetic/types/trap/custom-section module:
-/// - exports:
-///   - `add(i32, i32) -> i32`
-///   - `add64(i64, i64) -> i64`
-///   - `addf32(f32, f32) -> f32`
-///   - `addf64(f64, f64) -> f64`
-///   - `swap(i32, i32) -> (i32, i32)`
-///   - `noop() -> ()`
-///   - `div(i32, i32) -> i32`
-///   - `trap() -> ()`
-/// - custom section `"note"` = `[0x48, 0x69, 0x21]` ("Hi!")
 priv fn build_math_module() -> Vec<u8> {
-    let out = wasm_header()
-
-    // Type section:
-    // 0: (i32, i32) -> (i32)
-    // 1: (i64, i64) -> (i64)
-    // 2: (f32, f32) -> (f32)
-    // 3: (f64, f64) -> (f64)
-    // 4: (i32, i32) -> (i32, i32)
-    // 5: () -> ()
-    let types: Vec<u8> = [
-        6u8,
-        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
-        0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 1u8, 0x7Eu8,
-        0x60u8, 2u8, 0x7Du8, 0x7Du8, 1u8, 0x7Du8,
-        0x60u8, 2u8, 0x7Cu8, 0x7Cu8, 1u8, 0x7Cu8,
-        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 2u8, 0x7Fu8, 0x7Fu8,
-        0x60u8, 0u8, 0u8,
-    ]
-    push_section(mut out, 1u8, types)
-
-    // Function section: 8 functions
-    let funcs: Vec<u8> = [8u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 5u8]
-    push_section(mut out, 3u8, funcs)
-
-    // Export section
-    let exps: Vec<u8> = [8u8]
-    push_name(mut exps, "add")
-    exps.push(0x00u8)
-    exps.push(0u8)
-    push_name(mut exps, "add64")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_name(mut exps, "addf32")
-    exps.push(0x00u8)
-    exps.push(2u8)
-    push_name(mut exps, "addf64")
-    exps.push(0x00u8)
-    exps.push(3u8)
-    push_name(mut exps, "swap")
-    exps.push(0x00u8)
-    exps.push(4u8)
-    push_name(mut exps, "noop")
-    exps.push(0x00u8)
-    exps.push(5u8)
-    push_name(mut exps, "div")
-    exps.push(0x00u8)
-    exps.push(6u8)
-    push_name(mut exps, "trap")
-    exps.push(0x00u8)
-    exps.push(7u8)
-    push_section(mut out, 7u8, exps)
-
-    // Code section
-    let code: Vec<u8> = [8u8]
-    // 0: add -> local.get 0, local.get 1, i32.add, end
-    let b0: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8, 0x0Bu8]
-    push_uleb(mut code, b0.len().to_u32())
-    for b in b0 { code.push(b) }
-    // 1: add64
-    let b1: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Cu8, 0x0Bu8]
-    push_uleb(mut code, b1.len().to_u32())
-    for b in b1 { code.push(b) }
-    // 2: addf32
-    let b2: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x92u8, 0x0Bu8]
-    push_uleb(mut code, b2.len().to_u32())
-    for b in b2 { code.push(b) }
-    // 3: addf64
-    let b3: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0xA0u8, 0x0Bu8]
-    push_uleb(mut code, b3.len().to_u32())
-    for b in b3 { code.push(b) }
-    // 4: swap -> local.get 1, local.get 0, end
-    let b4: Vec<u8> = [0u8, 0x20u8, 1u8, 0x20u8, 0u8, 0x0Bu8]
-    push_uleb(mut code, b4.len().to_u32())
-    for b in b4 { code.push(b) }
-    // 5: noop -> end
-    let b5: Vec<u8> = [0u8, 0x0Bu8]
-    push_uleb(mut code, b5.len().to_u32())
-    for b in b5 { code.push(b) }
-    // 6: div -> local.get 0, local.get 1, i32.div_s, end
-    let b6: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Du8, 0x0Bu8]
-    push_uleb(mut code, b6.len().to_u32())
-    for b in b6 { code.push(b) }
-    // 7: trap -> unreachable, end
-    let b7: Vec<u8> = [0u8, 0x00u8, 0x0Bu8]
-    push_uleb(mut code, b7.len().to_u32())
-    for b in b7 { code.push(b) }
-    push_section(mut out, 10u8, code)
-
-    push_custom_section(mut out, "note", [0x48u8, 0x69u8, 0x21u8])
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [6u8, 0x60u8,2u8,0x7Fu8,0x7Fu8,1u8,0x7Fu8, 0x60u8,2u8,0x7Eu8,0x7Eu8,1u8,0x7Eu8, 0x60u8,2u8,0x7Du8,0x7Du8,1u8,0x7Du8, 0x60u8,2u8,0x7Cu8,0x7Cu8,1u8,0x7Cu8, 0x60u8,2u8,0x7Fu8,0x7Fu8,2u8,0x7Fu8,0x7Fu8, 0x60u8,0u8,0u8])
+    push_sec(mut o, 3u8, [8u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 5u8])
+    push_exps(mut o, [("add",0u8,0u8), ("add64",0u8,1u8), ("addf32",0u8,2u8), ("addf64",0u8,3u8), ("swap",0u8,4u8), ("noop",0u8,5u8), ("div",0u8,6u8), ("trap",0u8,7u8)])
+    push_codes(mut o, [
+        [0u8,0x20u8,0u8,0x20u8,1u8,0x6Au8,0x0Bu8], [0u8,0x20u8,0u8,0x20u8,1u8,0x7Cu8,0x0Bu8],
+        [0u8,0x20u8,0u8,0x20u8,1u8,0x92u8,0x0Bu8], [0u8,0x20u8,0u8,0x20u8,1u8,0xA0u8,0x0Bu8],
+        [0u8,0x20u8,1u8,0x20u8,0u8,0x0Bu8], [0u8,0x0Bu8], [0u8,0x20u8,0u8,0x20u8,1u8,0x6Du8,0x0Bu8], [0u8,0x00u8,0x0Bu8],
+    ])
+    push_custom(mut o, "note", [0x48u8, 0x69u8, 0x21u8]); o
 }
 
-/// Module importing:
-/// - `env.cb(i32, i32) -> i32`
-/// - `env.on_start() -> ()` (invoked via `start` section!)
-/// Exporting:
-/// - `run(a: i32, b: i32) -> i32`: calls `env.cb(a, b) + 1`
 priv fn build_host_import_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Types: 0=(i32,i32)->i32, 1=()->()
-    push_section(mut out, 1u8, [2u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8, 0x60u8, 0u8, 0u8])
-
-    // Imports: func 0 = env.cb (type 0), func 1 = env.on_start (type 1)
-    let imps: Vec<u8> = [2u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "cb")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_name(mut imps, "env")
-    push_name(mut imps, "on_start")
-    imps.push(0x00u8)
-    imps.push(1u8)
-    push_section(mut out, 2u8, imps)
-
-    // Funcs: func 2 = type 0
-    push_section(mut out, 3u8, [1u8, 0u8])
-
-    // Exports: run -> func 2
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "run")
-    exps.push(0x00u8)
-    exps.push(2u8)
-    push_section(mut out, 7u8, exps)
-
-    // Start: func 1 (env.on_start)
-    push_section(mut out, 8u8, [1u8])
-
-    // Code: local.get 0, local.get 1, call 0, i32.const 1, i32.add, end
-    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x0Bu8]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,2u8,0x7Fu8,0x7Fu8,1u8,0x7Fu8, 0x60u8,0u8,0u8])
+    push_imps(mut o, [("env","cb",[0u8,0u8]), ("env","on_start",[0u8,1u8])])
+    push_sec(mut o, 3u8, [1u8, 0u8]); push_exps(mut o, [("run",0u8,2u8)]); push_sec(mut o, 8u8, [1u8])
+    push_codes(mut o, [[0u8,0x20u8,0u8,0x20u8,1u8,0x10u8,0u8,0x41u8,1u8,0x6Au8,0x0Bu8]]); o
 }
 
-/// Cross-instance callee module exporting `double(i32) -> i32`.
 priv fn build_double_module() -> Vec<u8> {
-    let out = wasm_header()
-    push_section(mut out, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
-    push_section(mut out, 3u8, [1u8, 0u8])
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "double")
-    exps.push(0x00u8)
-    exps.push(0u8)
-    push_section(mut out, 7u8, exps)
-    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x41u8, 2u8, 0x6Cu8, 0x0Bu8]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [1u8,0x60u8,1u8,0x7Fu8,1u8,0x7Fu8]); push_sec(mut o, 3u8, [1u8,0u8])
+    push_exps(mut o, [("double",0u8,0u8)]); push_codes(mut o, [[0u8,0x20u8,0u8,0x41u8,2u8,0x6Cu8,0x0Bu8]]); o
 }
 
-/// Cross-instance caller module importing `env.f(i32) -> i32` and exporting `apply(x) = env.f(x) + 5`.
 priv fn build_caller_module() -> Vec<u8> {
-    let out = wasm_header()
-    push_section(mut out, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
-    let imps: Vec<u8> = [1u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "f")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_section(mut out, 2u8, imps)
-    push_section(mut out, 3u8, [1u8, 0u8])
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "apply")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_section(mut out, 7u8, exps)
-    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x10u8, 0u8, 0x41u8, 5u8, 0x6Au8, 0x0Bu8]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [1u8,0x60u8,1u8,0x7Fu8,1u8,0x7Fu8]); push_imps(mut o, [("env","f",[0u8,0u8])])
+    push_sec(mut o, 3u8, [1u8,0u8]); push_exps(mut o, [("apply",0u8,1u8)])
+    push_codes(mut o, [[0u8,0x20u8,0u8,0x10u8,0u8,0x41u8,5u8,0x6Au8,0x0Bu8]]); o
 }
 
-/// Memory + callback sync module:
-/// - imports: `env.mem` (memory min 1), `env.notify(i32) -> ()`
-/// - exports:
-///   - `store_and_notify(val: i32) -> i32`:
-///     stores `val` at offset 0, calls `env.notify(val)`, then loads and returns i32 at offset 4.
-///   - `read_i32(off: i32) -> i32`: loads i32 at `off`.
 priv fn build_memory_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Types: 0=(i32)->(), 1=(i32)->i32
-    push_section(mut out, 1u8, [2u8, 0x60u8, 1u8, 0x7Fu8, 0u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
-
-    // Imports: env.mem (memory min 1), env.notify (func type 0 -> func 0)
-    let imps: Vec<u8> = [2u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "mem")
-    imps.push(0x02u8)
-    imps.push(0x00u8)
-    imps.push(1u8)
-    push_name(mut imps, "env")
-    push_name(mut imps, "notify")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_section(mut out, 2u8, imps)
-
-    // Funcs: func 1 = type 1, func 2 = type 1
-    push_section(mut out, 3u8, [2u8, 1u8, 1u8])
-
-    // Exports
-    let exps: Vec<u8> = [2u8]
-    push_name(mut exps, "store_and_notify")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_name(mut exps, "read_i32")
-    exps.push(0x00u8)
-    exps.push(2u8)
-    push_section(mut out, 7u8, exps)
-
-    let code: Vec<u8> = [2u8]
-    // func 1: i32.const 0, local.get 0, i32.store 2 0, local.get 0, call 0, i32.const 4, i32.load 2 0, end
-    let b1: Vec<u8> = [
-        0u8,
-        0x41u8, 0u8, 0x20u8, 0u8, 0x36u8, 2u8, 0u8,
-        0x20u8, 0u8, 0x10u8, 0u8,
-        0x41u8, 4u8, 0x28u8, 2u8, 0u8,
-        0x0Bu8,
-    ]
-    push_uleb(mut code, b1.len().to_u32())
-    for b in b1 { code.push(b) }
-    // func 2: local.get 0, i32.load 2 0, end
-    let b2: Vec<u8> = [0u8, 0x20u8, 0u8, 0x28u8, 2u8, 0u8, 0x0Bu8]
-    push_uleb(mut code, b2.len().to_u32())
-    for b in b2 { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,1u8,0x7Fu8,0u8, 0x60u8,1u8,0x7Fu8,1u8,0x7Fu8])
+    push_imps(mut o, [("env","mem",[2u8,0u8,1u8]), ("env","notify",[0u8,0u8])])
+    push_sec(mut o, 3u8, [2u8, 1u8, 1u8]); push_exps(mut o, [("store_and_notify",0u8,1u8), ("read_i32",0u8,2u8)])
+    push_codes(mut o, [[0u8,0x41u8,0u8,0x20u8,0u8,0x36u8,2u8,0u8,0x20u8,0u8,0x10u8,0u8,0x41u8,4u8,0x28u8,2u8,0u8,0x0Bu8], [0u8,0x20u8,0u8,0x28u8,2u8,0u8,0x0Bu8]]); o
 }
 
-/// Globals & Table module:
-/// - imports:
-///   - `env.g_mut`: mutable i32 global (global 0)
-///   - `env.g_const`: immutable i32 global (global 1)
-///   - `env.tbl`: funcref table min 2 (table 0)
-/// - defines:
-///   - global 2: mutable i64 = 100
-///   - func 0: `inc() -> i32`: g_mut = g_mut + g_const; return g_mut
-///   - func 1: `f10() -> i32`: return 10
-///   - func 2: `f20() -> i32`: return 20
-///   - func 3: `call_slot(idx: i32) -> i32`: call_indirect (type 0: ()->i32) table 0
-/// - element segment: puts func 1 at table[0]
-/// - exports: `inc`, `f10`, `f20`, `call_slot`, `g64` (global 2), `tbl` (table 0)
 priv fn build_globals_table_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Types: 0=() -> i32, 1=(i32) -> i32
-    push_section(mut out, 1u8, [2u8, 0x60u8, 0u8, 1u8, 0x7Fu8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
-
-    // Imports: g_mut, g_const, tbl
-    let imps: Vec<u8> = [3u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "g_mut")
-    imps.push(0x03u8)
-    imps.push(0x7Fu8)
-    imps.push(1u8)
-    push_name(mut imps, "env")
-    push_name(mut imps, "g_const")
-    imps.push(0x03u8)
-    imps.push(0x7Fu8)
-    imps.push(0u8)
-    push_name(mut imps, "env")
-    push_name(mut imps, "tbl")
-    imps.push(0x01u8)
-    imps.push(0x70u8)
-    imps.push(0x00u8)
-    imps.push(2u8)
-    push_section(mut out, 2u8, imps)
-
-    // Funcs: 0=type0, 1=type0, 2=type0, 3=type1
-    push_section(mut out, 3u8, [4u8, 0u8, 0u8, 0u8, 1u8])
-
-    // Global 2: mutable i64 = 100 (sleb 100 = 0xE4 0x00)
-    push_section(mut out, 6u8, [1u8, 0x7Eu8, 1u8, 0x42u8, 0xE4u8, 0x00u8, 0x0Bu8])
-
-    // Exports
-    let exps: Vec<u8> = [6u8]
-    push_name(mut exps, "inc")
-    exps.push(0x00u8)
-    exps.push(0u8)
-    push_name(mut exps, "f10")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_name(mut exps, "f20")
-    exps.push(0x00u8)
-    exps.push(2u8)
-    push_name(mut exps, "call_slot")
-    exps.push(0x00u8)
-    exps.push(3u8)
-    push_name(mut exps, "g64")
-    exps.push(0x03u8)
-    exps.push(2u8)
-    push_name(mut exps, "tbl")
-    exps.push(0x01u8)
-    exps.push(0u8)
-    push_section(mut out, 7u8, exps)
-
-    // Elem segment: active table 0, offset 0, [func 1]
-    push_section(mut out, 9u8, [1u8, 0x00u8, 0x41u8, 0u8, 0x0Bu8, 1u8, 1u8])
-
-    let code: Vec<u8> = [4u8]
-    // func 0 (inc): global.get 0, global.get 1, i32.add, global.set 0, global.get 0, end
-    let b0: Vec<u8> = [0u8, 0x23u8, 0u8, 0x23u8, 1u8, 0x6Au8, 0x24u8, 0u8, 0x23u8, 0u8, 0x0Bu8]
-    push_uleb(mut code, b0.len().to_u32())
-    for b in b0 { code.push(b) }
-    // func 1 (f10): i32.const 10, end
-    let b1: Vec<u8> = [0u8, 0x41u8, 10u8, 0x0Bu8]
-    push_uleb(mut code, b1.len().to_u32())
-    for b in b1 { code.push(b) }
-    // func 2 (f20): i32.const 20, end
-    let b2: Vec<u8> = [0u8, 0x41u8, 20u8, 0x0Bu8]
-    push_uleb(mut code, b2.len().to_u32())
-    for b in b2 { code.push(b) }
-    // func 3 (call_slot): local.get 0, call_indirect type=0 table=0, end
-    let b3: Vec<u8> = [0u8, 0x20u8, 0u8, 0x11u8, 0u8, 0u8, 0x0Bu8]
-    push_uleb(mut code, b3.len().to_u32())
-    for b in b3 { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,0u8,1u8,0x7Fu8, 0x60u8,1u8,0x7Fu8,1u8,0x7Fu8])
+    push_imps(mut o, [("env","g_mut",[3u8,0x7Fu8,1u8]), ("env","g_const",[3u8,0x7Fu8,0u8]), ("env","tbl",[1u8,0x70u8,0u8,2u8])])
+    push_sec(mut o, 3u8, [4u8,0u8,0u8,0u8,1u8]); push_sec(mut o, 6u8, [1u8,0x7Eu8,1u8,0x42u8,0xE4u8,0u8,0x0Bu8])
+    push_exps(mut o, [("inc",0u8,0u8), ("f10",0u8,1u8), ("f20",0u8,2u8), ("call_slot",0u8,3u8), ("g64",3u8,2u8), ("tbl",1u8,0u8)])
+    push_sec(mut o, 9u8, [1u8,0u8,0x41u8,0u8,0x0Bu8,1u8,1u8])
+    push_codes(mut o, [
+        [0u8,0x23u8,0u8,0x23u8,1u8,0x6Au8,0x24u8,0u8,0x23u8,0u8,0x0Bu8],
+        [0u8,0x41u8,10u8,0x0Bu8], [0u8,0x41u8,20u8,0x0Bu8], [0u8,0x20u8,0u8,0x11u8,0u8,0u8,0x0Bu8],
+    ]); o
 }
 
+priv fn build_reentrant_fact_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [1u8,0x60u8,1u8,0x7Fu8,1u8,0x7Fu8]); push_imps(mut o, [("env","step",[0u8,0u8])])
+    push_sec(mut o, 3u8, [1u8,0u8]); push_exps(mut o, [("fact_via_js",0u8,1u8)])
+    push_codes(mut o, [[0u8,0x20u8,0u8,0x41u8,1u8,0x4Cu8,0x04u8,0x7Fu8,0x41u8,1u8,0x05u8,0x20u8,0u8,0x20u8,0u8,0x41u8,1u8,0x6Bu8,0x10u8,0u8,0x6Cu8,0x0Bu8,0x0Bu8]]); o
+}
+
+priv fn build_multivalue_custom_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,1u8,0x7Fu8,2u8,0x7Fu8,0x7Fu8, 0x60u8,1u8,0x7Fu8,1u8,0x7Fu8])
+    push_imps(mut o, [("env","pair",[0u8,0u8])]); push_sec(mut o, 3u8, [1u8,1u8]); push_exps(mut o, [("sum_pair",0u8,1u8)])
+    push_codes(mut o, [[0u8,0x20u8,0u8,0x10u8,0u8,0x6Au8,0x0Bu8]])
+    push_custom(mut o, "tag", [1u8,2u8]); push_custom(mut o, "other", [9u8]); push_custom(mut o, "tag", [3u8,4u8,5u8]); o
+}
+
+priv fn build_wasm_grow_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [1u8,0x60u8,3u8,0x7Fu8,0x7Fu8,0x7Fu8,1u8,0x7Fu8])
+    push_imps(mut o, [("env","mem",[2u8,1u8,1u8,3u8])]); push_sec(mut o, 3u8, [1u8,0u8]); push_exps(mut o, [("grow_and_write",0u8,0u8)])
+    push_codes(mut o, [[0u8,0x20u8,0u8,0x40u8,0u8,0x20u8,1u8,0x20u8,2u8,0x36u8,2u8,0u8,0x0Bu8]]); o
+}
+
+priv fn build_zero_copy_lend_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [4u8, 0x60u8,0u8,0u8, 0x60u8,2u8,0x7Fu8,0x7Fu8,0u8, 0x60u8,2u8,0x7Fu8,0x7Fu8,1u8,0x7Fu8, 0x60u8,1u8,0x7Fu8,1u8,0x7Fu8])
+    let mdesc: Vec<u8> = [2u8, 1u8]; push_uleb(mut mdesc, 1u32); push_uleb(mut mdesc, 256u32)
+    push_imps(mut o, [("env","mem", move mdesc), ("env","cb",[0u8,0u8])])
+    push_sec(mut o, 3u8, [4u8, 1u8, 1u8, 2u8, 3u8])
+    push_exps(mut o, [("write_and_trap",0u8,1u8), ("grow_write_and_trap",0u8,2u8), ("cb_then_read",0u8,3u8), ("bump_at",0u8,4u8)])
+    push_codes(mut o, [
+        [0u8,0x20u8,0u8,0x20u8,1u8,0x36u8,2u8,0u8,0x00u8,0x0Bu8],
+        [0u8,0x41u8,1u8,0x40u8,0u8,0x1Au8,0x20u8,0u8,0x20u8,1u8,0x36u8,2u8,0u8,0x00u8,0x0Bu8],
+        [0u8,0x41u8,0u8,0x20u8,1u8,0x36u8,2u8,0u8,0x10u8,0u8,0x20u8,0u8,0x28u8,2u8,0u8,0x3Fu8,0u8,0x41u8,16u8,0x74u8,0x72u8,0x0Bu8],
+        [1u8,1u8,0x7Fu8,0x20u8,0u8,0x20u8,0u8,0x28u8,2u8,0u8,0x41u8,1u8,0x6Au8,0x22u8,1u8,0x36u8,2u8,0u8,0x20u8,1u8,0x0Bu8],
+    ]); o
+}
 test "wasm_js e2e validate compile introspection arithmetic bigint multi-value and traps" {
     let math_js = bytes_to_js_u8(build_math_module())
     let out = eval_wasm_str(
@@ -403,11 +144,9 @@ test "wasm_js e2e validate compile introspection arithmetic bigint multi-value a
         for (let i = 0; i < bytes.length; i++) padded[i + 1] = bytes[i];
         const sub = padded.subarray(1, 1 + bytes.length);
         const dv = new DataView(padded.buffer, 1, bytes.length);
-
         const valOk = WebAssembly.validate(bytes) && WebAssembly.validate(sub) && WebAssembly.validate(dv) && !WebAssembly.validate(bad);
         let badCompileOk = false;
         try { new WebAssembly.Module(bad); } catch (e) { badCompileOk = e instanceof WebAssembly.CompileError; }
-
         const mod = new WebAssembly.Module(sub);
         const exps = WebAssembly.Module.exports(mod);
         const imps = WebAssembly.Module.imports(mod);
@@ -417,7 +156,6 @@ test "wasm_js e2e validate compile introspection arithmetic bigint multi-value a
         const introOk = exps.length === 8 && exps[0].name === "add" && exps[0].kind === "function"
             && imps.length === 0 && secs.length === 1 && noSecs.length === 0
             && secArr[0] === 0x48 && secArr[1] === 0x69 && secArr[2] === 0x21;
-
         const inst = new WebAssembly.Instance(mod);
         const frozenOk = !Object.isExtensible(inst.exports);
         const rAdd = inst.exports.add(19, 23);
@@ -428,12 +166,10 @@ test "wasm_js e2e validate compile introspection arithmetic bigint multi-value a
         const rF64 = inst.exports.addf64(10.5, 0.25);
         const rSwap = inst.exports.swap(7, 99);
         const rNoop = inst.exports.noop();
-
         let divTrap = false;
         try { inst.exports.div(10, 0); } catch (e) { divTrap = e instanceof WebAssembly.RuntimeError; }
         let unreachTrap = false;
         try { inst.exports.trap(); } catch (e) { unreachTrap = e instanceof WebAssembly.RuntimeError; }
-
         valOk + "|" + badCompileOk + "|" + introOk + "|" + frozenOk + "|" + rAdd + "|" + rAdd64 + "|" + i64TypeErr + "|" + rF32 + "|" + rF64 + "|" + rSwap.join(",") + "|" + (rNoop === undefined) + "|" + divTrap + "|" + unreachTrap;
         """
     )?
@@ -450,10 +186,8 @@ test "wasm_js e2e host JS imports start section exceptions and cross-instance wa
         const mod = new WebAssembly.Module(hostBytes);
         const imps = WebAssembly.Module.imports(mod);
         const impDescOk = imps.length === 2 && imps[0].module === "env" && imps[0].name === "cb" && imps[0].kind === "function";
-
         let linkErr = false;
         try { new WebAssembly.Instance(mod, {}); } catch (e) { linkErr = e instanceof WebAssembly.LinkError; }
-
         let started = 0;
         const inst = new WebAssembly.Instance(mod, {
             env: {
@@ -462,8 +196,6 @@ test "wasm_js e2e host JS imports start section exceptions and cross-instance wa
             }
         });
         const cbOut = inst.exports.run(6, 7);
-
-        // JS exception thrown from host import propagates unchanged through Wasm
         const boom = new TypeError("host-kaboom");
         const instErr = new WebAssembly.Instance(mod, {
             env: {
@@ -473,14 +205,11 @@ test "wasm_js e2e host JS imports start section exceptions and cross-instance wa
         });
         let caughtExact = false;
         try { instErr.exports.run(1, 2); } catch (e) { caughtExact = (e === boom); }
-
-        // Cross-instance direct Wasm function import
         const instA = new WebAssembly.Instance(new WebAssembly.Module($dbl_js));
         const instB = new WebAssembly.Instance(new WebAssembly.Module($call_js), {
             env: { f: instA.exports.double }
         });
         const crossOut = instB.exports.apply(18);
-
         impDescOk + "|" + linkErr + "|" + started + "|" + cbOut + "|" + caughtExact + "|" + crossOut;
         """
     )?
@@ -495,7 +224,6 @@ test "wasm_js e2e live linear memory sync grow detach and host callback visibili
         const initLen = mem.buffer.byteLength;
         const sameRef = mem.buffer === mem.buffer;
         let seenInsideCb = -1;
-
         const inst = new WebAssembly.Instance(new WebAssembly.Module($mem_js), {
             env: {
                 mem,
@@ -506,19 +234,16 @@ test "wasm_js e2e live linear memory sync grow detach and host callback visibili
                 }
             }
         });
-
         const reply = inst.exports.store_and_notify(123);
         const dvAfter = new DataView(mem.buffer);
         dvAfter.setInt32(16, 9876, true);
         const readBack = inst.exports.read_i32(16);
-
         const oldBuf = mem.buffer;
         const prevPages = mem.grow(1);
         const detachedOk = oldBuf.byteLength === 0 && mem.buffer.byteLength === 131072;
         const preserved = new DataView(mem.buffer).getInt32(16, true);
         let maxErr = false;
         try { mem.grow(1); } catch (e) { maxErr = e instanceof RangeError; }
-
         initLen + "|" + sameRef + "|" + seenInsideCb + "|" + reply + "|" + readBack + "|" + prevPages + "|" + detachedOk + "|" + preserved + "|" + maxErr;
         """
     )?
@@ -544,17 +269,12 @@ test "wasm_js e2e globals tables call_indirect and async compile instantiate" {
                 tbl,
             }
         });
-
         const v1 = inst.exports.inc();
         const v2 = inst.exports.inc();
         const gSync = gMut.value === 20 && gMut.valueOf() === 20;
-
-        // Exported mutable i64 global
         const g64Init = inst.exports.g64.value;
         inst.exports.g64.value = 500n;
         const g64Next = inst.exports.g64.value;
-
-        // Table slot 0 populated by active element segment (f10), slot 1 set from JS to f20
         const c0 = inst.exports.call_slot(0);
         tbl.set(1, inst.exports.f20);
         const c1 = inst.exports.call_slot(1);
@@ -562,8 +282,6 @@ test "wasm_js e2e globals tables call_indirect and async compile instantiate" {
         const prevTbl = tbl.grow(1);
         let tblMaxErr = false;
         try { tbl.grow(2); } catch (e) { tblMaxErr = e instanceof RangeError; }
-
-        // Async compile + instantiate (both overloads) + rejection
         let asyncLog = "";
         WebAssembly.compile($math_js).then(m => {
             return WebAssembly.instantiate(m);
@@ -577,142 +295,12 @@ test "wasm_js e2e globals tables call_indirect and async compile instantiate" {
         WebAssembly.instantiate(new Uint8Array([1, 2, 3])).catch(e => {
             badRej = e instanceof WebAssembly.CompileError;
         });
-
         v1 + "|" + v2 + "|" + gSync + "|" + g64Init + "|" + g64Next + "|" + c0 + "|" + c1 + "|" + gotFn + "|" + prevTbl + "|" + tbl.length + "|" + tblMaxErr;
         """
     )?
     assert r1.to_display(vm.heap) == "15|20|true|100|500|10|20|true|2|3|true"
     let r2 = eval_with_wasm(mut vm, rt, "asyncLog + '|' + badRej")?
     assert r2.to_display(vm.heap) == "mod:5,bytes:30|true"
-}
-
-/// Re-entrant module:
-/// - imports: `env.step(i32) -> i32` (func 0)
-/// - exports: `fact_via_js(n: i32) -> i32` (func 1):
-///   if n <= 1 return 1, else return n * env.step(n - 1).
-priv fn build_reentrant_fact_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Type 0: (i32) -> (i32)
-    push_section(mut out, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
-    // Import: env.step (func 0, type 0)
-    let imps: Vec<u8> = [1u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "step")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_section(mut out, 2u8, imps)
-    // Func 1: type 0
-    push_section(mut out, 3u8, [1u8, 0u8])
-    // Export: fact_via_js -> func 1
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "fact_via_js")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_section(mut out, 7u8, exps)
-    // Code: local.get 0, i32.const 1, i32.le_s, if (i32) i32.const 1 else local.get 0, local.get 0, i32.const 1, i32.sub, call 0, i32.mul end, end
-    let body: Vec<u8> = [
-        0u8,
-        0x20u8, 0u8,
-        0x41u8, 1u8,
-        0x4Cu8,
-        0x04u8, 0x7Fu8,
-        0x41u8, 1u8,
-        0x05u8,
-        0x20u8, 0u8,
-        0x20u8, 0u8,
-        0x41u8, 1u8,
-        0x6Bu8,
-        0x10u8, 0u8,
-        0x6Cu8,
-        0x0Bu8,
-        0x0Bu8,
-    ]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
-}
-
-/// Multi-value host import + multiple custom sections module:
-/// - imports: `env.pair(i32) -> (i32, i32)` (func 0)
-/// - exports: `sum_pair(x: i32) -> i32` (func 1): calls `env.pair(x)` and adds both results
-/// - custom sections: `"tag"` = `[1, 2]`, `"other"` = `[9]`, `"tag"` = `[3, 4, 5]`
-priv fn build_multivalue_custom_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Types: 0=(i32)->(i32,i32), 1=(i32)->(i32)
-    push_section(mut out, 1u8, [
-        2u8,
-        0x60u8, 1u8, 0x7Fu8, 2u8, 0x7Fu8, 0x7Fu8,
-        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
-    ])
-    // Import: env.pair (func 0, type 0)
-    let imps: Vec<u8> = [1u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "pair")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_section(mut out, 2u8, imps)
-    // Func 1: type 1
-    push_section(mut out, 3u8, [1u8, 1u8])
-    // Export: sum_pair -> func 1
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "sum_pair")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_section(mut out, 7u8, exps)
-    // Code: local.get 0, call 0, i32.add, end
-    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x10u8, 0u8, 0x6Au8, 0x0Bu8]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    push_custom_section(mut out, "tag", [1u8, 2u8])
-    push_custom_section(mut out, "other", [9u8])
-    push_custom_section(mut out, "tag", [3u8, 4u8, 5u8])
-    out
-}
-
-/// Wasm-side memory.grow + store module:
-/// - imports: `env.mem` (memory min 1, max 3)
-/// - exports: `grow_and_write(delta: i32, off: i32, val: i32) -> i32`:
-///   grows memory by `delta`, stores `val` at `off`, returns previous page count.
-priv fn build_wasm_grow_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Type 0: (i32, i32, i32) -> (i32)
-    push_section(mut out, 1u8, [1u8, 0x60u8, 3u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
-    // Import: env.mem (memory min 1, max 3)
-    let imps: Vec<u8> = [1u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "mem")
-    imps.push(0x02u8)
-    imps.push(0x01u8)
-    imps.push(1u8)
-    imps.push(3u8)
-    push_section(mut out, 2u8, imps)
-    // Func 0: type 0
-    push_section(mut out, 3u8, [1u8, 0u8])
-    // Export: grow_and_write -> func 0
-    let exps: Vec<u8> = [1u8]
-    push_name(mut exps, "grow_and_write")
-    exps.push(0x00u8)
-    exps.push(0u8)
-    push_section(mut out, 7u8, exps)
-    // Code: local.get 0, memory.grow 0 (0x40 0x00), local.get 1, local.get 2, i32.store align=2 offset=0 (0x36 0x02 0x00), end
-    let body: Vec<u8> = [
-        0u8,
-        0x20u8, 0u8,
-        0x40u8, 0u8,
-        0x20u8, 1u8,
-        0x20u8, 2u8,
-        0x36u8, 0x02u8, 0u8,
-        0x0Bu8,
-    ]
-    let code: Vec<u8> = [1u8]
-    push_uleb(mut code, body.len().to_u32())
-    for b in body { code.push(b) }
-    push_section(mut out, 10u8, code)
-    out
 }
 
 test "wasm_js e2e re-entrant same-instance and cross-instance calls with depth guard" {
@@ -722,15 +310,11 @@ test "wasm_js e2e re-entrant same-instance and cross-instance calls with depth g
         """
         const reentMod = new WebAssembly.Module($reent_js);
         const callMod = new WebAssembly.Module($call_js);
-
-        // Same-instance re-entrancy: Wasm -> JS -> same Wasm instance
         let selfInst;
         selfInst = new WebAssembly.Instance(reentMod, {
             env: { step: (k) => selfInst.exports.fact_via_js(k) }
         });
         const fact5 = selfInst.exports.fact_via_js(5);
-
-        // Cross-instance ping-pong: instA -> instB (direct Wasm import) -> JS -> instA
         let instA;
         const instB = new WebAssembly.Instance(callMod, {
             env: { f: (x) => instA.exports.fact_via_js(x) }
@@ -739,8 +323,6 @@ test "wasm_js e2e re-entrant same-instance and cross-instance calls with depth g
             env: { step: instB.exports.apply }
         });
         const crossVal = instA.exports.fact_via_js(3);
-
-        // Infinite re-entrancy hits recursion depth guard and traps cleanly
         let infInst;
         infInst = new WebAssembly.Instance(reentMod, {
             env: { step: (k) => infInst.exports.fact_via_js(k + 2) }
@@ -751,9 +333,7 @@ test "wasm_js e2e re-entrant same-instance and cross-instance calls with depth g
         } catch (e) {
             depthTrapped = e instanceof WebAssembly.RuntimeError;
         }
-        // Depth counter recovered after trap
         const afterTrap = selfInst.exports.fact_via_js(4);
-
         fact5 + "|" + crossVal + "|" + depthTrapped + "|" + afterTrap;
         """
     )?
@@ -775,34 +355,25 @@ test "wasm_js e2e multi-value host callback validation custom sections and wasm-
             && otherSecs.length === 1
             && new Uint8Array(otherSecs[0])[0] === 9
             && noneSecs.length === 0;
-
-        // Valid multi-value JS host callback
         const okInst = new WebAssembly.Instance(mvMod, {
             env: { pair: (x) => [x + 1, x * 2] }
         });
         const mvSum = okInst.exports.sum_pair(10);
-
-        // Non-array return throws TypeError
         const nonArrInst = new WebAssembly.Instance(mvMod, {
             env: { pair: () => 42 }
         });
         let nonArrErr = false;
         try { nonArrInst.exports.sum_pair(1); } catch (e) { nonArrErr = e instanceof TypeError; }
-
-        // Wrong-length array returns throw TypeError
         const shortInst = new WebAssembly.Instance(mvMod, {
             env: { pair: (x) => [x] }
         });
         let shortErr = false;
         try { shortInst.exports.sum_pair(1); } catch (e) { shortErr = e instanceof TypeError; }
-
         const longInst = new WebAssembly.Instance(mvMod, {
             env: { pair: (x) => [x, x, x] }
         });
         let longErr = false;
         try { longInst.exports.sum_pair(1); } catch (e) { longErr = e instanceof TypeError; }
-
-        // Wasm-side memory.grow detaches old buffer and syncs newly grown page to JS
         const mem = new WebAssembly.Memory({ initial: 1, maximum: 3 });
         const oldBuf = mem.buffer;
         const growInst = new WebAssembly.Instance(new WebAssembly.Module($grow_js), {
@@ -812,117 +383,10 @@ test "wasm_js e2e multi-value host callback validation custom sections and wasm-
         const oldDetached = oldBuf.byteLength === 0;
         const newLen = mem.buffer.byteLength;
         const written = new DataView(mem.buffer).getInt32(65536, true);
-
         csOk + "|" + mvSum + "|" + nonArrErr + "|" + shortErr + "|" + longErr + "|" + prevPages + "|" + oldDetached + "|" + newLen + "|" + written;
         """
     )?
     assert out == "true|31|true|true|true|1|true|131072|7777"
-}
-
-/// Edge-case module for zero-copy memory lending:
-/// - imports: `env.mem` (min 1, max 256), `env.cb() -> ()`
-/// - exports:
-///   - `write_and_trap(off: i32, val: i32)`: writes val at off, then traps
-///   - `grow_write_and_trap(off: i32, val: i32)`: grows by 1 page, writes val at off, then traps
-///   - `cb_then_read(off: i32, init_val: i32) -> i32`: stores init_val at 0, calls cb(), returns (pages << 16) | load(off)
-///   - `bump_at(off: i32) -> i32`: increments i32 at off in place and returns new value
-priv fn build_zero_copy_lend_module() -> Vec<u8> {
-    let out = wasm_header()
-    // Types:
-    // 0: () -> ()
-    // 1: (i32, i32) -> ()
-    // 2: (i32, i32) -> (i32)
-    // 3: (i32) -> (i32)
-    push_section(mut out, 1u8, [
-        4u8,
-        0x60u8, 0u8, 0u8,
-        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 0u8,
-        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
-        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
-    ])
-    // Imports: env.mem (min 1, max 256), env.cb (func 0, type 0)
-    let imps: Vec<u8> = [2u8]
-    push_name(mut imps, "env")
-    push_name(mut imps, "mem")
-    imps.push(0x02u8)
-    imps.push(0x01u8)
-    push_uleb(mut imps, 1u32)
-    push_uleb(mut imps, 256u32)
-    push_name(mut imps, "env")
-    push_name(mut imps, "cb")
-    imps.push(0x00u8)
-    imps.push(0u8)
-    push_section(mut out, 2u8, imps)
-
-    // Funcs: 1=type 1, 2=type 1, 3=type 2, 4=type 3
-    push_section(mut out, 3u8, [4u8, 1u8, 1u8, 2u8, 3u8])
-
-    // Exports
-    let exps: Vec<u8> = [4u8]
-    push_name(mut exps, "write_and_trap")
-    exps.push(0x00u8)
-    exps.push(1u8)
-    push_name(mut exps, "grow_write_and_trap")
-    exps.push(0x00u8)
-    exps.push(2u8)
-    push_name(mut exps, "cb_then_read")
-    exps.push(0x00u8)
-    exps.push(3u8)
-    push_name(mut exps, "bump_at")
-    exps.push(0x00u8)
-    exps.push(4u8)
-    push_section(mut out, 7u8, exps)
-
-    let code: Vec<u8> = [4u8]
-    // func 1: write_and_trap
-    let b1: Vec<u8> = [
-        0u8,
-        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
-        0x00u8,
-        0x0Bu8,
-    ]
-    push_uleb(mut code, b1.len().to_u32())
-    for b in b1 { code.push(b) }
-
-    // func 2: grow_write_and_trap
-    let b2: Vec<u8> = [
-        0u8,
-        0x41u8, 1u8, 0x40u8, 0u8, 0x1Au8,
-        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
-        0x00u8,
-        0x0Bu8,
-    ]
-    push_uleb(mut code, b2.len().to_u32())
-    for b in b2 { code.push(b) }
-
-    // func 3: cb_then_read
-    let b3: Vec<u8> = [
-        0u8,
-        0x41u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
-        0x10u8, 0u8,
-        0x20u8, 0u8, 0x28u8, 2u8, 0u8,
-        0x3Fu8, 0u8, 0x41u8, 16u8, 0x74u8, 0x72u8,
-        0x0Bu8,
-    ]
-    push_uleb(mut code, b3.len().to_u32())
-    for b in b3 { code.push(b) }
-
-    // func 4: bump_at (1 local i32)
-    let b4: Vec<u8> = [
-        1u8, 1u8, 0x7Fu8,
-        0x20u8, 0u8,
-        0x20u8, 0u8, 0x28u8, 2u8, 0u8,
-        0x41u8, 1u8, 0x6Au8,
-        0x22u8, 1u8,
-        0x36u8, 2u8, 0u8,
-        0x20u8, 1u8,
-        0x0Bu8,
-    ]
-    push_uleb(mut code, b4.len().to_u32())
-    for b in b4 { code.push(b) }
-
-    push_section(mut out, 10u8, code)
-    out
 }
 
 test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and reentrant grow" {
@@ -932,8 +396,6 @@ test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and ree
         """
         const mod = new WebAssembly.Module($mod_js);
         const growMod = new WebAssembly.Module($grow_js);
-
-        // 1. Transfer rejection (W3C [[ArrayBufferDetachKey]]) + trap after write returns buffer intact
         const mem1 = new WebAssembly.Memory({ initial: 1, maximum: 4 });
         const buf1 = mem1.buffer;
         let transferBlocked = false;
@@ -942,16 +404,12 @@ test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and ree
         let trapped1 = false;
         try { inst1.exports.write_and_trap(16, 12345); } catch (e) { trapped1 = e instanceof WebAssembly.RuntimeError; }
         const trapWriteOk = trapped1 && mem1.buffer === buf1 && new DataView(buf1).getInt32(16, true) === 12345;
-
-        // 2. Trap after Wasm-side memory.grow still detaches old buffer and surfaces grown bytes
         let trapped2 = false;
         try { inst1.exports.grow_write_and_trap(65536, 54321); } catch (e) { trapped2 = e instanceof WebAssembly.RuntimeError; }
         const trapGrowOk = trapped2 && buf1.byteLength === 0
             && mem1.buffer.byteLength === 131072
             && new DataView(mem1.buffer).getInt32(16, true) === 12345
             && new DataView(mem1.buffer).getInt32(65536, true) === 54321;
-
-        // 3. Host JS callback calling mem.grow(1) mid-Wasm-call
         const mem2 = new WebAssembly.Memory({ initial: 1, maximum: 4 });
         const oldBuf2 = mem2.buffer;
         let seenInCb = -1;
@@ -971,8 +429,6 @@ test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and ree
             && mem2.buffer.byteLength === 131072
             && (packed2 >>> 16) === 2
             && (packed2 & 0xFFFF) === 777;
-
-        // 4. Re-entrant Wasm -> JS -> Wasm where inner Wasm calls memory.grow(1)
         const mem3 = new WebAssembly.Memory({ initial: 1, maximum: 3 });
         const oldBuf3 = mem3.buffer;
         const innerGrowInst = new WebAssembly.Instance(growMod, { env: { mem: mem3 } });
@@ -992,8 +448,6 @@ test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and ree
             && new DataView(mem3.buffer).getInt32(0, true) === 222
             && (packed3 >>> 16) === 2
             && (packed3 & 0xFFFF) === 888;
-
-        // 5. Failed mem.grow exceeding max preserves buffer identity and contents
         const bufBeforeFail = mem3.buffer;
         let failGrowErr = false;
         try { mem3.grow(5); } catch (e) { failGrowErr = e instanceof RangeError; }
@@ -1001,7 +455,6 @@ test "wasm_js e2e zero-copy memory lend trap recovery host-callback grow and ree
             && mem3.buffer === bufBeforeFail
             && mem3.buffer.byteLength === 131072
             && new DataView(mem3.buffer).getInt32(65536, true) === 888;
-
         transferBlocked + "|" + trapWriteOk + "|" + trapGrowOk + "|" + hostGrowOk + "|" + reentGrowOk + "|" + failGrowOk;
         """
     )?
@@ -1013,8 +466,6 @@ test "wasm_js e2e zero-copy large 16 MiB memory repeated calls are O(1)" {
     let out = eval_wasm_str(
         """
         const mod = new WebAssembly.Module($mod_js);
-        // 256 pages = 16 MiB linear memory. With O(N) byte copying, 400 calls would
-        // copy 12.8 GiB across the boundary; with O(1) Vec lending it takes milliseconds.
         const mem = new WebAssembly.Memory({ initial: 256, maximum: 256 });
         const buf = mem.buffer;
         const dv = new DataView(buf);
@@ -1036,8 +487,6 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
     let rt = std.sync.Mutex.new(WasmRuntime.new())
     defer { let _ = rt.into_inner() }
     let vm = web_js.Vm.new()
-
-    // Instantiate with an unreferenced closure capturing a fresh object; do NOT store the closure on globalThis.
     let _ = eval_with_wasm(
         mut vm,
         rt,
@@ -1049,7 +498,6 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
                 env: {
                     pair: (x) => {
                         state.calls += 1;
-                        // Allocate inside the JS callback to trigger safepoint GC while Wasm is active.
                         let acc = 0;
                         for (let i = 0; i < 400; i++) {
                             const o = { v: i };
@@ -1062,8 +510,6 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
         })();
         """
     )?
-
-    // Run both standalone GC (outside WasmHostBridge) and host-aware minor/full GC.
     let _ = vm.collect_garbage()
     provide { LiveWasmBridge(rt), web_js.HostBridge.None } {
         provide { web_js.WasmHostBridge } {
@@ -1071,8 +517,6 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
             let _ = vm.collect_garbage_with_host()
         }
     }
-
-    // Trigger safepoint GC pressure in JS, then invoke the Wasm export twice.
     let out = eval_with_wasm(
         mut vm,
         rt,
@@ -1086,7 +530,6 @@ test "wasm_js imported JS callbacks stay GC-rooted across minor and full collect
         first + "|" + second;
         """
     )?
-    // Call 1: (10 + 7) + (20 + 1) = 38; Call 2: (10 + 7) + (20 + 2) = 39
     assert out.to_display(vm.heap) == "38|39"
 }
 
@@ -1113,9 +556,6 @@ test "wasm_js linear guards restore lent memory and store across throwing host c
                 }
             }
         });
-
-        // 1. Host callback grows memory then throws: WasmHostPauseGuard + WasmMemLendGuard must restore
-        //    store, stacks, and grown JS ArrayBuffer cleanly.
         let caughtMsg = "";
         try {
             inst.exports.cb_then_read(65536, 321);
@@ -1127,14 +567,11 @@ test "wasm_js linear guards restore lent memory and store across throwing host c
             && mem.buffer.byteLength === 131072
             && new DataView(mem.buffer).getInt32(0, true) === 321
             && new DataView(mem.buffer).getInt32(65536, true) === 4321;
-
-        // 2. Subsequent normal export call on the same instance works cleanly (store & stacks restored).
         shouldThrow = false;
         const packed = inst.exports.cb_then_read(65536, 654);
         const followUpOk = seenBeforeThrow === 654
             && (packed >>> 16) === 2
             && (packed & 0xFFFF) === 8765;
-
         caughtMsg + "|" + afterThrowOk + "|" + followUpOk;
         """
     )?
