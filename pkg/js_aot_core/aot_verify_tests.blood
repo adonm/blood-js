@@ -1,176 +1,67 @@
 namespace js_aot_core
 
 // ============================================================================
-// Pure `pkg/verify` Property & Differential Tests for Tier-2 AOT Core (`js_aot_core`)
-//
-// Covers:
-//   1. `ir.blood` / `verify.blood` / `ssa.blood` IR & SSA verifier invariants
-//   2. `av.blood` abstract value & integer range lattice laws + soundness + widening termination
-//   3. `pea.blood` / `vec_plan.blood` / `emit_blood.blood` canonical encoding determinism & purity
+// Pure `pkg/verify` Property & Differential Tests for Tier-2 AOT Core
 // ============================================================================
 
-// ============================================================================
-// Shared Tape Generators & Pure Predicates
-// ============================================================================
+priv fn v_opts(name: str, seed: u64, trials: u64, shrink_replays: u64) -> verify.TrialOptions {
+    verify.TrialOptions { name: name.clone(), seed, trials, shrink_replays }
+}
 
 priv fn draw_small_i32(mut t: std.Tape, lo: i32, hi: i32) -> i32 {
-    let span = (hi.to_i64() - lo.to_i64() + 1i64).to_u64()
-    (lo.to_i64() + t.pick(span).to_i64()).to_i32()
+    (lo.to_i64() + t.pick((hi.to_i64() - lo.to_i64() + 1i64).to_u64()).to_i64()).to_i32()
 }
 
 priv fn draw_ident(mut t: std.Tape) -> str {
     let prefixes = ["fn_", "loop_", "kern_", "calc_", "acc_"]
-    let p = prefixes[t.pick(prefixes.len())]
-    let suffix = t.pick(1000u64)
-    "${p}${suffix}"
+    "${prefixes[t.pick(prefixes.len())]}${t.pick(1000u64)}"
 }
 
 priv fn draw_bound(mut t: std.Tape) -> Bound {
-    let kind = t.pick(10u64)
-    if kind == 0u64 {
-        .NegInf
-    } else if kind == 1u64 {
-        .PosInf
-    } else if kind == 2u64 {
-        bound_from_i64(I32_MIN_I64)
-    } else if kind == 3u64 {
-        bound_from_i64(I32_MAX_I64)
-    } else if kind == 4u64 {
-        bound_from_i64(0i64)
-    } else if kind == 5u64 {
-        bound_finite(draw_small_i32(mut t, -200i32, 200i32).to_f64() + 0.5)
-    } else {
-        bound_from_i64(draw_small_i32(mut t, -100_000i32, 100_000i32).to_i64())
+    match t.pick(10u64) {
+        0u64 => .NegInf
+        1u64 => .PosInf
+        2u64 => bound_from_i64(I32_MIN_I64)
+        3u64 => bound_from_i64(I32_MAX_I64)
+        4u64 => bound_from_i64(0i64)
+        5u64 => bound_finite(draw_small_i32(mut t, -200i32, 200i32).to_f64() + 0.5)
+        _ => bound_from_i64(draw_small_i32(mut t, -100_000i32, 100_000i32).to_i64())
     }
 }
 
 priv fn draw_canonical_av(mut t: std.Tape) -> AV {
     let mode = t.pick(8u64)
-    if mode == 0u64 {
-        return av_bottom()
-    }
-    if mode == 1u64 {
-        return av_top()
-    }
-    if mode == 2u64 {
-        return av_const_i32(draw_small_i32(mut t, -10_000i32, 10_000i32))
-    }
-    if mode == 3u64 {
-        return av_bool(t.bool())
-    }
-    if mode == 4u64 {
-        return av_undef()
-    }
-    let b1 = draw_bound(mut t)
-    let b2 = draw_bound(mut t)
-    let lo = bound_min(b1, b2)
-    let hi = bound_max(b1, b2)
-    let is_num_empty = mode == 5u64
-    let actual_lo = if is_num_empty { Bound.PosInf } else { lo }
-    let actual_hi = if is_num_empty { Bound.NegInf } else { hi }
-    let int_flag = if is_num_empty {
-        false
-    } else {
-        match (bound_as_f64(actual_lo), bound_as_f64(actual_hi)) {
-            (.Some(a), .Some(b)) => {
-                std.f64.trunc(a) == a && std.f64.trunc(b) == b && t.bool()
-            }
-            _ => false
-        }
-    }
-    let nan = t.bool()
-    let nz = if is_num_empty { false } else { t.bool() }
-    let und = t.bool()
-    let tf = t.bool()
-    let ff = t.bool()
-    let av = AV { lo: actual_lo, hi: actual_hi, int: int_flag, nan, nz, und, t: tf, f: ff }
-    if av_is_bottom(av) {
-        av_bottom()
-    } else {
-        av
-    }
+    if mode == 0u64 { return av_bottom() }
+    if mode == 1u64 { return av_top() }
+    if mode == 2u64 { return av_const_i32(draw_small_i32(mut t, -10_000i32, 10_000i32)) }
+    if mode == 3u64 { return av_bool(t.bool()) }
+    if mode == 4u64 { return av_undef() }
+    let (b1, b2) = (draw_bound(mut t), draw_bound(mut t))
+    let is_empty = mode == 5u64
+    let (lo, hi): (Bound, Bound) = if is_empty { (.PosInf, .NegInf) } else { (bound_min(b1, b2), bound_max(b1, b2)) }
+    let int_flag = if is_empty { false } else if bound_as_f64(lo) is .Some(a) && bound_as_f64(hi) is .Some(b) { std.f64.trunc(a) == a && std.f64.trunc(b) == b && t.bool() } else { false }
+    let av = AV { lo, hi, int: int_flag, nan: t.bool(), nz: if is_empty { false } else { t.bool() }, und: t.bool(), t: t.bool(), f: t.bool() }
+    if av_is_bottom(av) { av_bottom() } else { av }
 }
 
 priv fn draw_i32_interval_and_sample(mut t: std.Tape, min_v: i32, max_v: i32) -> (AV, i32) {
-    let a = draw_small_i32(mut t, min_v, max_v)
-    let b = draw_small_i32(mut t, min_v, max_v)
-    let lo = if a <= b { a } else { b }
-    let hi = if a <= b { b } else { a }
-    let sample = draw_small_i32(mut t, lo, hi)
-    let av = AV {
-        lo: bound_from_i64(lo.to_i64())
-        hi: bound_from_i64(hi.to_i64())
-        int: true
-        nan: false
-        nz: false
-        und: false
-        t: false
-        f: false
-    }
-    (av, sample)
+    let (a, b) = (draw_small_i32(mut t, min_v, max_v), draw_small_i32(mut t, min_v, max_v))
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) }
+    (av_i64_range(lo.to_i64(), hi.to_i64()), draw_small_i32(mut t, lo, hi))
 }
 
 priv fn av_contains_finite_f64(a: AV, x: f64) -> bool {
-    if std.f64.is_nan(x) {
-        return a.nan
-    }
-    let bits = std.f64.to_bits(x)
-    if bits == 0x8000_0000_0000_0000u64 {
-        return a.nz || (!av_num_empty(a) && bound_le(a.lo, bound_from_i64(0i64)) && bound_le(bound_from_i64(0i64), a.hi))
-    }
-    if av_num_empty(a) {
-        return false
-    }
-    let xb = bound_finite(x)
-    bound_le(a.lo, xb) && bound_le(xb, a.hi)
+    if std.f64.is_nan(x) { return a.nan }
+    if std.f64.to_bits(x) == 0x8000_0000_0000_0000u64 { return a.nz || (!av_num_empty(a) && bound_le(a.lo, bound_from_i64(0i64)) && bound_le(bound_from_i64(0i64), a.hi)) }
+    !av_num_empty(a) && bound_le(a.lo, bound_finite(x)) && bound_le(bound_finite(x), a.hi)
 }
 
-priv fn av_leq(a: AV, b: AV) -> bool {
-    av_join(a, b) == b
-}
-
-priv fn contains_word(haystack: str, word: str) -> bool {
-    let hb: [u8] = haystack
-    let wb: [u8] = word
-    if wb.len == 0u64 || wb.len > hb.len {
-        return false
-    }
-    let limit = hb.len - wb.len
-    for i in 0u64..=limit {
-        let matched = true
-        for j in 0u64..wb.len {
-            if hb[i + j] != wb[j] {
-                matched = false
-                break
-            }
-        }
-        if !matched {
-            continue
-        }
-        let left_ok = i == 0u64 || !is_ident_byte(hb[i - 1u64])
-        let right_idx = i + wb.len
-        let right_ok = right_idx == hb.len || !is_ident_byte(hb[right_idx])
-        if left_ok && right_ok {
-            return true
-        }
-    }
-    false
-}
-
-priv fn is_ident_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-}
+priv fn av_leq(a: AV, b: AV) -> bool { av_join(a, b) == b }
+priv fn av_in_bounds(av: AV, x: f64) -> bool { bound_le(av.lo, bound_finite(x)) && bound_le(bound_finite(x), av.hi) }
 
 priv fn draw_safe_op(mut t: std.Tape, reg_count: u32, allow_i32_only: bool) -> Op {
-    let dst = t.pick(reg_count.to_u64()).to_u32()
-    let lhs = t.pick(reg_count.to_u64()).to_u32()
-    let rhs = t.pick(reg_count.to_u64()).to_u32()
-    let pc = t.pick(512u64).to_u32()
-    let k = if allow_i32_only { t.pick(11u64) } else { t.pick(15u64) }
-    match k {
+    let (dst, lhs, rhs, pc) = (t.pick(reg_count.to_u64()).to_u32(), t.pick(reg_count.to_u64()).to_u32(), t.pick(reg_count.to_u64()).to_u32(), t.pick(512u64).to_u32())
+    match t.pick(if allow_i32_only { 11u64 } else { 15u64 }) {
         0u64 => .ConstI32 { dst, val: draw_small_i32(mut t, -1000i32, 1000i32) }
         1u64 => .MoveI32 { dst, src: lhs }
         2u64 => .AddI32Ovf { dst, lhs, rhs, deopt_pc: pc }
@@ -193,120 +84,40 @@ priv fn gen_well_formed_fn_spec(mut t: std.Tape) -> FnSpec {
     let reg_count = 3u32 + t.pick(5u64).to_u32()
     let arg_count = 1u32 + t.pick((reg_count - 1u32).to_u64()).to_u32()
     let n_blocks = 2u32 + t.pick(4u64).to_u32()
-    let blocks: Vec<Block> = []
-
-    // Entry block unboxes args and initializes all i32/f64 regs cleanly.
-    let entry_ops: Vec<Op> = []
-    for r in 0u32..arg_count {
-        entry_ops.push(.UnboxInt32 { dst: r, src: r, deopt_pc: r })
-    }
-    for r in arg_count..reg_count {
-        entry_ops.push(.ConstI32 { dst: r, val: draw_small_i32(mut t, -10i32, 10i32) })
-        entry_ops.push(op_const_f64(r, 0.0))
-    }
-    let entry_term: Term = if n_blocks == 2u32 {
-        .Jump { target: 1u32 }
-    } else {
-        let cond = t.pick(reg_count.to_u64()).to_u32()
-        .Branch { cond_reg: cond, cond_is_i32: true, then_bb: 1u32, else_bb: 2u32 }
-    }
+    let (blocks, entry_ops, ic_guards): (Vec<Block>, Vec<Op>, Vec<IcGuard>) = ([], [], [])
+    for r in 0u32..arg_count { entry_ops.push(.UnboxInt32 { dst: r, src: r, deopt_pc: r }); ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: r }) }
+    for r in arg_count..reg_count { entry_ops.push(.ConstI32 { dst: r, val: draw_small_i32(mut t, -10i32, 10i32) }); entry_ops.push(op_const_f64(r, 0.0)) }
+    let entry_term: Term = if n_blocks == 2u32 { .Jump { target: 1u32 } } else { .Branch { cond_reg: t.pick(reg_count.to_u64()).to_u32(), cond_is_i32: true, then_bb: 1u32, else_bb: 2u32 } }
     blocks.push(Block { id: 0u32, ops: move entry_ops, term: entry_term })
-
     for bid in 1u32..n_blocks {
-        let n_ops = 1u64 + t.pick(4u64)
         let ops: Vec<Op> = []
-        for _ in 0u64..n_ops {
-            ops.push(draw_safe_op(mut t, reg_count, false))
-        }
-        let term: Term = if bid + 1u32 == n_blocks {
-            let ret_r = t.pick(reg_count.to_u64()).to_u32()
-            if t.bool() {
-                .Return { reg: ret_r, kind: .Int32 }
-            } else {
-                .Return { reg: ret_r, kind: .Float64 }
-            }
-        } else if t.bool() {
-            let next_bb = bid + 1u32
-            let cond = t.pick(reg_count.to_u64()).to_u32()
-            let alt_bb = n_blocks - 1u32
-            .Branch { cond_reg: cond, cond_is_i32: true, then_bb: next_bb, else_bb: alt_bb }
-        } else {
-            .Jump { target: bid + 1u32 }
-        }
+        for _ in 0u64..(1u64 + t.pick(4u64)) { ops.push(draw_safe_op(mut t, reg_count, false)) }
+        let term: Term = if bid + 1u32 == n_blocks { .Return { reg: t.pick(reg_count.to_u64()).to_u32(), kind: if t.bool() { .Int32 } else { .Float64 } } }
+            else if t.bool() { .Branch { cond_reg: t.pick(reg_count.to_u64()).to_u32(), cond_is_i32: true, then_bb: bid + 1u32, else_bb: n_blocks - 1u32 } }
+            else { .Jump { target: bid + 1u32 } }
         blocks.push(Block { id: bid, ops: move ops, term })
     }
-
-    let ic_guards: Vec<IcGuard> = []
-    for a in 0u32..arg_count {
-        ic_guards.push(IcGuard { kind: .Int32, reg: a, deopt_pc: a })
-    }
-
-    FnSpec {
-        name: draw_ident(mut t)
-        reg_count
-        arg_count
-        ic_guards: move ic_guards
-        source_hash: t.draw<u64>()
-        ic_profile_hash: t.draw<u64>()
-        blocks: move blocks
-    }
+    FnSpec { name: draw_ident(mut t), reg_count, arg_count, ic_guards: move ic_guards, source_hash: t.draw<u64>(), ic_profile_hash: t.draw<u64>(), blocks: move blocks }
 }
 
 priv fn gen_well_formed_module_spec(mut t: std.Tape) -> ModuleSpec {
     let callee = gen_well_formed_fn_spec(mut t)
-    let callee_arity = callee.arg_count
-    let caller_regs = if callee_arity + 2u32 > 4u32 { callee_arity + 2u32 } else { 4u32 }
-    let arg_regs: Vec<u32> = []
-    for a in 0u32..callee_arity {
-        arg_regs.push(a)
-    }
-    let call_ops: Vec<Op> = []
-    for a in 0u32..callee_arity {
-        call_ops.push(.UnboxInt32 { dst: a, src: a, deopt_pc: a })
-    }
-    let dst = callee_arity
-    call_ops.push(.CallFn { dst, fn_idx: 1u32, arg_regs: move arg_regs, i32_fast: true, deopt_pc: 10u32 })
-    let caller_guards: Vec<IcGuard> = []
-    for a in 0u32..callee_arity {
-        caller_guards.push(IcGuard { kind: .Int32, reg: a, deopt_pc: a })
-    }
-    let caller = FnSpec {
-        name: "entry_${t.pick(500u64)}"
-        reg_count: caller_regs
-        arg_count: callee_arity
-        ic_guards: move caller_guards
-        source_hash: t.draw<u64>()
-        ic_profile_hash: t.draw<u64>()
-        blocks: [
-            Block {
-                id: 0u32
-                ops: move call_ops
-                term: .Return { reg: dst, kind: .Int32 }
-            }
-        ]
-    }
-    ModuleSpec {
-        name: "mod_${t.pick(500u64)}"
-        fns: [move caller, move callee]
-        entry_fn: 0u32
-    }
+    let ar = callee.arg_count
+    let (arg_regs, call_ops, guards): (Vec<u32>, Vec<Op>, Vec<IcGuard>) = ([], [], [])
+    for a in 0u32..ar { arg_regs.push(a); call_ops.push(.UnboxInt32 { dst: a, src: a, deopt_pc: a }); guards.push(IcGuard { kind: .Int32, reg: a, deopt_pc: a }) }
+    call_ops.push(.CallFn { dst: ar, fn_idx: 1u32, arg_regs: move arg_regs, i32_fast: true, deopt_pc: 10u32 })
+    let caller = FnSpec { name: "entry_${t.pick(500u64)}", reg_count: if ar + 2u32 > 4u32 { ar + 2u32 } else { 4u32 }, arg_count: ar, ic_guards: move guards, source_hash: t.draw<u64>(), ic_profile_hash: t.draw<u64>(), blocks: [Block { id: 0u32, ops: move call_ops, term: .Return { reg: ar, kind: .Int32 } }] }
+    ModuleSpec { name: "mod_${t.pick(500u64)}", fns: [move caller, move callee], entry_fn: 0u32 }
 }
 
 priv fn empty_t2fn(name: str, arg_count: u32, orig_reg_count: u32) -> T2Fn {
-    T2Fn {
-        name: name.clone()
-        arg_count
-        orig_reg_count
-        values: []
-        blocks: []
-        entry: 0u32
-        deopt_table: []
-        osr_sites: []
-        vec_plans: []
-        source_hash: 0xABCDu64
-        feedback_hash: 0x1234u64
-        entry_guards: []
-    }
+    T2Fn { name: name.clone(), arg_count, orig_reg_count, values: [], blocks: [], entry: 0u32, deopt_table: [], osr_sites: [], vec_plans: [], source_hash: 0xABCDu64, feedback_hash: 0x1234u64, entry_guards: [] }
+}
+
+priv fn t2b(id: u32, phis: [u32], ops: [u32], term: T2Term, fsd: Option<u32>) -> T2Block {
+    let (pv, ov): (Vec<u32>, Vec<u32>) = ([], [])
+    for p in phis { pv.push(p) }; for o in ops { ov.push(o) }
+    T2Block { id, phis: pv, ops: ov, term, frame_state_deopt_id: fsd }
 }
 
 priv fn build_valid_diamond_t2fn(mut t: std.Tape) -> T2Fn {
@@ -315,46 +126,13 @@ priv fn build_valid_diamond_t2fn(mut t: std.Tape) -> T2Fn {
     let p0 = t2_add_val(mut f, .I32, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
     let c0 = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, -50i32, 50i32) }, 1u32, .None)
     let cmp = t2_add_val(mut f, .I32, .LtI32 { lhs: p0, rhs: c0 }, 2u32, .None)
-
     let c1 = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, 1i32, 30i32) }, 3u32, .None)
     let v_then = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: p0, rhs: c1, deopt_id: d0 }, 4u32, .None)
-
     let c2 = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, 1i32, 30i32) }, 5u32, .None)
     let v_else = t2_add_val(mut f, .I32, .SubI32Wrap { lhs: p0, rhs: c2 }, 6u32, .None)
-
     let phi = t2_add_val(mut f, .I32, .Phi { inputs: [(1u32, v_then), (2u32, v_else)] }, 7u32, .None)
     let out_v = t2_add_val(mut f, .I32, .BitAnd { lhs: phi, rhs: c0 }, 8u32, .None)
-
-    f.blocks = [
-        T2Block {
-            id: 0u32
-            phis: []
-            ops: [p0, c0, cmp]
-            term: .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }
-            frame_state_deopt_id: .Some(d0)
-        }
-        T2Block {
-            id: 1u32
-            phis: []
-            ops: [c1, v_then]
-            term: .Jump { target: 3u32 }
-            frame_state_deopt_id: .None
-        }
-        T2Block {
-            id: 2u32
-            phis: []
-            ops: [c2, v_else]
-            term: .Jump { target: 3u32 }
-            frame_state_deopt_id: .None
-        }
-        T2Block {
-            id: 3u32
-            phis: [phi]
-            ops: [out_v]
-            term: .Return { val: out_v, repr: .I32 }
-            frame_state_deopt_id: .None
-        }
-    ]
+    f.blocks = [t2b(0u32, [], [p0, c0, cmp], .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }, .Some(d0)), t2b(1u32, [], [c1, v_then], .Jump { target: 3u32 }, .None), t2b(2u32, [], [c2, v_else], .Jump { target: 3u32 }, .None), t2b(3u32, [phi], [out_v], .Return { val: out_v, repr: .I32 }, .None)]
     f
 }
 
@@ -364,55 +142,20 @@ priv fn build_valid_loop_t2fn(mut t: std.Tape) -> T2Fn {
     let bound = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, 1i32, 500i32) }, 0u32, .None)
     let zero = t2_add_val(mut f, .I32, .ConstI32 { val: 0i32 }, 1u32, .None)
     let step = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 2u32, .None)
-
-    // Pre-reserve phi placeholders and backedge values.
     let iv_phi = t2_add_val(mut f, .I32, .Phi { inputs: [] }, 3u32, .Some(0u32))
     let acc_phi = t2_add_val(mut f, .I32, .Phi { inputs: [] }, 4u32, .Some(1u32))
     let cond = t2_add_val(mut f, .I32, .LtI32 { lhs: iv_phi, rhs: bound }, 5u32, .None)
-
     let acc_next = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: acc_phi, rhs: iv_phi, deopt_id: d0 }, 6u32, .None)
     let iv_next = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: iv_phi, rhs: step, deopt_id: d0 }, 7u32, .None)
-
     f.values[iv_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, iv_next)] }
     f.values[acc_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, acc_next)] }
-
-    f.blocks = [
-        T2Block {
-            id: 0u32
-            phis: []
-            ops: [bound, zero, step]
-            term: .Jump { target: 1u32 }
-            frame_state_deopt_id: .Some(d0)
-        }
-        T2Block {
-            id: 1u32
-            phis: [iv_phi, acc_phi]
-            ops: [cond]
-            term: .Branch { cond, then_bb: 2u32, else_bb: 3u32 }
-            frame_state_deopt_id: .Some(d0)
-        }
-        T2Block {
-            id: 2u32
-            phis: []
-            ops: [acc_next, iv_next]
-            term: .Jump { target: 1u32 }
-            frame_state_deopt_id: .None
-        }
-        T2Block {
-            id: 3u32
-            phis: []
-            ops: []
-            term: .Return { val: acc_phi, repr: .I32 }
-            frame_state_deopt_id: .None
-        }
-    ]
+    f.blocks = [t2b(0u32, [], [bound, zero, step], .Jump { target: 1u32 }, .Some(d0)), t2b(1u32, [iv_phi, acc_phi], [cond], .Branch { cond, then_bb: 2u32, else_bb: 3u32 }, .Some(d0)), t2b(2u32, [], [acc_next, iv_next], .Jump { target: 1u32 }, .None), t2b(3u32, [], [], .Return { val: acc_phi, repr: .I32 }, .None)]
     f
 }
 
 priv fn build_pea_t2fn(mut t: std.Tape) -> T2Fn {
     let f = empty_t2fn(draw_ident(mut t), 1u32, 4u32)
-    let d0 = t2_add_deopt(mut f, 4u32, .Eager, [], false)
-    let shape = 100u64 + t.pick(50u64)
+    let (d0, shape) = (t2_add_deopt(mut f, 4u32, .Eager, [], false), 100u64 + t.pick(50u64))
     let v0 = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, -100i32, 100i32) }, 0u32, .None)
     let v1 = t2_add_val(mut f, .I32, .ConstI32 { val: draw_small_i32(mut t, -100i32, 100i32) }, 1u32, .None)
     let alloc = t2_add_val(mut f, .Obj { shape }, .AllocObj { shape, n_slots: 2u32, deopt_id: d0 }, 2u32, .None)
@@ -422,43 +165,11 @@ priv fn build_pea_t2fn(mut t: std.Tape) -> T2Fn {
     let ld0 = t2_add_val(mut f, .I32, .LoadSlot { obj: alloc, shape, slot: 0u32, deopt_id: d0, shape_checked: false }, 6u32, .None)
     let ld1 = t2_add_val(mut f, .I32, .LoadSlot { obj: alloc, shape, slot: 1u32, deopt_id: d0, shape_checked: false }, 7u32, .None)
     let sum = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: ld0, rhs: ld1 }, 8u32, .None)
-
-    let escape = t.bool()
-    if escape {
+    if t.bool() {
         let cmp = t2_add_val(mut f, .I32, .LtI32 { lhs: v0, rhs: v1 }, 9u32, .None)
-        f.blocks = [
-            T2Block {
-                id: 0u32
-                phis: []
-                ops: [v0, v1, alloc, st0, st1, grd, cmp]
-                term: .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }
-                frame_state_deopt_id: .Some(d0)
-            }
-            T2Block {
-                id: 1u32
-                phis: []
-                ops: [ld0, ld1, sum]
-                term: .Return { val: sum, repr: .I32 }
-                frame_state_deopt_id: .None
-            }
-            T2Block {
-                id: 2u32
-                phis: []
-                ops: []
-                term: .Return { val: alloc, repr: .Obj { shape } }
-                frame_state_deopt_id: .None
-            }
-        ]
+        f.blocks = [t2b(0u32, [], [v0, v1, alloc, st0, st1, grd, cmp], .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }, .Some(d0)), t2b(1u32, [], [ld0, ld1, sum], .Return { val: sum, repr: .I32 }, .None), t2b(2u32, [], [], .Return { val: alloc, repr: .Obj { shape } }, .None)]
     } else {
-        f.blocks = [
-            T2Block {
-                id: 0u32
-                phis: []
-                ops: [v0, v1, alloc, st0, st1, grd, ld0, ld1, sum]
-                term: .Return { val: sum, repr: .I32 }
-                frame_state_deopt_id: .Some(d0)
-            }
-        ]
+        f.blocks = [t2b(0u32, [], [v0, v1, alloc, st0, st1, grd, ld0, ld1, sum], .Return { val: sum, repr: .I32 }, .Some(d0))]
     }
     f
 }
@@ -472,52 +183,17 @@ priv fn build_vectorizable_t2fn(mut t: std.Tape) -> T2Fn {
     let one_i = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 2u32, .None)
     let zero_f = t2_add_val(mut f, .F64, .ConstF64 { bits: 0u64 }, 3u32, .None)
     let scale_f = t2_add_val(mut f, .F64, .ConstF64 { bits: std.f64.to_bits(draw_small_i32(mut t, 1i32, 8i32).to_f64()) }, 4u32, .None)
-
     let iv_phi = t2_add_val(mut f, .I32, .Phi { inputs: [] }, 5u32, .Some(0u32))
     let cond = t2_add_val(mut f, .I32, .LtI32 { lhs: iv_phi, rhs: bound }, 7u32, .None)
-
-    let a_base = 0u32
-    let b_base = len_v.to_u32()
-    let c_base = b_base + len_v.to_u32()
-    let ld_a = t2_add_val(mut f, .F64, .LoadTyped { base_offset: a_base, idx: iv_phi, kind: .F64, len_val: .Some(bound), deopt_id: d0, bounds_checked: false }, 8u32, .None)
+    let (b_base, c_base) = (len_v.to_u32(), len_v.to_u32() * 2u32)
+    let ld_a = t2_add_val(mut f, .F64, .LoadTyped { base_offset: 0u32, idx: iv_phi, kind: .F64, len_val: .Some(bound), deopt_id: d0, bounds_checked: false }, 8u32, .None)
     let ld_b = t2_add_val(mut f, .F64, .LoadTyped { base_offset: b_base, idx: iv_phi, kind: .F64, len_val: .Some(bound), deopt_id: d0, bounds_checked: false }, 9u32, .None)
     let prod = t2_add_val(mut f, .F64, .MulF64 { lhs: ld_a, rhs: scale_f }, 10u32, .None)
     let sum_e = t2_add_val(mut f, .F64, .AddF64 { lhs: prod, rhs: ld_b }, 11u32, .None)
     let st_c = t2_add_val(mut f, .Undef, .StoreTyped { base_offset: c_base, idx: iv_phi, val: sum_e, kind: .F64, len_val: .Some(bound), deopt_id: d0, bounds_checked: false }, 12u32, .None)
     let iv_next = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: iv_phi, rhs: one_i, deopt_id: d0 }, 14u32, .None)
-
     f.values[iv_phi.to_u64()].op = .Phi { inputs: [(0u32, zero_i), (2u32, iv_next)] }
-
-    f.blocks = [
-        T2Block {
-            id: 0u32
-            phis: []
-            ops: [bound, zero_i, one_i, zero_f, scale_f]
-            term: .Jump { target: 1u32 }
-            frame_state_deopt_id: .Some(d0)
-        }
-        T2Block {
-            id: 1u32
-            phis: [iv_phi]
-            ops: [cond]
-            term: .Branch { cond, then_bb: 2u32, else_bb: 3u32 }
-            frame_state_deopt_id: .Some(d0)
-        }
-        T2Block {
-            id: 2u32
-            phis: []
-            ops: [ld_a, ld_b, prod, sum_e, st_c, iv_next]
-            term: .Jump { target: 1u32 }
-            frame_state_deopt_id: .None
-        }
-        T2Block {
-            id: 3u32
-            phis: []
-            ops: []
-            term: .Return { val: zero_f, repr: .F64 }
-            frame_state_deopt_id: .None
-        }
-    ]
+    f.blocks = [t2b(0u32, [], [bound, zero_i, one_i, zero_f, scale_f], .Jump { target: 1u32 }, .Some(d0)), t2b(1u32, [iv_phi], [cond], .Branch { cond, then_bb: 2u32, else_bb: 3u32 }, .Some(d0)), t2b(2u32, [], [ld_a, ld_b, prod, sum_e, st_c, iv_next], .Jump { target: 1u32 }, .None), t2b(3u32, [], [], .Return { val: zero_f, repr: .F64 }, .None)]
     f
 }
 
@@ -526,313 +202,77 @@ priv fn build_vectorizable_t2fn(mut t: std.Tape) -> T2Fn {
 // ============================================================================
 
 test "Verify property: ir.blood boxing, unboxing, and deopt PC codecs round-trip" {
-    verify.property(verify.TrialOptions {
-        name: "aot_ir_boxing_roundtrip"
-        seed: 0xA071_0001u64
-        trials: 200u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let iv = draw_small_i32(mut t, -2_000_000_000i32, 2_000_000_000i32)
-        let bi = box_int32(iv)
-        let i_ok = is_int32(bi) && !is_float64(bi) && !is_bool(bi) && !is_object(bi) && unbox_int32(bi) == iv
-
-        let fv = draw_small_i32(mut t, -100_000i32, 100_000i32).to_f64() * 0.25
-        let bf = box_float64(fv)
-        let f_ok = is_float64(bf) && !is_int32(bf) && !is_bool(bf) && !is_object(bf) && unbox_float64(bf) == fv
-
-        let bv = t.bool()
-        let bb = box_bool(bv)
-        let b_ok = is_bool(bb) && !is_int32(bb) && !is_float64(bb) && !is_object(bb) && unbox_bool(bb) == bv
-
-        let base = t.pick(0x0000_FFFF_FFFFu64)
-        let bo = box_object(base)
-        let o_ok = is_object(bo) && !is_int32(bo) && !is_float64(bo) && !is_bool(bo) && unbox_object_base(bo) == base
-
-        let pc = t.pick(MAX_DEOPT_PC.to_u64() + 1u64).to_u32()
-        let enc = encode_deopt_pc(pc)
-        let pc_ok = enc < 0i64
-            && decode_deopt_pc(enc) == .Some(pc)
-            && decode_deopt_pc(0i64).is_none()
-            && decode_deopt_pc(encode_deopt_pc(MAX_DEOPT_PC + 1u32)).is_none()
-
-        i_ok && f_ok && b_ok && o_ok && pc_ok
+    verify.property(v_opts("aot_ir_boxing_roundtrip", 0xA071_0001u64, 200u64, 64u64)) { mut t =>
+        let iv = draw_small_i32(mut t, -2_000_000_000i32, 2_000_000_000i32); let bi = box_int32(iv)
+        let fv = draw_small_i32(mut t, -100_000i32, 100_000i32).to_f64() * 0.25; let bf = box_float64(fv)
+        let bv = t.bool(); let bb = box_bool(bv)
+        let base = t.pick(0x0000_FFFF_FFFFu64); let bo = box_object(base)
+        let pc = t.pick(MAX_DEOPT_PC.to_u64() + 1u64).to_u32(); let enc = encode_deopt_pc(pc)
+        is_int32(bi) && !is_float64(bi) && !is_bool(bi) && !is_object(bi) && unbox_int32(bi) == iv
+            && is_float64(bf) && !is_int32(bf) && !is_bool(bf) && !is_object(bf) && unbox_float64(bf) == fv
+            && is_bool(bb) && !is_int32(bb) && !is_float64(bb) && !is_object(bb) && unbox_bool(bb) == bv
+            && is_object(bo) && !is_int32(bo) && !is_float64(bo) && !is_bool(bo) && unbox_object_base(bo) == base
+            && enc < 0i64 && decode_deopt_pc(enc) == .Some(pc) && decode_deopt_pc(0i64).is_none() && decode_deopt_pc(encode_deopt_pc(MAX_DEOPT_PC + 1u32)).is_none()
     }
 }
 
 test "Verify property: verify_fn accepts well-formed generated CFGs and lift preserves SSA" {
-    verify.property(verify.TrialOptions {
-        name: "aot_verify_fn_accepts_valid"
-        seed: 0xA071_0002u64
-        trials: 120u64
-        shrink_replays: 64u64
-    }) { mut t =>
+    verify.property(v_opts("aot_verify_fn_accepts_valid", 0xA071_0002u64, 120u64, 64u64)) { mut t =>
         let spec = gen_well_formed_fn_spec(mut t)
-        let ok = (try verify_fn(spec)).is_ok()
-        if !ok {
-            return false
-        }
-        if lift_fn_spec_to_t2fn(spec) is .Some(t2) {
-            (try verify_t2fn(t2)).is_ok()
-        } else {
-            true
-        }
+        if !(try verify_fn(spec)).is_ok() { return false }
+        if lift_fn_spec_to_t2fn(spec) is .Some(t2) { (try verify_t2fn(t2)).is_ok() } else { true }
     }
 }
 
 test "Verify property: verify_fn rejects malformed regs, targets, blocks, names, and deopt PCs" {
-    verify.property(verify.TrialOptions {
-        name: "aot_verify_fn_rejects_faults"
-        seed: 0xA071_0003u64
-        trials: 160u64
-        shrink_replays: 64u64
-    }) { mut t =>
+    verify.property(v_opts("aot_verify_fn_rejects_faults", 0xA071_0003u64, 160u64, 64u64)) { mut t =>
         let spec = gen_well_formed_fn_spec(mut t)
-        let fault = t.pick(10u64)
-        match fault {
-            0u64 => {
-                // Out-of-bounds register
-                spec.blocks[0].ops.push(.ConstI32 { dst: spec.reg_count + t.pick(8u64).to_u32(), val: 1i32 })
-                match try verify_fn(spec) {
-                    .Err(.RegisterOutOfBounds { .. }) => true
-                    _ => false
-                }
-            }
-            1u64 => {
-                // Invalid jump target
-                let bad_target = spec.blocks.len().to_u32() + t.pick(5u64).to_u32()
-                spec.blocks[0].term = .Jump { target: bad_target }
-                match try verify_fn(spec) {
-                    .Err(.InvalidTargetBlock { .. }) => true
-                    _ => false
-                }
-            }
-            2u64 => {
-                // Non-dense block ID
-                spec.blocks[spec.blocks.len() - 1u64].id = spec.blocks.len().to_u32() + 2u32
-                match try verify_fn(spec) {
-                    .Err(.NonDenseBlockId { .. }) => true
-                    _ => false
-                }
-            }
-            3u64 => {
-                // Duplicate block ID
-                spec.blocks[1].id = 0u32
-                match try verify_fn(spec) {
-                    .Err(.DuplicateBlockId { .. }) => true
-                    _ => false
-                }
-            }
-            4u64 => {
-                // Invalid function name
-                spec.name = "9bad-name!"
-                match try verify_fn(spec) {
-                    .Err(.InvalidFunctionName { .. }) => true
-                    _ => false
-                }
-            }
-            5u64 => {
-                // Deopt PC out of range (> MAX_DEOPT_PC)
-                spec.blocks[0].term = .Deopt { pc: 0x8000_0000u32 + t.pick(100u64).to_u32() }
-                match try verify_fn(spec) {
-                    .Err(.DeoptPcOutOfRange { .. }) => true
-                    _ => false
-                }
-            }
-            6u64 => {
-                // CallSelf arity mismatch
-                spec.blocks[0].ops.push(.CallSelf { dst: 0u32, arg_regs: [], i32_fast: true, deopt_pc: 1u32 })
-                match try verify_fn(spec) {
-                    .Err(.CallSelfArityMismatch { .. }) => true
-                    _ => false
-                }
-            }
-            7u64 => {
-                // Invalid HostBrand range (brand_min > brand_max)
-                spec.ic_guards.push(IcGuard { kind: .HostBrand { brand_min: 10u32, brand_max: 5u32 }, reg: 0u32, deopt_pc: 0u32 })
-                match try verify_fn(spec) {
-                    .Err(.InvalidBrandRange { .. }) => true
-                    _ => false
-                }
-            }
-            8u64 => {
-                // ArgCountExceedsRegs
-                spec.arg_count = spec.reg_count + 1u32
-                match try verify_fn(spec) {
-                    .Err(.ArgCountExceedsRegs { .. }) => true
-                    _ => false
-                }
-            }
-            _ => {
-                // Empty blocks
-                spec.blocks = []
-                match try verify_fn(spec) {
-                    .Err(.EmptyBlocks) => true
-                    _ => false
-                }
-            }
+        match t.pick(10u64) {
+            0u64 => { spec.blocks[0].ops.push(.ConstI32 { dst: spec.reg_count + t.pick(8u64).to_u32(), val: 1i32 }); (try verify_fn(spec)) is .Err(.RegisterOutOfBounds { .. }) }
+            1u64 => { spec.blocks[0].term = .Jump { target: spec.blocks.len().to_u32() + t.pick(5u64).to_u32() }; (try verify_fn(spec)) is .Err(.InvalidTargetBlock { .. }) }
+            2u64 => { spec.blocks[spec.blocks.len() - 1u64].id = spec.blocks.len().to_u32() + 2u32; (try verify_fn(spec)) is .Err(.NonDenseBlockId { .. }) }
+            3u64 => { spec.blocks[1].id = 0u32; (try verify_fn(spec)) is .Err(.DuplicateBlockId { .. }) }
+            4u64 => { spec.name = "9bad-name!"; (try verify_fn(spec)) is .Err(.InvalidFunctionName { .. }) }
+            5u64 => { spec.blocks[0].term = .Deopt { pc: 0x8000_0000u32 + t.pick(100u64).to_u32() }; (try verify_fn(spec)) is .Err(.DeoptPcOutOfRange { .. }) }
+            6u64 => { spec.blocks[0].ops.push(.CallSelf { dst: 0u32, arg_regs: [], i32_fast: true, deopt_pc: 1u32 }); (try verify_fn(spec)) is .Err(.CallSelfArityMismatch { .. }) }
+            7u64 => { spec.ic_guards.push(IcGuard { kind: .HostBrand { brand_min: 10u32, brand_max: 5u32 }, reg: 0u32, deopt_pc: 0u32 }); (try verify_fn(spec)) is .Err(.InvalidBrandRange { .. }) }
+            8u64 => { spec.arg_count = spec.reg_count + 1u32; (try verify_fn(spec)) is .Err(.ArgCountExceedsRegs { .. }) }
+            _ => { spec.blocks = []; (try verify_fn(spec)) is .Err(.EmptyBlocks) }
         }
     }
 }
 
 test "Verify property: verify_module validates cross-fn CallFn targets and arities" {
-    verify.property(verify.TrialOptions {
-        name: "aot_verify_module_invariants"
-        seed: 0xA071_0004u64
-        trials: 100u64
-        shrink_replays: 64u64
-    }) { mut t =>
+    verify.property(v_opts("aot_verify_module_invariants", 0xA071_0004u64, 100u64, 64u64)) { mut t =>
         let mspec = gen_well_formed_module_spec(mut t)
-        if !(try verify_module(mspec)).is_ok() {
-            return false
-        }
-        // Standalone verify_fn must reject CallFn outside a ModuleSpec
-        let standalone_rejected = match try verify_fn(mspec.fns[0]) {
-            .Err(.CallFnOutsideModule { .. }) => true
-            _ => false
-        }
-        if !standalone_rejected {
-            return false
-        }
-        let fault = t.pick(3u64)
-        match fault {
-            0u64 => {
-                mspec.entry_fn = mspec.fns.len().to_u32()
-                match try verify_module(mspec) {
-                    .Err(.InvalidEntryFn { .. }) => true
-                    _ => false
-                }
-            }
-            1u64 => {
-                mspec.fns[0].blocks[0].ops.push(.CallFn { dst: 0u32, fn_idx: 99u32, arg_regs: [], i32_fast: true, deopt_pc: 0u32 })
-                match try verify_module(mspec) {
-                    .Err(.InvalidCalleeFn { .. }) => true
-                    _ => false
-                }
-            }
-            _ => {
-                mspec.fns[0].blocks[0].ops.push(.CallFn { dst: 0u32, fn_idx: 1u32, arg_regs: [], i32_fast: true, deopt_pc: 0u32 })
-                match try verify_module(mspec) {
-                    .Err(.CallFnArityMismatch { .. }) => true
-                    _ => false
-                }
-            }
+        if !(try verify_module(mspec)).is_ok() || !((try verify_fn(mspec.fns[0])) is .Err(.CallFnOutsideModule { .. })) { return false }
+        match t.pick(3u64) {
+            0u64 => { mspec.entry_fn = mspec.fns.len().to_u32(); (try verify_module(mspec)) is .Err(.InvalidEntryFn { .. }) }
+            1u64 => { mspec.fns[0].blocks[0].ops.push(.CallFn { dst: 0u32, fn_idx: 99u32, arg_regs: [], i32_fast: true, deopt_pc: 0u32 }); (try verify_module(mspec)) is .Err(.InvalidCalleeFn { .. }) }
+            _ => { mspec.fns[0].blocks[0].ops.push(.CallFn { dst: 0u32, fn_idx: 1u32, arg_regs: [], i32_fast: true, deopt_pc: 0u32 }); (try verify_module(mspec)) is .Err(.CallFnArityMismatch { .. }) }
         }
     }
 }
 
 test "Verify property: verify_t2fn accepts generated SSA diamond and loop CFGs" {
-    verify.property(verify.TrialOptions {
-        name: "aot_verify_t2fn_valid"
-        seed: 0xA071_0005u64
-        trials: 140u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let kind = t.pick(3u64)
-        let f = if kind == 0u64 {
-            build_valid_diamond_t2fn(mut t)
-        } else if kind == 1u64 {
-            build_valid_loop_t2fn(mut t)
-        } else {
-            build_pea_t2fn(mut t)
-        }
+    verify.property(v_opts("aot_verify_t2fn_valid", 0xA071_0005u64, 140u64, 64u64)) { mut t =>
+        let k = t.pick(3u64)
+        let f = if k == 0u64 { build_valid_diamond_t2fn(mut t) } else if k == 1u64 { build_valid_loop_t2fn(mut t) } else { build_pea_t2fn(mut t) }
         (try verify_t2fn(f)).is_ok()
     }
 }
 
 test "Verify property: verify_t2fn rejects phi, dominance, value, deopt, and target violations" {
-    verify.property(verify.TrialOptions {
-        name: "aot_verify_t2fn_rejects_faults"
-        seed: 0xA071_0006u64
-        trials: 180u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let fault = t.pick(8u64)
-        match fault {
-            0u64 => {
-                // Phi input count mismatch (drop one incoming edge on diamond merge)
-                let f = build_valid_diamond_t2fn(mut t)
-                let phi_id = f.blocks[3].phis[0]
-                f.values[phi_id.to_u64()].op = .Phi { inputs: [(1u32, f.blocks[1].ops[1])] }
-                match try verify_t2fn(f) {
-                    .Err(.PhiPredMismatch { .. }) => true
-                    _ => false
-                }
-            }
-            1u64 => {
-                // Phi referencing a non-predecessor block (block 0 is not a pred of block 3)
-                let f = build_valid_diamond_t2fn(mut t)
-                let phi_id = f.blocks[3].phis[0]
-                f.values[phi_id.to_u64()].op = .Phi { inputs: [(0u32, f.blocks[0].ops[0]), (2u32, f.blocks[2].ops[1])] }
-                match try verify_t2fn(f) {
-                    .Err(.PhiPredMismatch { .. }) => true
-                    _ => false
-                }
-            }
-            2u64 => {
-                // Non-phi op placed in block.phis
-                let f = build_valid_diamond_t2fn(mut t)
-                let non_phi = f.blocks[0].ops[1]
-                f.blocks[3].phis.push(non_phi)
-                match try verify_t2fn(f) {
-                    .Err(.PhiNotPhiOp { .. }) => true
-                    _ => false
-                }
-            }
-            3u64 => {
-                // Same-block use-before-definition dominance violation
-                let f = build_valid_diamond_t2fn(mut t)
-                let c0 = f.blocks[0].ops[1]
-                let cmp = f.blocks[0].ops[2]
-                f.blocks[0].ops[1] = cmp
-                f.blocks[0].ops[2] = c0
-                match try verify_t2fn(f) {
-                    .Err(.UseNotDominated { .. }) => true
-                    _ => false
-                }
-            }
-            4u64 => {
-                // Cross-block dominance violation (else branch uses value defined only in then branch)
-                let f = build_valid_diamond_t2fn(mut t)
-                let then_val = f.blocks[1].ops[1]
-                let bad_use = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: then_val, rhs: then_val }, 99u32, .None)
-                f.blocks[2].ops.push(bad_use)
-                match try verify_t2fn(f) {
-                    .Err(.UseNotDominated { .. }) => true
-                    _ => false
-                }
-            }
-            5u64 => {
-                // Out-of-range ValueId operand
-                let f = build_valid_diamond_t2fn(mut t)
-                let bad_id = f.values.len().to_u32() + 5u32
-                let bad_op = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: bad_id, rhs: 0u32 }, 99u32, .None)
-                f.blocks[1].ops.push(bad_op)
-                match try verify_t2fn(f) {
-                    .Err(.InvalidValueId { .. }) => true
-                    _ => false
-                }
-            }
-            6u64 => {
-                // Out-of-range deopt_id
-                let f = build_valid_diamond_t2fn(mut t)
-                let p0 = f.blocks[0].ops[0]
-                let bad_d = f.deopt_table.len().to_u32() + 3u32
-                let bad_op = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: p0, rhs: p0, deopt_id: bad_d }, 99u32, .None)
-                f.blocks[1].ops.push(bad_op)
-                match try verify_t2fn(f) {
-                    .Err(.InvalidDeoptId { .. }) => true
-                    _ => false
-                }
-            }
-            _ => {
-                // Invalid terminator target
-                let f = build_valid_loop_t2fn(mut t)
-                f.blocks[2].term = .Jump { target: 99u32 }
-                match try verify_t2fn(f) {
-                    .Err(.InvalidTarget { .. }) => true
-                    _ => false
-                }
-            }
+    verify.property(v_opts("aot_verify_t2fn_rejects_faults", 0xA071_0006u64, 180u64, 64u64)) { mut t =>
+        match t.pick(8u64) {
+            0u64 => { let f = build_valid_diamond_t2fn(mut t); f.values[f.blocks[3].phis[0].to_u64()].op = .Phi { inputs: [(1u32, f.blocks[1].ops[1])] }; (try verify_t2fn(f)) is .Err(.PhiPredMismatch { .. }) }
+            1u64 => { let f = build_valid_diamond_t2fn(mut t); f.values[f.blocks[3].phis[0].to_u64()].op = .Phi { inputs: [(0u32, f.blocks[0].ops[0]), (2u32, f.blocks[2].ops[1])] }; (try verify_t2fn(f)) is .Err(.PhiPredMismatch { .. }) }
+            2u64 => { let f = build_valid_diamond_t2fn(mut t); f.blocks[3].phis.push(f.blocks[0].ops[1]); (try verify_t2fn(f)) is .Err(.PhiNotPhiOp { .. }) }
+            3u64 => { let f = build_valid_diamond_t2fn(mut t); let (c0, cmp) = (f.blocks[0].ops[1], f.blocks[0].ops[2]); f.blocks[0].ops[1] = cmp; f.blocks[0].ops[2] = c0; (try verify_t2fn(f)) is .Err(.UseNotDominated { .. }) }
+            4u64 => { let f = build_valid_diamond_t2fn(mut t); let tv = f.blocks[1].ops[1]; let _ = t2_push(mut f, 2u64, .I32, .AddI32Wrap { lhs: tv, rhs: tv }, 99u32, .None); (try verify_t2fn(f)) is .Err(.UseNotDominated { .. }) }
+            5u64 => { let f = build_valid_diamond_t2fn(mut t); let _ = t2_push(mut f, 1u64, .I32, .AddI32Wrap { lhs: f.values.len().to_u32() + 5u32, rhs: 0u32 }, 99u32, .None); (try verify_t2fn(f)) is .Err(.InvalidValueId { .. }) }
+            6u64 => { let f = build_valid_diamond_t2fn(mut t); let p0 = f.blocks[0].ops[0]; let _ = t2_push(mut f, 1u64, .I32, .AddI32Ovf { lhs: p0, rhs: p0, deopt_id: f.deopt_table.len().to_u32() + 3u32 }, 99u32, .None); (try verify_t2fn(f)) is .Err(.InvalidDeoptId { .. }) }
+            _ => { let f = build_valid_loop_t2fn(mut t); f.blocks[2].term = .Jump { target: 99u32 }; (try verify_t2fn(f)) is .Err(.InvalidTarget { .. }) }
         }
     }
 }
@@ -842,151 +282,72 @@ test "Verify property: verify_t2fn rejects phi, dominance, value, deopt, and tar
 // ============================================================================
 
 test "Verify property: Bound total order and min/max lattice laws" {
-    verify.property(verify.TrialOptions {
-        name: "aot_bound_order_laws"
-        seed: 0xA072_0001u64
-        trials: 250u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let a = draw_bound(mut t)
-        let b = draw_bound(mut t)
-        let c = draw_bound(mut t)
-
-        let refl = bound_le(a, a) && !bound_lt(a, a)
-        let total = bound_le(a, b) || bound_le(b, a)
-        let antisym = !(bound_le(a, b) && bound_le(b, a)) || a == b
-        let trans = !(bound_le(a, b) && bound_le(b, c)) || bound_le(a, c)
-        let min_comm = bound_min(a, b) == bound_min(b, a)
-        let max_comm = bound_max(a, b) == bound_max(b, a)
-        let min_max_order = bound_le(bound_min(a, b), bound_max(a, b))
-
-        refl && total && antisym && trans && min_comm && max_comm && min_max_order
+    verify.property(v_opts("aot_bound_order_laws", 0xA072_0001u64, 250u64, 64u64)) { mut t =>
+        let (a, b, c) = (draw_bound(mut t), draw_bound(mut t), draw_bound(mut t))
+        bound_le(a, a) && !bound_lt(a, a) && (bound_le(a, b) || bound_le(b, a))
+            && (!(bound_le(a, b) && bound_le(b, a)) || a == b)
+            && (!(bound_le(a, b) && bound_le(b, c)) || bound_le(a, c))
+            && bound_min(a, b) == bound_min(b, a) && bound_max(a, b) == bound_max(b, a)
+            && bound_le(bound_min(a, b), bound_max(a, b))
     }
 }
 
 test "Verify property: av_join commutativity, idempotence, associativity, and bottom/top laws" {
-    verify.property(verify.TrialOptions {
-        name: "aot_av_join_lattice_laws"
-        seed: 0xA072_0002u64
-        trials: 300u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let a = draw_canonical_av(mut t)
-        let b = draw_canonical_av(mut t)
-        let c = draw_canonical_av(mut t)
-
-        let comm = av_join(a, b) == av_join(b, a)
-        let idem = av_join(a, a) == a
-        let assoc = av_join(av_join(a, b), c) == av_join(a, av_join(b, c))
-        let bot_id = av_join(av_bottom(), a) == a && av_join(a, av_bottom()) == a
-        let top_abs = av_join(av_top(), a) == av_top() && av_join(a, av_top()) == av_top()
-        let ub = av_leq(a, av_join(a, b)) && av_leq(b, av_join(a, b))
-
-        comm && idem && assoc && bot_id && top_abs && ub
+    verify.property(v_opts("aot_av_join_lattice_laws", 0xA072_0002u64, 300u64, 64u64)) { mut t =>
+        let (a, b, c) = (draw_canonical_av(mut t), draw_canonical_av(mut t), draw_canonical_av(mut t))
+        av_join(a, b) == av_join(b, a) && av_join(a, a) == a
+            && av_join(av_join(a, b), c) == av_join(a, av_join(b, c))
+            && av_join(av_bottom(), a) == a && av_join(a, av_bottom()) == a
+            && av_join(av_top(), a) == av_top() && av_join(a, av_top()) == av_top()
+            && av_leq(a, av_join(a, b)) && av_leq(b, av_join(a, b))
     }
 }
 
 test "Verify property: av arithmetic transfer functions are sound (add, sub, mul, div, predicates)" {
-    verify.property(verify.TrialOptions {
-        name: "aot_av_arith_soundness"
-        seed: 0xA072_0003u64
-        trials: 300u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let (a, x) = draw_i32_interval_and_sample(mut t, -50_000i32, 50_000i32)
-        let (b, y) = draw_i32_interval_and_sample(mut t, -50_000i32, 50_000i32)
-        let xf = x.to_f64()
-        let yf = y.to_f64()
-
-        let add_av = av_add_exact(a, b)
-        let sub_av = av_sub_exact(a, b)
-        let mul_av = av_mul_exact(a, b)
-        let div_av = av_div_f64(a, b)
-
-        let add_ok = av_contains_finite_f64(add_av, xf + yf) && add_av.int
-        let sub_ok = av_contains_finite_f64(sub_av, xf - yf) && sub_av.int
-        let mul_ok = av_contains_finite_f64(mul_av, xf * yf) && mul_av.int
+    verify.property(v_opts("aot_av_arith_soundness", 0xA072_0003u64, 300u64, 64u64)) { mut t =>
+        let ((a, x), (b, y)) = (draw_i32_interval_and_sample(mut t, -50_000i32, 50_000i32), draw_i32_interval_and_sample(mut t, -50_000i32, 50_000i32))
+        let (xf, yf) = (x.to_f64(), y.to_f64())
+        let (add_av, sub_av, mul_av, div_av) = (av_add_exact(a, b), av_sub_exact(a, b), av_mul_exact(a, b), av_div_f64(a, b))
         let div_ok = if y == 0i32 { div_av.nan || !av_num_empty(div_av) } else { av_contains_finite_f64(div_av, xf / yf) }
-
-        let i32_pred_ok = !av_fits_i32(add_av) || ((x.to_i64() + y.to_i64()) >= I32_MIN_I64 && (x.to_i64() + y.to_i64()) <= I32_MAX_I64)
-        let int53_pred_ok = !av_fits_safe_int53(mul_av) || ((x.to_i64() * y.to_i64()) >= SAFE_INT_MIN && (x.to_i64() * y.to_i64()) <= SAFE_INT_MAX)
-        let nonneg_ok = !av_is_non_neg_int(a) || x >= 0i32
-        let truthy_ok = match av_fixed_truthy(a) {
-            .Some(true) => x != 0i32
-            .Some(false) => x == 0i32
-            .None => true
-        }
-
-        add_ok && sub_ok && mul_ok && div_ok && i32_pred_ok && int53_pred_ok && nonneg_ok && truthy_ok
+        let truthy_ok = match av_fixed_truthy(a) { .Some(true) => x != 0i32, .Some(false) => x == 0i32, .None => true }
+        av_contains_finite_f64(add_av, xf + yf) && add_av.int
+            && av_contains_finite_f64(sub_av, xf - yf) && sub_av.int
+            && av_contains_finite_f64(mul_av, xf * yf) && mul_av.int && div_ok
+            && (!av_fits_i32(add_av) || (x.to_i64() + y.to_i64() >= I32_MIN_I64 && x.to_i64() + y.to_i64() <= I32_MAX_I64))
+            && (!av_fits_safe_int53(mul_av) || (x.to_i64() * y.to_i64() >= SAFE_INT_MIN && x.to_i64() * y.to_i64() <= SAFE_INT_MAX))
+            && (!av_is_non_neg_int(a) || x >= 0i32) && truthy_ok
     }
 }
 
 test "Verify property: av bitwise transfer functions are sound (bit_and, ushr)" {
-    verify.property(verify.TrialOptions {
-        name: "aot_av_bitwise_soundness"
-        seed: 0xA072_0004u64
-        trials: 300u64
-        shrink_replays: 64u64
-    }) { mut t =>
-        let (a, x) = draw_i32_interval_and_sample(mut t, -100_000i32, 100_000i32)
-        let (b, y) = draw_i32_interval_and_sample(mut t, -100_000i32, 100_000i32)
-
+    verify.property(v_opts("aot_av_bitwise_soundness", 0xA072_0004u64, 300u64, 64u64)) { mut t =>
+        let ((a, x), (b, y)) = (draw_i32_interval_and_sample(mut t, -100_000i32, 100_000i32), draw_i32_interval_and_sample(mut t, -100_000i32, 100_000i32))
         let and_av = av_bit_and(a, b)
-        let and_concrete = (x & y).to_f64()
-        let and_ok = av_contains_finite_f64(and_av, and_concrete) && and_av.int && !and_av.nan
-
         let sh = t.pick(32u64).to_u32()
-        let sh_singleton = av_const_i32(sh.to_i32())
-        let ushr_s = av_ushr(a, sh_singleton)
-        let ushr_concrete = (x.to_u32() >> sh).to_f64()
-        let ushr_s_ok = av_contains_finite_f64(ushr_s, ushr_concrete) && ushr_s.int && !ushr_s.nan
-
+        let ushr_s = av_ushr(a, av_const_i32(sh.to_i32()))
         let (sh_range, sh_sample) = draw_i32_interval_and_sample(mut t, 0i32, 31i32)
         let ushr_r = av_ushr(a, sh_range)
-        let ushr_r_concrete = (x.to_u32() >> sh_sample.to_u32()).to_f64()
-        let ushr_r_ok = av_contains_finite_f64(ushr_r, ushr_r_concrete) && ushr_r.int && !ushr_r.nan
-
-        and_ok && ushr_s_ok && ushr_r_ok
+        av_contains_finite_f64(and_av, (x & y).to_f64()) && and_av.int && !and_av.nan
+            && av_contains_finite_f64(ushr_s, (x.to_u32() >> sh).to_f64()) && ushr_s.int && !ushr_s.nan
+            && av_contains_finite_f64(ushr_r, (x.to_u32() >> sh_sample.to_u32()).to_f64()) && ushr_r.int && !ushr_r.nan
     }
 }
 
 test "Verify property: av_widen and av_narrow are sound and widening terminates in bounded steps" {
-    verify.property(verify.TrialOptions {
-        name: "aot_av_widen_narrow_termination"
-        seed: 0xA072_0005u64
-        trials: 200u64
-        shrink_replays: 64u64
-    }) { mut t =>
+    verify.property(v_opts("aot_av_widen_narrow_termination", 0xA072_0005u64, 200u64, 64u64)) { mut t =>
         let thresholds: Vec<f64> = [-65535.0, -255.0, -1.0, 0.0, 1.0, 255.0, 65535.0]
-        let a = draw_canonical_av(mut t)
-        let b = draw_canonical_av(mut t)
-
+        let (a, b) = (draw_canonical_av(mut t), draw_canonical_av(mut t))
         let w = av_widen(a, b, thresholds)
-        let widen_sound = av_leq(a, w) && av_leq(b, w)
-
         let narrowed = av_narrow(w, a)
-        let narrow_sound = av_leq(narrowed, w) && av_leq(a, narrowed)
-
-        // Ascending chain widened with finite thresholds must stabilize within 2*|thresholds| + 10 steps.
-        let cur = draw_canonical_av(mut t)
-        let max_steps = thresholds.len() * 2u64 + 10u64
-        let step_val = 1i32 + t.pick(50u64).to_i32()
-        let stabilized = false
-        for s in 0u64..max_steps {
-            let delta = av_const_i32(step_val * (s.to_i32() + 1i32))
-            let neg_delta = av_const_i32(-(step_val * (s.to_i32() + 1i32)))
-            let expanded = av_join(cur, av_join(delta, neg_delta))
-            let next = av_widen(cur, expanded, thresholds)
-            if !av_leq(cur, next) {
-                return false
-            }
-            if next == cur {
-                stabilized = true
-                break
-            }
+        let (cur, step_val, stabilized) = (draw_canonical_av(mut t), 1i32 + t.pick(50u64).to_i32(), false)
+        for s in 0u64..(thresholds.len() * 2u64 + 10u64) {
+            let d = step_val * (s.to_i32() + 1i32)
+            let next = av_widen(cur, av_join(cur, av_join(av_const_i32(d), av_const_i32(-d))), thresholds)
+            if !av_leq(cur, next) { return false }
+            if next == cur { stabilized = true; break }
             cur = next
         }
-        widen_sound && narrow_sound && stabilized
+        av_leq(a, w) && av_leq(b, w) && av_leq(narrowed, w) && av_leq(a, narrowed) && stabilized
     }
 }
 
@@ -995,333 +356,142 @@ test "Verify property: av_widen and av_narrow are sound and widening terminates 
 // ============================================================================
 
 @derive(Eq, Show)
-priv struct EmitDigest {
-    aot_source: str
-    cdylib_manifest: str
-    cdylib_source: str
-    canonical_bytes: Vec<u8>
-}
+priv struct EmitDigest { aot_source: str, cdylib_manifest: str, cdylib_source: str, canonical_bytes: Vec<u8> }
 
 priv fn run_emit_digest(spec: FnSpec) -> EmitDigest {
-    let aot_src = match try emit_aot_module(spec, "det_ns") {
-        .Ok(e) => e.blood_source
-        .Err(_) => ""
-    }
-    let cdylib_res = try emit_cdylib_package(spec, "det_pkg")
-    let (cd_man, cd_src) = match cdylib_res {
-        .Ok(e) => (e.package_manifest, e.mod_source)
-        .Err(_) => ("", "")
-    }
-    EmitDigest {
-        aot_source: aot_src
-        cdylib_manifest: cd_man
-        cdylib_source: cd_src
-        canonical_bytes: encode_fn_canonical(spec)
-    }
+    let aot_source = match try emit_aot_module(spec, "det_ns") { .Ok(e) => e.blood_source, .Err(_) => "" }
+    let (cdylib_manifest, cdylib_source) = match try emit_cdylib_package(spec, "det_pkg") { .Ok(e) => (e.package_manifest, e.mod_source), .Err(_) => ("", "") }
+    EmitDigest { aot_source, cdylib_manifest, cdylib_source, canonical_bytes: encode_fn_canonical(spec) }
+}
+
+priv fn run_module_emit_digest(mspec: ModuleSpec) -> EmitDigest {
+    let aot_source = match try emit_module_aot(mspec, "det_mod_ns") { .Ok(e) => e.blood_source, .Err(_) => "" }
+    let (cdylib_manifest, cdylib_source) = match try emit_module_cdylib_package(mspec, "det_mod_pkg") { .Ok(e) => (e.package_manifest, e.mod_source), .Err(_) => ("", "") }
+    EmitDigest { aot_source, cdylib_manifest, cdylib_source, canonical_bytes: encode_module_canonical(mspec) }
 }
 
 test "Verify differential: emit_blood and canonical IR bytes are byte-deterministic for identical FnSpec" {
-    verify.compare<FnSpec, EmitDigest>(
-        verify.TrialOptions {
-            name: "aot_emit_fn_determinism"
-            seed: 0xA073_0001u64
-            trials: 80u64
-            shrink_replays: 32u64
-        },
-        { mut t => gen_well_formed_fn_spec(mut t) },
-        { spec => run_emit_digest(spec) },
-        { spec => run_emit_digest(spec) },
-    )
-}
-
-@derive(Eq, Show)
-priv struct ModuleEmitDigest {
-    aot_source: str
-    cdylib_manifest: str
-    cdylib_source: str
-    canonical_bytes: Vec<u8>
-}
-
-priv fn run_module_emit_digest(mspec: ModuleSpec) -> ModuleEmitDigest {
-    let aot_src = match try emit_module_aot(mspec, "det_mod_ns") {
-        .Ok(e) => e.blood_source
-        .Err(_) => ""
-    }
-    let (cd_man, cd_src) = match try emit_module_cdylib_package(mspec, "det_mod_pkg") {
-        .Ok(e) => (e.package_manifest, e.mod_source)
-        .Err(_) => ("", "")
-    }
-    ModuleEmitDigest {
-        aot_source: aot_src
-        cdylib_manifest: cd_man
-        cdylib_source: cd_src
-        canonical_bytes: encode_module_canonical(mspec)
-    }
+    verify.compare<FnSpec, EmitDigest>(v_opts("aot_emit_fn_determinism", 0xA073_0001u64, 80u64, 32u64), { mut t => gen_well_formed_fn_spec(mut t) }, { spec => run_emit_digest(spec) }, { spec => run_emit_digest(spec) })
 }
 
 test "Verify differential: batched emit_module_* and encode_module_canonical are deterministic" {
-    verify.compare<ModuleSpec, ModuleEmitDigest>(
-        verify.TrialOptions {
-            name: "aot_emit_module_determinism"
-            seed: 0xA073_0002u64
-            trials: 60u64
-            shrink_replays: 32u64
-        },
-        { mut t => gen_well_formed_module_spec(mut t) },
-        { mspec => run_module_emit_digest(mspec) },
-        { mspec => run_module_emit_digest(mspec) },
-    )
+    verify.compare<ModuleSpec, EmitDigest>(v_opts("aot_emit_module_determinism", 0xA073_0002u64, 60u64, 32u64), { mut t => gen_well_formed_module_spec(mut t) }, { mspec => run_module_emit_digest(mspec) }, { mspec => run_module_emit_digest(mspec) })
+}
+
+priv fn emitted_is_pure(aot_src: str, cdy_src: str, man: str) -> bool {
+    !source_uses_ident(aot_src, "unsafe") && !source_uses_ident(aot_src, "extern")
+        && !source_uses_ident(cdy_src, "unsafe") && !source_uses_ident(cdy_src, "extern")
+        && man.contains("caps: []") && !source_uses_ident(man, "unsafe") && !source_uses_ident(man, "extern") && !source_uses_ident(man, "link")
 }
 
 test "Verify property: emit_blood never emits unsafe, extern, or FFI in AOT or cdylib output" {
-    verify.property(verify.TrialOptions {
-        name: "aot_emit_pure_no_unsafe_extern"
-        seed: 0xA073_0003u64
-        trials: 80u64
-        shrink_replays: 32u64
-    }) { mut t =>
+    verify.property(v_opts("aot_emit_pure_no_unsafe_extern", 0xA073_0003u64, 80u64, 32u64)) { mut t =>
         let spec = gen_well_formed_fn_spec(mut t)
         let .Ok(aot) = try emit_aot_module(spec, "pure_ns") else { return false }
         let .Ok(cdy) = try emit_cdylib_package(spec, "pure_pkg") else { return false }
-
-        let aot_clean = !contains_word(aot.blood_source, "unsafe") && !contains_word(aot.blood_source, "extern")
-        let cdy_clean = !contains_word(cdy.mod_source, "unsafe") && !contains_word(cdy.mod_source, "extern")
-        let man_clean = cdy.package_manifest.contains("caps: []")
-            && !contains_word(cdy.package_manifest, "unsafe")
-            && !contains_word(cdy.package_manifest, "extern")
-            && !contains_word(cdy.package_manifest, "link")
-
         let mspec = gen_well_formed_module_spec(mut t)
         let .Ok(maot) = try emit_module_aot(mspec, "pure_mns") else { return false }
         let .Ok(mcdy) = try emit_module_cdylib_package(mspec, "pure_mpkg") else { return false }
-        let m_clean = !contains_word(maot.blood_source, "unsafe")
-            && !contains_word(maot.blood_source, "extern")
-            && !contains_word(mcdy.mod_source, "unsafe")
-            && !contains_word(mcdy.mod_source, "extern")
-            && mcdy.package_manifest.contains("caps: []")
-            && !contains_word(mcdy.package_manifest, "unsafe")
-            && !contains_word(mcdy.package_manifest, "extern")
-            && !contains_word(mcdy.package_manifest, "link")
-
-        aot_clean && cdy_clean && man_clean && m_clean
+        emitted_is_pure(aot.blood_source, cdy.mod_source, cdy.package_manifest) && emitted_is_pure(maot.blood_source, mcdy.mod_source, mcdy.package_manifest)
     }
 }
 
 @derive(Eq, Show)
-priv struct PeaRunDigest {
-    stats: PeaStats
-    ssa_valid: bool
-    fn_after: T2Fn
-}
+priv struct PeaRunDigest { stats: PeaStats, ssa_valid: bool, fn_after: T2Fn }
 
 priv fn run_pea_digest(f: T2Fn) -> PeaRunDigest {
-    let copy = f.clone()
-    let stats = run_pea(mut copy)
-    let ssa_valid = (try verify_t2fn(copy)).is_ok()
-    PeaRunDigest { stats, ssa_valid, fn_after: copy }
+    let copy = f.clone(); let stats = run_pea(mut copy)
+    PeaRunDigest { stats, ssa_valid: (try verify_t2fn(copy)).is_ok(), fn_after: copy }
 }
 
 test "Verify differential: run_pea is deterministic and preserves SSA validity" {
-    verify.compare<T2Fn, PeaRunDigest>(
-        verify.TrialOptions {
-            name: "aot_pea_determinism"
-            seed: 0xA073_0004u64
-            trials: 80u64
-            shrink_replays: 32u64
-        },
-        { mut t => build_pea_t2fn(mut t) },
-        { f => run_pea_digest(f) },
-        { f => run_pea_digest(f) },
-    )
-    verify.property(verify.TrialOptions {
-        name: "aot_pea_preserves_ssa"
-        seed: 0xA073_0005u64
-        trials: 80u64
-        shrink_replays: 32u64
-    }) { mut t =>
+    verify.compare<T2Fn, PeaRunDigest>(v_opts("aot_pea_determinism", 0xA073_0004u64, 80u64, 32u64), { mut t => build_pea_t2fn(mut t) }, { f => run_pea_digest(f) }, { f => run_pea_digest(f) })
+    verify.property(v_opts("aot_pea_preserves_ssa", 0xA073_0005u64, 80u64, 32u64)) { mut t =>
         let d = run_pea_digest(build_pea_t2fn(mut t))
-        d.ssa_valid
-            && d.stats.scalarized_loads >= 2u32
-            && (d.stats.virtualized_allocs >= 1u32 || d.stats.materialized_escapes >= 1u32)
+        d.ssa_valid && d.stats.scalarized_loads >= 2u32 && (d.stats.virtualized_allocs >= 1u32 || d.stats.materialized_escapes >= 1u32)
     }
 }
 
 @derive(Eq, Show)
-priv struct VecAvRunDigest {
-    av_stats: AvOptStats
-    vec_stats: VecOptStats
-    encoded_plans: Vec<u8>
-    ssa_valid: bool
-    fn_after: T2Fn
-}
+priv struct VecAvRunDigest { av_stats: AvOptStats, vec_stats: VecOptStats, encoded_plans: Vec<u8>, ssa_valid: bool, fn_after: T2Fn }
 
 priv fn run_av_and_vec_digest(f: T2Fn) -> VecAvRunDigest {
     let copy = f.clone()
-    let av = analyze_av(copy)
-    let av_stats = apply_av_rewrites(mut copy, av)
-    let av2 = analyze_av(copy)
-    let vec_stats = plan_vectorize_t2fn(mut copy, av2)
+    let av_stats = apply_av_rewrites(mut copy, analyze_av(copy))
+    let vec_stats = plan_vectorize_t2fn(mut copy, analyze_av(copy))
     let buf = std.bytes.Bytes.new()
-    for p in copy.vec_plans {
-        encode_vec_plan(mut buf, p)
-    }
-    let ssa_valid = (try verify_t2fn(copy)).is_ok()
-    VecAvRunDigest {
-        av_stats
-        vec_stats
-        encoded_plans: std.bytes.Bytes.into_vec(move buf)
-        ssa_valid
-        fn_after: copy
-    }
+    for p in copy.vec_plans { encode_vec_plan(mut buf, p) }
+    VecAvRunDigest { av_stats, vec_stats, encoded_plans: std.bytes.Bytes.into_vec(move buf), ssa_valid: (try verify_t2fn(copy)).is_ok(), fn_after: copy }
 }
 
 test "Verify differential: analyze_av + apply_av_rewrites + plan_vectorize_t2fn are deterministic and valid" {
-    verify.compare<T2Fn, VecAvRunDigest>(
-        verify.TrialOptions {
-            name: "aot_av_vec_determinism"
-            seed: 0xA073_0006u64
-            trials: 60u64
-            shrink_replays: 32u64
-        },
-        { mut t => build_vectorizable_t2fn(mut t) },
-        { f => run_av_and_vec_digest(f) },
-        { f => run_av_and_vec_digest(f) },
-    )
-    verify.property(verify.TrialOptions {
-        name: "aot_av_vec_preserves_ssa_and_vectorizes"
-        seed: 0xA073_0007u64
-        trials: 60u64
-        shrink_replays: 32u64
-    }) { mut t =>
+    verify.compare<T2Fn, VecAvRunDigest>(v_opts("aot_av_vec_determinism", 0xA073_0006u64, 60u64, 32u64), { mut t => build_vectorizable_t2fn(mut t) }, { f => run_av_and_vec_digest(f) }, { f => run_av_and_vec_digest(f) })
+    verify.property(v_opts("aot_av_vec_preserves_ssa_and_vectorizes", 0xA073_0007u64, 60u64, 32u64)) { mut t =>
         let d = run_av_and_vec_digest(build_vectorizable_t2fn(mut t))
         d.ssa_valid && d.vec_stats.vectorized_loops >= 1u32 && !d.encoded_plans.is_empty()
     }
 }
+
 test "Verify property: Wave-3 AV transfer functions are sound (rem_i32, abs, min/max, clz32, bit_nonneg)" {
-    verify.property(verify.TrialOptions {
-        name: "aot_av_wave3_sound"
-        seed: 0xA073_0008u64
-        trials: 300u64
-        shrink_replays: 32u64
-    }) { mut t =>
-        let a_lo = -5000i64 + t.pick(10001u64).to_i64()
-        let a_hi = a_lo + t.pick((5000i64 - a_lo + 1i64).to_u64()).to_i64()
-        let b_lo = 1i64 + t.pick(500u64).to_i64()
-        let b_hi = b_lo + t.pick((500i64 - b_lo + 1i64).to_u64()).to_i64()
-        let a = a_lo + t.pick((a_hi - a_lo + 1i64).to_u64()).to_i64()
-        let b = b_lo + t.pick((b_hi - b_lo + 1i64).to_u64()).to_i64()
-        let av_a = AV { lo: bound_from_i64(a_lo), hi: bound_from_i64(a_hi), int: true, nan: false, nz: false, und: false, t: false, f: false }
-        let av_b = AV { lo: bound_from_i64(b_lo), hi: bound_from_i64(b_hi), int: true, nan: false, nz: false, und: false, t: false, f: false }
-
-        let rem_av = av_rem_i32(av_a, av_b)
-        let rem_c = (a.to_i32() % b.to_i32()).to_f64()
-        let abs_av = av_abs_exact(av_a)
-        let abs_c = std.f64.abs(a.to_f64())
-        let min_av = av_min_exact(av_a, av_b)
-        let min_c = if a < b { a.to_f64() } else { b.to_f64() }
-        let max_av = av_max_exact(av_a, av_b)
-        let max_c = if a > b { a.to_f64() } else { b.to_f64() }
-        let clz_av = av_clz32()
-        let clz_c = std.u32.leading_zeros(a.to_i32().cast_unsigned()).to_f64()
-        let bit_av = av_bit_nonneg(av_abs_exact(av_a), av_b)
-        let bit_c = ((std.i64.abs(a).to_i32().cast_unsigned() | b.to_i32().cast_unsigned()).cast_signed()).to_f64()
-
-        bound_le(rem_av.lo, bound_finite(rem_c)) && bound_le(bound_finite(rem_c), rem_av.hi)
-            && bound_le(abs_av.lo, bound_finite(abs_c)) && bound_le(bound_finite(abs_c), abs_av.hi)
-            && bound_le(min_av.lo, bound_finite(min_c)) && bound_le(bound_finite(min_c), min_av.hi)
-            && bound_le(max_av.lo, bound_finite(max_c)) && bound_le(bound_finite(max_c), max_av.hi)
-            && bound_le(clz_av.lo, bound_finite(clz_c)) && bound_le(bound_finite(clz_c), clz_av.hi)
-            && bound_le(bit_av.lo, bound_finite(bit_c)) && bound_le(bound_finite(bit_c), bit_av.hi)
+    verify.property(v_opts("aot_av_wave3_sound", 0xA073_0008u64, 300u64, 32u64)) { mut t =>
+        let a_lo = -5000i64 + t.pick(10001u64).to_i64(); let a_hi = a_lo + t.pick((5000i64 - a_lo + 1i64).to_u64()).to_i64()
+        let b_lo = 1i64 + t.pick(500u64).to_i64(); let b_hi = b_lo + t.pick((500i64 - b_lo + 1i64).to_u64()).to_i64()
+        let a = a_lo + t.pick((a_hi - a_lo + 1i64).to_u64()).to_i64(); let b = b_lo + t.pick((b_hi - b_lo + 1i64).to_u64()).to_i64()
+        let (av_a, av_b) = (av_i64_range(a_lo, a_hi), av_i64_range(b_lo, b_hi))
+        av_in_bounds(av_rem_i32(av_a, av_b), (a.to_i32() % b.to_i32()).to_f64())
+            && av_in_bounds(av_abs_exact(av_a), std.f64.abs(a.to_f64()))
+            && av_in_bounds(av_min_exact(av_a, av_b), if a < b { a.to_f64() } else { b.to_f64() })
+            && av_in_bounds(av_max_exact(av_a, av_b), if a > b { a.to_f64() } else { b.to_f64() })
+            && av_in_bounds(av_clz32(), std.u32.leading_zeros(a.to_i32().cast_unsigned()).to_f64())
+            && av_in_bounds(av_bit_nonneg(av_abs_exact(av_a), av_b), ((std.i64.abs(a).to_i32().cast_unsigned() | b.to_i32().cast_unsigned()).cast_signed()).to_f64())
     }
 }
 
 test "Verify property: Wave-3 AV eliminates RemI32Ovf checks and hoists pure loop invariants" {
-    let f = T2Fn {
-        name: "av_rem_licm"
-        blocks: [
-            T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
-            T2Block { id: 1u32, phis: [], ops: [], term: .Jump { target: 2u32 }, frame_state_deopt_id: .None }
-            T2Block { id: 2u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
-            T2Block { id: 3u32, phis: [], ops: [], term: .Return { val: 0u32, repr: .I32 }, frame_state_deopt_id: .None }
-        ]
-        entry: 0u32
-        values: []
-        deopt_table: []
-        osr_sites: []
-        vec_plans: []
-        arg_count: 1u32
-        orig_reg_count: 4u32
-        source_hash: 0x3300_0001u64
-        feedback_hash: 0x3300_0002u64
-    }
-    let zero = t2_add_val(mut f, .I32, .ConstI32 { val: 0i32 }, 0u32, .None)
-    let lim = t2_add_val(mut f, .I32, .ConstI32 { val: 100i32 }, 0u32, .None)
-    let p_n = t2_add_val(mut f, .I32, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
-    f.blocks[0].ops = [zero, lim, p_n]
-
+    let f = empty_t2fn("av_rem_licm", 1u32, 4u32)
+    f.blocks = [t2b(0u32, [], [], .Jump { target: 1u32 }, .None), t2b(1u32, [], [], .Jump { target: 2u32 }, .None), t2b(2u32, [], [], .Jump { target: 1u32 }, .None), t2b(3u32, [], [], .Return { val: 0u32, repr: .I32 }, .None)]
+    let zero = t2_push(mut f, 0u64, .I32, .ConstI32 { val: 0i32 }, 0u32, .None)
+    let lim = t2_push(mut f, 0u64, .I32, .ConstI32 { val: 100i32 }, 0u32, .None)
+    let p_n = t2_push(mut f, 0u64, .I32, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
     let i_phi = t2_add_val(mut f, .I32, .Phi { inputs: [(0u32, zero)] }, 1u32, .Some(1u32))
     let acc_phi = t2_add_val(mut f, .I32, .Phi { inputs: [(0u32, zero)] }, 1u32, .Some(2u32))
     f.blocks[1].phis = [i_phi, acc_phi]
-    let inv_ten = t2_add_val(mut f, .I32, .ConstI32 { val: 10i32 }, 1u32, .None)
-    let inv_k = t2_add_val(mut f, .I32, .MulI32Wrap { lhs: p_n, rhs: inv_ten }, 1u32, .None)
-    let cmp = t2_add_val(mut f, .I32, .LtI32 { lhs: i_phi, rhs: lim }, 1u32, .None)
-    f.blocks[1].ops = [inv_ten, inv_k, cmp]
+    let inv_ten = t2_push(mut f, 1u64, .I32, .ConstI32 { val: 10i32 }, 1u32, .None)
+    let _ = t2_push(mut f, 1u64, .I32, .MulI32Wrap { lhs: p_n, rhs: inv_ten }, 1u32, .None)
+    let cmp = t2_push(mut f, 1u64, .I32, .LtI32 { lhs: i_phi, rhs: lim }, 1u32, .None)
     f.blocks[1].term = .Branch { cond: cmp, then_bb: 2u32, else_bb: 3u32 }
-
     let did = t2_add_deopt(mut f, 2u32, .Eager, [], false)
-    let rem_v = t2_add_val(mut f, .I32, .RemI32Ovf { lhs: i_phi, rhs: inv_ten, deopt_id: did }, 2u32, .None)
-    let acc_next = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: acc_phi, rhs: rem_v }, 2u32, .Some(2u32))
-    let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 2u32, .None)
-    let i_next = t2_add_val(mut f, .I32, .AddI32Ovf { lhs: i_phi, rhs: one, deopt_id: did }, 2u32, .Some(1u32))
-    f.blocks[2].ops = [rem_v, acc_next, one, i_next]
-    f.blocks[2].term = .Jump { target: 1u32 }
+    let rem_v = t2_push(mut f, 2u64, .I32, .RemI32Ovf { lhs: i_phi, rhs: inv_ten, deopt_id: did }, 2u32, .None)
+    let acc_next = t2_push(mut f, 2u64, .I32, .AddI32Wrap { lhs: acc_phi, rhs: rem_v }, 2u32, .Some(2u32))
+    let one = t2_push(mut f, 2u64, .I32, .ConstI32 { val: 1i32 }, 2u32, .None)
+    let i_next = t2_push(mut f, 2u64, .I32, .AddI32Ovf { lhs: i_phi, rhs: one, deopt_id: did }, 2u32, .Some(1u32))
     f.values[i_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, i_next)] }
     f.values[acc_phi.to_u64()].op = .Phi { inputs: [(0u32, zero), (2u32, acc_next)] }
     f.blocks[3].term = .Return { val: acc_phi, repr: .I32 }
-
     assert (try verify_t2fn(f)).is_ok()
-    let av = analyze_av(f)
-    let stats = apply_av_rewrites(mut f, av)
-    assert stats.eliminated_ovf_checks >= 2u32
-    assert stats.hoisted_invariants >= 2u32
-    assert f.values[rem_v.to_u64()].op is .RemI32Unchecked { .. }
-    assert (try verify_t2fn(f)).is_ok()
+    let stats = apply_av_rewrites(mut f, analyze_av(f))
+    assert stats.eliminated_ovf_checks >= 2u32 && stats.hoisted_invariants >= 2u32 && f.values[rem_v.to_u64()].op is .RemI32Unchecked { .. } && (try verify_t2fn(f)).is_ok()
 }
+
 test "Wave 3: lower_live_reg_fn lowers RemRR/cmp, Math.* builtins, and escHtml cleanly" {
     let cases: Vec<(str, str, Vec<web_js.NanVal>)> = [
-        ("score", "function score(n) { let s = 0; for (let i = 0; i < n; i++) { const r = i % 13; if (r >= 7 && r !== 10) s = (s + (+r)) | 0; else if (r > 2) s = (s + r * 2) | 0; } return s; } score(20);", [web_js.NanVal.from_smi(20i32)]),
-        ("pred", "function pred(a, b) { return a >= 10 && b !== 0 && a > b; } pred(12, 3);", [web_js.NanVal.from_smi(12i32), web_js.NanVal.from_smi(3i32)]),
-        ("fcmp", "function fcmp(a, b) { let r = 0; if (a < b) r += 1; if (a <= b) r += 2; if (a > b) r += 4; if (a >= b) r += 8; if (a === b) r += 16; if (a !== b) r += 32; if (!a) r += 64; return r; } fcmp(1.2, 1.8);", [web_js.NanVal.from_f64(1.2), web_js.NanVal.from_f64(1.8)]),
-        ("fmin2", "function fmin2(a, b) { return Math.min(a, b); } fmin2(1.5, 2.5);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(2.5)]),
-        ("fminmax", "function fminmax(a, b) { return Math.min(a, b) + Math.max(a, b) + Math.abs(a - b) + Math.floor(a) + Math.ceil(b) + Math.trunc(a - b) + Math.sqrt(Math.abs(a + b)); } fminmax(1.5, 3.25);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(3.25)]),
-        ("fl", "function fl(x) { return Math.floor(x); } fl(1.75);", [web_js.NanVal.from_f64(1.75)]),
-        ("mathKernel", "function mathKernel(x, y) { const h = Math.imul(x ^ 0x9e3779b9, 16777619); const a = Math.abs(x - y); const lo = Math.min(a, 50); const hi = Math.max(lo, 5); const c = Math.clz32(h); const f = Math.floor(Math.sqrt(hi * 2.5)) + Math.ceil(y * 0.25) + Math.trunc(-3.7); return (h + hi + c + f) | 0; } mathKernel(10, 3);", [web_js.NanVal.from_smi(10i32), web_js.NanVal.from_smi(3i32)]),
-        ("escHtml", "function escHtml(s) { const str = String(s); let out = ''; for (let i = 0; i < str.length; i++) { const c = str.charAt(i); if (c === '&') out += '&amp;'; else if (c === '<') out += '&lt;'; else if (c === '>') out += '&gt;'; else if (c === '\"') out += '&quot;'; else out += c; } return out; } escHtml('<a>');", []),
+        ("score", "function score(n) { let s = 0; for (let i = 0; i < n; i++) { const r = i % 13; if (r >= 7 && r !== 10) s = (s + (+r)) | 0; else if (r > 2) s = (s + r * 2) | 0; } return s; } score(20);", [web_js.NanVal.from_smi(20i32)])
+        ("pred", "function pred(a, b) { return a >= 10 && b !== 0 && a > b; } pred(12, 3);", [web_js.NanVal.from_smi(12i32), web_js.NanVal.from_smi(3i32)])
+        ("fcmp", "function fcmp(a, b) { let r = 0; if (a < b) r += 1; if (a <= b) r += 2; if (a > b) r += 4; if (a >= b) r += 8; if (a === b) r += 16; if (a !== b) r += 32; if (!a) r += 64; return r; } fcmp(1.2, 1.8);", [web_js.NanVal.from_f64(1.2), web_js.NanVal.from_f64(1.8)])
+        ("fmin2", "function fmin2(a, b) { return Math.min(a, b); } fmin2(1.5, 2.5);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(2.5)])
+        ("fminmax", "function fminmax(a, b) { return Math.min(a, b) + Math.max(a, b) + Math.abs(a - b) + Math.floor(a) + Math.ceil(b) + Math.trunc(a - b) + Math.sqrt(Math.abs(a + b)); } fminmax(1.5, 3.25);", [web_js.NanVal.from_f64(1.5), web_js.NanVal.from_f64(3.25)])
+        ("fl", "function fl(x) { return Math.floor(x); } fl(1.75);", [web_js.NanVal.from_f64(1.75)])
+        ("mathKernel", "function mathKernel(x, y) { const h = Math.imul(x ^ 0x9e3779b9, 16777619); const a = Math.abs(x - y); const lo = Math.min(a, 50); const hi = Math.max(lo, 5); const c = Math.clz32(h); const f = Math.floor(Math.sqrt(hi * 2.5)) + Math.ceil(y * 0.25) + Math.trunc(-3.7); return (h + hi + c + f) | 0; } mathKernel(10, 3);", [web_js.NanVal.from_smi(10i32), web_js.NanVal.from_smi(3i32)])
+        ("escHtml", "function escHtml(s) { const str = String(s); let out = ''; for (let i = 0; i < str.length; i++) { const c = str.charAt(i); if (c === '&') out += '&amp;'; else if (c === '<') out += '&lt;'; else if (c === '>') out += '&gt;'; else if (c === '\"') out += '&quot;'; else out += c; } return out; } escHtml('<a>');", [])
     ]
     let failed: Vec<str> = []
     for (label, src, raw_samples) in cases {
         let vm = web_js.Vm.new()
-        let .Ok(_) = try vm.eval_standalone(src) else {
-            failed.push("eval:$label")
-            continue
-        }
-        let found_cid: Option<u64> = .None
-        for ci in 0u64..vm.chunks.len() {
-            if vm.chunks[ci].name == label { found_cid = .Some(ci) }
-        }
-        let .Some(cid) = found_cid else {
-            failed.push("chunk:$label")
-            continue
-        }
+        let .Ok(_) = try vm.eval_standalone(src) else { failed.push("eval:$label"); continue }
+        let .Some(cid) = find_chunk_id_by_name(vm, label) else { failed.push("chunk:$label"); continue }
         let samples: Vec<web_js.NanVal> = []
-        if label == "escHtml" {
-            samples.push(web_js.NanVal.from_str(vm.heap.alloc_str("<a>")))
-        } else {
-            for s in raw_samples { samples.push(s) }
-        }
-        if lower_live_reg_fn(vm, cid, vm.global_env_id(), samples) is .None {
-            failed.push("lower:$label")
-        }
+        if label == "escHtml" { samples.push(web_js.NanVal.from_str(vm.heap.alloc_str("<a>"))) } else { for s in raw_samples { samples.push(s) } }
+        if lower_live_reg_fn(vm, cid, vm.global_env_id(), samples) is .None { failed.push("lower:$label") }
     }
     assert failed.is_empty()
 }
