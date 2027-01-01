@@ -23,7 +23,21 @@ pub enum VerifyError {
     CallFnOutsideModule { block: u32, fn_idx: u32 }
     InvalidCalleeFn { block: u32, fn_idx: u32, fn_count: u32 }
     CallFnArityMismatch { block: u32, fn_idx: u32, expected: u32, got: u32 }
+    DeoptMapPcOutOfRange { map_index: u32, pc: u32 }
+    DeoptMapRegOutOfBounds { map_index: u32, reg: u32, reg_count: u32 }
+    InvalidVecPlanBlock { block: u32, plan_id: u32, target: u32 }
+    InvalidVecPlanNode { block: u32, plan_id: u32, node_index: u32, node_count: u32 }
 }
+
+/// Sealed wrapper produced only by `verify_fn`; private field prevents bypassing verification.
+pub struct VerifiedFn { priv spec: FnSpec }
+
+pub fn VerifiedFn.into_spec(move v: VerifiedFn) -> FnSpec {
+    let VerifiedFn { spec } = move v
+    spec
+}
+
+pub fn VerifiedFn.spec(v: VerifiedFn) -> FnSpec { v.spec.clone() }
 
 /// Check whether `name` is a safe Blood/C identifier fragment (`[A-Za-z_][A-Za-z0-9_]*`).
 pub fn is_valid_ident(name: str) -> bool {
@@ -56,6 +70,25 @@ priv fn check_regs(block_id: u32, limit: u32, regs: [u32]) fails { VerifyError }
 
 priv fn check_regs_pc(block_id: u32, reg_count: u32, regs: [u32], pc: u32) fails { VerifyError } {
     check_regs(block_id, reg_count, regs)?; check_pc(block_id, pc)?
+}
+
+priv fn check_vec_plan_node_ref(block_id: u32, plan_id: u32, node_idx: u32, node_count: u64) fails { VerifyError } {
+    if node_idx.to_u64() >= node_count { fail .InvalidVecPlanNode { block: block_id, plan_id, node_index: node_idx, node_count: node_count.to_u32() } }
+}
+
+priv fn verify_vec_plan_nodes(block_id: u32, plan: VecPlan) fails { VerifyError } {
+    let n = plan.nodes.len()
+    for node in plan.nodes {
+        match node {
+            .AddF64 { lhs, rhs } | .SubF64 { lhs, rhs } | .MulF64 { lhs, rhs } | .DivF64 { lhs, rhs }
+            | .WrapAddI32 { lhs, rhs } | .WrapSubI32 { lhs, rhs } => {
+                check_vec_plan_node_ref(block_id, plan.id, lhs, n)?; check_vec_plan_node_ref(block_id, plan.id, rhs, n)?
+            }
+            _ => {}
+        }
+    }
+    for st in plan.stores { check_vec_plan_node_ref(block_id, plan.id, st.val_node, n)? }
+    for red in plan.reductions { check_vec_plan_node_ref(block_id, plan.id, red.val_node, n)? }
 }
 
 priv fn verify_op(block_id: u32, op: Op, reg_count: u32, arg_count: u32, module_arities: [u32]) fails { VerifyError } {
@@ -133,6 +166,41 @@ priv fn verify_op(block_id: u32, op: Op, reg_count: u32, arg_count: u32, module_
             check_regs_pc(block_id, reg_count, [plan.iv_reg, plan.bound_reg], plan.deopt_pc)?
             for n in plan.nodes { if n is .SplatF64Reg { reg } | .SplatI32Reg { reg } { check_reg(block_id, reg, reg_count)? } }
             for r in plan.reductions { check_reg(block_id, r.acc_reg, reg_count)? }
+            verify_vec_plan_nodes(block_id, plan)?
+        }
+    }
+}
+
+priv fn verify_deopt_maps(spec: FnSpec) fails { VerifyError } {
+    let map_i = 0u32
+    for dm in spec.deopt_maps {
+        if dm.pc > MAX_DEOPT_PC { fail .DeoptMapPcOutOfRange { map_index: map_i, pc: dm.pc } }
+        for sp in dm.spills {
+            if sp.dst_reg >= spec.reg_count { fail .DeoptMapRegOutOfBounds { map_index: map_i, reg: sp.dst_reg, reg_count: spec.reg_count } }
+            if sp.src_reg >= spec.reg_count { fail .DeoptMapRegOutOfBounds { map_index: map_i, reg: sp.src_reg, reg_count: spec.reg_count } }
+        }
+        map_i += 1u32
+    }
+}
+
+priv fn verify_block_term(b: Block, reg_count: u32, valid_ids: Set<u32>) fails { VerifyError } {
+    match b.term {
+        .Jump { target } => check_target(b.id, target, valid_ids)?,
+        .Branch { cond_reg, then_bb, else_bb, .. } => {
+            check_reg(b.id, cond_reg, reg_count)?; check_target(b.id, then_bb, valid_ids)?; check_target(b.id, else_bb, valid_ids)?
+        }
+        .Return { reg, .. } => check_reg(b.id, reg, reg_count)?,
+        .Deopt { pc } => check_pc(b.id, pc)?,
+    }
+}
+
+priv fn verify_module_ops(b: Block, op_reg_count: u32, arg_count: u32, module_arities: [u32], valid_ids: Set<u32>) fails { VerifyError } {
+    for op in b.ops {
+        verify_op(b.id, op, op_reg_count, arg_count, module_arities)?
+        if op is .VecPlanLoop { plan } {
+            for target in [plan.loop_header, plan.body_block, plan.exit_block] {
+                if !valid_ids.contains(target) { fail .InvalidVecPlanBlock { block: b.id, plan_id: plan.id, target } }
+            }
         }
     }
 }
@@ -155,19 +223,19 @@ priv fn verify_fn_impl(spec: FnSpec, module_arities: [u32]) fails { VerifyError 
         check_regs_pc(0u32, spec.reg_count, [g.reg], g.deopt_pc)?
         if g.kind is .HostBrand { brand_min, brand_max } && brand_min > brand_max { fail .InvalidBrandRange { block: 0u32, brand_min, brand_max } }
     }
+    verify_deopt_maps(spec)?
     for b in spec.blocks {
-        for op in b.ops { verify_op(b.id, op, spec.reg_count, spec.arg_count, module_arities)? }
-        match b.term {
-            .Jump { target } => check_target(b.id, target, valid_ids)?
-            .Branch { cond_reg, then_bb, else_bb, .. } => { check_reg(b.id, cond_reg, spec.reg_count)?; check_target(b.id, then_bb, valid_ids)?; check_target(b.id, else_bb, valid_ids)? }
-            .Return { reg, .. } => check_reg(b.id, reg, spec.reg_count)?
-            .Deopt { pc } => check_pc(b.id, pc)?
-        }
+        verify_module_ops(b, spec.reg_count, spec.arg_count, module_arities, valid_ids)?
+        verify_block_term(b, spec.reg_count, valid_ids)?
     }
 }
 
-/// Strictly verify a standalone `FnSpec` before optimization or Blood emission.
-pub fn verify_fn(spec: FnSpec) fails { VerifyError } { let empty: Vec<u32> = []; verify_fn_impl(spec, empty)? }
+/// Strictly verify a standalone `FnSpec` and return the sealed verified artifact.
+pub fn verify_fn(spec: FnSpec) -> VerifiedFn fails { VerifyError } {
+    let empty: Vec<u32> = []
+    verify_fn_impl(spec, empty)?
+    VerifiedFn { spec: spec.clone() }
+}
 
 /// Strictly verify a multi-function `ModuleSpec` (including cross-function `CallFn` targets & arities).
 pub fn verify_module(mspec: ModuleSpec) fails { VerifyError } {

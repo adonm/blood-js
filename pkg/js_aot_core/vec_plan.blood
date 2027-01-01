@@ -56,21 +56,37 @@ pub struct VecPlan {
 @derive(Copy, Eq, Show)
 pub struct VecOptStats { pub vectorized_loops: u32, pub slp_groups: u32 }
 
-priv fn map_val_reg(val_regs: [u32], id: u32) -> u32 { if id.to_u64() < val_regs.len { val_regs[id.to_u64()] } else { id } }
+priv fn map_val_reg(val_regs: [u32], id: u32) -> Option<u32> {
+    if id.to_u64() < val_regs.len { .Some(val_regs[id.to_u64()]) } else { .None }
+}
 
 /// Rebind SSA `ValueId`s stored in `plan` into their assigned RegIR register indices.
-pub fn bind_vec_plan_regs(plan: VecPlan, val_regs: [u32]) -> VecPlan {
-    let nodes: Vec<VecExprNode> = []
+/// Returns `.None` instead of silently falling back to identity when any value id is out of bounds.
+pub fn bind_vec_plan_regs(plan: VecPlan, val_regs: [u32]) -> Option<VecPlan> {
+    let iv = map_val_reg(val_regs, plan.iv_reg)?
+    let bound = map_val_reg(val_regs, plan.bound_reg)?
+    let node_count = plan.nodes.len()
+    let nodes: Vec<VecExprNode> = Vec.with_capacity(node_count)
     for n in plan.nodes {
         nodes.push(match n {
-            .SplatF64Reg { reg } => .SplatF64Reg { reg: map_val_reg(val_regs, reg) }
-            .SplatI32Reg { reg } => .SplatI32Reg { reg: map_val_reg(val_regs, reg) }
+            .SplatF64Reg { reg } => .SplatF64Reg { reg: map_val_reg(val_regs, reg)? }
+            .SplatI32Reg { reg } => .SplatI32Reg { reg: map_val_reg(val_regs, reg)? }
+            .AddF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .SubF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .MulF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .DivF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .WrapAddI32 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .WrapSubI32 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
             other => other
         })
     }
-    let reductions: Vec<VecReduce> = []
-    for r in plan.reductions { reductions.push(VecReduce { acc_reg: map_val_reg(val_regs, r.acc_reg), kind: r.kind, val_node: r.val_node, exact_int_proved: r.exact_int_proved }) }
-    VecPlan { id: plan.id, loop_header: plan.loop_header, body_block: plan.body_block, exit_block: plan.exit_block, iv_reg: map_val_reg(val_regs, plan.iv_reg), bound_reg: map_val_reg(val_regs, plan.bound_reg), vf: plan.vf, lane_kind: plan.lane_kind, nodes, stores: plan.stores.clone(), reductions, alias_checks: plan.alias_checks.clone(), deopt_pc: plan.deopt_pc, allow_fma: plan.allow_fma }
+    for st in plan.stores { if st.val_node.to_u64() >= node_count { return .None } }
+    let reductions: Vec<VecReduce> = Vec.with_capacity(plan.reductions.len())
+    for r in plan.reductions {
+        if r.val_node.to_u64() >= node_count { return .None }
+        reductions.push(VecReduce { acc_reg: map_val_reg(val_regs, r.acc_reg)?, kind: r.kind, val_node: r.val_node, exact_int_proved: r.exact_int_proved })
+    }
+    .Some(VecPlan { id: plan.id, loop_header: plan.loop_header, body_block: plan.body_block, exit_block: plan.exit_block, iv_reg: iv, bound_reg: bound, vf: plan.vf, lane_kind: plan.lane_kind, nodes, stores: plan.stores.clone(), reductions, alias_checks: plan.alias_checks.clone(), deopt_pc: plan.deopt_pc, allow_fma: plan.allow_fma })
 }
 
 /// Canonical byte encoding of `VecPlan` for BLAKE3 content-addressed caching.

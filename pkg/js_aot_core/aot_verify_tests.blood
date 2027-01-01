@@ -718,3 +718,149 @@ test "Verify mutation gates: verify.breaks catches verifier acceptance, AV bound
         true
     }
 }
+
+
+// ============================================================================
+// P1 Sealed Verified IR, Repr/VecPlan Bounds, and Mutation Gates
+// ============================================================================
+
+priv fn p1_simple_fn_spec() -> FnSpec {
+    FnSpec {
+        name: "p1_ok", reg_count: 2u32, arg_count: 0u32,
+        blocks: [Block { id: 0u32, ops: [.ConstI32 { dst: 0u32, val: 7i32 }], term: .Return { reg: 0u32, kind: .Int32 } }],
+        ic_guards: [], source_hash: 1u64, ic_profile_hash: 2u64,
+    }
+}
+
+priv fn p1_build_t2(seed: u64) -> T2Fn {
+    let tape = std.tape.fresh(seed)
+    build_valid_diamond_t2fn(mut tape)
+}
+
+priv fn p1_empty_plan() -> VecPlan {
+    VecPlan {
+        id: 1u32, loop_header: 0u32, body_block: 0u32, exit_block: 0u32, iv_reg: 0u32, bound_reg: 1u32,
+        vf: 4u8, lane_kind: .F64, nodes: [], stores: [], reductions: [], alias_checks: [], deopt_pc: 0u32, allow_fma: false,
+    }
+}
+
+test "P1 verified IR: sealed VerifiedFn/VerifiedT2 and stronger repr/VecPlan/deopt checks" {
+    let spec = p1_simple_fn_spec()
+    let vf = match try verify_fn(spec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let spec_back = vf.into_spec()
+    assert spec_back.name == "p1_ok" && spec_back.blocks.len() == 1u64
+
+    let bad_map = p1_simple_fn_spec()
+    bad_map.deopt_maps = [DeoptSiteMap { pc: MAX_DEOPT_PC + 1u32, spills: [] }]
+    assert (try verify_fn(bad_map)) is .Err(.DeoptMapPcOutOfRange { .. })
+
+    let bad_plan = p1_simple_fn_spec()
+    let plan = p1_empty_plan()
+    plan.loop_header = 9u32
+    bad_plan.blocks[0].ops = [.VecPlanLoop { plan }]
+    assert (try verify_fn(bad_plan)) is .Err(.InvalidVecPlanBlock { .. })
+
+    let bad_plan_node = p1_simple_fn_spec()
+    let mut_p = VecPlan {
+        id: 2u32, loop_header: 0u32, body_block: 0u32, exit_block: 0u32, iv_reg: 0u32, bound_reg: 1u32,
+        vf: 4u8, lane_kind: .F64, nodes: [], stores: [],
+        reductions: [VecReduce { acc_reg: 0u32, kind: .SumF64, val_node: 0u32, exact_int_proved: false }],
+        alias_checks: [], deopt_pc: 0u32, allow_fma: false,
+    }
+    bad_plan_node.blocks[0].ops = [.VecPlanLoop { plan: mut_p }]
+    assert (try verify_fn(bad_plan_node)) is .Err(.InvalidVecPlanNode { .. })
+
+    let t2 = p1_build_t2(0x1234u64)
+    assert (try verify_t2fn(t2)).is_ok()
+    let v2 = match try verify_t2fn(p1_build_t2(0x5678u64)) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let t2_back = v2.into_t2()
+    assert t2_back.blocks.len() == 4u64
+
+    let bad_val_repr = p1_build_t2(0x1111u64)
+    let prod = bad_val_repr.blocks[1].ops[1]
+    bad_val_repr.values[prod.to_u64()].repr = .F64
+    assert (try verify_t2fn(bad_val_repr)) is .Err(.ReprMismatch { .. })
+
+    let bad_operand = p1_build_t2(0x2222u64)
+    let param = bad_operand.blocks[0].ops[0]
+    bad_operand.values[param.to_u64()].repr = .F64
+    assert (try verify_t2fn(bad_operand)) is .Err(.OperandTypeMismatch { .. })
+
+    let bad_ret = p1_build_t2(0x3333u64)
+    bad_ret.blocks[3].term = .Return { val: bad_ret.blocks[3].ops[0], repr: .F64 }
+    assert (try verify_t2fn(bad_ret)) is .Err(.TermReprMismatch { .. })
+
+    let bad_plan_val = p1_build_t2(0x4444u64)
+    let bad_vp = p1_empty_plan()
+    bad_vp.iv_reg = bad_plan_val.values.len().to_u32() + 3u32
+    bad_plan_val.vec_plans = [bad_vp]
+    assert (try verify_t2fn(bad_plan_val)) is .Err(.InvalidVecPlanValue { .. })
+
+    let bad_plan_node2 = p1_build_t2(0x5555u64)
+    let bad_vp2 = VecPlan {
+        id: 3u32, loop_header: 0u32, body_block: 0u32, exit_block: 0u32, iv_reg: 0u32, bound_reg: 1u32,
+        vf: 4u8, lane_kind: .F64, nodes: [VecExprNode.AddF64 { lhs: 5u32, rhs: 0u32 }], stores: [], reductions: [],
+        alias_checks: [], deopt_pc: 0u32, allow_fma: false,
+    }
+    bad_plan_node2.vec_plans = [bad_vp2.clone()]
+    assert (try verify_t2fn(bad_plan_node2)) is .Err(.InvalidVecPlanNode { .. })
+
+    assert bind_vec_plan_regs(p1_empty_plan(), []).is_none()
+    let bound_plan = bind_vec_plan_regs(p1_empty_plan(), [4u32, 5u32])
+    assert bound_plan is .Some(_)
+    if bound_plan is .Some(bp) { assert bp.iv_reg == 4u32 && bp.bound_reg == 5u32 }
+    let bad_node_plan = bind_vec_plan_regs(bad_vp2, [4u32, 5u32])
+    assert bad_node_plan.is_none()
+}
+
+priv fn p1_repr_fault_rejected(mut t: std.Tape) -> bool {
+    let mode = t.pick(4u64)
+    if mode == 0u64 {
+        let f = build_valid_diamond_t2fn(mut t)
+        f.values[f.blocks[1].ops[1].to_u64()].repr = .F64
+        (try verify_t2fn(f)) is .Err(.ReprMismatch { .. })
+    } else if mode == 1u64 {
+        let f = build_valid_diamond_t2fn(mut t)
+        f.values[f.blocks[0].ops[0].to_u64()].repr = .F64
+        (try verify_t2fn(f)) is .Err(.OperandTypeMismatch { .. })
+    } else if mode == 2u64 {
+        let f = build_valid_diamond_t2fn(mut t)
+        f.blocks[3].term = .Return { val: f.blocks[3].ops[0], repr: .F64 }
+        (try verify_t2fn(f)) is .Err(.TermReprMismatch { .. })
+    } else {
+        let f = build_valid_diamond_t2fn(mut t)
+        let vp = p1_empty_plan()
+        vp.iv_reg = f.values.len().to_u32() + 1u32
+        f.vec_plans = [vp]
+        (try verify_t2fn(f)) is .Err(.InvalidVecPlanValue { .. })
+    }
+}
+
+priv fn p1_sound_trial(mut t: std.Tape) -> bool {
+    let valid = build_valid_diamond_t2fn(mut t)
+    (try verify_t2fn(valid)).is_ok() && p1_repr_fault_rejected(mut t)
+}
+
+@tag("pbt")
+test "verify P1 property: T2 repr/operand/return/VecPlan faults are rejected (ReachTracker)" (seed: u64) {
+    verify.property(v_opts("p1_t2_repr_vec_faults", seed ^ 0xA071_1001u64, 120u64, 32u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "valid_accepted_and_fault_rejected")
+        let ok = p1_sound_trial(mut t)
+        let _ = rt.always("valid_accepted_and_fault_rejected", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P1 mutation gate: verify.breaks catches skipped T2 repr and VecPlan validation" {
+    let sound = verify.check(v_opts("p1_t2_sound", 0xA071_1002u64, 16u64, 8u64)) { mut t => p1_sound_trial(mut t) }
+    assert verify.breaks("p1_t2_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(v_opts("p1_t2_mutant", 0xA071_1003u64, 16u64, 8u64)) { mut t =>
+        let valid = build_valid_diamond_t2fn(mut t)
+        if !(try verify_t2fn(valid)).is_ok() { return false }
+        false
+    }
+    verify.breaks("p1_t2_skips_repr_vec_checks", mutant, .{}).assert_caught()
+}

@@ -124,8 +124,23 @@ pub enum T2VerifyError {
     InvalidDeoptId { block: u32, deopt_id: u32, table_len: u32 }
     DeoptPcInvalid { deopt_id: u32, pc: u32 }
     UseNotDominated { block: u32, user_val: u32, used_val: u32 }
+    ReprMismatch { block: u32, value_id: u32, expected: Repr, got: Repr }
+    OperandTypeMismatch { block: u32, value_id: u32, operand: u32, expected: Repr, got: Repr }
+    TermReprMismatch { block: u32, value: u32, expected: Repr, got: Repr }
     InvalidVecPlan { plan_id: u32, loop_header: u32 }
+    InvalidVecPlanNode { plan_id: u32, node_index: u32, node_count: u32 }
+    InvalidVecPlanValue { plan_id: u32, val_id: u32, value_count: u32 }
 }
+
+/// Sealed wrapper produced only by `verify_t2fn`.
+pub struct VerifiedT2 { priv t2: T2Fn }
+
+pub fn VerifiedT2.into_t2(move v: VerifiedT2) -> T2Fn {
+    let VerifiedT2 { t2 } = move v
+    t2
+}
+
+pub fn VerifiedT2.t2(v: VerifiedT2) -> T2Fn { v.t2.clone() }
 
 pub struct T2Graph {
     pub preds: Vec<Vec<u32>>, pub succs: Vec<Vec<u32>>, pub reachable: Vec<bool>, pub rpo: Vec<u32>
@@ -310,7 +325,98 @@ pub fn compute_t2_graph(blocks: [T2Block], entry: u32) -> T2Graph {
 
 // Strict SSA Verifier (`verify_t2fn`)
 
-priv fn verify_t2_term(b: T2Block, n_vals: u32, deopt_len: u32, seen_b: Set<u32>) fails { T2VerifyError } {
+priv fn t2_repr_compatible(expected: Repr, got: Repr) -> bool {
+    expected == got || ((expected == .I32 || expected == .Bool) && (got == .I32 || got == .Bool))
+}
+
+priv fn live_repr_at(f: T2Fn, vid: u32) -> Repr { f.values[vid.to_u64()].repr }
+
+priv fn t2_operand_matches(f: T2Fn, b_id: u32, owner: u32, operand: u32, expected: Repr) fails { T2VerifyError } {
+    if operand.to_u64() >= f.values.len() { return }
+    let got = live_repr_at(f, operand)
+    if !t2_repr_compatible(expected, got) { fail .OperandTypeMismatch { block: b_id, value_id: owner, operand, expected, got } }
+}
+
+priv fn t2_result_matches(b_id: u32, owner: u32, expected: Repr, got: Repr) fails { T2VerifyError } {
+    if !t2_repr_compatible(expected, got) { fail .ReprMismatch { block: b_id, value_id: owner, expected, got } }
+}
+
+priv fn verify_t2_value_repr(f: T2Fn, b_id: u32, v: T2Value) fails { T2VerifyError } {
+    if v.dead { return }
+    let id = v.id; let r = v.repr
+    match v.op {
+        .ConstI32 { .. } => t2_result_matches(b_id, id, .I32, r)?,
+        .ConstF64 { .. } => t2_result_matches(b_id, id, .F64, r)?,
+        .ConstBool { .. } => t2_result_matches(b_id, id, .Bool, r)?,
+        .ConstUndef => t2_result_matches(b_id, id, .Undef, r)?,
+        .ConstTagged { .. } => t2_result_matches(b_id, id, .Tagged, r)?,
+        .Int32ToF64 { src } => { t2_result_matches(b_id, id, .F64, r)?; t2_operand_matches(f, b_id, id, src, .I32)? }
+        .FloorF64ToI32 { src, .. } | .F64ToI32Wrap { src } => { t2_result_matches(b_id, id, .I32, r)?; t2_operand_matches(f, b_id, id, src, .F64)? }
+        .NotF64 { src } => { t2_result_matches(b_id, id, .I32, r)?; t2_operand_matches(f, b_id, id, src, .F64)? }
+        .NegI32Ovf { src, .. } | .AbsI32Ovf { src, .. } | .NotI32 { src } | .BitNot { src } | .Clz32 { src } => {
+            t2_result_matches(b_id, id, .I32, r)?; t2_operand_matches(f, b_id, id, src, .I32)?
+        }
+        .AddI32Ovf { lhs, rhs, .. } | .SubI32Ovf { lhs, rhs, .. } | .MulI32Ovf { lhs, rhs, .. }
+        | .AddI32Wrap { lhs, rhs } | .SubI32Wrap { lhs, rhs } | .MulI32Wrap { lhs, rhs }
+        | .BitAnd { lhs, rhs } | .BitOr { lhs, rhs } | .BitXor { lhs, rhs }
+        | .Shl { lhs, rhs } | .Shr { lhs, rhs } | .Ushr { lhs, rhs }
+        | .LtI32 { lhs, rhs } | .LeI32 { lhs, rhs } | .EqI32 { lhs, rhs } | .NeI32 { lhs, rhs }
+        | .RemI32Ovf { lhs, rhs, .. } | .RemI32Unchecked { lhs, rhs }
+        | .MinI32 { lhs, rhs } | .MaxI32 { lhs, rhs } => {
+            t2_result_matches(b_id, id, .I32, r)?
+            t2_operand_matches(f, b_id, id, lhs, .I32)?; t2_operand_matches(f, b_id, id, rhs, .I32)?
+        }
+        .AddF64 { lhs, rhs } | .SubF64 { lhs, rhs } | .MulF64 { lhs, rhs } | .DivF64 { lhs, rhs }
+        | .RemF64 { lhs, rhs } | .MinF64 { lhs, rhs } | .MaxF64 { lhs, rhs } => {
+            t2_result_matches(b_id, id, .F64, r)?
+            t2_operand_matches(f, b_id, id, lhs, .F64)?; t2_operand_matches(f, b_id, id, rhs, .F64)?
+        }
+        .LtF64 { lhs, rhs } | .LeF64 { lhs, rhs } | .EqF64 { lhs, rhs } | .NeF64 { lhs, rhs } => {
+            t2_result_matches(b_id, id, .I32, r)?
+            t2_operand_matches(f, b_id, id, lhs, .F64)?; t2_operand_matches(f, b_id, id, rhs, .F64)?
+        }
+        .NegF64 { src } | .AbsF64 { src } | .FloorF64 { src } | .CeilF64 { src } | .TruncF64 { src } | .SqrtF64 { src } => {
+            t2_result_matches(b_id, id, .F64, r)?; t2_operand_matches(f, b_id, id, src, .F64)?
+        }
+        .Box { src } => {
+            t2_result_matches(b_id, id, .Tagged, r)?
+            if src.to_u64() < f.values.len() {
+                let got = live_repr_at(f, src)
+                if !(got == .I32 || got == .F64 || got == .Bool) { fail .OperandTypeMismatch { block: b_id, value_id: id, operand: src, expected: .I32, got } }
+            }
+        }
+        .Unbox { src, to, .. } => {
+            t2_result_matches(b_id, id, to, r)?; t2_operand_matches(f, b_id, id, src, .Tagged)?
+        }
+        .Copy { src } => if !t2_repr_compatible(r, live_repr_at(f, src)) { fail .OperandTypeMismatch { block: b_id, value_id: id, operand: src, expected: r, got: live_repr_at(f, src) } },
+        .Phi { inputs } => {
+            for (_, iv) in inputs {
+                if iv == id || iv.to_u64() >= f.values.len() { continue }
+                let got = live_repr_at(f, iv)
+                if got != .Undef && got != .Bool && !t2_repr_compatible(r, got) { fail .OperandTypeMismatch { block: b_id, value_id: id, operand: iv, expected: r, got } }
+            }
+        }
+        .AllocObj { shape, .. } => t2_result_matches(b_id, id, .Obj { shape }, r)?,
+        .AllocArr { kind, .. } => t2_result_matches(b_id, id, .Arr { kind }, r)?,
+        .StoreSlot { .. } | .StoreElem { .. } | .WriteBack { .. } | .GenericDeopt { .. } => {
+            t2_result_matches(b_id, id, .Undef, r)?
+        }
+        .LoadTyped { idx, kind, len_val, .. } => {
+            if kind == .F64 { t2_result_matches(b_id, id, .F64, r)? }
+            t2_operand_matches(f, b_id, id, idx, .I32)?
+            if len_val is .Some(lv) { t2_operand_matches(f, b_id, id, lv, .I32)? }
+        }
+        .StoreTyped { idx, val, kind, len_val, .. } => {
+            t2_result_matches(b_id, id, .Undef, r)?
+            t2_operand_matches(f, b_id, id, idx, .I32)?
+            if kind == .F64 { t2_operand_matches(f, b_id, id, val, .F64)? }
+            if len_val is .Some(lv) { t2_operand_matches(f, b_id, id, lv, .I32)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn verify_t2_term(f: T2Fn, b: T2Block, n_vals: u32, deopt_len: u32, seen_b: Set<u32>) fails { T2VerifyError } {
     match b.term {
         .Jump { target } => if !seen_b.contains(target) { fail .InvalidTarget { from_block: b.id, target } }
         .Branch { cond, then_bb, else_bb } => {
@@ -318,7 +424,12 @@ priv fn verify_t2_term(b: T2Block, n_vals: u32, deopt_len: u32, seen_b: Set<u32>
             if !seen_b.contains(then_bb) { fail .InvalidTarget { from_block: b.id, target: then_bb } }
             if !seen_b.contains(else_bb) { fail .InvalidTarget { from_block: b.id, target: else_bb } }
         }
-        .Return { val, .. } => if val >= n_vals { fail .InvalidValueId { block: b.id, val_id: val, value_count: n_vals } }
+        .Return { val, repr } => {
+            if val >= n_vals { fail .InvalidValueId { block: b.id, val_id: val, value_count: n_vals } }
+            let got = live_repr_at(f, val)
+            let repr_ok = if repr == .Tagged || got == .Undef { true } else { t2_repr_compatible(repr, got) }
+            if !repr_ok { fail .TermReprMismatch { block: b.id, value: val, expected: repr, got } }
+        }
         .Deopt { deopt_id } => if deopt_id >= deopt_len { fail .InvalidDeoptId { block: b.id, deopt_id, table_len: deopt_len } }
     }
 }
@@ -335,7 +446,7 @@ priv fn verify_t2_block_defs(f: T2Fn, n_vals: u32, deopt_len: u32, seen_b: Set<u
             if oid >= n_vals { fail .InvalidValueId { block: b.id, val_id: oid, value_count: n_vals } }
             def_block[oid.to_u64()] = .Some(b.id); def_pos[oid.to_u64()] = pos; pos += 1u32
         }
-        verify_t2_term(b, n_vals, deopt_len, seen_b)?
+        verify_t2_term(f, b, n_vals, deopt_len, seen_b)?
     }
 }
 
@@ -346,6 +457,7 @@ priv fn verify_t2_block_phis(f: T2Fn, b: T2Block, cfg: T2Graph, n_blocks: u32, n
         let v = f.values[pid.to_u64()]
         if v.dead { continue }
         let .Phi { inputs } = v.op else { continue }
+        verify_t2_value_repr(f, b.id, v)?
         let seen_in: Set<u32> = Set.new(); let live_in = 0u32
         for (pb, iv) in inputs {
             if iv >= n_vals { fail .InvalidValueId { block: b.id, val_id: iv, value_count: n_vals } }
@@ -362,6 +474,7 @@ priv fn verify_t2_block_ops_dom(f: T2Fn, b: T2Block, cfg: T2Graph, n_vals: u32, 
     for oid in b.ops {
         let v = f.values[oid.to_u64()]
         if v.dead { continue }
+        verify_t2_value_repr(f, b.id, v)?
         if t2_op_deopt_id(v.op) is .Some(did) && did >= deopt_len { fail .InvalidDeoptId { block: b.id, deopt_id: did, table_len: deopt_len } }
         let upos = def_pos[oid.to_u64()]
         for opnd in t2_op_operands(v.op) {
@@ -373,7 +486,42 @@ priv fn verify_t2_block_ops_dom(f: T2Fn, b: T2Block, cfg: T2Graph, n_vals: u32, 
     }
 }
 
-pub fn verify_t2fn(f: T2Fn) fails { T2VerifyError } {
+priv fn verify_t2_plan_nodes(plan: VecPlan, n_vals: u32) fails { T2VerifyError } {
+    for vref in ([plan.iv_reg, plan.bound_reg]) {
+        if vref >= n_vals { fail .InvalidVecPlanValue { plan_id: plan.id, val_id: vref, value_count: n_vals } }
+    }
+    for node in plan.nodes {
+        match node {
+            .SplatF64Reg { reg } | .SplatI32Reg { reg } => {
+                if reg >= n_vals { fail .InvalidVecPlanValue { plan_id: plan.id, val_id: reg, value_count: n_vals } }
+            }
+            .AddF64 { lhs, rhs } | .SubF64 { lhs, rhs } | .MulF64 { lhs, rhs } | .DivF64 { lhs, rhs }
+            | .WrapAddI32 { lhs, rhs } | .WrapSubI32 { lhs, rhs } => {
+                if lhs.to_u64() >= plan.nodes.len() { fail .InvalidVecPlanNode { plan_id: plan.id, node_index: lhs, node_count: plan.nodes.len().to_u32() } }
+                if rhs.to_u64() >= plan.nodes.len() { fail .InvalidVecPlanNode { plan_id: plan.id, node_index: rhs, node_count: plan.nodes.len().to_u32() } }
+            }
+            _ => {}
+        }
+    }
+    for st in plan.stores {
+        if st.val_node.to_u64() >= plan.nodes.len() { fail .InvalidVecPlanNode { plan_id: plan.id, node_index: st.val_node, node_count: plan.nodes.len().to_u32() } }
+    }
+    for red in plan.reductions {
+        if red.acc_reg >= n_vals { fail .InvalidVecPlanValue { plan_id: plan.id, val_id: red.acc_reg, value_count: n_vals } }
+        if red.val_node.to_u64() >= plan.nodes.len() { fail .InvalidVecPlanNode { plan_id: plan.id, node_index: red.val_node, node_count: plan.nodes.len().to_u32() } }
+    }
+}
+
+priv fn verify_t2_vec_plans(f: T2Fn, seen_b: Set<u32>, n_vals: u32) fails { T2VerifyError } {
+    for plan in f.vec_plans {
+        if !seen_b.contains(plan.loop_header) || !seen_b.contains(plan.body_block) || !seen_b.contains(plan.exit_block) {
+            fail .InvalidVecPlan { plan_id: plan.id, loop_header: plan.loop_header }
+        }
+        verify_t2_plan_nodes(plan, n_vals)?
+    }
+}
+
+pub fn verify_t2fn(f: T2Fn) -> VerifiedT2 fails { T2VerifyError } {
     let n_blocks = f.blocks.len().to_u32()
     if n_blocks == 0u32 { fail .EmptyBlocks }
     if f.entry >= n_blocks { fail .InvalidEntry { entry: f.entry, block_count: n_blocks } }
@@ -396,9 +544,6 @@ pub fn verify_t2fn(f: T2Fn) fails { T2VerifyError } {
         verify_t2_block_phis(f, b, cfg, n_blocks, n_vals)?
         verify_t2_block_ops_dom(f, b, cfg, n_vals, deopt_len, def_block, def_pos)?
     }
-    for plan in f.vec_plans {
-        if !seen_b.contains(plan.loop_header) || !seen_b.contains(plan.body_block) || !seen_b.contains(plan.exit_block) {
-            fail .InvalidVecPlan { plan_id: plan.id, loop_header: plan.loop_header }
-        }
-    }
+    verify_t2_vec_plans(f, seen_b, n_vals)?
+    VerifiedT2 { t2: f.clone() }
 }

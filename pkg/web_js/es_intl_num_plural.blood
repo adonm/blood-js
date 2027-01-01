@@ -7,13 +7,13 @@ priv const PR_NO_ORD: [str; 9] = ["ja", "zh", "ko", "th", "vi", "de", "es", "pt"
 priv const PR_OTHER_ONLY: [str; 7] = ["ja", "zh", "ko", "th", "vi", "id", "tr"]
 priv struct IntlDigitOpts {
     min_int: u64, min_f_opt: Option<u64>, max_f_opt: Option<u64>, min_s_opt: Option<u64>, max_s_opt: Option<u64>,
-    rounding_inc: u64, rounding_mode: str, rounding_prio: str, trailing_zero: str,
+    rounding_inc: u64, rounding_mode: RoundingMode, rounding_prio: str, trailing_zero: str,
 }
 priv struct NfConfig {
     locale: str, lang: str, ns: str, style: str, currency: str, currency_display: str, currency_sign: str,
     unit: str, unit_display: str, use_grouping: str, min_int: u64, min_frac: u64, max_frac: u64, has_frac: bool,
     min_sig: u64, max_sig: u64, has_sig: bool, explicit_frac: bool, sign_display: str, notation: str,
-    compact_display: str, rounding_increment: u64, rounding_mode: str, rounding_priority: str, trailing_zero_display: str,
+    compact_display: str, rounding_increment: u64, rounding_mode: RoundingMode, rounding_priority: str, trailing_zero_display: str,
 }
 priv struct NfDec { kind: u8, is_neg: bool, digits: str, exp: i64 }
 priv struct NfRoundedDec { int_s: str, frac_s: str, c_suf: str, c_sep: str, is_zero: bool }
@@ -26,7 +26,8 @@ priv fn intl_parse_digit_opts(mut vm: Vm, opts: Option<Value>) -> IntlDigitOpts 
     let min_s_opt = intl_get_opt_int(mut vm, opts, "minimumSignificantDigits", 1, 21)?
     let max_s_opt = intl_get_opt_int(mut vm, opts, "maximumSignificantDigits", 1, 21)?
     let rounding_inc = nf_parse_rounding_increment(mut vm, opts)?
-    let rounding_mode = intl_get_enum_opt(mut vm, opts, "roundingMode", ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"], "halfExpand")?
+    let rounding_mode_raw = intl_get_enum_opt(mut vm, opts, "roundingMode", ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"], "halfExpand")?
+    let rounding_mode = match rounding_mode_parse(rounding_mode_raw) { .Some(m) => m, .None => RoundingMode.HalfExpand }
     let rounding_prio = intl_get_enum_opt(mut vm, opts, "roundingPriority", ["auto", "morePrecision", "lessPrecision"], "auto")?
     let trailing_zero = intl_get_enum_opt(mut vm, opts, "trailingZeroDisplay", ["auto", "stripIfInteger"], "auto")?
     IntlDigitOpts { min_int, min_f_opt, max_f_opt, min_s_opt, max_s_opt, rounding_inc, rounding_mode, rounding_prio, trailing_zero }
@@ -107,22 +108,22 @@ priv fn nf_locale_seps(lang: str) -> (str, str, bool) {
 }
 priv fn nf_locale_seps_full(locale: str, lang: str) -> (str, str, bool) { if locale.starts_with("pt-PT") { ("\u{00A0}", ",", true) } else { nf_locale_seps(lang) } }
 priv fn nf_pow10(exp: u64) -> f64 { let p = 1.0; for _ in 0..exp { p = p * 10.0 }; p }
-priv fn nf_round_with_mode(val: f64, is_neg: bool, mode: str) -> f64 {
+priv fn nf_round_with_mode(val: f64, is_neg: bool, mode: RoundingMode) -> f64 {
     let fl = std.f64.floor(val); let rem = val - fl
-    if rem == 0.0 || mode == "trunc" { return fl }
-    if mode == "expand" { return fl + 1.0 }
-    if mode == "ceil" { return if is_neg { fl } else { fl + 1.0 } }
-    if mode == "floor" { return if is_neg { fl + 1.0 } else { fl } }
+    if rem == 0.0 || mode == .Trunc { return fl }
+    if mode == .Expand { return fl + 1.0 }
+    if mode == .Ceil { return if is_neg { fl } else { fl + 1.0 } }
+    if mode == .Floor { return if is_neg { fl + 1.0 } else { fl } }
     if rem < 0.5 - 1.0e-12 { return fl }
     if rem > 0.5 + 1.0e-12 { return fl + 1.0 }
     match mode {
-        "halfTrunc" => fl, "halfExpand" => fl + 1.0,
-        "halfCeil" => if is_neg { fl } else { fl + 1.0 },
-        "halfFloor" => if is_neg { fl + 1.0 } else { fl },
+        .HalfTrunc => fl, .HalfExpand => fl + 1.0,
+        .HalfCeil => if is_neg { fl } else { fl + 1.0 },
+        .HalfFloor => if is_neg { fl + 1.0 } else { fl },
         _ => if (fl.to_u64() % 2u64) == 0u64 { fl } else { fl + 1.0 }
     }
 }
-priv fn nf_round_decimal_digits_ex(abs_val: f64, is_neg: bool, max_frac: u64, mode: str, inc: u64) -> (str, str) {
+priv fn nf_round_decimal_digits_ex(abs_val: f64, is_neg: bool, max_frac: u64, mode: RoundingMode, inc: u64) -> (str, str) {
     if abs_val >= 1.0e15 {
         let frac_s = ""; for _ in 0..max_frac { frac_s.push("0") }
         return (nf_large_int_digits(abs_val), frac_s)
@@ -297,12 +298,12 @@ priv fn nf_dec_add_one(s: str) -> str {
     while j > 0 { j -= 1; let rb = rev.byte(j); if rb < 128u8 { std.text.push_byte(mut out, rb) } }
     out
 }
-priv fn nf_dec_should_round_up(first_rem: u8, has_more: bool, kept_is_odd: bool, is_neg: bool, mode: str) -> bool {
+priv fn nf_dec_should_round_up(first_rem: u8, has_more: bool, kept_is_odd: bool, is_neg: bool, mode: RoundingMode) -> bool {
     if first_rem == 0u8 && !has_more { return false }
     match mode {
-        "trunc" => false, "expand" => true, "ceil" => !is_neg, "floor" => is_neg,
+        .Trunc => false, .Expand => true, .Ceil => !is_neg, .Floor => is_neg,
         _ => if first_rem < 5u8 { false } else if first_rem > 5u8 || has_more { true } else {
-            match mode { "halfTrunc" => false, "halfExpand" => true, "halfCeil" => !is_neg, "halfFloor" => is_neg, _ => kept_is_odd }
+            match mode { .HalfTrunc => false, .HalfExpand => true, .HalfCeil => !is_neg, .HalfFloor => is_neg, _ => kept_is_odd }
         }
     }
 }
@@ -316,19 +317,19 @@ priv fn nf_dec_split_at(digits: str, exp: i64) -> (str, str) {
     if digits.len() > f_digits { let sp = digits.len() - f_digits; return (digits[0..sp].clone(), digits[sp..digits.len()].clone()) }
     let frac = ""; for _ in 0..(f_digits - digits.len()) { frac.push("0") }; frac.push(digits); ("0", frac)
 }
-priv fn nf_dec_inc_should_round_up(r: std.bigint.BigInt, denom_bi: std.bigint.BigInt, q_odd: bool, is_neg: bool, mode: str) -> bool {
+priv fn nf_dec_inc_should_round_up(r: std.bigint.BigInt, denom_bi: std.bigint.BigInt, q_odd: bool, is_neg: bool, mode: RoundingMode) -> bool {
     if r.is_zero() { return false }
     match mode {
-        "trunc" => false, "expand" => true, "ceil" => !is_neg, "floor" => is_neg,
+        .Trunc => false, .Expand => true, .Ceil => !is_neg, .Floor => is_neg,
         _ => {
             let r2 = r.add(r)
             if r2 < denom_bi { return false }
             if r2 > denom_bi { return true }
-            match mode { "halfTrunc" => false, "halfExpand" => true, "halfCeil" => !is_neg, "halfFloor" => is_neg, _ => q_odd }
+            match mode { .HalfTrunc => false, .HalfExpand => true, .HalfCeil => !is_neg, .HalfFloor => is_neg, _ => q_odd }
         }
     }
 }
-priv fn nf_dec_round_with_inc(d: NfDec, place: i64, mode: str, inc: u64) -> (str, i64) {
+priv fn nf_dec_round_with_inc(d: NfDec, place: i64, mode: RoundingMode, inc: u64) -> (str, i64) {
     let cut = place - d.exp; let scaled_str = d.digits.clone()
     if cut < 0 { for _ in 0..(0i64 - cut).to_u64() { scaled_str.push("0") } }
     let scale_bi = (try std.bigint.BigInt.parse_radix(scaled_str, 10u32)).ok() ?? std.bigint.BigInt.zero()
@@ -342,7 +343,7 @@ priv fn nf_dec_round_with_inc(d: NfDec, place: i64, mode: str, inc: u64) -> (str
     let final_q = if nf_dec_inc_should_round_up(r, denom_bi, !q_rem2.is_zero(), d.is_neg, mode) { q.add(std.bigint.BigInt.from_u64(1u64)) } else { q }
     ("${final_q.mul(std.bigint.BigInt.from_u64(inc))}", place)
 }
-priv fn nf_dec_round_digits_at(d: NfDec, place: i64, mode: str, inc: u64) -> (str, i64) {
+priv fn nf_dec_round_digits_at(d: NfDec, place: i64, mode: RoundingMode, inc: u64) -> (str, i64) {
     if d.digits == "0" { return ("0", place) }
     if inc > 1u64 { return nf_dec_round_with_inc(d, place, mode, inc) }
     let l = d.digits.len(); let cut = place - d.exp
@@ -354,7 +355,7 @@ priv fn nf_dec_round_digits_at(d: NfDec, place: i64, mode: str, inc: u64) -> (st
     let kept_odd = ((kept.byte(kept.len() - 1) - 48u8) % 2u8) == 1u8
     (if nf_dec_should_round_up(first_rem, has_more, kept_odd, d.is_neg, mode) { nf_dec_add_one(kept) } else { kept }, place)
 }
-priv fn nf_dec_to_raw_precision(d: NfDec, min_sig: u64, max_sig: u64, mode: str) -> (str, str, i64) {
+priv fn nf_dec_to_raw_precision(d: NfDec, min_sig: u64, max_sig: u64, mode: RoundingMode) -> (str, str, i64) {
     if d.digits == "0" {
         let frac = ""; for _ in 0..(if min_sig > 1 { min_sig - 1 } else { 0u64 }) { frac.push("0") }
         return ("0", frac, 1i64 - max_sig.to_i64())
@@ -371,7 +372,7 @@ priv fn nf_dec_to_raw_precision(d: NfDec, min_sig: u64, max_sig: u64, mode: str)
     let (int_s, frac_s) = nf_dec_split_at(r_digits, r_exp)
     (int_s, frac_s, round_mag)
 }
-priv fn nf_dec_to_raw_fixed(d: NfDec, min_frac: u64, max_frac: u64, mode: str, inc: u64) -> (str, str, i64) {
+priv fn nf_dec_to_raw_fixed(d: NfDec, min_frac: u64, max_frac: u64, mode: RoundingMode, inc: u64) -> (str, str, i64) {
     let place = 0i64 - max_frac.to_i64()
     let (r_digits, r_exp) = nf_dec_round_digits_at(d, place, mode, inc)
     let (int_s, raw_frac) = nf_dec_split_at(r_digits, r_exp)
@@ -597,7 +598,7 @@ priv fn construct_intl_nf(mut vm: Vm, fid: FnId, receiver: Value, args: Vec<Valu
     intl_set_str(mut vm, oid, "\0nf_style", style); intl_set_str(mut vm, oid, "\0nf_currency", currency); intl_set_str(mut vm, oid, "\0nf_currency_display", currency_display)
     intl_set_str(mut vm, oid, "\0nf_currency_sign", currency_sign); intl_set_str(mut vm, oid, "\0nf_unit", unit); intl_set_str(mut vm, oid, "\0nf_unit_display", unit_display)
     intl_set_str(mut vm, oid, "\0nf_use_grouping", use_grouping); intl_set_str(mut vm, oid, "\0nf_sign_display", sign_display); intl_set_str(mut vm, oid, "\0nf_notation", notation)
-    intl_set_str(mut vm, oid, "\0nf_compact_display", compact_display); intl_set_str(mut vm, oid, "\0nf_round_mode", d_opts.rounding_mode)
+    intl_set_str(mut vm, oid, "\0nf_compact_display", compact_display); intl_set_str(mut vm, oid, "\0nf_round_mode", rounding_mode_str(d_opts.rounding_mode))
     intl_set_str(mut vm, oid, "\0nf_round_prio", d_opts.rounding_prio); intl_set_str(mut vm, oid, "\0nf_trailing_zero", d_opts.trailing_zero)
     vm.heap.set_prop(oid, "\0nf_min_int", .Number(d_opts.min_int.to_f64())); vm.heap.set_prop(oid, "\0nf_min_frac", .Number(b.min_frac.to_f64()))
     vm.heap.set_prop(oid, "\0nf_max_frac", .Number(b.max_frac.to_f64())); vm.heap.set_prop(oid, "\0nf_has_frac", .Bool(b.use_frac))
@@ -619,7 +620,7 @@ priv fn nf_read_config(vm: Vm, oid: ObjId) -> NfConfig {
         has_sig: intl_get_bool_prop(vm, oid, "\0nf_has_sig", false), explicit_frac: intl_get_bool_prop(vm, oid, "\0nf_explicit_frac", false),
         sign_display: intl_get_str_prop(vm, oid, "\0nf_sign_display", "auto"), notation: intl_get_str_prop(vm, oid, "\0nf_notation", "standard"),
         compact_display: intl_get_str_prop(vm, oid, "\0nf_compact_display", "short"), rounding_increment: intl_get_u64_prop(vm, oid, "\0nf_round_inc", 1u64),
-        rounding_mode: intl_get_str_prop(vm, oid, "\0nf_round_mode", "halfExpand"), rounding_priority: intl_get_str_prop(vm, oid, "\0nf_round_prio", "auto"),
+        rounding_mode: rounding_mode_parse(intl_get_str_prop(vm, oid, "\0nf_round_mode", "halfExpand")) ?? RoundingMode.HalfExpand, rounding_priority: intl_get_str_prop(vm, oid, "\0nf_round_prio", "auto"),
         trailing_zero_display: intl_get_str_prop(vm, oid, "\0nf_trailing_zero", "auto"),
     }
 }
@@ -636,7 +637,7 @@ priv fn nf_resolved_options(mut vm: Vm, oid: ObjId) -> Value {
     intl_set_str(mut vm, out, "notation", cfg.notation)
     if cfg.notation == "compact" { intl_set_str(mut vm, out, "compactDisplay", cfg.compact_display) }
     intl_set_str(mut vm, out, "signDisplay", cfg.sign_display); vm.heap.set_prop(out, "roundingIncrement", .Number(cfg.rounding_increment.to_f64()))
-    intl_set_str(mut vm, out, "roundingMode", cfg.rounding_mode); intl_set_str(mut vm, out, "roundingPriority", cfg.rounding_priority)
+    intl_set_str(mut vm, out, "roundingMode", rounding_mode_str(cfg.rounding_mode)); intl_set_str(mut vm, out, "roundingPriority", cfg.rounding_priority)
     intl_set_str(mut vm, out, "trailingZeroDisplay", cfg.trailing_zero_display)
     .Object(out)
 }
@@ -737,15 +738,15 @@ priv fn pr_categories(lang: str, pr_type: str) -> Vec<str> {
     if lang == "ar" { return ["zero", "one", "two", "few", "many", "other"] }
     ["one", "other"]
 }
-priv fn pr_select_str_fast(s_in: str, is_ord: bool, lang: str, rmode: str) -> Option<str> {
+priv fn pr_select_str_fast(s_in: str, is_ord: bool, lang: str, rmode: RoundingMode) -> Option<str> {
     let s = s_in.trim()
     let .Ok(dot) = (try s.find(".")) else { return .None }
     let head = s[0..dot].clone(); let tail = s[dot + 1..s.len()].clone()
     let i_head = std.text.parse_u64(if head.is_empty() { "0" } else { head }) catch { std.Malformed | std.Overflow => 0u64 }
-    if (rmode == "ceil" || rmode == "expand") && !nf_all_zeros(tail) {
+    if (rmode == .Ceil || rmode == .Expand) && !nf_all_zeros(tail) {
         return .Some(if is_ord { pr_select_ordinal(lang, i_head + 1u64) } else { pr_select_cardinal(lang, i_head + 1u64, 0u64) })
     }
-    if rmode == "floor" || rmode == "trunc" {
+    if rmode == .Floor || rmode == .Trunc {
         return .Some(if is_ord { pr_select_ordinal(lang, i_head) } else { pr_select_cardinal(lang, i_head, 0u64) })
     }
     .None
@@ -754,7 +755,7 @@ priv fn pr_select_value(vm: Vm, oid: ObjId, raw_val: Value, num: f64) -> str {
     if !std.f64.is_finite(num) { return "other" }
     let lang = intl_get_str_prop(vm, oid, "\0pr_lang", "en"); let pr_type = intl_get_str_prop(vm, oid, "\0pr_type", "cardinal")
     let min_frac = intl_get_u64_prop(vm, oid, "\0pr_min_frac", 0u64); let max_frac = intl_get_u64_prop(vm, oid, "\0pr_max_frac", 3u64)
-    let rmode = intl_get_str_prop(vm, oid, "\0pr_round_mode", "halfExpand"); let rinc = intl_get_u64_prop(vm, oid, "\0pr_round_inc", 1u64)
+    let rmode = rounding_mode_parse(intl_get_str_prop(vm, oid, "\0pr_round_mode", "halfExpand")) ?? RoundingMode.HalfExpand; let rinc = intl_get_u64_prop(vm, oid, "\0pr_round_inc", 1u64)
     let notation = intl_get_str_prop(vm, oid, "\0pr_notation", "standard")
     let is_neg = num < 0.0; let abs_n = std.f64.abs(num)
     if notation == "compact" && pr_type == "cardinal" && abs_n >= 1_000_000.0 && intl_in(["fr", "es", "pt", "it", "ca"], lang) { return "many" }
@@ -789,7 +790,7 @@ priv fn construct_intl_pr(mut vm: Vm, args: Vec<Value>, new_target: Value) -> Va
     if has_sig && max_sig < min_sig { fail intl_range_err(mut vm, "maximumSignificantDigits value is out of range") }
     intl_set_str(mut vm, oid, "\0pr_locale", locale); intl_set_str(mut vm, oid, "\0pr_lang", parsed.language); intl_set_str(mut vm, oid, "\0pr_type", pr_type)
     intl_set_str(mut vm, oid, "\0pr_notation", notation); intl_set_str(mut vm, oid, "\0pr_compact_display", compact_display)
-    intl_set_str(mut vm, oid, "\0pr_round_mode", d_opts.rounding_mode); intl_set_str(mut vm, oid, "\0pr_round_prio", d_opts.rounding_prio); intl_set_str(mut vm, oid, "\0pr_trailing_zero", d_opts.trailing_zero)
+    intl_set_str(mut vm, oid, "\0pr_round_mode", rounding_mode_str(d_opts.rounding_mode)); intl_set_str(mut vm, oid, "\0pr_round_prio", d_opts.rounding_prio); intl_set_str(mut vm, oid, "\0pr_trailing_zero", d_opts.trailing_zero)
     vm.heap.set_prop(oid, "\0pr_min_int", .Number(d_opts.min_int.to_f64())); vm.heap.set_prop(oid, "\0pr_min_frac", .Number(min_frac.to_f64()))
     vm.heap.set_prop(oid, "\0pr_max_frac", .Number(max_frac.to_f64())); vm.heap.set_prop(oid, "\0pr_has_frac", .Bool(d_opts.min_f_opt.is_some() || d_opts.max_f_opt.is_some() || !has_sig || d_opts.rounding_prio != "auto"))
     vm.heap.set_prop(oid, "\0pr_has_sig", .Bool(has_sig)); vm.heap.set_prop(oid, "\0pr_min_sig", .Number(min_sig.to_f64()))
