@@ -656,15 +656,18 @@ priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option
 
 // --- Map & Set ---
 
-priv fn construct_map(
+priv fn populate_collection_from_iterable(
     mut vm: Vm,
+    target: Value,
     args: Vec<Value>,
+    type_name: str,
+    is_pair: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
-    let mid = vm.heap.alloc_map()
     if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .Map(mid), "set")?
+        let method = if is_pair { "set" } else { "add" }
+        let adder = get_member(mut vm, target, method)?
         if !is_callable_value(vm, adder) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Map.prototype.set is not a function"))
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$type_name.prototype.$method is not a function"))
         }
         let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
         loop {
@@ -674,14 +677,18 @@ priv fn construct_map(
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
             }
             if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
-            let pair = get_member(mut vm, step, "value")?
+            let item = get_member(mut vm, step, "value")?
             let step_res: Result<(), ExecError> = try {
-                if !is_js_object_like(pair) {
-                    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
+                if is_pair {
+                    if !is_js_object_like(item) {
+                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
+                    }
+                    let k = get_index(mut vm, item, .Number(0.0))?
+                    let v = get_index(mut vm, item, .Number(1.0))?
+                    let _ = invoke_value(mut vm, adder, target, [k, v])?
+                } else {
+                    let _ = invoke_value(mut vm, adder, target, [item])?
                 }
-                let k = get_index(mut vm, pair, .Number(0.0))?
-                let v = get_index(mut vm, pair, .Number(1.0))?
-                let _ = invoke_value(mut vm, adder, .Map(mid), [k, v])?
             }
             match move step_res {
                 .Ok(_) => {}
@@ -693,7 +700,15 @@ priv fn construct_map(
             }
         }
     }
-    .Map(mid)
+    target
+}
+
+priv fn construct_map(
+    mut vm: Vm,
+    args: Vec<Value>,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let mid = vm.heap.alloc_map()
+    populate_collection_from_iterable(mut vm, .Map(mid), args, "Map", true)?
 }
 
 pub fn map_set_entry(mut vm: Vm, mid: MapId, key: Value, val: Value) {
@@ -777,34 +792,7 @@ priv fn construct_set(
     args: Vec<Value>,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let sid = vm.heap.alloc_set()
-    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .Set(sid), "add")?
-        if !is_callable_value(vm, adder) {
-            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Set.prototype.add is not a function"))
-        }
-        let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
-        loop {
-            tick(mut vm)?
-            let step = invoke_value(mut vm, next_fn, iter, [])?
-            if !is_js_object_like(step) {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
-            }
-            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
-            let item = get_member(mut vm, step, "value")?
-            let step_res: Result<(), ExecError> = try {
-                let _ = invoke_value(mut vm, adder, .Set(sid), [item])?
-            }
-            match move step_res {
-                .Ok(_) => {}
-                .Err(.JsThrow(thrown)) => {
-                    iterator_close_on_error(mut vm, iter)
-                    fail ExecError.JsThrow(thrown)
-                }
-                .Err(.VmError(e)) => fail ExecError.VmError(e)
-            }
-        }
-    }
-    .Set(sid)
+    populate_collection_from_iterable(mut vm, .Set(sid), args, "Set", false)?
 }
 
 priv fn call_set_method(
@@ -1299,8 +1287,13 @@ priv fn load_module_source_text(mut vm: Vm, specifier: str) -> str needs { HostB
     }
 }
 
-priv fn make_json_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u32 fails { ExecError } {
-    let val = json_parse(src, mut vm.heap)?
+priv fn make_synthetic_module_record(
+    mut vm: Vm,
+    spec: str,
+    key: str,
+    kind: ModuleKind,
+    default_val: Value,
+) -> u32 {
     let mod_id = vm.module_records.len().to_u32()
     let ns_oid = vm.heap.alloc_object_with_proto(.None)
     let meta = ModuleMeta {
@@ -1310,12 +1303,12 @@ priv fn make_json_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u3
         id: mod_id
         specifier: spec.clone()
         cache_key: key.clone()
-        kind: .Json
+        kind
         status: .Unlinked
         meta: move meta
         ns_oid
         has_ns_oid: true
-        synthetic_default: val
+        synthetic_default: default_val
         exported_names_sorted: ["default"]
         has_exported_names: true
     }
@@ -1324,29 +1317,14 @@ priv fn make_json_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u3
     mod_id
 }
 
+priv fn make_json_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u32 fails { ExecError } {
+    let val = json_parse(src, mut vm.heap)?
+    make_synthetic_module_record(mut vm, spec, key, .Json, val)
+}
+
 priv fn make_text_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u32 {
     let str_val = Value.Str(vm.heap.alloc_str(src))
-    let mod_id = vm.module_records.len().to_u32()
-    let ns_oid = vm.heap.alloc_object_with_proto(.None)
-    let meta = ModuleMeta {
-        local_exports: [ModuleLocalExport { exported: "default", local: "\0default" }]
-    }
-    let rec = ModuleRecord {
-        id: mod_id
-        specifier: spec.clone()
-        cache_key: key.clone()
-        kind: .Text
-        status: .Unlinked
-        meta: move meta
-        ns_oid
-        has_ns_oid: true
-        synthetic_default: str_val
-        exported_names_sorted: ["default"]
-        has_exported_names: true
-    }
-    vm.module_records.push(move rec)
-    vm.module_by_key.insert(key.clone(), mod_id)
-    mod_id
+    make_synthetic_module_record(mut vm, spec, key, .Text, str_val)
 }
 
 priv fn make_bytes_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u32 {
@@ -1358,27 +1336,7 @@ priv fn make_bytes_module_record(mut vm: Vm, spec: str, key: str, src: str) -> u
         ArrayBufferInit { immutable: true, max_byte_length: blen },
     )
     let u8_id = vm.heap.alloc_uint8_array(buf_id, 0u64, blen)
-    let mod_id = vm.module_records.len().to_u32()
-    let ns_oid = vm.heap.alloc_object_with_proto(.None)
-    let meta = ModuleMeta {
-        local_exports: [ModuleLocalExport { exported: "default", local: "\0default" }]
-    }
-    let rec = ModuleRecord {
-        id: mod_id
-        specifier: spec.clone()
-        cache_key: key.clone()
-        kind: .Bytes
-        status: .Unlinked
-        meta: move meta
-        ns_oid
-        has_ns_oid: true
-        synthetic_default: .Uint8Array(u8_id)
-        exported_names_sorted: ["default"]
-        has_exported_names: true
-    }
-    vm.module_records.push(move rec)
-    vm.module_by_key.insert(key.clone(), mod_id)
-    mod_id
+    make_synthetic_module_record(mut vm, spec, key, .Bytes, .Uint8Array(u8_id))
 }
 
 priv fn load_module_graph(

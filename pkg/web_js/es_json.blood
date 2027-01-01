@@ -87,10 +87,8 @@ pub fn json_stringify_full(
     }
     let wrapper_oid = vm.heap.alloc_object()
     vm.heap.set_prop(wrapper_oid, "", args[0])
-    let seen_objs: Vec<ObjId> = []
-    let seen_arrs: Vec<ArrId> = []
-    let seen_proxies: Vec<ProxyId> = []
-    let res = json_serialize_prop(mut vm, "", .Object(wrapper_oid), replacer_fn, prop_list, "", gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+    let ctx = JsonStringifyCtx { replacer: replacer_fn, prop_list: move prop_list, gap: move gap }
+    let res = json_serialize_prop(mut vm, "", .Object(wrapper_oid), "", mut ctx)?
     match res {
         .Some(s) => .Str(vm.heap.alloc_str_owned(move s))
         .None => .Undefined
@@ -439,30 +437,34 @@ priv fn json_try_stringify_fast(
     .None
 }
 
+priv struct JsonStringifyCtx {
+    replacer: Option<Value>
+    prop_list: Option<Vec<str>>
+    gap: str
+    seen_objs: Vec<ObjId> = []
+    seen_arrs: Vec<ArrId> = []
+    seen_proxies: Vec<ProxyId> = []
+}
+
 priv fn json_serialize_proxy_val(
     mut vm: Vm,
     val: Value,
     pid: ProxyId,
-    replacer: Option<Value>,
-    prop_list: Option<Vec<str>>,
     indent: str,
-    gap: str,
-    mut seen_objs: Vec<ObjId>,
-    mut seen_arrs: Vec<ArrId>,
-    mut seen_proxies: Vec<ProxyId>,
+    mut ctx: JsonStringifyCtx,
 ) -> Option<str> needs { HostBridge } fails { ExecError } {
     if is_callable_proxy(vm, val) { return .None }
-    if seen_proxies.contains(pid) {
+    if ctx.seen_proxies.contains(pid) {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Converting circular structure to JSON"))
     }
-    seen_proxies.push(pid)
+    ctx.seen_proxies.push(pid)
     let is_arr = is_array_with_proxy(mut vm, val)?
     let out = if is_arr {
         let lv = get_member(mut vm, val, "length")?
         let len = to_length_vm(mut vm, lv)?
-        json_serialize_array_elems(mut vm, val, len, replacer, prop_list, indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+        json_serialize_array_elems(mut vm, val, len, indent, mut ctx)?
     } else {
-        let keys: Vec<str> = match prop_list {
+        let keys: Vec<str> = match ctx.prop_list {
             .Some(pl) => pl.clone()
             .None => {
                 let out_k: Vec<str> = []
@@ -482,9 +484,9 @@ priv fn json_serialize_proxy_val(
                 out_k
             }
         }
-        json_serialize_object_keys(mut vm, val, keys, replacer, prop_list, indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+        json_serialize_object_keys(mut vm, val, keys, indent, mut ctx)?
     }
-    let _ = seen_proxies.try_pop()
+    let _ = ctx.seen_proxies.try_pop()
     .Some(move out)
 }
 
@@ -502,13 +504,8 @@ priv fn json_serialize_prop(
     mut vm: Vm,
     key: str,
     holder: Value,
-    replacer: Option<Value>,
-    prop_list: Option<Vec<str>>,
     indent: str,
-    gap: str,
-    mut seen_objs: Vec<ObjId>,
-    mut seen_arrs: Vec<ArrId>,
-    mut seen_proxies: Vec<ProxyId>,
+    mut ctx: JsonStringifyCtx,
 ) -> Option<str> needs { HostBridge } fails { ExecError } {
     let val = get_member(mut vm, holder, key)?
     if is_js_object_like(val) || val is .BigInt(_) {
@@ -518,7 +515,7 @@ priv fn json_serialize_prop(
             val = invoke_value(mut vm, to_json, val, [.Str(ks)])?
         }
     }
-    if replacer is .Some(rfn) {
+    if ctx.replacer is .Some(rfn) {
         let ks = vm.heap.alloc_str(key)
         val = invoke_value(mut vm, rfn, holder, [.Str(ks), val])?
     }
@@ -541,27 +538,27 @@ priv fn json_serialize_prop(
         .BigInt(_) => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Do not know how to serialize a BigInt"))
         .Undefined | .Function(_) | .Symbol(_) | .Uninitialized => .None
         .Array(aid) => {
-            if seen_arrs.contains(aid) {
+            if ctx.seen_arrs.contains(aid) {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Converting circular structure to JSON"))
             }
-            seen_arrs.push(aid)
+            ctx.seen_arrs.push(aid)
             let len = vm.heap.array_len(aid)
-            let out = json_serialize_array_elems(mut vm, val, len, replacer, prop_list, indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
-            let _ = seen_arrs.try_pop()
+            let out = json_serialize_array_elems(mut vm, val, len, indent, mut ctx)?
+            let _ = ctx.seen_arrs.try_pop()
             .Some(move out)
         }
-        .Proxy(pid) => json_serialize_proxy_val(mut vm, val, pid, replacer, prop_list, indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+        .Proxy(pid) => json_serialize_proxy_val(mut vm, val, pid, indent, mut ctx)?
         .Object(oid) => {
-            if seen_objs.contains(oid) {
+            if ctx.seen_objs.contains(oid) {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Converting circular structure to JSON"))
             }
-            seen_objs.push(oid)
-            let keys = match prop_list {
+            ctx.seen_objs.push(oid)
+            let keys = match ctx.prop_list {
                 .Some(pl) => pl.clone()
                 .None => vm.heap.object_keys(oid)
             }
-            let out = json_serialize_object_keys(mut vm, val, keys, replacer, prop_list, indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
-            let _ = seen_objs.try_pop()
+            let out = json_serialize_object_keys(mut vm, val, keys, indent, mut ctx)?
+            let _ = ctx.seen_objs.try_pop()
             .Some(move out)
         }
         .Uint8Array(uid) => {
@@ -583,23 +580,18 @@ priv fn json_serialize_array_elems(
     mut vm: Vm,
     val: Value,
     len: u64,
-    replacer: Option<Value>,
-    prop_list: Option<Vec<str>>,
     indent: str,
-    gap: str,
-    mut seen_objs: Vec<ObjId>,
-    mut seen_arrs: Vec<ArrId>,
-    mut seen_proxies: Vec<ProxyId>,
+    mut ctx: JsonStringifyCtx,
 ) -> str needs { HostBridge } fails { ExecError } {
     if len == 0 {
         return "[]"
     }
-    let next_indent = "$indent$gap"
-    if gap.is_empty() {
+    let next_indent = "$indent${ctx.gap}"
+    if ctx.gap.is_empty() {
         let s = "["
         for i in 0..len {
             if i > 0 { s.push(",") }
-            let elem = json_serialize_prop(mut vm, "$i", val, replacer, prop_list, next_indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+            let elem = json_serialize_prop(mut vm, "$i", val, next_indent, mut ctx)?
             s.push(elem ?? "null")
         }
         s.push("]")
@@ -608,7 +600,7 @@ priv fn json_serialize_array_elems(
         let s = "[\n$next_indent"
         for i in 0..len {
             if i > 0 { s.push(",\n$next_indent") }
-            let elem = json_serialize_prop(mut vm, "$i", val, replacer, prop_list, next_indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+            let elem = json_serialize_prop(mut vm, "$i", val, next_indent, mut ctx)?
             s.push(elem ?? "null")
         }
         s.push("\n$indent]")
@@ -620,29 +612,24 @@ priv fn json_serialize_object_keys(
     mut vm: Vm,
     val: Value,
     keys: Vec<str>,
-    replacer: Option<Value>,
-    prop_list: Option<Vec<str>>,
     indent: str,
-    gap: str,
-    mut seen_objs: Vec<ObjId>,
-    mut seen_arrs: Vec<ArrId>,
-    mut seen_proxies: Vec<ProxyId>,
+    mut ctx: JsonStringifyCtx,
 ) -> str needs { HostBridge } fails { ExecError } {
-    let next_indent = "$indent$gap"
+    let next_indent = "$indent${ctx.gap}"
     let parts: Vec<str> = []
     for k in keys {
-        let prop_str = json_serialize_prop(mut vm, k, val, replacer, prop_list, next_indent, gap, mut seen_objs, mut seen_arrs, mut seen_proxies)?
+        let prop_str = json_serialize_prop(mut vm, k, val, next_indent, mut ctx)?
         if prop_str is .Some(ps) {
             let entry = ""
             json_push_escaped(mut entry, k)
-            if gap.is_empty() { entry.push(":") } else { entry.push(": ") }
+            if ctx.gap.is_empty() { entry.push(":") } else { entry.push(": ") }
             entry.push(ps)
             parts.push(move entry)
         }
     }
     if parts.is_empty() {
         "{}"
-    } else if gap.is_empty() {
+    } else if ctx.gap.is_empty() {
         "{${std.text.join(parts, ",")}}"
     } else {
         "{\n$next_indent${std.text.join(parts, ",\n$next_indent")}\n$indent}"

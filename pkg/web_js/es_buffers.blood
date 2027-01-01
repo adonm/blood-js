@@ -595,14 +595,11 @@ pub fn iterable_to_values_iter(
 
 // --- ArrayBuffer v2 Construction & Methods ---
 
-priv fn construct_array_buffer_v2(
+priv fn parse_buffer_max_byte_len(
     mut vm: Vm,
     args: Vec<Value>,
-    new_target: Value,
-) -> Value needs { HostBridge } fails { ExecError } {
-    let byte_len = if args.is_empty() { 0u64 } else { to_index_vm(mut vm, args[0])? }
-    let resizable = false
-    let max_byte_len = byte_len
+    byte_len: u64,
+) -> (bool, u64) needs { HostBridge } fails { ExecError } {
     if args.len() >= 2 && is_js_object_like(args[1]) {
         let raw_max = get_member(mut vm, args[1], "maxByteLength")?
         if !(raw_max is .Undefined) {
@@ -610,19 +607,39 @@ priv fn construct_array_buffer_v2(
             if byte_len > m {
                 fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "byteLength exceeds maxByteLength"))
             }
-            resizable = true
-            max_byte_len = m
+            return (true, m)
         }
     }
-    let p_val = get_prototype_from_constructor(mut vm, new_target, "ArrayBuffer", .Object(vm.array_buffer_proto))?
+    (false, byte_len)
+}
+
+priv fn alloc_zero_buffer_bytes(
+    mut vm: Vm,
+    byte_len: u64,
+    resizable: bool,
+    max_byte_len: u64,
+    label: str,
+) -> Vec<u8> fails { ExecError } {
     if resizable && max_byte_len > 1_073_741_824u64 {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maxByteLength exceeds implementation limit"))
     }
     if byte_len > 268_435_456u64 {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "ArrayBuffer allocation failed"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "$label allocation failed"))
     }
     let bytes: Vec<u8> = Vec.with_capacity(byte_len)
     for _ in 0..byte_len { bytes.push(0u8) }
+    bytes
+}
+
+priv fn construct_array_buffer_v2(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let byte_len = if args.is_empty() { 0u64 } else { to_index_vm(mut vm, args[0])? }
+    let (resizable, max_byte_len) = parse_buffer_max_byte_len(mut vm, args, byte_len)?
+    let p_val = get_prototype_from_constructor(mut vm, new_target, "ArrayBuffer", .Object(vm.array_buffer_proto))?
+    let bytes = alloc_zero_buffer_bytes(mut vm, byte_len, resizable, max_byte_len, "ArrayBuffer")?
     let bid = heap_alloc_array_buffer_full(mut vm.heap, move bytes, ArrayBufferInit { resizable, max_byte_length: max_byte_len })
     if p_val is .Object(poid) && poid != vm.array_buffer_proto {
         vm.heap.write_barrier_root(.Object(poid))
@@ -666,40 +683,51 @@ priv fn buffer_slice_bounds(
     (start, new_len)
 }
 
-priv fn array_buffer_species_alloc(
+priv fn buffer_species_alloc(
     mut vm: Vm,
     receiver: Value,
     bid: BufferId,
     new_len: u64,
+    is_shared: bool,
 ) -> Option<BufferId> needs { HostBridge } fails { ExecError } {
+    let label = if is_shared { "SharedArrayBuffer" } else { "ArrayBuffer" }
     let ctor = get_member(mut vm, receiver, "constructor")?
     if ctor is .Undefined { return .None }
     if !is_js_object_like(ctor) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "ArrayBuffer constructor is not an object"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$label constructor is not an object"))
     }
     let species = get_member(mut vm, ctor, "\0sym:${vm.sym_species.raw}")?
     if species is .Undefined || species is .Null { return .None }
     if !is_constructor_value(vm, species) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "ArrayBuffer species is not a constructor"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$label species is not a constructor"))
     }
-    if species is .Function(sfid) && vm.heap.functions[sfid.raw.to_u64()].legacy_native_id() == NAT_ARRAY_BUFFER_CTOR {
-        return .None
+    if species is .Function(sfid) {
+        let f = vm.heap.functions[sfid.raw.to_u64()]
+        if is_shared {
+            if f.native == .Some(.Atomics(.SabCtor)) { return .None }
+        } else if f.legacy_native_id() == NAT_ARRAY_BUFFER_CTOR {
+            return .None
+        }
     }
     let created = construct_value(mut vm, species, [.Number(new_len.to_f64())])?
     let .ArrayBuffer(new_bid) = created else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor did not return an ArrayBuffer"))
-    }
-    if new_bid == bid {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned same ArrayBuffer"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor did not return a $label"))
     }
     let nbidx = new_bid.raw.to_u64()
-    if nbidx < vm.heap.array_buffers.len()
+    if is_shared {
+        if nbidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[nbidx].alive || !vm.heap.array_buffers[nbidx].is_shared {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor did not return a SharedArrayBuffer"))
+        }
+    } else if nbidx < vm.heap.array_buffers.len()
         && (vm.heap.array_buffers[nbidx].detached || vm.heap.array_buffers[nbidx].immutable || vm.heap.array_buffers[nbidx].is_shared)
     {
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned detached or immutable ArrayBuffer"))
     }
+    if new_bid == bid {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned same $label"))
+    }
     if vm.heap.buffer_len(new_bid) < new_len {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned ArrayBuffer that is too small"))
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned $label that is too small"))
     }
     .Some(new_bid)
 }
@@ -717,7 +745,7 @@ priv fn array_buffer_slice_impl(
     }
     let (start, new_len) = buffer_slice_bounds(mut vm, vm.heap.array_buffers[bidx].bytes.len(), args)?
     let custom_bid: Option<BufferId> = if !to_immutable {
-        array_buffer_species_alloc(mut vm, receiver, bid, new_len)?
+        buffer_species_alloc(mut vm, receiver, bid, new_len, false)?
     } else {
         .None
     }

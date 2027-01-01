@@ -898,6 +898,22 @@ priv fn intl_resolve_locale_numsys(
     (locale, ns)
 }
 
+priv fn intl_read_u_type_opt(
+    mut vm: Vm,
+    opts: Option<Value>,
+    prop: str,
+) -> Option<str> needs { HostBridge } fails { ExecError } {
+    let .Some(o) = opts else { return .None }
+    let cv = get_member(mut vm, o, prop)?
+    if cv is .Undefined { return .None }
+    let cs = to_string_vm(mut vm, cv)?
+    let clow = intl_to_ascii_lower(cs)
+    if !bcp47_is_valid_u_type(clow) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid $prop: $cs"))
+    }
+    .Some(clow)
+}
+
 priv fn intl_make_parts_array(mut vm: Vm, parts: Vec<(str, str)>) -> Value {
     let arr: Vec<Value> = Vec.with_capacity(parts.len())
     for p in parts {
@@ -948,6 +964,23 @@ priv fn intl_fallback_sym_key_for_realm(vm: Vm, realm_intl: ObjId) -> Option<str
     .None
 }
 
+priv fn intl_legacy_fallback_key(
+    mut vm: Vm,
+    fid: FnId,
+    receiver: Value,
+    proto_slot: str,
+) -> Option<str> needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { return .None }
+    let r_intl = intl_realm_obj(vm, fid)
+    let proto = if vm.heap.get_own_prop(r_intl, proto_slot) is .Some(.Object(p)) {
+        p
+    } else {
+        intl_get_proto(vm, proto_slot)
+    }
+    if !intl_ordinary_has_instance_proto(mut vm, receiver, proto)? { return .None }
+    intl_fallback_sym_key_for_realm(vm, r_intl)
+}
+
 priv fn intl_unwrap_instance(
     mut vm: Vm,
     fid: FnId,
@@ -956,27 +989,12 @@ priv fn intl_unwrap_instance(
     brand_key: str,
     method_name: str,
 ) -> ObjId needs { HostBridge } fails { ExecError } {
-    if receiver is .Object(oid) {
-        if vm.heap.get_own_prop(oid, brand_key) is .Some(_) {
-            return oid
-        }
+    if receiver is .Object(oid) && vm.heap.get_own_prop(oid, brand_key) is .Some(_) {
+        return oid
     }
-    if is_js_object_like(receiver) {
-        let r_intl = intl_realm_obj(vm, fid)
-        let proto = if vm.heap.get_own_prop(r_intl, proto_slot) is .Some(.Object(p)) {
-            p
-        } else {
-            intl_get_proto(vm, proto_slot)
-        }
-        if intl_ordinary_has_instance_proto(mut vm, receiver, proto)? {
-            if intl_fallback_sym_key_for_realm(vm, r_intl) is .Some(skey) {
-                let inner_v = get_member(mut vm, receiver, skey)?
-                if inner_v is .Object(inner) {
-                    if vm.heap.get_own_prop(inner, brand_key) is .Some(_) {
-                        return inner
-                    }
-                }
-            }
+    if intl_legacy_fallback_key(mut vm, fid, receiver, proto_slot)? is .Some(skey) {
+        if get_member(mut vm, receiver, skey)? is .Object(inner) && vm.heap.get_own_prop(inner, brand_key) is .Some(_) {
+            return inner
         }
     }
     fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "$method_name called on incompatible receiver"))
@@ -991,28 +1009,16 @@ priv fn intl_maybe_attach_legacy(
     is_construct: bool,
 ) -> Value needs { HostBridge } fails { ExecError } {
     if is_construct { return .Object(inst_oid) }
-    if is_js_object_like(receiver) {
-        let r_intl = intl_realm_obj(vm, fid)
-        let proto = if vm.heap.get_own_prop(r_intl, proto_slot) is .Some(.Object(p)) {
-            p
-        } else {
-            intl_get_proto(vm, proto_slot)
+    if intl_legacy_fallback_key(mut vm, fid, receiver, proto_slot)? is .Some(skey) && receiver is .Object(roid) {
+        if vm.heap.get_own_prop(roid, skey) is .Some(_) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot redefine IntlLegacyConstructedSymbol"))
         }
-        if intl_ordinary_has_instance_proto(mut vm, receiver, proto)? {
-            if intl_fallback_sym_key_for_realm(vm, r_intl) is .Some(skey) {
-                if receiver is .Object(roid) {
-                    if vm.heap.get_own_prop(roid, skey) is .Some(_) {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot redefine IntlLegacyConstructedSymbol"))
-                    }
-                    if !vm.heap.objects[roid.raw.to_u64()].extensible {
-                        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot define IntlLegacyConstructedSymbol on non-extensible object"))
-                    }
-                    vm.heap.set_prop(roid, skey, .Object(inst_oid))
-                    vm.heap.set_prop_meta(roid, skey, PropMeta { writable: false, enumerable: false, configurable: false })
-                    return .Object(roid)
-                }
-            }
+        if !vm.heap.objects[roid.raw.to_u64()].extensible {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot define IntlLegacyConstructedSymbol on non-extensible object"))
         }
+        vm.heap.set_prop(roid, skey, .Object(inst_oid))
+        vm.heap.set_prop_meta(roid, skey, PropMeta { writable: false, enumerable: false, configurable: false })
+        return .Object(roid)
     }
     .Object(inst_oid)
 }

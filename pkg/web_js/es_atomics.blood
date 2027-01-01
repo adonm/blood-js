@@ -197,33 +197,14 @@ priv fn construct_shared_array_buffer(
     new_target: Value,
 ) -> Value needs { HostBridge } fails { ExecError } {
     let byte_len = if args.is_empty() { 0u64 } else { to_index_vm(mut vm, args[0])? }
-    let growable = false
-    let max_byte_len = byte_len
-    if args.len() >= 2 && is_js_object_like(args[1]) {
-        let raw_max = get_member(mut vm, args[1], "maxByteLength")?
-        if !(raw_max is .Undefined) {
-            let m = to_index_vm(mut vm, raw_max)?
-            if byte_len > m {
-                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "byteLength exceeds maxByteLength"))
-            }
-            growable = true
-            max_byte_len = m
-        }
-    }
+    let (growable, max_byte_len) = parse_buffer_max_byte_len(mut vm, args, byte_len)?
     let default_proto = sab_intrinsic_proto(vm)
     let p_val = get_prototype_from_constructor(mut vm, new_target, "SharedArrayBuffer", .Object(default_proto))?
     let proto_oid = match p_val {
         .Object(poid) => poid
         _ => default_proto
     }
-    if growable && max_byte_len > 1_073_741_824u64 {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "maxByteLength exceeds implementation limit"))
-    }
-    if byte_len > 268_435_456u64 {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "SharedArrayBuffer allocation failed"))
-    }
-    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
-    for _ in 0..byte_len { bytes.push(0u8) }
+    let bytes = alloc_zero_buffer_bytes(mut vm, byte_len, growable, max_byte_len, "SharedArrayBuffer")?
     .ArrayBuffer(sab_alloc_with_proto(mut vm, move bytes, growable, max_byte_len, proto_oid))
 }
 
@@ -266,42 +247,6 @@ priv fn sab_grow_impl(
     .Undefined
 }
 
-priv fn sab_resolve_species(
-    mut vm: Vm,
-    receiver: Value,
-    bid: BufferId,
-    new_len: u64,
-) -> Option<BufferId> needs { HostBridge } fails { ExecError } {
-    let ctor = get_member(mut vm, receiver, "constructor")?
-    if ctor is .Undefined { return .None }
-    if !is_js_object_like(ctor) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "SharedArrayBuffer constructor is not an object"))
-    }
-    let species = get_member(mut vm, ctor, "\0sym:${vm.sym_species.raw}")?
-    if species is .Undefined || species is .Null { return .None }
-    if !is_constructor_value(vm, species) {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "SharedArrayBuffer species is not a constructor"))
-    }
-    if species is .Function(sfid) && vm.heap.functions[sfid.raw.to_u64()].native == .Some(.Atomics(.SabCtor)) {
-        return .None
-    }
-    let created = construct_value(mut vm, species, [.Number(new_len.to_f64())])?
-    let .ArrayBuffer(new_bid) = created else {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor did not return a SharedArrayBuffer"))
-    }
-    let nbidx = new_bid.raw.to_u64()
-    if nbidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[nbidx].alive || !vm.heap.array_buffers[nbidx].is_shared {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor did not return a SharedArrayBuffer"))
-    }
-    if new_bid == bid {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned same SharedArrayBuffer"))
-    }
-    if vm.heap.array_buffers[nbidx].bytes.len() < new_len {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Species constructor returned SharedArrayBuffer that is too small"))
-    }
-    .Some(new_bid)
-}
-
 priv fn sab_slice_impl(
     mut vm: Vm,
     receiver: Value,
@@ -310,7 +255,7 @@ priv fn sab_slice_impl(
     let bid = require_shared_array_buffer(mut vm, receiver, "SharedArrayBuffer.prototype.slice")?
     let bidx = bid.raw.to_u64()
     let (start, new_len) = buffer_slice_bounds(mut vm, vm.heap.array_buffers[bidx].bytes.len(), args)?
-    if sab_resolve_species(mut vm, receiver, bid, new_len)? is .Some(dst_bid) {
+    if buffer_species_alloc(mut vm, receiver, bid, new_len, true)? is .Some(dst_bid) {
         let dbidx = dst_bid.raw.to_u64()
         for i in 0..new_len {
             vm.heap.array_buffers[dbidx].bytes[i] = vm.heap.array_buffers[bidx].bytes[start + i]
