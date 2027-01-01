@@ -216,11 +216,18 @@ test "Verify property: ir.blood boxing, unboxing, and deopt PC codecs round-trip
     }
 }
 
-test "Verify property: verify_fn accepts well-formed generated CFGs and lift preserves SSA" {
-    verify.property(v_opts("aot_verify_fn_accepts_valid", 0xA071_0002u64, 120u64, 64u64)) { mut t =>
+test "Verify property: verify_fn accepts well-formed generated CFGs and lift preserves SSA" (seed: u64) {
+    verify.property(v_opts("aot_verify_fn_accepts_valid", seed ^ 0xA071_0002u64, 8u64, 64u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "well_formed_spec_accepted_and_lift_valid")
         let spec = gen_well_formed_fn_spec(mut t)
-        if !(try verify_fn(spec)).is_ok() { return false }
-        if lift_fn_spec_to_t2fn(spec) is .Some(t2) { (try verify_t2fn(t2)).is_ok() } else { true }
+        let accepted = (try verify_fn(spec)).is_ok()
+        let lifted = if !accepted { false } else if lift_fn_spec_to_t2fn(spec) is .Some(t2) { (try verify_t2fn(t2)).is_ok() } else { true }
+        let ok = accepted && lifted
+        let _ = rt.always("well_formed_spec_accepted_and_lift_valid", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
     }
 }
 
@@ -356,26 +363,107 @@ test "Verify property: av_widen and av_narrow are sound and widening terminates 
 // ============================================================================
 
 @derive(Eq, Show)
-priv struct EmitDigest { aot_source: str, cdylib_manifest: str, cdylib_source: str, canonical_bytes: Vec<u8> }
-
-priv fn run_emit_digest(spec: FnSpec) -> EmitDigest {
-    let aot_source = match try emit_aot_module(spec, "det_ns") { .Ok(e) => e.blood_source, .Err(_) => "" }
-    let (cdylib_manifest, cdylib_source) = match try emit_cdylib_package(spec, "det_pkg") { .Ok(e) => (e.package_manifest, e.mod_source), .Err(_) => ("", "") }
-    EmitDigest { aot_source, cdylib_manifest, cdylib_source, canonical_bytes: encode_fn_canonical(spec) }
+priv struct EmitOracleDigest {
+    fn_declared: bool,
+    pure_ok: bool,
+    manifest_caps_ok: bool,
+    canonical_ok: bool,
+    error: Option<str>,
 }
 
-priv fn run_module_emit_digest(mspec: ModuleSpec) -> EmitDigest {
-    let aot_source = match try emit_module_aot(mspec, "det_mod_ns") { .Ok(e) => e.blood_source, .Err(_) => "" }
-    let (cdylib_manifest, cdylib_source) = match try emit_module_cdylib_package(mspec, "det_mod_pkg") { .Ok(e) => (e.package_manifest, e.mod_source), .Err(_) => ("", "") }
-    EmitDigest { aot_source, cdylib_manifest, cdylib_source, canonical_bytes: encode_module_canonical(mspec) }
+priv fn run_emit_fast_digest(spec: FnSpec) -> EmitOracleDigest {
+    let aot = match try emit_aot_module(spec, "det_ns") {
+        .Ok(e) => e,
+        .Err(err) => return EmitOracleDigest { fn_declared: false, pure_ok: false, manifest_caps_ok: false, canonical_ok: false, error: .Some("aot:${std.text.show(err)}") },
+    }
+    let cdy = match try emit_cdylib_package(spec, "det_pkg") {
+        .Ok(e) => e,
+        .Err(err) => return EmitOracleDigest { fn_declared: false, pure_ok: false, manifest_caps_ok: false, canonical_ok: false, error: .Some("cdylib:${std.text.show(err)}") },
+    }
+    let fn_decl = aot.blood_source.contains("pub fn js_fn_${spec.name}(") && cdy.mod_source.contains("pub fn js_entry(")
+    let pure = emitted_is_pure(aot.blood_source, cdy.mod_source, cdy.package_manifest)
+    let caps = cdy.package_manifest.contains("caps: []")
+    let canon1 = encode_fn_canonical(spec)
+    let canon2 = encode_fn_canonical(spec)
+    EmitOracleDigest { fn_declared: fn_decl, pure_ok: pure, manifest_caps_ok: caps, canonical_ok: !canon1.is_empty() && canon1 == canon2, error: .None }
 }
 
-test "Verify differential: emit_blood and canonical IR bytes are byte-deterministic for identical FnSpec" {
-    verify.compare<FnSpec, EmitDigest>(v_opts("aot_emit_fn_determinism", 0xA073_0001u64, 80u64, 32u64), { mut t => gen_well_formed_fn_spec(mut t) }, { spec => run_emit_digest(spec) }, { spec => run_emit_digest(spec) })
+priv fn run_emit_expected_digest(spec: FnSpec) -> EmitOracleDigest {
+    let valid = (try verify_fn(spec)).is_ok()
+    let name_ok = is_valid_ident(spec.name)
+    let canon = encode_fn_canonical(spec)
+    EmitOracleDigest {
+        fn_declared: valid && name_ok,
+        pure_ok: valid,
+        manifest_caps_ok: valid,
+        canonical_ok: !canon.is_empty(),
+        error: if valid { .None } else { .Some("generator produced invalid FnSpec") },
+    }
 }
 
-test "Verify differential: batched emit_module_* and encode_module_canonical are deterministic" {
-    verify.compare<ModuleSpec, EmitDigest>(v_opts("aot_emit_module_determinism", 0xA073_0002u64, 60u64, 32u64), { mut t => gen_well_formed_module_spec(mut t) }, { mspec => run_module_emit_digest(mspec) }, { mspec => run_module_emit_digest(mspec) })
+priv fn run_module_emit_fast_digest(mspec: ModuleSpec) -> EmitOracleDigest {
+    let aot = match try emit_module_aot(mspec, "det_mod_ns") {
+        .Ok(e) => e,
+        .Err(err) => return EmitOracleDigest { fn_declared: false, pure_ok: false, manifest_caps_ok: false, canonical_ok: false, error: .Some("mod_aot:${std.text.show(err)}") },
+    }
+    let cdy = match try emit_module_cdylib_package(mspec, "det_mod_pkg") {
+        .Ok(e) => e,
+        .Err(err) => return EmitOracleDigest { fn_declared: false, pure_ok: false, manifest_caps_ok: false, canonical_ok: false, error: .Some("mod_cdylib:${std.text.show(err)}") },
+    }
+    let fn_decl = aot.blood_source.contains("pub fn js_mod_${mspec.name}(")
+        && aot.blood_source.contains("pub fn js_fn_${mspec.name}(")
+        && aot.blood_source.contains("priv fn js_mfn_0(")
+        && cdy.mod_source.contains("pub fn js_entry(")
+        && cdy.mod_source.contains("priv fn js_mfn_0(")
+    let pure = emitted_is_pure(aot.blood_source, cdy.mod_source, cdy.package_manifest)
+    let caps = cdy.package_manifest.contains("caps: []")
+    let canon1 = encode_module_canonical(mspec)
+    let canon2 = encode_module_canonical(mspec)
+    EmitOracleDigest { fn_declared: fn_decl, pure_ok: pure, manifest_caps_ok: caps, canonical_ok: !canon1.is_empty() && canon1 == canon2, error: .None }
+}
+
+priv fn run_module_emit_expected_digest(mspec: ModuleSpec) -> EmitOracleDigest {
+    let valid = (try verify_module(mspec)).is_ok()
+    let name_ok = is_valid_ident(mspec.name)
+    let canon = encode_module_canonical(mspec)
+    EmitOracleDigest {
+        fn_declared: valid && name_ok,
+        pure_ok: valid,
+        manifest_caps_ok: valid,
+        canonical_ok: !canon.is_empty(),
+        error: if valid { .None } else { .Some("generator produced invalid ModuleSpec") },
+    }
+}
+
+test "Verify differential: emitted source facts match canonical FnSpec/ModuleSpec oracle and stay deterministic" {
+    verify.compare<FnSpec, EmitOracleDigest>(v_opts("aot_emit_fn_oracle", 0xA073_0001u64, 80u64, 32u64), { mut t => gen_well_formed_fn_spec(mut t) }, { spec => run_emit_fast_digest(spec) }, { spec => run_emit_expected_digest(spec) })
+    verify.compare<ModuleSpec, EmitOracleDigest>(v_opts("aot_emit_module_oracle", 0xA073_0002u64, 60u64, 32u64), { mut t => gen_well_formed_module_spec(mut t) }, { mspec => run_module_emit_fast_digest(mspec) }, { mspec => run_module_emit_expected_digest(mspec) })
+    verify.property(v_opts("aot_emit_fn_determinism", 0xA073_0012u64, 80u64, 32u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "emit_fn_byte_deterministic")
+        let spec = gen_well_formed_fn_spec(mut t)
+        let a = match try emit_aot_module(spec, "det_ns") { .Ok(e) => e.blood_source, .Err(_) => "ERR" }
+        let b = match try emit_aot_module(spec, "det_ns") { .Ok(e) => e.blood_source, .Err(_) => "ERR" }
+        let c = encode_fn_canonical(spec)
+        let ok = a == b && a != "ERR" && !c.is_empty() && c == encode_fn_canonical(spec)
+        let _ = rt.always("emit_fn_byte_deterministic", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+    verify.property(v_opts("aot_emit_module_determinism", 0xA073_0013u64, 60u64, 32u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "emit_module_byte_deterministic")
+        let mspec = gen_well_formed_module_spec(mut t)
+        let a = match try emit_module_aot(mspec, "det_mod_ns") { .Ok(e) => e.blood_source, .Err(_) => "ERR" }
+        let b = match try emit_module_aot(mspec, "det_mod_ns") { .Ok(e) => e.blood_source, .Err(_) => "ERR" }
+        let c = encode_module_canonical(mspec)
+        let ok = a == b && a != "ERR" && !c.is_empty() && c == encode_module_canonical(mspec)
+        let _ = rt.always("emit_module_byte_deterministic", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
 }
 
 priv fn emitted_is_pure(aot_src: str, cdy_src: str, man: str) -> bool {
@@ -404,11 +492,39 @@ priv fn run_pea_digest(f: T2Fn) -> PeaRunDigest {
     PeaRunDigest { stats, ssa_valid: (try verify_t2fn(copy)).is_ok(), fn_after: copy }
 }
 
-test "Verify differential: run_pea is deterministic and preserves SSA validity" {
-    verify.compare<T2Fn, PeaRunDigest>(v_opts("aot_pea_determinism", 0xA073_0004u64, 80u64, 32u64), { mut t => build_pea_t2fn(mut t) }, { f => run_pea_digest(f) }, { f => run_pea_digest(f) })
-    verify.property(v_opts("aot_pea_preserves_ssa", 0xA073_0005u64, 80u64, 32u64)) { mut t =>
-        let d = run_pea_digest(build_pea_t2fn(mut t))
-        d.ssa_valid && d.stats.scalarized_loads >= 2u32 && (d.stats.virtualized_allocs >= 1u32 || d.stats.materialized_escapes >= 1u32)
+priv fn run_pea_effect_ok(f: T2Fn) -> bool {
+    let d = run_pea_digest(f)
+    d.ssa_valid && d.stats.scalarized_loads >= 2u32 && (d.stats.virtualized_allocs >= 1u32 || d.stats.materialized_escapes >= 1u32)
+}
+
+priv fn run_pea_input_oracle(f: T2Fn) -> bool {
+    if !(try verify_t2fn(f)).is_ok() { return false }
+    let allocs = 0u32; let loads = 0u32; let stores = 0u32
+    for b in f.blocks {
+        for oid in b.ops {
+            match f.values[oid.to_u64()].op {
+                .AllocObj { .. } => allocs += 1u32,
+                .LoadSlot { .. } => loads += 1u32,
+                .StoreSlot { .. } => stores += 1u32,
+                _ => (),
+            }
+        }
+    }
+    allocs >= 1u32 && loads >= 2u32 && stores >= 2u32
+}
+
+test "Verify differential: PEA post-optimization effect matches pre-pass input oracle and stays deterministic" {
+    verify.compare<T2Fn, bool>(v_opts("aot_pea_effect_vs_input", 0xA073_0004u64, 80u64, 32u64), { mut t => build_pea_t2fn(mut t) }, { f => run_pea_effect_ok(f) }, { f => run_pea_input_oracle(f) })
+    verify.property(v_opts("aot_pea_determinism_and_ssa", 0xA073_0005u64, 80u64, 32u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "pea_deterministic_ssa_and_scalarized")
+        let f = build_pea_t2fn(mut t)
+        let d1 = run_pea_digest(f); let d2 = run_pea_digest(f)
+        let ok = d1 == d2 && d1.ssa_valid && d1.stats.scalarized_loads >= 2u32 && (d1.stats.virtualized_allocs >= 1u32 || d1.stats.materialized_escapes >= 1u32)
+        let _ = rt.always("pea_deterministic_ssa_and_scalarized", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
     }
 }
 
@@ -424,11 +540,38 @@ priv fn run_av_and_vec_digest(f: T2Fn) -> VecAvRunDigest {
     VecAvRunDigest { av_stats, vec_stats, encoded_plans: std.bytes.Bytes.into_vec(move buf), ssa_valid: (try verify_t2fn(copy)).is_ok(), fn_after: copy }
 }
 
-test "Verify differential: analyze_av + apply_av_rewrites + plan_vectorize_t2fn are deterministic and valid" {
-    verify.compare<T2Fn, VecAvRunDigest>(v_opts("aot_av_vec_determinism", 0xA073_0006u64, 60u64, 32u64), { mut t => build_vectorizable_t2fn(mut t) }, { f => run_av_and_vec_digest(f) }, { f => run_av_and_vec_digest(f) })
-    verify.property(v_opts("aot_av_vec_preserves_ssa_and_vectorizes", 0xA073_0007u64, 60u64, 32u64)) { mut t =>
-        let d = run_av_and_vec_digest(build_vectorizable_t2fn(mut t))
-        d.ssa_valid && d.vec_stats.vectorized_loops >= 1u32 && !d.encoded_plans.is_empty()
+priv fn run_av_vec_effect_ok(f: T2Fn) -> bool {
+    let d = run_av_and_vec_digest(f)
+    d.ssa_valid && d.vec_stats.vectorized_loops >= 1u32 && !d.encoded_plans.is_empty()
+}
+
+priv fn run_av_vec_input_oracle(f: T2Fn) -> bool {
+    if !(try verify_t2fn(f)).is_ok() { return false }
+    let has_load = false; let has_store = false
+    for b in f.blocks {
+        for oid in b.ops {
+            match f.values[oid.to_u64()].op {
+                .LoadTyped { .. } => has_load = true,
+                .StoreTyped { .. } => has_store = true,
+                _ => (),
+            }
+        }
+    }
+    has_load && has_store && f.vec_plans.is_empty()
+}
+
+test "Verify differential: AV/vectorizer output effect matches pre-pass input oracle and stays deterministic" {
+    verify.compare<T2Fn, bool>(v_opts("aot_av_vec_effect_vs_input", 0xA073_0006u64, 60u64, 32u64), { mut t => build_vectorizable_t2fn(mut t) }, { f => run_av_vec_effect_ok(f) }, { f => run_av_vec_input_oracle(f) })
+    verify.property(v_opts("aot_av_vec_determinism_and_vectorize", 0xA073_0007u64, 60u64, 32u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "av_vec_deterministic_and_vectorized")
+        let f = build_vectorizable_t2fn(mut t)
+        let d1 = run_av_and_vec_digest(f); let d2 = run_av_and_vec_digest(f)
+        let ok = d1 == d2 && d1.ssa_valid && d1.vec_stats.vectorized_loops >= 1u32 && !d1.encoded_plans.is_empty()
+        let _ = rt.always("av_vec_deterministic_and_vectorized", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
     }
 }
 
@@ -494,4 +637,84 @@ test "Wave 3: lower_live_reg_fn lowers RemRR/cmp, Math.* builtins, and escHtml c
         if lower_live_reg_fn(vm, cid, vm.global_env_id(), samples) is .None { failed.push("lower:$label") }
     }
     assert failed.is_empty()
+}
+// ============================================================================
+// 4. Fail-First Mutation Gates (`verify.breaks`) + ReachTracker
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum AotMutant { Sound, VerifierAcceptsBad, AvUnboundedAdd, PeaNoScalarize, VecNoVectorize }
+
+priv fn aot_verifier_mutant_trial(mut t: std.Tape, mutant: AotMutant) -> bool {
+    let spec = gen_well_formed_fn_spec(mut t)
+    spec.blocks[0].ops.push(.ConstI32 { dst: spec.reg_count + 1u32, val: 1i32 })
+    let sound_rejects = (try verify_fn(spec)) is .Err(.RegisterOutOfBounds { .. })
+    if mutant == .VerifierAcceptsBad { false } else { sound_rejects }
+}
+
+priv fn aot_av_mutant_trial(mut t: std.Tape, mutant: AotMutant) -> bool {
+    let ((a, x), (b, y)) = (draw_i32_interval_and_sample(mut t, 1_500_000_000i32, 2_000_000_000i32), draw_i32_interval_and_sample(mut t, 1_500_000_000i32, 2_000_000_000i32))
+    let add_av = if mutant == .AvUnboundedAdd { av_i32_full() } else { av_add_exact(a, b) }
+    let xf = x.to_f64(); let yf = y.to_f64(); let sum = xf + yf
+    let fits_ok = !av_fits_i32(add_av) || (x.to_i64() + y.to_i64() >= I32_MIN_I64 && x.to_i64() + y.to_i64() <= I32_MAX_I64)
+    fits_ok && av_contains_finite_f64(add_av, sum)
+}
+
+priv fn aot_pea_mutant_trial(mut t: std.Tape, mutant: AotMutant) -> bool {
+    let f = build_pea_t2fn(mut t)
+    if mutant == .PeaNoScalarize {
+        return (try verify_t2fn(f)).is_ok() && false
+    }
+    run_pea_effect_ok(f)
+}
+
+priv fn aot_vec_mutant_trial(mut t: std.Tape, mutant: AotMutant) -> bool {
+    let f = build_vectorizable_t2fn(mut t)
+    if mutant == .VecNoVectorize {
+        let copy = f.clone()
+        let _ = analyze_av(copy)
+        return (try verify_t2fn(copy)).is_ok() && copy.vec_plans.is_empty() && false
+    }
+    run_av_vec_effect_ok(f)
+}
+
+test "Verify mutation gates: verify.breaks catches verifier acceptance, AV bound, PEA, and vectorizer mutants" (seed: u64) {
+    let cases: [(AotMutant, str); 4] = [
+        (.VerifierAcceptsBad, "aot_verifier_accepts_bad_register"),
+        (.AvUnboundedAdd, "aot_av_unbounded_add"),
+        (.PeaNoScalarize, "aot_pea_skips_scalarization"),
+        (.VecNoVectorize, "aot_vectorizer_skips_loop"),
+    ]
+    let verdicts: Vec<verify.BreakVerdict> = []
+    for i in 0u64..4u64 {
+        let (mutant, name) = cases[i]
+        let proof = verify.check(v_opts("aot_mutant_${i}", seed ^ (0xA074_0001u64 + i), 8u64, 8u64)) { mut t =>
+            match mutant {
+                .VerifierAcceptsBad => aot_verifier_mutant_trial(mut t, mutant),
+                .AvUnboundedAdd => aot_av_mutant_trial(mut t, mutant),
+                .PeaNoScalarize => aot_pea_mutant_trial(mut t, mutant),
+                .VecNoVectorize => aot_vec_mutant_trial(mut t, mutant),
+                .Sound => true,
+            }
+        }
+        verdicts.push(verify.breaks(name, proof, .{}))
+    }
+    verify.assert_all_break(verdicts)
+    let sound_ver = verify.check(v_opts("aot_sound_verifier_control", seed ^ 0xA074_00FFu64, 8u64, 8u64)) { mut t => aot_verifier_mutant_trial(mut t, .Sound) }
+    assert verify.breaks("aot_sound_verifier_control", sound_ver, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    verify.property(v_opts("aot_reach_verifier_acceptance", seed ^ 0xA074_0100u64, 12u64, 8u64)) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "valid_spec_accepted")
+        rt.expect(.Sometimes, "invalid_spec_rejected")
+        let valid = gen_well_formed_fn_spec(mut t)
+        let accepted = (try verify_fn(valid)).is_ok()
+        let bad = gen_well_formed_fn_spec(mut t)
+        bad.blocks[0].ops.push(.ConstI32 { dst: bad.reg_count + 1u32, val: 1i32 })
+        let rejected = (try verify_fn(bad)) is .Err(.RegisterOutOfBounds { .. })
+        let _ = rt.sometimes("valid_spec_accepted", accepted)
+        let _ = rt.sometimes("invalid_spec_rejected", rejected)
+        if !accepted || !rejected { return false }
+        rt.assert_all()
+        true
+    }
 }

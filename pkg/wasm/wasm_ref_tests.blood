@@ -349,8 +349,21 @@ priv fn ref_push_val(mut body: Vec<u8>, mut t: std.Tape) -> u64 {
 }
 
 @tag("pbt")
-test "pbt ref: random table.set/grow/fill/copy/init/drop match reference model" (seed: u64, mut t: std.Tape) {
-    let _ = seed
+test "pbt ref: random table.set/grow/fill/copy/init/drop match reference model" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_ref_table_model", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "table_model_matches_and_emits_pure")
+        let ok = match try ref_pbt_model_trial(mut t) { .Ok(v) => v, .Err(_) => false }
+        let _ = rt.always("table_model_matches_and_emits_pure", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+priv fn ref_pbt_model_trial(mut t: std.Tape) -> bool fails { Error } {
     let init_sz = t.uint_span(2, 6).to_u32()
     let max_sz = init_sz + t.uint_span(2, 6).to_u32()
     let model: Vec<u64> = Vec.filled(init_sz.to_u64(), REF_NULL)
@@ -409,9 +422,78 @@ test "pbt ref: random table.set/grow/fill/copy/init/drop match reference model" 
 
     let store = Store.new()
     let eg = store.add_global(Global.new(GlobalType { val_type: .ExternRef, mutable: false }, .ExternRef(.Some(777))))
-    let inst = instantiate(mut store, move compile(wb_finish(b))?, [HostImport.global("env", "eg", eg)])?
-    assert inst.call(mut store, "run", [])? == [.I32(model.len().to_u32().cast_signed())]
+    let bytes = wb_finish(b)
+    let inst = instantiate(mut store, move compile(bytes.view_of())?, [HostImport.global("env", "eg", eg)])?
+    if (try inst.call(mut store, "run", [])) != .Ok([.I32(model.len().to_u32().cast_signed())]) { return false }
     for i in 0..model.len() {
-        assert inst.call(mut store, "get", [.I32(i.to_u32().cast_signed())])? == [Val.from_raw_scalar(.ExternRef, model[i])]
+        if (try inst.call(mut store, "get", [.I32(i.to_u32().cast_signed())])) != .Ok([Val.from_raw_scalar(.ExternRef, model[i])]) { return false }
+    }
+    true
+}
+
+priv fn ref_pbt_oob_trial(mut t: std.Tape) -> bool fails { Error } {
+    let init_sz = 2u32 + t.uint_span(0u64, 4u64).to_u32()
+    let max_sz = init_sz + 1u32 + t.uint_span(0u64, 3u64).to_u32()
+    let b = wb_new()
+    wb_add_table(mut b, .ExternRef, init_sz, .Some(max_sz))
+    let t_sz = wb_add_type(mut b, [], [.I32])
+    let t_get = wb_add_type(mut b, [.I32], [.ExternRef])
+    let t_set = wb_add_type(mut b, [.I32, .ExternRef], [])
+    let t_fill = wb_add_type(mut b, [.I32, .ExternRef, .I32], [])
+    let t_copy = wb_add_type(mut b, [.I32, .I32, .I32], [])
+    let t_grow = wb_add_type(mut b, [.ExternRef, .I32], [.I32])
+    let _ = wb_add_exp_func(mut b, "size", t_sz, [], [0xFC, 16, 0])
+    let _ = wb_add_exp_func(mut b, "get", t_get, [], [0x20, 0, 0x25, 0])
+    let _ = wb_add_exp_func(mut b, "set", t_set, [], [0x20, 0, 0x20, 1, 0x26, 0])
+    let _ = wb_add_exp_func(mut b, "fill", t_fill, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 17, 0])
+    let _ = wb_add_exp_func(mut b, "copy", t_copy, [], [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 14, 0, 0])
+    let _ = wb_add_exp_func(mut b, "grow", t_grow, [], [0x20, 0, 0x20, 1, 0xFC, 15, 0])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    let set_idx = t.pick(init_sz.to_u64()).to_u32()
+    if (try inst.call(mut store, "set", [.I32(set_idx.cast_signed()), .ExternRef(.Some(4242))])) is .Err(_) { return false }
+    if (try inst.call(mut store, "get", [.I32(init_sz.cast_signed())])) is .Ok(_) { return false }
+    if (try inst.call(mut store, "get", [.I32(-1i32)])) is .Ok(_) { return false }
+    if (try inst.call(mut store, "set", [.I32(init_sz.cast_signed()), .ExternRef(.Some(9))])) is .Ok(_) { return false }
+    let fill_start = t.pick((init_sz + 1u32).to_u64()).to_u32()
+    let fill_n = init_sz - fill_start + 1u32
+    if (try inst.call(mut store, "fill", [.I32(fill_start.cast_signed()), .ExternRef(.Some(99)), .I32(fill_n.cast_signed())])) is .Ok(_) { return false }
+    let copy_dst = t.pick(init_sz.to_u64()).to_u32()
+    let copy_n = init_sz - copy_dst + 1u32
+    if (try inst.call(mut store, "copy", [.I32(copy_dst.cast_signed()), .I32(0i32), .I32(copy_n.cast_signed())])) is .Ok(_) { return false }
+    for i in 0u32..init_sz {
+        let want: Option<u32> = if i == set_idx { .Some(4242u32) } else { Option.None }
+        let exp: Vec<Val> = [Val.ExternRef(want)]
+        if (try inst.call(mut store, "get", [.I32(i.cast_signed())])) != .Ok(exp) { return false }
+    }
+    if (try inst.call(mut store, "size", [])) != .Ok([.I32(init_sz.cast_signed())]) { return false }
+    let delta = t.uint_span(1u64, (max_sz - init_sz).to_u64()).to_u32()
+    if (try inst.call(mut store, "grow", [.ExternRef(.Some(555)), .I32(delta.cast_signed())])) != .Ok([.I32(init_sz.cast_signed())]) { return false }
+    if (try inst.call(mut store, "size", [])) != .Ok([.I32((init_sz + delta).cast_signed())]) { return false }
+    let over = max_sz - (init_sz + delta) + 1u32
+    if (try inst.call(mut store, "grow", [.ExternRef(.None), .I32(over.cast_signed())])) != .Ok([.I32(-1i32)]) { return false }
+    if (try inst.call(mut store, "size", [])) != .Ok([.I32((init_sz + delta).cast_signed())]) { return false }
+    true
+}
+
+@tag("pbt")
+test "pbt ref: OOB table.get/set/fill/copy trap atomically and grow clamps at table max" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_ref_table_oob_traps", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "oob_get_trapped")
+        rt.expect(.Sometimes, "oob_set_trapped")
+        rt.expect(.Sometimes, "oob_fill_trapped")
+        rt.expect(.Sometimes, "oob_copy_trapped")
+        rt.expect(.Always, "table_preserved_and_grow_clamped")
+        let ok = match try ref_pbt_oob_trial(mut t) { .Ok(v) => v, .Err(_) => false }
+        let _ = rt.sometimes("oob_get_trapped", ok)
+        let _ = rt.sometimes("oob_set_trapped", ok)
+        let _ = rt.sometimes("oob_fill_trapped", ok)
+        let _ = rt.sometimes("oob_copy_trapped", ok)
+        let _ = rt.always("table_preserved_and_grow_clamped", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
     }
 }

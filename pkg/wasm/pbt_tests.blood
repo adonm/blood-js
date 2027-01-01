@@ -1,6 +1,6 @@
 namespace wasm
 
-// Wave 6B: Native Blood VM Property-Based Tests (`--engine vm --tag pbt`).
+// Native Blood VM Property-Based Tests (`--engine vm --tag pbt`).
 
 priv fn pbt_build_single_func(ty: ValType, extra_locals: u32, export_name: str, body: [u8]) -> Vec<u8> {
     let b = wb_new()
@@ -10,15 +10,81 @@ priv fn pbt_build_single_func(ty: ValType, extra_locals: u32, export_name: str, 
     wb_finish(b)
 }
 
+priv fn pbt_valid_simple_module() -> Vec<u8> {
+    pbt_build_single_func(.I32, 0, "eval", [0x41, 7])
+}
+
+priv fn pbt_copy_prefix(src: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(src[i]) }
+    out
+}
+
+priv fn pbt_emit_deterministic_pure(bytes: [u8], name: str) -> bool {
+    let cfg = EmitConfig { package_name: name.clone(), namespace_name: name.clone() }
+    let .Ok(em1) = try emit_blood_from_bytes(bytes, cfg) else { return false }
+    let .Ok(em2) = try emit_blood_from_bytes(bytes, cfg) else { return false }
+    em1 == em2 && em1.manifest.contains("caps: []")
+        && !em1.source.contains("unsafe") && !em1.source.contains("extern") && em1.structured_funcs >= 1u64
+}
+
+// Real classification oracle: decode -> validate and compile/emit must agree with
+// `validate_bytes` on every generated valid, truncated, corrupted, and arbitrary byte string.
+// The valid module is also emitted twice and checked for purity/determinism.
 @tag("pbt")
-test "pbt wasm decode and validate never panic on arbitrary byte slices" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    let payload = t.bytes(128)
-    let raw: Vec<u8> = if t.bool() { [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] } else { [] }
-    push_bytes(mut raw, payload.view_of())
-    let valid_flag = validate_bytes(raw.view_of())
-    let ok = match try decode(raw.view_of()) { .Ok(m) => (try validate(move m)) is .Ok(_), .Err(_) => false }
-    assert ok == valid_flag
+test "pbt wasm decoder validator and emitter classify valid truncated corrupted and arbitrary bytes without trapping" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_wasm_decode_validate_classify", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "valid_accepted")
+        rt.expect(.Sometimes, "invalid_rejected")
+        rt.expect(.Always, "classification_matches_compile")
+        rt.expect(.Always, "accepted_module_emits_pure")
+
+        let valid = pbt_valid_simple_module()
+        let payload = t.bytes(96u64)
+        let arbitrary: Vec<u8> = if t.bool() { [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] } else { [] }
+        for b in payload.view_of() { arbitrary.push(b) }
+        let truncated: Vec<u8> = pbt_copy_prefix(valid.view_of(), t.uint_span(0u64, valid.len() - 1u64))
+        let corrupted: Vec<u8> = pbt_copy_prefix(valid.view_of(), valid.len())
+        if !corrupted.is_empty() {
+            let pos = t.pick(corrupted.len())
+            corrupted[pos] = corrupted[pos] ^ (1u8 << t.pick(8u64).to_u8())
+        }
+        let samples: [Vec<u8>] = [move valid, move arbitrary, move truncated, move corrupted]
+        let classification_ok = true
+        let accepted_emit_ok = true
+        let saw_valid = false
+        let saw_invalid = false
+        for sample in samples {
+            let vbytes: [u8] = sample.view_of()
+            let decoded_valid = match try decode(vbytes) {
+                .Ok(m) => match try validate(move m) { .Ok(_) => true, .Err(_) => false },
+                .Err(_) => false,
+            }
+            let valid_flag = validate_bytes(vbytes)
+            let compile_ok = match try compile(vbytes) { .Ok(_) => true, .Err(_) => false }
+            if decoded_valid != valid_flag || decoded_valid != compile_ok { classification_ok = false }
+            if decoded_valid {
+                saw_valid = true
+                if !pbt_emit_deterministic_pure(vbytes, "pbt_validate") { accepted_emit_ok = false }
+                let inst_ok = match try instantiate_fresh(vbytes) { .Ok(_) => true, .Err(.Link(_)) => true, .Err(_) => false }
+                if !inst_ok { classification_ok = false }
+            } else {
+                saw_invalid = true
+                let rejected_emit = match try emit_blood_from_bytes(vbytes, EmitConfig { package_name: "pbt_reject", namespace_name: "pbt_reject" }) { .Ok(_) => false, .Err(_) => true }
+                if !rejected_emit { classification_ok = false }
+            }
+        }
+        let _ = rt.sometimes("valid_accepted", saw_valid)
+        let _ = rt.sometimes("invalid_rejected", saw_invalid)
+        let _ = rt.always("classification_matches_compile", classification_ok)
+        let _ = rt.always("accepted_module_emits_pure", accepted_emit_ok)
+        if !classification_ok || !accepted_emit_ok || !saw_valid || !saw_invalid { return false }
+        rt.assert_all()
+        true
+    }
 }
 
 priv fn pbt_apply_i32_op(op_idx: u64, lhs: i32, rhs: i32) -> (u8, i32) {
@@ -50,94 +116,113 @@ priv fn pbt_apply_i64_op(op_idx: u64, lhs: i64, rhs: i64) -> (u8, i64) {
     }
 }
 
-priv fn pbt_verify_emitted(bytes: [u8], name: str) fails { Error } {
-    let cfg = EmitConfig { package_name: name.clone(), namespace_name: name.clone() }
-    let em1 = emit_blood_from_bytes(bytes, cfg)?
-    let em2 = emit_blood_from_bytes(bytes, cfg)?
-    assert em1 == em2 && em1.manifest.contains("caps: []")
-    assert !em1.source.contains("unsafe") && !em1.source.contains("extern") && em1.structured_funcs >= 1
+@tag("pbt")
+test "pbt wasm random i32 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_wasm_i32_wrap_oracle", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "i32_result_matches")
+        rt.expect(.Always, "i32_emit_deterministic_pure")
+
+        let a = t.int_span(-100000, 100000).to_i32()
+        let b = t.int_span(-100000, 100000).to_i32()
+        let locs: [i32; 4] = [a, b, a, b]
+        let body: Vec<u8> = [0x20, 0, 0x21, 2, 0x20, 1, 0x21, 3]
+        let saw_branch = false
+        let steps = t.uint_span(2, 8)
+        for _ in 0..steps {
+            let dst = t.uint_span(2, 3)
+            if t.pick(4) == 0 {
+                saw_branch = true
+                let cl = t.pick(4); let cr = t.pick(4)
+                push_bytes(mut body, [0x20, cl.to_u8(), 0x20, cr.to_u8()])
+                let cond = if t.bool() { body.push(0x48); locs[cl] < locs[cr] } else { body.push(0x46); locs[cl] == locs[cr] }
+                push_bytes(mut body, [0x04, 0x7F])
+                let ts = t.pick(4); let ti = t.int_span(-1000, 1000).to_i32(); let (tc, tv) = pbt_apply_i32_op(t.pick(8), locs[ts], ti)
+                push_bytes(mut body, [0x20, ts.to_u8()]); push_i32_const(mut body, ti); push_bytes(mut body, [tc, 0x05])
+                let es = t.pick(4); let ei = t.int_span(-1000, 1000).to_i32(); let (ec, ev) = pbt_apply_i32_op(t.pick(8), locs[es], ei)
+                push_bytes(mut body, [0x20, es.to_u8()]); push_i32_const(mut body, ei); push_bytes(mut body, [ec, 0x0B, 0x21, dst.to_u8()])
+                locs[dst] = if cond { tv } else { ev }
+            } else {
+                let li = t.pick(4)
+                push_bytes(mut body, [0x20, li.to_u8()])
+                let rv: i32 = if t.bool() {
+                    let ri = t.pick(4); push_bytes(mut body, [0x20, ri.to_u8()]); locs[ri]
+                } else {
+                    let imm = t.int_span(-1000, 1000).to_i32(); push_i32_const(mut body, imm); imm
+                }
+                let (op, res) = pbt_apply_i32_op(t.pick(8), locs[li], rv)
+                push_bytes(mut body, [op, 0x21, dst.to_u8()])
+                locs[dst] = res
+            }
+        }
+        let _ = saw_branch
+        push_bytes(mut body, [0x20, 2, 0x20, 3, 0x73])
+        let expected = (locs[2].cast_unsigned() ^ locs[3].cast_unsigned()).cast_signed()
+        let bytes = pbt_build_single_func(.I32, 2, "eval", body.view_of())
+        let (store, inst) = match try instantiate_fresh(bytes.view_of()) { .Ok(pair) => pair, .Err(_) => return false }
+        let res = match try inst.call(mut store, "eval", [.I32(a), .I32(b)]) { .Ok(r) => r, .Err(_) => return false }
+        let ok = res == [.I32(expected)]
+        let emit_ok = pbt_emit_deterministic_pure(bytes.view_of(), "pbt_i32")
+        let _ = rt.always("i32_result_matches", ok)
+        let _ = rt.always("i32_emit_deterministic_pure", emit_ok)
+        if !ok || !emit_ok { return false }
+        rt.assert_all()
+        true
+    }
 }
 
 @tag("pbt")
-test "pbt wasm random i32 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    let a = t.int_span(-100000, 100000).to_i32()
-    let b = t.int_span(-100000, 100000).to_i32()
-    let locs: [i32; 4] = [a, b, a, b]
-    let body: Vec<u8> = [0x20, 0, 0x21, 2, 0x20, 1, 0x21, 3]
+test "pbt wasm random i64 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_wasm_i64_wrap_oracle", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "i64_result_matches")
+        rt.expect(.Always, "i64_emit_deterministic_pure")
 
-    let steps = t.uint_span(2, 8)
-    for _ in 0..steps {
-        let dst = t.uint_span(2, 3)
-        if t.pick(4) == 0 {
-            let cl = t.pick(4); let cr = t.pick(4)
-            push_bytes(mut body, [0x20, cl.to_u8(), 0x20, cr.to_u8()])
-            let cond = if t.bool() { body.push(0x48); locs[cl] < locs[cr] } else { body.push(0x46); locs[cl] == locs[cr] }
-            push_bytes(mut body, [0x04, 0x7F])
-            let ts = t.pick(4); let ti = t.int_span(-1000, 1000).to_i32(); let (tc, tv) = pbt_apply_i32_op(t.pick(8), locs[ts], ti)
-            push_bytes(mut body, [0x20, ts.to_u8()]); push_i32_const(mut body, ti); push_bytes(mut body, [tc, 0x05])
-            let es = t.pick(4); let ei = t.int_span(-1000, 1000).to_i32(); let (ec, ev) = pbt_apply_i32_op(t.pick(8), locs[es], ei)
-            push_bytes(mut body, [0x20, es.to_u8()]); push_i32_const(mut body, ei); push_bytes(mut body, [ec, 0x0B, 0x21, dst.to_u8()])
-            locs[dst] = if cond { tv } else { ev }
-        } else {
-            let li = t.pick(4)
-            push_bytes(mut body, [0x20, li.to_u8()])
-            let rv: i32 = if t.bool() {
-                let ri = t.pick(4); push_bytes(mut body, [0x20, ri.to_u8()]); locs[ri]
+        let a = t.int_span(-1000000000000, 1000000000000)
+        let b = t.int_span(-1000000000000, 1000000000000)
+        let locs: [i64; 4] = [a, b, a, b]
+        let body: Vec<u8> = [0x20, 0, 0x21, 2, 0x20, 1, 0x21, 3]
+        let steps = t.uint_span(2, 7)
+        for _ in 0..steps {
+            let dst = t.uint_span(2, 3)
+            if t.pick(4) == 0 {
+                let cl = t.pick(4); let cr = t.pick(4)
+                push_bytes(mut body, [0x20, cl.to_u8(), 0x20, cr.to_u8()])
+                let cond = if t.bool() { body.push(0x53); locs[cl] < locs[cr] } else { body.push(0x51); locs[cl] == locs[cr] }
+                push_bytes(mut body, [0x04, 0x7E])
+                let ts = t.pick(4); let ti = t.int_span(-1000000000, 1000000000); let (tc, tv) = pbt_apply_i64_op(t.pick(8), locs[ts], ti)
+                push_bytes(mut body, [0x20, ts.to_u8()]); push_i64_const(mut body, ti); push_bytes(mut body, [tc, 0x05])
+                let es = t.pick(4); let ei = t.int_span(-1000000000, 1000000000); let (ec, ev) = pbt_apply_i64_op(t.pick(8), locs[es], ei)
+                push_bytes(mut body, [0x20, es.to_u8()]); push_i64_const(mut body, ei); push_bytes(mut body, [ec, 0x0B, 0x21, dst.to_u8()])
+                locs[dst] = if cond { tv } else { ev }
             } else {
-                let imm = t.int_span(-1000, 1000).to_i32(); push_i32_const(mut body, imm); imm
+                let li = t.pick(4)
+                push_bytes(mut body, [0x20, li.to_u8()])
+                let rv: i64 = if t.bool() {
+                    let ri = t.pick(4); push_bytes(mut body, [0x20, ri.to_u8()]); locs[ri]
+                } else {
+                    let imm = t.int_span(-1000000000, 1000000000); push_i64_const(mut body, imm); imm
+                }
+                let (op, res) = pbt_apply_i64_op(t.pick(8), locs[li], rv)
+                push_bytes(mut body, [op, 0x21, dst.to_u8()])
+                locs[dst] = res
             }
-            let (op, res) = pbt_apply_i32_op(t.pick(8), locs[li], rv)
-            push_bytes(mut body, [op, 0x21, dst.to_u8()])
-            locs[dst] = res
         }
+        push_bytes(mut body, [0x20, 2, 0x20, 3, 0x7C])
+        let (_, expected) = pbt_apply_i64_op(0, locs[2], locs[3])
+        let bytes = pbt_build_single_func(.I64, 2, "eval64", body.view_of())
+        let (store, inst) = match try instantiate_fresh(bytes.view_of()) { .Ok(pair) => pair, .Err(_) => return false }
+        let res = match try inst.call(mut store, "eval64", [.I64(a), .I64(b)]) { .Ok(r) => r, .Err(_) => return false }
+        let ok = res == [.I64(expected)]
+        let emit_ok = pbt_emit_deterministic_pure(bytes.view_of(), "pbt_i64")
+        let _ = rt.always("i64_result_matches", ok)
+        let _ = rt.always("i64_emit_deterministic_pure", emit_ok)
+        if !ok || !emit_ok { return false }
+        rt.assert_all()
+        true
     }
-    push_bytes(mut body, [0x20, 2, 0x20, 3, 0x73])
-    let expected = (locs[2].cast_unsigned() ^ locs[3].cast_unsigned()).cast_signed()
-    let bytes = pbt_build_single_func(.I32, 2, "eval", body.view_of())
-    let (store, inst) = instantiate_fresh(bytes.view_of())?
-    assert inst.call(mut store, "eval", [.I32(a), .I32(b)])? == [.I32(expected)]
-    pbt_verify_emitted(bytes.view_of(), "pbt_i32")?
-}
-
-@tag("pbt")
-test "pbt wasm random i64 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    let a = t.int_span(-1000000000000, 1000000000000)
-    let b = t.int_span(-1000000000000, 1000000000000)
-    let locs: [i64; 4] = [a, b, a, b]
-    let body: Vec<u8> = [0x20, 0, 0x21, 2, 0x20, 1, 0x21, 3]
-
-    let steps = t.uint_span(2, 7)
-    for _ in 0..steps {
-        let dst = t.uint_span(2, 3)
-        if t.pick(4) == 0 {
-            let cl = t.pick(4); let cr = t.pick(4)
-            push_bytes(mut body, [0x20, cl.to_u8(), 0x20, cr.to_u8()])
-            let cond = if t.bool() { body.push(0x53); locs[cl] < locs[cr] } else { body.push(0x51); locs[cl] == locs[cr] }
-            push_bytes(mut body, [0x04, 0x7E])
-            let ts = t.pick(4); let ti = t.int_span(-1000000000, 1000000000); let (tc, tv) = pbt_apply_i64_op(t.pick(8), locs[ts], ti)
-            push_bytes(mut body, [0x20, ts.to_u8()]); push_i64_const(mut body, ti); push_bytes(mut body, [tc, 0x05])
-            let es = t.pick(4); let ei = t.int_span(-1000000000, 1000000000); let (ec, ev) = pbt_apply_i64_op(t.pick(8), locs[es], ei)
-            push_bytes(mut body, [0x20, es.to_u8()]); push_i64_const(mut body, ei); push_bytes(mut body, [ec, 0x0B, 0x21, dst.to_u8()])
-            locs[dst] = if cond { tv } else { ev }
-        } else {
-            let li = t.pick(4)
-            push_bytes(mut body, [0x20, li.to_u8()])
-            let rv: i64 = if t.bool() {
-                let ri = t.pick(4); push_bytes(mut body, [0x20, ri.to_u8()]); locs[ri]
-            } else {
-                let imm = t.int_span(-1000000000, 1000000000); push_i64_const(mut body, imm); imm
-            }
-            let (op, res) = pbt_apply_i64_op(t.pick(8), locs[li], rv)
-            push_bytes(mut body, [op, 0x21, dst.to_u8()])
-            locs[dst] = res
-        }
-    }
-    push_bytes(mut body, [0x20, 2, 0x20, 3, 0x7C])
-    let (_, expected) = pbt_apply_i64_op(0, locs[2], locs[3])
-    let bytes = pbt_build_single_func(.I64, 2, "eval64", body.view_of())
-    let (store, inst) = instantiate_fresh(bytes.view_of())?
-    assert inst.call(mut store, "eval64", [.I64(a), .I64(b)])? == [.I64(expected)]
-    pbt_verify_emitted(bytes.view_of(), "pbt_i64")?
 }

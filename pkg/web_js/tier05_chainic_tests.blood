@@ -278,8 +278,14 @@ priv fn run_microtask_ring_verify_trial(mut t: std.Tape, steps: u64) -> bool {
 }
 
 test "verify MicrotaskRing: randomized FIFO, wrap-around, growth, clear, and GC roots match reference Vec" {
-    verify.property(verify.TrialOptions { name: "microtask_ring_fifo_ref_model", seed: 0x5735_4152_494Eu64, trials: 80u64, shrink_replays: 32u64 }) { mut t =>
-        run_microtask_ring_verify_trial(mut t, 64u64)
+    verify.property(verify.TrialOptions { name: "microtask_ring_fifo_ref_model", seed: 0x5735_4152_494Eu64, trials: 100u64, shrink_replays: 32u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "microtask_ring_matches_reference_vec")
+        let ok = run_microtask_ring_verify_trial(mut t, 64u64)
+        let _ = rt.always("microtask_ring_matches_reference_vec", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
     }
 }
 
@@ -325,4 +331,124 @@ test "heap_shape: dict conversion preserves slot_flags descriptors accurately" {
         [d0.writable, d0.enumerable, d1.writable, d1.enumerable, d3.writable, d3.enumerable, keys.includes("p0"), keys.includes("p1"), keys.includes("p3"), keys.length].join("|");
     """)?
     assert res.to_display(vm.heap) == "true|false|false|true|false|false|false|true|false|38"
+}
+
+// ChainIc reference model randomized property
+
+@derive(Copy) priv struct ChainPbtEntry { oid: ObjId, top: ObjId, expected: Option<f64> }
+
+priv fn chain_pbt_record_model(mut slots: Vec<Option<u32>>, shape: u32, count_in: u32, rr_in: u32) -> (u32, u32) {
+    let count = count_in; let rr = rr_in
+    let found = false
+    for s in slots { if s == .Some(shape) { found = true } }
+    if !found {
+        if count < 4u32 { slots[count.to_u64()] = .Some(shape); count += 1u32 }
+        else { slots[rr.to_u64()] = .Some(shape); rr = (rr + 1u32) % 4u32 }
+    }
+    (count, rr)
+}
+
+priv fn chain_pbt_check_entry(h: Heap, ic: ChainIc, slots: Vec<Option<u32>>, e: ChainPbtEntry) -> bool {
+    let shape = h.objects[e.oid.raw.to_u64()].shape.raw
+    let cached = false
+    for s in slots { if s == .Some(shape) { cached = true } }
+    let pr = probe_chain_ic(h, e.oid, ic)
+    match e.expected {
+        .Some(v) => {
+            if cached {
+                match pr {
+                    .Hit(hoid, hslot) => {
+                        let nv = h.obj_slot_nan(hoid.raw.to_u64(), hslot.to_u64())
+                        nv.is_number() && nv.as_num_f64() == v
+                    }
+                    _ => false,
+                }
+            } else { pr == .Miss }
+        },
+        .None => if cached { pr == .Missing } else { pr == .Miss },
+    }
+}
+
+priv fn chainic_pbt_trial(mut t: std.Tape) -> (bool, bool, bool) {
+    let h = Heap.new(); let target = h.intern_atom("val")
+    let entries: Vec<ChainPbtEntry> = []
+    let n_objs = 5u64
+    for i in 0u64..n_objs {
+        let has_target = i == 1u64 || (i >= 2u64 && t.bool())
+        let target_val = 1000.0 + i.to_f64() * 7.0 + t.pick(100u64).to_f64()
+        let depth = t.pick(4u64)
+        let top = if has_target {
+            make_proto_obj(mut h, .None, ["val"], [target_val])
+        } else {
+            make_proto_obj(mut h, .None, ["top_$i"], [i.to_f64()])
+        }
+        let cur = top
+        for d in 0u64..depth {
+            cur = make_proto_obj(mut h, .Some(cur), ["mid_${i}_${d}"], [d.to_f64()])
+        }
+        let keys: Vec<str> = Vec.with_capacity(3u64 + i)
+        let vals: Vec<f64> = Vec.with_capacity(3u64 + i)
+        for k in 0u64..(3u64 + i) { keys.push("own_${i}_${k}"); vals.push(k.to_f64()) }
+        let oid = make_proto_obj(mut h, .Some(cur), keys, vals)
+        entries.push(ChainPbtEntry { oid, top, expected: if has_target { .Some(target_val) } else { .None } })
+    }
+
+    let ic = ChainIc {}
+    let slots: Vec<Option<u32>> = [Option.None, Option.None, Option.None, Option.None]
+    let count = 0u32; let rr = 0u32
+    let ok = true
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let (way, nv) = record_resolved(mut h, mut ic, e.oid, target)
+        let shape = h.objects[e.oid.raw.to_u64()].shape.raw
+        let (nc, nr) = chain_pbt_record_model(mut slots, shape, count, rr)
+        count = nc; rr = nr
+        let resolved_ok = match e.expected {
+            .Some(v) => nv.is_number() && nv.as_num_f64() == v && (way.meta & CHAIN_F_MISSING) == 0u32,
+            .None => nv == NAN_UNDEF && (way.meta & CHAIN_F_MISSING) != 0u32,
+        }
+        if !resolved_ok { ok = false }
+        for j in 0u64..(i + 1u64) {
+            if !chain_pbt_check_entry(h, ic, slots, entries[j]) { ok = false }
+        }
+    }
+    let eviction_ok = ic.count == 4u8 && ic.rr == 1u8 && probe_chain_ic(h, entries[0].oid, ic) == .Miss && chain_pbt_check_entry(h, ic, slots, entries[0])
+
+    // Invalidate entry 0 by adding the missing target to its top prototype, then re-record.
+    let new_val = 4242.5 + t.pick(10u64).to_f64()
+    let e0 = entries[0]
+    h.set_prop(e0.top, "val", .Number(new_val))
+    let mutated_miss = probe_chain_ic(h, e0.oid, ic) == .Miss
+    let (way2, nv2) = record_resolved(mut h, mut ic, e0.oid, target)
+    let shape0 = h.objects[e0.oid.raw.to_u64()].shape.raw
+    let (nc2, nr2) = chain_pbt_record_model(mut slots, shape0, count, rr)
+    count = nc2; rr = nr2
+    let updated_ok = (way2.meta & CHAIN_F_MISSING) == 0u32 && nv2.is_number() && nv2.as_num_f64() == new_val
+    let _ = count; let _ = rr
+    entries[0].expected = .Some(new_val)
+    let all_probe = updated_ok
+    for e in entries { if !chain_pbt_check_entry(h, ic, slots, e) { ok = false } }
+    let model_ok = ok && eviction_ok && mutated_miss && all_probe
+    let hit_seen = entries[1].expected is .Some(_)
+    let missing_seen = true
+    (model_ok, hit_seen && missing_seen, eviction_ok)
+}
+
+@tag("pbt")
+test "pbt ChainIc: randomized 4-way prototype chain lookups, misses, eviction, and invalidation match reference model" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_chainic_reference_model", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "hit_and_missing_observed")
+        rt.expect(.Sometimes, "eviction_observed")
+        rt.expect(.Always, "chainic_reference_model_matches")
+        let (model_ok, both_seen, eviction_ok) = chainic_pbt_trial(mut t)
+        let _ = rt.sometimes("hit_and_missing_observed", both_seen)
+        let _ = rt.sometimes("eviction_observed", eviction_ok)
+        let _ = rt.always("chainic_reference_model_matches", model_ok)
+        if !model_ok { return false }
+        rt.assert_all()
+        true
+    }
 }

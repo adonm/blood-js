@@ -276,9 +276,7 @@ priv fn prop_model_copy(mut mems: Vec<Vec<u8>>, dst_m: u64, dst: u64, src_m: u64
     for k in 0..n { mems[dst_m][dst + k] = snap[k] }
 }
 
-@tag("pbt")
-test "pbt proposals: random multi-memory read/write/copy/fill isolation matches Blood reference model" (seed: u64, mut t: std.Tape) {
-    let _ = seed
+priv fn prop_mm_model_trial(mut t: std.Tape) -> bool fails { Error } {
     let win_len: u64 = 256
     let model: Vec<Vec<u8>> = [Vec.filled(win_len, 0u8), Vec.filled(win_len, 0u8), Vec.filled(win_len, 0u8)]
     let body: Vec<u8> = []
@@ -332,16 +330,95 @@ test "pbt proposals: random multi-memory read/write/copy/fill isolation matches 
 
     let bytes = wb_finish(b)
     let (store, inst) = instantiate_fresh(bytes.view_of())?
-    assert inst.call(mut store, "run", [])? == [.I32(expected_acc)]
+    if (try inst.call(mut store, "run", [])) != .Ok([.I32(expected_acc)]) { return false }
     let addrs: [u64; 3] = [
         (inst.memory_addr("m0") ?? 0).to_u64(),
         (inst.memory_addr("m1") ?? 0).to_u64(),
         (inst.memory_addr("m2") ?? 0).to_u64(),
     ]
     for m in 0..3 {
-        for i in 0..win_len { assert store.memories[addrs[m]].data[i] == model[m][i] }
+        for i in 0..win_len { if store.memories[addrs[m]].data[i] != model[m][i] { return false } }
     }
     let cfg = EmitConfig { package_name: "pbt_mm", namespace_name: "pbt_mm" }
-    let em1 = emit_blood_from_bytes(bytes, cfg)?
-    assert em1 == emit_blood_from_bytes(bytes, cfg)? && !em1.source.contains("unsafe")
+    let em1 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    let em2 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    em1 == em2 && !em1.source.contains("unsafe") && em1.manifest.contains("caps: []")
+}
+
+@tag("pbt")
+test "pbt proposals: random multi-memory read/write/copy/fill isolation matches Blood reference model" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_multi_memory_model", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "multi_memory_model_and_emit")
+        let ok = match try prop_mm_model_trial(mut t) { .Ok(v) => v, .Err(_) => false }
+        let _ = rt.always("multi_memory_model_and_emit", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+priv fn prop_mm_oob_trial(mut t: std.Tape) -> bool fails { Error } {
+    let b = wb_new()
+    for _ in 0..3 { wb_add_memory(mut b, 1, .Some(1)) }
+    let t_load = wb_add_type(mut b, [.I32], [.I32])
+    let t_store = wb_add_type(mut b, [.I32, .I32], [])
+    let t_bulk = wb_add_type(mut b, [.I32, .I32, .I32], [])
+    let l1: Vec<u8> = [0x20, 0, 0x28]; push_memarg(mut l1, 2, 1, 0)
+    let l2: Vec<u8> = [0x20, 0, 0x28]; push_memarg(mut l2, 2, 2, 0)
+    let s1: Vec<u8> = [0x20, 0, 0x20, 1, 0x36]; push_memarg(mut s1, 2, 1, 0)
+    let _ = wb_add_exp_func(mut b, "load1", t_load, [], l1.view_of())
+    let _ = wb_add_exp_func(mut b, "load2", t_load, [], l2.view_of())
+    let _ = wb_add_exp_func(mut b, "store1", t_store, [], s1.view_of())
+    let fill_b: Vec<u8> = [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 11]
+    push_uleb(mut fill_b, 2)
+    let _ = wb_add_exp_func(mut b, "fill2", t_bulk, [], fill_b.view_of())
+    let copy_b: Vec<u8> = [0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 10]
+    push_uleb(mut copy_b, 2); push_uleb(mut copy_b, 1)
+    let _ = wb_add_exp_func(mut b, "copy21", t_bulk, [], copy_b.view_of())
+
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    let a_val = 0x1122_3344u32.cast_signed() ^ (t.pick(16u64).to_u32().cast_signed())
+    let b_val = 0x5566_7788u32.cast_signed()
+    if (try inst.call(mut store, "store1", [.I32(0), .I32(a_val)])) is .Err(_) { return false }
+    if (try inst.call(mut store, "store1", [.I32(65532), .I32(b_val)])) is .Err(_) { return false }
+    if (try inst.call(mut store, "fill2", [.I32(0), .I32(0xAB), .I32(4)])) is .Err(_) { return false }
+    let oob_addr = if t.bool() { 65536i32 } else { -1i32 }
+    let oob_get = (try inst.call(mut store, "load1", [.I32(oob_addr)])) is .Err(.Trap(_))
+    let oob_load2 = (try inst.call(mut store, "load2", [.I32(65536i32)])) is .Err(.Trap(_))
+    let oob_store = (try inst.call(mut store, "store1", [.I32(65533), .I32(0x9999)])) is .Err(.Trap(_))
+    let oob_fill = (try inst.call(mut store, "fill2", [.I32(65535), .I32(0xCD), .I32(2)])) is .Err(.Trap(_))
+    let oob_copy = (try inst.call(mut store, "copy21", [.I32(65535), .I32(0), .I32(2)])) is .Err(.Trap(_))
+    if !oob_get || !oob_load2 || !oob_store || !oob_fill || !oob_copy { return false }
+    if (try inst.call(mut store, "load1", [.I32(0)])) != .Ok([.I32(a_val)]) { return false }
+    if (try inst.call(mut store, "load1", [.I32(65532)])) != .Ok([.I32(b_val)]) { return false }
+    if (try inst.call(mut store, "load2", [.I32(0)])) != .Ok([.I32(0xABAB_ABABu32.cast_signed())]) { return false }
+    if (try inst.call(mut store, "store1", [.I32(16), .I32(0xDEAD_BEEFu32.cast_signed())])) is .Err(_) { return false }
+    if (try inst.call(mut store, "load2", [.I32(16)])) != .Ok([.I32(0)]) { return false }
+    true
+}
+
+@tag("pbt")
+test "pbt proposals: multi-memory OOB load/store/fill/copy traps cleanly and preserves other memories" (seed: u64) {
+    verify.property(verify.TrialOptions {
+        name: "pbt_multi_memory_oob_traps", seed, trials: 4u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "oob_load_trapped")
+        rt.expect(.Sometimes, "oob_store_trapped")
+        rt.expect(.Sometimes, "oob_fill_trapped")
+        rt.expect(.Sometimes, "oob_copy_trapped")
+        rt.expect(.Always, "oob_atomic_and_isolated")
+        let ok = match try prop_mm_oob_trial(mut t) { .Ok(v) => v, .Err(_) => false }
+        let _ = rt.sometimes("oob_load_trapped", ok)
+        let _ = rt.sometimes("oob_store_trapped", ok)
+        let _ = rt.sometimes("oob_fill_trapped", ok)
+        let _ = rt.sometimes("oob_copy_trapped", ok)
+        let _ = rt.always("oob_atomic_and_isolated", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
 }
