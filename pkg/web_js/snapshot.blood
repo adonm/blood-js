@@ -13,26 +13,31 @@ priv const BJSS_FLAG_STARTUP: u16 = 1u16
 priv const BJSS_KNOWN_FLAGS: u16 = 1u16
 priv const SEC_FLAG_REQUIRED: u16 = 1u16
 
-priv const SEC_VM_CORE: u16 = 1u16
-priv const SEC_HEAP_META: u16 = 2u16
-priv const SEC_ATOMS: u16 = 3u16
-priv const SEC_STRINGS: u16 = 4u16
-priv const SEC_SHAPES: u16 = 5u16
-priv const SEC_OBJECTS: u16 = 6u16
-priv const SEC_OBJ_SIDE: u16 = 7u16
-priv const SEC_FUNCTIONS: u16 = 8u16
-priv const SEC_ENVS: u16 = 9u16
-priv const SEC_SYMBOLS: u16 = 10u16
-priv const SEC_ARRAYS: u16 = 11u16
-priv const SEC_COLLECTIONS: u16 = 12u16
-priv const SEC_BUFFERS: u16 = 13u16
-priv const SEC_ASYNC_GEN: u16 = 14u16
-priv const SEC_REGEXPS: u16 = 15u16
-priv const SEC_EXTRA_ARENAS: u16 = 16u16
-priv const SEC_CHUNKS: u16 = 17u16
-priv const SEC_MODULES_REALMS: u16 = 18u16
-priv const SEC_TRACES_HOST: u16 = 19u16
-priv const SEC_MAX_KNOWN: u16 = 19u16
+@derive(Copy, Eq, Show)
+pub enum SectionTag {
+    VmCore, HeapMeta, Atoms, Strings, Shapes, Objects, ObjSide, Functions, Envs, Symbols,
+    Arrays, Collections, Buffers, AsyncGen, Regexps, ExtraArenas, Chunks, ModulesRealms, TracesHost,
+}
+
+pub fn SectionTag.id(t: SectionTag) -> u16 {
+    match t {
+        .VmCore => 1u16, .HeapMeta => 2u16, .Atoms => 3u16, .Strings => 4u16, .Shapes => 5u16,
+        .Objects => 6u16, .ObjSide => 7u16, .Functions => 8u16, .Envs => 9u16, .Symbols => 10u16,
+        .Arrays => 11u16, .Collections => 12u16, .Buffers => 13u16, .AsyncGen => 14u16,
+        .Regexps => 15u16, .ExtraArenas => 16u16, .Chunks => 17u16, .ModulesRealms => 18u16,
+        .TracesHost => 19u16,
+    }
+}
+
+pub fn section_tag_from_id(id: u16) -> Option<SectionTag> {
+    match id {
+        1u16 => .Some(.VmCore), 2u16 => .Some(.HeapMeta), 3u16 => .Some(.Atoms), 4u16 => .Some(.Strings),
+        5u16 => .Some(.Shapes), 6u16 => .Some(.Objects), 7u16 => .Some(.ObjSide), 8u16 => .Some(.Functions),
+        9u16 => .Some(.Envs), 10u16 => .Some(.Symbols), 11u16 => .Some(.Arrays), 12u16 => .Some(.Collections),
+        13u16 => .Some(.Buffers), 14u16 => .Some(.AsyncGen), 15u16 => .Some(.Regexps), 16u16 => .Some(.ExtraArenas),
+        17u16 => .Some(.Chunks), 18u16 => .Some(.ModulesRealms), 19u16 => .Some(.TracesHost), _ => .None,
+    }
+}
 
 priv const MAX_SNAPSHOT_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 priv const MAX_SECTIONS: u64 = 64u64
@@ -1537,12 +1542,18 @@ priv fn read_one_chunk(b: [u8], mut r: SnapReader, mut h: Heap) -> Chunk fails {
         script_lex_names: move script_lex_names, script_var_names: move script_var_names, script_fn_names: move script_fn_names
         script_annex_b_fns: move script_annex_b_fns, priv_scopes: move priv_scopes, lazy_desc: move lazy_desc
     }
-    ch.finalize_ics(mut h); ch
+    ch.finalize_ics(mut h)
+    if ch.verify_error() is .Some(msg) { fail .InvalidData("malformed chunk: $msg") }
+    ch
 }
 
 priv fn read_sec_chunks(b: [u8], mut r: SnapReader, mut h: Heap) -> Vec<Chunk> fails { SnapshotError } {
     let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 20u64)?; let out: Vec<Chunk> = Vec.with_capacity(n)
-    for _ in 0u64..n { out.push(read_one_chunk(b, mut r, mut h)?) }; r.eof("chunks")?; out
+    for _ in 0u64..n { out.push(read_one_chunk(b, mut r, mut h)?) }; r.eof("chunks")?
+    for i in 0u64..out.len() {
+        if out[i].verify_with_chunk_count(n) is .Some(msg) { fail .InvalidData("malformed chunk $i: $msg") }
+    }
+    out
 }
 
 // Section 18: ES Modules & Isolated Realms
@@ -1891,7 +1902,10 @@ priv fn validate_re_extra_handles(h: Heap) fails { SnapshotError } {
 
 priv fn validate_chunks_modules_traces_handles(vm: Vm) fails { SnapshotError } {
     let h = vm.heap; let olen = h.objects.len(); let elen = h.envs.len(); let flen = h.functions.len()
-    for ch in vm.chunks { if ch.op_locs.len() != ch.ops.len() { fail .InvalidData("chunk op_locs length mismatch") }; for cv in ch.consts { validate_val(cv, h)? } }
+    for ch in vm.chunks {
+        if ch.verify_with_chunk_count(vm.chunks.len()) is .Some(msg) { fail .InvalidData("chunk verification failed: $msg") }
+        for cv in ch.consts { validate_val(cv, h)? }
+    }
     for oid in vm.modules.values_view() { check_handle(oid.raw, olen, "modules.oid")? }
     for rec in vm.module_records {
         if rec.has_env { check_handle(rec.mod_env.raw, elen, "mod.mod_env")? }
@@ -1948,7 +1962,7 @@ priv fn rebuild_heap_free_lists(mut h: Heap) {
 }
 
 // Container Framing, Assembly & Public API
-priv struct PendingSection { tag: u16, flags: u16, data: Vec<u8> }
+priv struct PendingSection { tag: SectionTag, flags: u16, data: Vec<u8> }
 @derive(Copy) priv struct SecSpan { present: bool = false, offset: u64 = 0u64, len: u64 = 0u64 }
 
 priv fn check_vm_quiescent(vm: Vm) fails { SnapshotError } {
@@ -1961,29 +1975,29 @@ priv fn check_vm_quiescent(vm: Vm) fails { SnapshotError } {
     if !vm.gc_active_roots.is_empty() { fail .NonQuiescentVm("active GC roots present") }
 }
 
-priv fn push_section(mut secs: Vec<PendingSection>, tag: u16, move w: SnapWriter) { secs.push(PendingSection { tag, flags: SEC_FLAG_REQUIRED, data: w.buf.into_vec() }) }
+priv fn push_section(mut secs: Vec<PendingSection>, tag: SectionTag, move w: SnapWriter) { secs.push(PendingSection { tag, flags: SEC_FLAG_REQUIRED, data: w.buf.into_vec() }) }
 
 priv fn collect_vm_sections(vm: Vm) -> Vec<PendingSection> {
     let secs: Vec<PendingSection> = Vec.with_capacity(19u64); let h = vm.heap
-    let w1 = SnapWriter.with_capacity(512u64); write_sec_vm_core(mut w1, vm); push_section(mut secs, SEC_VM_CORE, move w1)
-    let w2 = SnapWriter.with_capacity(256u64); write_sec_heap_meta(mut w2, h); push_section(mut secs, SEC_HEAP_META, move w2)
-    let w3 = SnapWriter.with_capacity(h.atom_to_str.len() * 14u64 + 16u64); write_sec_atoms(mut w3, h); push_section(mut secs, SEC_ATOMS, move w3)
-    let w4 = SnapWriter.with_capacity(h.strings.len() * 16u64 + 16u64); write_sec_strings(mut w4, h); push_section(mut secs, SEC_STRINGS, move w4)
-    let w5 = SnapWriter.with_capacity(h.shapes.len() * 32u64 + 16u64); write_sec_shapes(mut w5, h); push_section(mut secs, SEC_SHAPES, move w5)
-    let w6 = SnapWriter.with_capacity(h.objects.len() * 48u64 + 16u64); write_sec_objects(mut w6, h); push_section(mut secs, SEC_OBJECTS, move w6)
-    if has_obj_side_data(h) { let w = SnapWriter.with_capacity(16384u64); write_sec_obj_side(mut w, h); push_section(mut secs, SEC_OBJ_SIDE, move w) }
-    let w8 = SnapWriter.with_capacity(h.functions.len() * 24u64 + 16u64); write_sec_functions(mut w8, h); push_section(mut secs, SEC_FUNCTIONS, move w8)
-    let w9 = SnapWriter.with_capacity(h.envs.len() * 64u64 + 1024u64); write_sec_envs(mut w9, h); push_section(mut secs, SEC_ENVS, move w9)
-    let w10 = SnapWriter.with_capacity(h.symbols.len() * 24u64 + 16u64); write_sec_symbols(mut w10, h); push_section(mut secs, SEC_SYMBOLS, move w10)
-    if !h.arrays.is_empty() { let w = SnapWriter.with_capacity(h.arrays.len() * 32u64 + 16u64); write_sec_arrays(mut w, h); push_section(mut secs, SEC_ARRAYS, move w) }
-    if has_collections_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_collections(mut w, h); push_section(mut secs, SEC_COLLECTIONS, move w) }
-    if has_buffers_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_buffers(mut w, h); push_section(mut secs, SEC_BUFFERS, move w) }
-    if has_async_gen_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_async_gen(mut w, vm); push_section(mut secs, SEC_ASYNC_GEN, move w) }
-    if !h.regexps.is_empty() { let w = SnapWriter.with_capacity(256u64); write_sec_regexps(mut w, h); push_section(mut secs, SEC_REGEXPS, move w) }
-    if has_extra_arenas_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_extra_arenas(mut w, h); push_section(mut secs, SEC_EXTRA_ARENAS, move w) }
-    if !vm.chunks.is_empty() { let w = SnapWriter.with_capacity(vm.chunks.len() * 256u64 + 16u64); write_sec_chunks(mut w, vm.chunks); push_section(mut secs, SEC_CHUNKS, move w) }
-    if has_modules_realms_data(vm) { let w = SnapWriter.with_capacity(512u64); write_sec_modules_realms(mut w, vm); push_section(mut secs, SEC_MODULES_REALMS, move w) }
-    if has_traces_host_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_traces_host(mut w, vm); push_section(mut secs, SEC_TRACES_HOST, move w) }
+    let w1 = SnapWriter.with_capacity(512u64); write_sec_vm_core(mut w1, vm); push_section(mut secs, .VmCore, move w1)
+    let w2 = SnapWriter.with_capacity(256u64); write_sec_heap_meta(mut w2, h); push_section(mut secs, .HeapMeta, move w2)
+    let w3 = SnapWriter.with_capacity(h.atom_to_str.len() * 14u64 + 16u64); write_sec_atoms(mut w3, h); push_section(mut secs, .Atoms, move w3)
+    let w4 = SnapWriter.with_capacity(h.strings.len() * 16u64 + 16u64); write_sec_strings(mut w4, h); push_section(mut secs, .Strings, move w4)
+    let w5 = SnapWriter.with_capacity(h.shapes.len() * 32u64 + 16u64); write_sec_shapes(mut w5, h); push_section(mut secs, .Shapes, move w5)
+    let w6 = SnapWriter.with_capacity(h.objects.len() * 48u64 + 16u64); write_sec_objects(mut w6, h); push_section(mut secs, .Objects, move w6)
+    if has_obj_side_data(h) { let w = SnapWriter.with_capacity(16384u64); write_sec_obj_side(mut w, h); push_section(mut secs, .ObjSide, move w) }
+    let w8 = SnapWriter.with_capacity(h.functions.len() * 24u64 + 16u64); write_sec_functions(mut w8, h); push_section(mut secs, .Functions, move w8)
+    let w9 = SnapWriter.with_capacity(h.envs.len() * 64u64 + 1024u64); write_sec_envs(mut w9, h); push_section(mut secs, .Envs, move w9)
+    let w10 = SnapWriter.with_capacity(h.symbols.len() * 24u64 + 16u64); write_sec_symbols(mut w10, h); push_section(mut secs, .Symbols, move w10)
+    if !h.arrays.is_empty() { let w = SnapWriter.with_capacity(h.arrays.len() * 32u64 + 16u64); write_sec_arrays(mut w, h); push_section(mut secs, .Arrays, move w) }
+    if has_collections_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_collections(mut w, h); push_section(mut secs, .Collections, move w) }
+    if has_buffers_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_buffers(mut w, h); push_section(mut secs, .Buffers, move w) }
+    if has_async_gen_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_async_gen(mut w, vm); push_section(mut secs, .AsyncGen, move w) }
+    if !h.regexps.is_empty() { let w = SnapWriter.with_capacity(256u64); write_sec_regexps(mut w, h); push_section(mut secs, .Regexps, move w) }
+    if has_extra_arenas_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_extra_arenas(mut w, h); push_section(mut secs, .ExtraArenas, move w) }
+    if !vm.chunks.is_empty() { let w = SnapWriter.with_capacity(vm.chunks.len() * 256u64 + 16u64); write_sec_chunks(mut w, vm.chunks); push_section(mut secs, .Chunks, move w) }
+    if has_modules_realms_data(vm) { let w = SnapWriter.with_capacity(512u64); write_sec_modules_realms(mut w, vm); push_section(mut secs, .ModulesRealms, move w) }
+    if has_traces_host_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_traces_host(mut w, vm); push_section(mut secs, .TracesHost, move w) }
     secs
 }
 
@@ -1996,7 +2010,7 @@ priv fn pack_bjss_container(secs: [PendingSection], header_flags: u16) -> Vec<u8
     out.push_bytes([BJSS_MAGIC_0, BJSS_MAGIC_1, BJSS_MAGIC_2, BJSS_MAGIC_3])
     out.push_u16_le(BJSS_VERSION); out.push_u16_le(header_flags); out.push_u32_le(secs.len.to_u32()); out.push_u32_le(payload_len.to_u32()); out.push_u32_le(0u32)
     let cur_off = BJSS_HEADER_LEN + table_bytes
-    for s in secs { out.push_u16_le(s.tag); out.push_u16_le(s.flags); out.push_u32_le(cur_off.to_u32()); out.push_u32_le(s.data.len().to_u32()); cur_off += s.data.len() }
+    for s in secs { out.push_u16_le(s.tag.id()); out.push_u16_le(s.flags); out.push_u32_le(cur_off.to_u32()); out.push_u32_le(s.data.len().to_u32()); cur_off += s.data.len() }
     for s in secs { out.push_bytes(s.data) }
     out.put_u32_le(16u64, bjss_compute_crc32c(out.view_of(), total_len)); out.into_vec()
 }
@@ -2019,24 +2033,32 @@ priv fn parse_bjss_directory(bytes: [u8]) -> [SecSpan; 20] fails { SnapshotError
     let table_len = sec_count * BJSS_SEC_ENTRY_LEN
     if table_len > payload_len { fail .Truncated { offset: BJSS_HEADER_LEN, needed: table_len, total } }
     let table_end = BJSS_HEADER_LEN + table_len; let dir: [SecSpan; 20] = [SecSpan {}; 20]
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(sec_count)
     let r = SnapReader { pos: BJSS_HEADER_LEN, end: table_end }
     for _ in 0u64..sec_count {
-        let tag = r.u16(bytes)?; let sflags = r.u16(bytes)?; let off = r.u32(bytes)?.to_u64(); let slen = r.u32(bytes)?.to_u64()
+        let raw_tag = r.u16(bytes)?; let sflags = r.u16(bytes)?; let off = r.u32(bytes)?.to_u64(); let slen = r.u32(bytes)?.to_u64()
         if off < table_end || off > total || slen > total - off { fail .Truncated { offset: off, needed: slen, total } }
-        if tag == 0u16 || tag > SEC_MAX_KNOWN { if (sflags & SEC_FLAG_REQUIRED) != 0u16 { fail .UnsupportedSection(tag) }; continue }
-        let ti = tag.to_u64(); if dir[ti].present { fail .InvalidData("duplicate section tag in snapshot") }
+        let end = off + slen
+        if slen > 0u64 { for sp in spans { if off < sp.1 && sp.0 < end { fail .InvalidData("overlapping section spans in snapshot") } } }
+        spans.push((off, end))
+        let .Some(tag) = section_tag_from_id(raw_tag) else {
+            if (sflags & SEC_FLAG_REQUIRED) != 0u16 { fail .UnsupportedSection(raw_tag) }
+            continue
+        }
+        if (sflags & ~SEC_FLAG_REQUIRED) != 0u16 { fail .InvalidData("unsupported section flags") }
+        let ti = tag.id().to_u64(); if dir[ti].present { fail .InvalidData("duplicate section tag in snapshot") }
         dir[ti] = SecSpan { present: true, offset: off, len: slen }
     }
     dir
 }
 
-priv fn sec_reader(dir: [SecSpan], tag: u16) -> SnapReader fails { SnapshotError } {
-    let sp = dir[tag.to_u64()]; if !sp.present { fail .InvalidData("missing required snapshot section $tag") }
+priv fn sec_reader(dir: [SecSpan], tag: SectionTag) -> SnapReader fails { SnapshotError } {
+    let sp = dir[tag.id().to_u64()]; if !sp.present { fail .InvalidData("missing required snapshot section ${tag.id()}") }
     SnapReader { pos: sp.offset, end: sp.offset + sp.len }
 }
 
-priv fn sec_opt_reader(dir: [SecSpan], tag: u16) -> Option<SnapReader> {
-    let sp = dir[tag.to_u64()]; if sp.present { .Some(SnapReader { pos: sp.offset, end: sp.offset + sp.len }) } else { .None }
+priv fn sec_opt_reader(dir: [SecSpan], tag: SectionTag) -> Option<SnapReader> {
+    let sp = dir[tag.id().to_u64()]; if sp.present { .Some(SnapReader { pos: sp.offset, end: sp.offset + sp.len }) } else { .None }
 }
 
 priv fn assemble_vm_from_parts(move core: VmCoreSnap, move heap: Heap, move chunks: Vec<Chunk>, move async_frames: Vec<AsyncFrame>, move mr: ModulesRealmsSnap, move th: TracesHostSnap) -> Vm {
@@ -2088,26 +2110,26 @@ pub fn Vm.to_snapshot(vm: Vm) -> Vec<u8> fails { SnapshotError } { encode_vm_sna
 pub fn Vm.from_snapshot(bytes: [u8]) -> Vm fails { SnapshotError } {
     let dir = parse_bjss_directory(bytes)?; let key = default_heap_sip_key()
     let heap = Heap { hash_key: key, str_index: std.SecureMap.with_key(key), str_to_atom: std.SecureMap.with_key(key), sym_registry: std.SecureMap.with_key(key) }
-    let r = sec_reader(dir, SEC_VM_CORE)?; let core = read_sec_vm_core(bytes, mut r)?
-    r = sec_reader(dir, SEC_HEAP_META)?; read_sec_heap_meta(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_ATOMS)?; read_sec_atoms(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_STRINGS)?; read_sec_strings(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_SHAPES)?; read_sec_shapes(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_OBJECTS)?; read_sec_objects(bytes, mut r, mut heap)?
-    if sec_opt_reader(dir, SEC_OBJ_SIDE) is .Some(ro) { r = ro; read_sec_obj_side(bytes, mut r, mut heap)? }
-    r = sec_reader(dir, SEC_FUNCTIONS)?; read_sec_functions(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_ENVS)?; read_sec_envs(bytes, mut r, mut heap)?
-    r = sec_reader(dir, SEC_SYMBOLS)?; read_sec_symbols(bytes, mut r, mut heap)?
-    if sec_opt_reader(dir, SEC_ARRAYS) is .Some(ro) { r = ro; read_sec_arrays(bytes, mut r, mut heap)? }
-    if sec_opt_reader(dir, SEC_COLLECTIONS) is .Some(ro) { r = ro; read_sec_collections(bytes, mut r, mut heap)? }
-    if sec_opt_reader(dir, SEC_BUFFERS) is .Some(ro) { r = ro; read_sec_buffers(bytes, mut r, mut heap)? }
+    let r = sec_reader(dir, .VmCore)?; let core = read_sec_vm_core(bytes, mut r)?
+    r = sec_reader(dir, .HeapMeta)?; read_sec_heap_meta(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Atoms)?; read_sec_atoms(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Strings)?; read_sec_strings(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Shapes)?; read_sec_shapes(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Objects)?; read_sec_objects(bytes, mut r, mut heap)?
+    if sec_opt_reader(dir, .ObjSide) is .Some(ro) { r = ro; read_sec_obj_side(bytes, mut r, mut heap)? }
+    r = sec_reader(dir, .Functions)?; read_sec_functions(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Envs)?; read_sec_envs(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Symbols)?; read_sec_symbols(bytes, mut r, mut heap)?
+    if sec_opt_reader(dir, .Arrays) is .Some(ro) { r = ro; read_sec_arrays(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .Collections) is .Some(ro) { r = ro; read_sec_collections(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .Buffers) is .Some(ro) { r = ro; read_sec_buffers(bytes, mut r, mut heap)? }
     let async_frames: Vec<AsyncFrame> = []
-    if sec_opt_reader(dir, SEC_ASYNC_GEN) is .Some(ro) { r = ro; read_sec_async_gen(bytes, mut r, mut heap, mut async_frames)? }
-    if sec_opt_reader(dir, SEC_REGEXPS) is .Some(ro) { r = ro; read_sec_regexps(bytes, mut r, mut heap)? }
-    if sec_opt_reader(dir, SEC_EXTRA_ARENAS) is .Some(ro) { r = ro; read_sec_extra_arenas(bytes, mut r, mut heap)? }
-    let chunks: Vec<Chunk> = if sec_opt_reader(dir, SEC_CHUNKS) is .Some(ro) { r = ro; read_sec_chunks(bytes, mut r, mut heap)? } else { [] }
-    let mr = if sec_opt_reader(dir, SEC_MODULES_REALMS) is .Some(ro) { r = ro; read_sec_modules_realms(bytes, mut r, heap.objects.len())? } else { ModulesRealmsSnap {} }
-    let th = if sec_opt_reader(dir, SEC_TRACES_HOST) is .Some(ro) { r = ro; read_sec_traces_host(bytes, mut r)? } else { TracesHostSnap {} }
+    if sec_opt_reader(dir, .AsyncGen) is .Some(ro) { r = ro; read_sec_async_gen(bytes, mut r, mut heap, mut async_frames)? }
+    if sec_opt_reader(dir, .Regexps) is .Some(ro) { r = ro; read_sec_regexps(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .ExtraArenas) is .Some(ro) { r = ro; read_sec_extra_arenas(bytes, mut r, mut heap)? }
+    let chunks: Vec<Chunk> = if sec_opt_reader(dir, .Chunks) is .Some(ro) { r = ro; read_sec_chunks(bytes, mut r, mut heap)? } else { [] }
+    let mr = if sec_opt_reader(dir, .ModulesRealms) is .Some(ro) { r = ro; read_sec_modules_realms(bytes, mut r, heap.objects.len())? } else { ModulesRealmsSnap {} }
+    let th = if sec_opt_reader(dir, .TracesHost) is .Some(ro) { r = ro; read_sec_traces_host(bytes, mut r)? } else { TracesHostSnap {} }
     rebuild_heap_free_lists(mut heap)
     let vm = assemble_vm_from_parts(move core, move heap, move chunks, move async_frames, move mr, move th)
     validate_vm_and_heap_meta(vm)?; validate_objects_and_side_handles(vm.heap)?; validate_fns_envs_arrs_handles(vm)?

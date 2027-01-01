@@ -181,6 +181,73 @@ pub fn Chunk.finalize_ics(mut c: Chunk, mut heap: Heap) {
     c.ic_slots = move slots; c.ics = move table; c.name_atoms = move atoms
 }
 
+/// Validate that every bytecode operand, local slot, jump target, and parallel table is in bounds.
+pub fn Chunk.verify_error(c: Chunk) -> Option<str> {
+    let nops = c.ops.len()
+    if c.op_locs.len() != nops { return .Some("chunk op_locs length mismatch") }
+    if !c.ic_slots.is_empty() && c.ic_slots.len() != nops { return .Some("chunk ic_slots length mismatch") }
+    if !c.name_atoms.is_empty() && c.name_atoms.len() != c.names.len() { return .Some("chunk name_atoms length mismatch") }
+    if c.num_params.to_u64() > c.num_locals.to_u64() { return .Some("chunk num_params exceeds num_locals") }
+    if c.this_slot is .Some(ts) && ts.to_u64() >= c.num_locals.to_u64() { return .Some("chunk this_slot out of bounds") }
+    let nconsts = c.consts.len()
+    let nnames = c.names.len()
+    let nlocals = c.num_locals.to_u64()
+    for i in 0u64..nops {
+        let r = chunk_op_verify_error(c.ops[i], nconsts, nnames, nlocals, nops)
+        if r is .Some(msg) { return .Some("op $i: $msg") }
+    }
+    .None
+}
+
+pub fn Chunk.verify(c: Chunk) -> bool { c.verify_error().is_none() }
+
+/// Validate chunk operands plus chunk-id references (MakeClosure/field-init/static-field chunks).
+pub fn Chunk.verify_with_chunk_count(c: Chunk, chunk_count: u64) -> Option<str> {
+    if c.verify_error() is .Some(msg) { return .Some(msg) }
+    for i in 0u64..c.ops.len() {
+        match c.ops[i] {
+            .MakeClosure(cid) | .SetFieldInitChunk(cid) | .RunStaticFields(cid) => {
+                if cid.to_u64() >= chunk_count { return .Some("op $i: chunk index out of bounds") }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn chunk_op_verify_error(op: Op, nconsts: u64, nnames: u64, nlocals: u64, nops: u64) -> Option<str> {
+    match op {
+        .Const(ci) => if ci.to_u64() >= nconsts { .Some("const index out of bounds") } else { .None },
+        .DefineLet(ni) | .DefineConst(ni) | .DefineLetUninit(ni) | .DefineVar(ni) | .DefineVarIfAbsent(ni)
+        | .AnnexBHoistFn(ni) | .AnnexBUpdateFn(ni) | .LoadVar(ni) | .LoadCallIdent(ni) | .TypeOfVar(ni)
+        | .StoreVar(ni) | .StoreVarPop(ni) | .StoreVarResult(ni) | .DeleteProp(ni) | .DeleteVar(ni)
+        | .SetPropInit(ni) | .DefineGetterInit(ni) | .DefineSetterInit(ni) | .ResolveWithRef(ni)
+        | .GetWithRef(ni) | .PutWithRef(ni) | .PostUpdateWithRef(ni, _) | .GetProp(ni) | .SetProp(ni)
+        | .SetPropPop(ni) | .PostIncProp(ni) | .PostDecProp(ni) | .UpdateVar(ni, _, _) | .UpdateVarDiscard(ni, _)
+        | .ApplyClassDecorator(ni) | .LoadModule(ni) | .ExportBinding(ni)
+        | .DefineClassMethod(ni, _) | .DefineClassGetter(ni, _) | .DefineClassSetter(ni, _)
+        | .CallMethod(ni, _) | .CallMethodSpread(ni) | .TailCallMethod(ni, _) | .TailCallMethodSpread(ni)
+        | .SuperGetProp(ni) | .SuperSetProp(ni) | .SuperCallMethod(ni, _) | .SuperCallMethodSpread(ni) =>
+            if ni.to_u64() >= nnames { .Some("name index out of bounds") } else { .None },
+        .MakeRegExp(pni, fni) => if pni.to_u64() >= nnames || fni.to_u64() >= nnames { .Some("regexp name index out of bounds") } else { .None },
+        .LoadLocal(s) | .LoadLocalFast(s) | .StoreLocal(s, _) | .StoreLocalPop(s, _)
+        | .InitLocal(s) | .InitLocalUninit(s) | .UpdateLocal(s, _, _) | .UpdateLocalDiscard(s, _) =>
+            if s.to_u64() >= nlocals { .Some("local slot out of bounds") } else { .None },
+        .AddAssignLocal(a, b, _) => if a.to_u64() >= nlocals || b.to_u64() >= nlocals { .Some("local slot out of bounds") } else { .None },
+        .Jump(t) | .JumpIfFalse(t) | .LtJumpIfFalse(t) | .LeJumpIfFalse(t) | .GtJumpIfFalse(t)
+        | .GeJumpIfFalse(t) | .StrictEqJumpIfFalse(t) | .JumpIfTrue(t) | .JumpIfFalseKeep(t)
+        | .JumpIfTrueKeep(t) | .JumpIfNullish(t) | .JumpIfNullishPop2(t) | .JumpIfNotNullishKeep(t)
+        | .IterNextOrJump(t) | .AsyncIterCheckDone(t) | .AsyncIterClosePrep(t) | .JumpIfGenReturnSentinel(t)
+        | .YieldStarNext(t) | .YieldStarThrow(t) | .YieldStarCheckDone(t) | .YieldStarCheckAbrupt(t)
+        | .YieldStarThrowPrep(t) | .YieldStarReturnPrep(t) | .PushTry(t) | .PushFinally(t)
+        | .DisposeScopeAsync(t, _) =>
+            if t.to_u64() >= nops { .Some("jump target out of bounds") } else { .None },
+        .DynamicImport(flags) => if flags > 7u8 { .Some("invalid dynamic import flags") } else { .None },
+        .MakeClosure(_) | .SetFieldInitChunk(_) | .RunStaticFields(_) => .None,
+        _ => .None,
+    }
+}
+
 pub fn Chunk.add_const(mut c: Chunk, val: Value) -> u32 {
     for i in 0..c.consts.len() {
         if c.consts[i] == val {
