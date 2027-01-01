@@ -52,7 +52,7 @@ priv enum BtNode {
     Repeat { child: u32, min: u32, max: u32, greedy: bool, sub_cap_lo: u32, sub_cap_hi: u32 },
     Lookahead { child: u32, positive: bool }, Lookbehind { child: u32, positive: bool },
 }
-priv struct BtProgram { nodes: Vec<BtNode> = [], root: u32 = 0, num_caps: u32 = 0, cap_names: Vec<str> = [""], distinct_names: Vec<str> = [] }
+pub struct BtProgram { nodes: Vec<BtNode> = [], root: u32 = 0, num_caps: u32 = 0, cap_names: Vec<str> = [""], distinct_names: Vec<str> = [] }
 priv struct BtParser { pat: str, pos: u64 = 0, opts: RegExpFlags, prog: BtProgram = BtProgram {}, total_caps: u32 = 0, has_named_groups: bool = false }
 priv fn bt_scan_pattern_groups(pat: str) -> (u32, bool) {
     let n = pat.len(); let i: u64 = 0; let in_class = false; let caps: u32 = 0; let has_named = false
@@ -525,12 +525,19 @@ priv fn bt_run(prog: BtProgram, opts: RegExpFlags, cps: Vec<u32>, pos: u64, move
     }
     .Some((cur_pos, move caps))
 }
-priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
+priv fn bt_build_program(pattern: str, opts: RegExpFlags) -> BtProgram fails { Error } {
     let bt_pat = if pattern.contains("\\p{") || pattern.contains("\\P{") {
         translate_js_regexp_pattern(pattern, opts.dot_all, opts.unicode, opts.unicode_sets, opts.ignore_case)
     } else { pattern.clone() }
-    let parsed = try bt_parse_pattern(bt_pat, opts)
-    let .Ok(prog) = move parsed else { return .None }
+    bt_parse_pattern(bt_pat, opts)?
+}
+
+pub fn bt_match_at_fresh(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
+    let prog = match try bt_build_program(pattern, opts) { .Ok(p) => p, .Err(_) => return .None }
+    bt_match_at(prog, opts, input, start_byte, sticky, real_pua)
+}
+
+priv fn bt_match_at(prog: BtProgram, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
     let cps: Vec<u32> = []; let byte_offs: Vec<u64> = []; let bi: u64 = 0; let start_cp: u64 = 0; let found_start = false
     while bi < input.len() {
         if !found_start && bi >= start_byte { start_cp = cps.len(); found_start = true }
@@ -556,4 +563,37 @@ priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64
         }
     }
     .None
+}
+
+priv fn bt_match_digest(m: Option<JsRegExpMatch>) -> str {
+    match m {
+        .None => "none",
+        .Some(mm) => {
+            let out = "m"
+            for sp in mm.spans {
+                match sp { .Some((lo, hi)) => { out.push(":${lo}-${hi}") }, .None => out.push(":-") }
+            }
+            out.push("|")
+            for nm in mm.group_names { out.push("$nm,") }
+            out.push("/")
+            for nm in mm.distinct_names { out.push("$nm,") }
+            out
+        }
+    }
+}
+
+/// Fresh-parse match digest for differential tests against the cached program path.
+pub fn bt_match_digest_fresh(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> str {
+    bt_match_digest(bt_match_at_fresh(pattern, opts, input, start_byte, sticky, real_pua))
+}
+
+/// Cached-program match digest using the program stored on the heap RegExp record.
+pub fn bt_match_digest_cached(heap: Heap, rid: RegExpId, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> str {
+    let i = rid.raw.to_u64()
+    if i >= heap.regexps.len() || !heap.regexps[i].alive { return "missing" }
+    let re = heap.regexps[i]
+    match re.bt_prog {
+        .Some(prog) => bt_match_digest(bt_match_at(prog, re.options, input, start_byte, sticky, real_pua)),
+        .None => bt_match_digest(bt_match_at_fresh(re.pattern, re.options, input, start_byte, sticky, real_pua)),
+    }
 }

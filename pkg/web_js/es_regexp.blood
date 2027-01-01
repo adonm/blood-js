@@ -28,9 +28,12 @@ priv fn parse_js_regexp_flags(mut vm: Vm, flags: str) -> (RegExpFlags, str) fail
     let opts = RegExpFlags { global, ignore_case, multiline, dot_all, sticky: seen_y, unicode: seen_u, has_indices, unicode_sets: seen_v }
     (opts, format_canon_regexp_flags(opts))
 }
-priv fn cache_and_alloc_bt_or_fast_regexp(mut vm: Vm, pattern: str, opts: RegExpFlags, canon_flags: str, use_bt: bool, fast_kind: u8, move cache_key: str) -> RegExpId {
-    vm.heap.re_cache_put(move cache_key, CachedRegExpPlan { canon_flags: canon_flags.clone(), options: opts, matcher_idx: .None, ascii_fast: .None, use_bt, fast_kind })
-    vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, use_bt, fast_kind)
+priv fn cache_and_alloc_bt_or_fast_regexp(mut vm: Vm, pattern: str, opts: RegExpFlags, canon_flags: str, use_bt: bool, fast_kind: u8, move bt_prog: Option<BtProgram>, move cache_key: str) -> RegExpId {
+    let plan_prog: Option<BtProgram> = if bt_prog is .Some(_) { bt_prog.clone() } else { .None }
+    let rid = vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, use_bt, fast_kind)
+    if bt_prog is .Some(prog) { vm.heap.set_regexp_bt_prog(rid, prog) }
+    vm.heap.re_cache_put(move cache_key, CachedRegExpPlan { canon_flags: canon_flags.clone(), options: opts, matcher_idx: .None, ascii_fast: .None, use_bt, fast_kind, bt_prog: move plan_prog })
+    rid
 }
 priv fn pattern_needs_legacy_ic_bt(pattern: str, opts: RegExpFlags) -> bool {
     if !opts.ignore_case || opts.unicode || opts.unicode_sets { return false }
@@ -46,22 +49,27 @@ pub fn compile_js_regexp_full(mut vm: Vm, pattern: str, flags: str) -> RegExpId 
     let (opts, canon_flags) = parse_js_regexp_flags(mut vm, flags)?
     let cache_key = "$pattern\0$canon_flags"
     if vm.heap.re_cache_get(cache_key) is .Some(plan) {
-        return vm.heap.alloc_regexp_pooled(pattern, plan.canon_flags, plan.options, plan.matcher_idx, move plan.ascii_fast, plan.use_bt, plan.fast_kind)
+        let plan_prog: Option<BtProgram> = if plan.bt_prog is .Some(_) { plan.bt_prog.clone() } else { .None }
+        let rid = vm.heap.alloc_regexp_pooled(pattern, plan.canon_flags, plan.options, plan.matcher_idx, move plan.ascii_fast, plan.use_bt, plan.fast_kind)
+        if plan_prog is .Some(prog) { vm.heap.set_regexp_bt_prog(rid, prog) }
+        return rid
     }
     let fk = detect_fast_regexp_kind(pattern, opts)
-    if fk != 0u8 { return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, false, fk, move cache_key) }
+    if fk != 0u8 { return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, false, fk, .None, move cache_key) }
     if (try validate_js_regexp(pattern, flags)) is .Err(err) {
         let msg = match err { .Syntax(m) => m, _ => "Invalid regular expression" }
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg))
     }
     if regexp_needs_bt(pattern, opts.unicode || opts.unicode_sets) || pattern_needs_legacy_ic_bt(pattern, opts) {
-        if (try bt_parse_pattern(pattern, opts)) is .Ok(_) {
-            return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, move cache_key)
+        match try bt_build_program(pattern, opts) {
+            .Ok(prog) => return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, .Some(prog), move cache_key),
+            .Err(_) => (),
         }
     }
     let .Some(matcher) = compile_translated_re_matcher(pattern, opts) else {
-        if (try bt_parse_pattern(pattern, opts)) is .Ok(_) {
-            return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, move cache_key)
+        match try bt_build_program(pattern, opts) {
+            .Ok(prog) => return cache_and_alloc_bt_or_fast_regexp(mut vm, pattern, opts, canon_flags, true, 0u8, .Some(prog), move cache_key),
+            .Err(_) => (),
         }
         fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression `/$pattern/$canon_flags`"))
     }
@@ -702,7 +710,12 @@ priv fn regexp_match_at(heap: Heap, re: RegExp, input: str, start_byte: u64, sti
         let .Some(spans) = exec_ascii_fast_re_spans(af, input, start_byte, sticky) else { return .None }
         return .Some(JsRegExpMatch { spans: move spans, group_names: [], distinct_names: [] })
     }
-    if re.use_bt { return bt_match_at(re.pattern, re.options, input, start_byte, sticky, real_pua) }
+    if re.use_bt {
+        match re.bt_prog {
+            .Some(prog) => return bt_match_at(prog, re.options, input, start_byte, sticky, real_pua),
+            .None => return bt_match_at_fresh(re.pattern, re.options, input, start_byte, sticky, real_pua),
+        }
+    }
     let found: Option<regex.Captures> = match re.matcher_idx {
         .Some(midx) => match heap.re_matchers[midx.to_u64()] { .Some(m) => m.captures_at(input, start_byte), .None => .None },
         .None => .None,

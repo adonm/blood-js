@@ -518,7 +518,8 @@ priv fn string_find_index_from(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool
     chars_find_from(hay, nchars, from)
 }
 
-priv fn str_method_char_at_or_code(mut vm: Vm, sidx: u64, is_ascii: bool, args: Vec<Value>, want_code: bool) -> Value needs { HostBridge } fails { ExecError } {
+priv fn str_method_char_at_or_code(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>, want_code: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let sidx = sid.raw.to_u64()
     let raw = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }
     let idx_f = if std.f64.is_nan(raw) || raw == 0.0 { 0.0 } else { std.f64.trunc(raw) }
     if idx_f < 0.0 || !std.f64.is_finite(idx_f) {
@@ -529,7 +530,7 @@ priv fn str_method_char_at_or_code(mut vm: Vm, sidx: u64, is_ascii: bool, args: 
         let b = vm.heap.strings[sidx].byte(idx_f.to_u64())
         return if want_code { .Number(b.to_f64()) } else { .Str(vm.heap.ascii_char_id(b)) }
     }
-    let .Some(u) = utf16_unit_at_str(vm.heap.strings[sidx], idx_f.to_u64()) else {
+    let .Some(u) = vm.heap.utf16_unit_at_str(sid, idx_f.to_u64()) else {
         return if want_code { .Number(std.f64.NAN) } else { .Str(vm.heap.empty_str_id()) }
     }
     if want_code { return .Number(u.to_f64()) }
@@ -537,8 +538,9 @@ priv fn str_method_char_at_or_code(mut vm: Vm, sidx: u64, is_ascii: bool, args: 
     .Str(vm.heap.alloc_str(std.text.from_scalar(cp)))
 }
 
-priv fn str_method_slice_or_substring(mut vm: Vm, sidx: u64, is_ascii: bool, args: Vec<Value>, is_substring: bool) -> Value needs { HostBridge } fails { ExecError } {
-    let len = if is_ascii { vm.heap.strings[sidx].len() } else { utf16_len_of_str(vm.heap.strings[sidx]) }
+priv fn str_method_slice_or_substring(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>, is_substring: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let sidx = sid.raw.to_u64()
+    let len = if is_ascii { vm.heap.strings[sidx].len() } else { vm.heap.utf16_len_of_str(sid) }
     let (start, end): (u64, u64) = if is_substring {
         let a: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { clamp_nonneg_int(to_number_vm(mut vm, args[0])?, len) }
         let b: u64 = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, len) }
@@ -550,8 +552,10 @@ priv fn str_method_slice_or_substring(mut vm: Vm, sidx: u64, is_ascii: bool, arg
         (s, e)
     }
     if is_ascii { return .Str(vm.heap.alloc_ascii_slice(sidx, start, end)) }
-    let out = if start < end { utf16_slice_str_direct(vm.heap.strings[sidx], start, end) } else { "" }
-    .Str(vm.heap.alloc_str_owned(move out))
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    let span: u64 = if end > start { end - start } else { 0u64 }
+    let out = if start < end { vm.heap.utf16_slice_str_direct(sid, start, end) } else { "" }
+    .Str(vm.heap.alloc_str_slice_real(out, real_pua, span))
 }
 
 priv fn str_starts_or_ends_with_ascii(mut vm: Vm, sid: StrId, args: Vec<Value>, is_ends: bool) -> Value needs { HostBridge } fails { ExecError } {
@@ -636,16 +640,20 @@ priv fn str_method_replace(mut vm: Vm, s: str, args: Vec<Value>, replace_all: bo
 
 priv fn str_method_pad(mut vm: Vm, sid: StrId, s: str, args: Vec<Value>, pad_start: bool) -> Value needs { HostBridge } fails { ExecError } {
     let target_len: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { to_length_vm(mut vm, args[0])? }
-    let str_len = utf16_units_of_str(s).len()
+    let str_len = vm.heap.utf16_units_of_str(sid).len()
     if target_len <= str_len { return .Str(sid) }
-    let fill = if args.len() < 2 || args[1] is .Undefined { " " } else { to_string_vm(mut vm, args[1])? }
-    let fill_units = utf16_units_of_str(fill)
+    let fill_units = if args.len() >= 2 && args[1] is .Str(fsid2) { vm.heap.utf16_units_of_str(fsid2) }
+        else if args.len() < 2 || args[1] is .Undefined { utf16_units_of_str(" ") }
+        else { utf16_units_of_str(to_string_vm(mut vm, args[1])?) }
     if fill_units.is_empty() { return .Str(sid) }
     let pad_needed = std.num.min(target_len - str_len, 1_000_000u64)
     let pad_units: Vec<u16> = Vec.with_capacity(pad_needed)
     for i in 0..pad_needed { pad_units.push(fill_units[i % fill_units.len()]) }
     let pad = str_from_utf16_units(pad_units)
-    .Str(vm.heap.alloc_str(if pad_start { "$pad$s" } else { "$s$pad" }))
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+        || (args.len() >= 2 && args[1] is .Str(fsid3) && vm.heap.str_real_unicode.contains(fsid3.raw))
+    let combined = if pad_start { "$pad$s" } else { "$s$pad" }
+    .Str(vm.heap.alloc_str_real_if(combined, real_pua))
 }
 
 priv fn str_method_trim(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool, left: bool, right: bool) -> Value {
@@ -657,10 +665,10 @@ priv fn call_string_method(mut vm: Vm, sid: StrId, method: str, args: Vec<Value>
     let is_ascii = vm.heap.ensure_str_flat_classified(sid) == STR_FLAG_FLAT_ASCII
     let sidx = sid.raw.to_u64()
     match method {
-        "charCodeAt" => str_method_char_at_or_code(mut vm, sidx, is_ascii, args, true)?
-        "charAt" => str_method_char_at_or_code(mut vm, sidx, is_ascii, args, false)?
-        "slice" => str_method_slice_or_substring(mut vm, sidx, is_ascii, args, false)?
-        "substring" => str_method_slice_or_substring(mut vm, sidx, is_ascii, args, true)?
+        "charCodeAt" => str_method_char_at_or_code(mut vm, sid, is_ascii, args, true)?
+        "charAt" => str_method_char_at_or_code(mut vm, sid, is_ascii, args, false)?
+        "slice" => str_method_slice_or_substring(mut vm, sid, is_ascii, args, false)?
+        "substring" => str_method_slice_or_substring(mut vm, sid, is_ascii, args, true)?
         "indexOf" => match string_find_index_from(mut vm, sid, sidx, is_ascii, args)? { .Some(idx) => .Number(idx.to_f64()), .None => .Number(-1.0) }
         "includes" => {
             if !args.is_empty() && is_regexp_vm(mut vm, args[0])? {
@@ -699,7 +707,9 @@ priv fn call_string_method(mut vm: Vm, sid: StrId, method: str, args: Vec<Value>
             let raw = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }
             let count = if std.f64.is_nan(raw) || raw == 0.0 { 0.0 } else { std.f64.trunc(raw) }
             if count < 0.0 || std.f64.is_infinite(count) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid count value")) }
-            .Str(vm.heap.alloc_str(std.text.repeat(vm.heap.get_str(sid), count.to_u64())))
+            let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+            let repeated = std.text.repeat(vm.heap.get_str(sid), count.to_u64())
+            .Str(vm.heap.alloc_str_real_if(repeated, real_pua))
         }
         "padStart" => str_method_pad(mut vm, sid, vm.heap.get_str(sid), args, true)?
         "padEnd" => str_method_pad(mut vm, sid, vm.heap.get_str(sid), args, false)?

@@ -146,16 +146,29 @@ priv fn ascii_trim_bounds(s: str, trim_left: bool, trim_right: bool) -> (u64, u6
     (lo, hi)
 }
 
-priv fn utf16_len_of_str(s: str) -> u64 {
+priv fn utf16_len_of_str_flags(s: str, real_pua: bool) -> u64 {
     let n: u64 = 0u64
-    for c: u32 in s.chars() { n += if c > 0xFFFFu32 && !(c >= 0x10F000u32 && c <= 0x10F7FFu32) { 2u64 } else { 1u64 } }
+    for c: u32 in s.chars() {
+        let one = if !real_pua && c >= 0x10F000u32 && c <= 0x10F7FFu32 { true } else { c <= 0xFFFFu32 }
+        n += if one { 1u64 } else { 2u64 }
+    }
     n
 }
 
-priv fn utf16_unit_at_str(s: str, target: u64) -> Option<u16> {
+/// Heap-aware UTF-16 length; keeps the ASCII fast path zero-allocation.
+pub fn Heap.utf16_len_of_str(mut h: Heap, sid: StrId) -> u64 {
+    if h.str_ascii_len(sid) is .Some(n) { return n }
+    let i = sid.raw.to_u64()
+    if i >= h.strings.len() { return 0u64 }
+    let real_pua = h.str_real_unicode.contains(sid.raw)
+    if h.has_ropes || h.has_slices { h.ensure_flat_str(sid) }
+    utf16_len_of_str_flags(h.str_view(sid), real_pua)
+}
+
+priv fn utf16_unit_at_str_flags(s: str, target: u64, real_pua: bool) -> Option<u16> {
     let pos: u64 = 0u64
     for c: u32 in s.chars() {
-        if c >= 0x10F000u32 && c <= 0x10F7FFu32 {
+        if !real_pua && c >= 0x10F000u32 && c <= 0x10F7FFu32 {
             if pos == target { return .Some((0xD800u32 + (c - 0x10F000u32)).to_u16()) }
             pos += 1u64
         } else if c <= 0xFFFFu32 {
@@ -169,6 +182,18 @@ priv fn utf16_unit_at_str(s: str, target: u64) -> Option<u16> {
         }
     }
     .None
+}
+
+pub fn Heap.utf16_unit_at_str(mut h: Heap, sid: StrId, target: u64) -> Option<u16> {
+    if h.str_ascii_len(sid) is .Some(n) {
+        if target >= n { return .None }
+        return .Some(h.str_view(sid).byte(target).to_u16())
+    }
+    let i = sid.raw.to_u64()
+    if i >= h.strings.len() { return .None }
+    let real_pua = h.str_real_unicode.contains(sid.raw)
+    if h.has_ropes || h.has_slices { h.ensure_flat_str(sid) }
+    utf16_unit_at_str_flags(h.str_view(sid), target, real_pua)
 }
 
 @inline(always)
@@ -195,12 +220,12 @@ priv fn push_astral_slice_units(mut out: str, mut pending_hi: u32, c: u32, pos: 
     if pos + 1u64 >= start && pos + 1u64 < end { push_wtf16_surrogate_unit(mut out, mut pending_hi, lo, 0x10F000u32 + (lo - 0xD800u32)) }
 }
 
-priv fn utf16_slice_str_direct(s: str, start: u64, end: u64) -> str {
+priv fn utf16_slice_str_direct_flags(s: str, start: u64, end: u64, real_pua: bool) -> str {
     if start >= end { return "" }
     let out = ""; let pos: u64 = 0u64; let pending_hi: u32 = 0u32
     for c: u32 in s.chars() {
         if pos >= end { break }
-        if c >= 0x10F000u32 && c <= 0x10F7FFu32 {
+        if !real_pua && c >= 0x10F000u32 && c <= 0x10F7FFu32 {
             if pos >= start { push_wtf16_surrogate_unit(mut out, mut pending_hi, 0xD800u32 + (c - 0x10F000u32), c) }
             pos += 1u64
         } else if c <= 0xFFFFu32 {
@@ -210,6 +235,10 @@ priv fn utf16_slice_str_direct(s: str, start: u64, end: u64) -> str {
     }
     flush_pending_surrogate(mut out, mut pending_hi)
     out
+}
+
+pub fn Heap.utf16_slice_str_direct(h: Heap, sid: StrId, start: u64, end: u64) -> str {
+    utf16_slice_str_direct_flags(h.str_view(sid), start, end, h.str_real_unicode.contains(sid.raw))
 }
 
 @inline(always)
@@ -481,9 +510,27 @@ pub fn Heap.join_dense_array(mut h: Heap, aidx: u64, sep_sid: Option<StrId>) -> 
 }
 
 pub fn Heap.alloc_str_real_unicode(mut h: Heap, s: str) -> StrId {
+    if s.len() == 0u64 { return h.empty_str_id() }
     let id = h.push_str_with_flag(s.clone(), STR_FLAG_FLAT_NONASCII)
     let _ = h.str_real_unicode.insert(id.raw)
     id
+}
+
+priv fn str_has_real_pua_range(s: str) -> bool {
+    for c: u32 in s.chars() { if c >= 0x10F000u32 && c <= 0x10F7FFu32 { return true } }
+    false
+}
+
+pub fn Heap.alloc_str_real_if(mut h: Heap, s: str, real_pua: bool) -> StrId {
+    if real_pua && str_has_real_pua_range(s) { h.alloc_str_real_unicode(s) } else { h.alloc_str(s) }
+}
+
+/// Allocate a UTF-16 slice result, preserving the real-PUA flag only when the result's real-PUA
+/// interpretation accounts for exactly the requested UTF-16 unit span (no split surrogate pairs).
+pub fn Heap.alloc_str_slice_real(mut h: Heap, s: str, real_pua: bool, expected_units: u64) -> StrId {
+    if real_pua && str_has_real_pua_range(s) && utf16_len_of_str_flags(s, true) == expected_units {
+        h.alloc_str_real_unicode(s)
+    } else { h.alloc_str(s) }
 }
 
 @inline(always)
