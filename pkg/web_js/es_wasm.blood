@@ -33,10 +33,13 @@ priv const WASM_MAX_TABLE_ENTRIES: u32 = 10000000
 pub enum WasmBridgeError { CompileError(str), LinkError(str), RuntimeError(str), RangeError(str), TypeError(str), JsThrow(Value) }
 
 @derive(Copy, Eq, Show)
-pub enum WasmValType { I32, I64, F32, F64, FuncRef, ExternRef }
+pub enum WasmValType { I32, I64, F32, F64, V128, FuncRef, ExternRef }
 
 @derive(Copy, Eq, Show)
-pub enum WasmVal { I32(i32), I64(i64), F32(f32), F64(f64), FuncRef(Option<u32>), ExternRef(Option<u32>) }
+pub struct WasmFuncRef { pub instance: WasmInstanceHandle, pub index: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum WasmVal { I32(i32), I64(i64), F32(f32), F64(f64), FuncRef(Option<u32>), FuncRefOwned(Option<WasmFuncRef>), V128, ExternRef(Option<u32>) }
 
 @derive(Copy, Eq, Show)
 pub enum WasmExternKind { Function, Table, Memory, Global }
@@ -82,6 +85,7 @@ pub service WasmBridge default WasmBridge.None {
     fn wasm_global_new(val_type: WasmValType, mutable: bool, init_val: WasmVal) -> WasmGlobalHandle fails { WasmBridgeError }
     fn wasm_global_get(handle: WasmGlobalHandle) -> WasmVal fails { WasmBridgeError }
     fn wasm_global_set(handle: WasmGlobalHandle, val: WasmVal) fails { WasmBridgeError }
+    fn wasm_func_binding(inst_handle: WasmInstanceHandle, func_idx: u32) -> WasmExportBinding fails { WasmBridgeError }
     fn wasm_collect_gc_roots(mut roots: Vec<Value>)
 }
 
@@ -103,6 +107,7 @@ pub layer WasmBridge.None: WasmBridge {
     fn wasm_global_new(val_type: WasmValType, mutable: bool, init_val: WasmVal) -> WasmGlobalHandle fails { WasmBridgeError } { let _ = val_type; let _ = mutable; let _ = init_val; fail .RuntimeError("WebAssembly runtime bridge is not attached") }
     fn wasm_global_get(handle: WasmGlobalHandle) -> WasmVal fails { WasmBridgeError } { let _ = handle; fail .RuntimeError("WebAssembly runtime bridge is not attached") }
     fn wasm_global_set(handle: WasmGlobalHandle, val: WasmVal) fails { WasmBridgeError } { let _ = handle; let _ = val; fail .RuntimeError("WebAssembly runtime bridge is not attached") }
+    fn wasm_func_binding(inst_handle: WasmInstanceHandle, func_idx: u32) -> WasmExportBinding fails { WasmBridgeError } { let _ = inst_handle; let _ = func_idx; fail .LinkError("WebAssembly runtime bridge is not attached") }
     fn wasm_collect_gc_roots(mut roots: Vec<Value>) { let _ = roots }
 }
 
@@ -253,7 +258,7 @@ priv fn wasm_parse_valtype(s: str) -> Option<WasmValType> {
 }
 
 priv fn wasm_default_val(t: WasmValType) -> WasmVal {
-    match t { .I32 => .I32(0i32), .I64 => .I64(0i64), .F32 => .F32(0.0f32), .F64 => .F64(0.0f64), .FuncRef => .FuncRef(.None), .ExternRef => .ExternRef(.None) }
+    match t { .I32 => .I32(0i32), .I64 => .I64(0i64), .F32 => .F32(0.0f32), .F64 => .F64(0.0f64), .V128 => .V128, .FuncRef => .FuncRef(.None), .ExternRef => .ExternRef(.None) }
 }
 
 priv fn wasm_intern_externref(mut vm: Vm, val: Value) -> Option<u32> { vm.heap.wasm_intern_externref(val) }
@@ -288,48 +293,105 @@ pub fn wasm_js_to_val(mut vm: Vm, val: Value, ty: WasmValType) -> WasmVal needs 
         .I64 => { let bid = to_bigint_vm(mut vm, val)?; .I64(std.u64.cast_signed(bigint_to_u64_bits(mut vm.heap, bid))) }
         .F32 => .F32(to_number_vm(mut vm, val)?.to_f32())
         .F64 => .F64(to_number_vm(mut vm, val)?)
+        .V128 => fail pm_type_err(mut vm.heap, "WebAssembly v128 values cannot cross the JS boundary")
         .FuncRef => {
-            if val is .Null || val is .Undefined { return .FuncRef(.None) }
-            if wasm_extract_exported_func_info(vm, val) is .Some((_, fidx)) { return .FuncRef(.Some(fidx)) }
+            if val is .Null || val is .Undefined { return .FuncRefOwned(.None) }
+            if wasm_extract_exported_func_info(vm, val) is .Some((ih, fidx)) {
+                return .FuncRefOwned(.Some(WasmFuncRef { instance: ih, index: fidx }))
+            }
             fail pm_type_err(mut vm.heap, "funcref value must be null or a WebAssembly exported function")
         }
         .ExternRef => .ExternRef(wasm_intern_externref(mut vm, val))
     }
 }
 
-pub fn wasm_val_to_js(mut vm: Vm, val: WasmVal) -> Value {
+priv fn wasm_find_exported_fn(vm: Vm, fr: WasmFuncRef) -> Option<FnId> {
+    for i in 0u64..vm.heap.functions.len() {
+        let f = vm.heap.functions[i]
+        if !f.alive || f.legacy_native_id() != NAT_WASM_EXPORTED_FUNC { continue }
+        let .Some(.Object(meta_oid)) = f.bound_data else { continue }
+        let .Some(wid) = wasm_obj_widx(vm.heap, meta_oid) else { continue }
+        if !vm.heap.wasm_objs[wid].alive { continue }
+        if vm.heap.wasm_objs[wid].data is .ExportFunc { inst, export_idx, .. } && inst.raw == fr.instance.raw && export_idx == fr.index {
+            return .Some(FnId { raw: i.to_u32() })
+        }
+    }
+    .None
+}
+
+priv fn wasm_find_funcref_owner_obj(vm: Vm, fr: WasmFuncRef) -> Option<ObjId> {
+    for i in 0u64..vm.heap.wasm_objs.len() {
+        if !vm.heap.wasm_objs[i].alive { continue }
+        if vm.heap.wasm_objs[i].data is .ExportFunc { inst, inst_obj, .. } && inst.raw == fr.instance.raw {
+            return .Some(inst_obj)
+        }
+    }
+    for i in 0u64..vm.heap.wasm_objs.len() {
+        if !vm.heap.wasm_objs[i].alive { continue }
+        if vm.heap.wasm_objs[i].data is .Instance { exports_obj } { return .Some(exports_obj) }
+    }
+    .None
+}
+
+priv fn wasm_wrap_func_ref(mut vm: Vm, fr: WasmFuncRef) -> Value needs { WasmBridge } fails { ExecError } {
+    if wasm_find_exported_fn(vm, fr) is .Some(fid) { return .Function(fid) }
+    let .Some(inst_oid) = wasm_find_funcref_owner_obj(vm, fr) else {
+        fail pm_type_err(mut vm.heap, "cannot resolve WebAssembly funcref owner instance")
+    }
+    let br = try WasmBridge.wasm_func_binding(fr.instance, fr.index)
+    let binding = match move br {
+        .Ok(b) => b,
+        .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e),
+    }
+    wasm_wrap_exported_func(mut vm, fr.instance, inst_oid, binding)
+}
+
+pub fn wasm_val_to_js(mut vm: Vm, val: WasmVal) -> Value needs { WasmBridge } fails { ExecError } {
     match val {
         .I32(v) => .Number(v.to_f64()), .I64(v) => .BigInt(bigint_from_u64_bits(mut vm.heap, v.cast_unsigned(), true))
-        .F32(v) => .Number(v.to_f64()), .F64(v) => .Number(v), .FuncRef(_) => .Null
+        .F32(v) => .Number(v.to_f64()), .F64(v) => .Number(v)
+        .V128 => fail pm_type_err(mut vm.heap, "WebAssembly v128 values cannot be exposed to JavaScript")
+        .FuncRef(_) => .Null
+        .FuncRefOwned(.None) => .Null
+        .FuncRefOwned(.Some(fr)) => wasm_wrap_func_ref(mut vm, fr)?
         .ExternRef(opt) => match opt { .None => .Null, .Some(id) => wasm_lookup_externref(vm, id) }
     }
 }
 
-priv fn wasm_slice_array_buffer(heap: Heap, bid: BufferId, byte_offset: u64, opt_len: Option<u64>) -> Vec<u8> {
+priv fn wasm_slice_array_buffer(heap: Heap, bid: BufferId, byte_offset: u64, opt_len: Option<u64>) -> Result<Vec<u8>, WasmBridgeError> {
     let bidx = bid.raw.to_u64()
-    if bidx >= heap.array_buffers.len() || !heap.array_buffers[bidx].alive || heap.array_buffers[bidx].detached { return [] }
+    if bidx >= heap.array_buffers.len() || !heap.array_buffers[bidx].alive { return .Err(.TypeError("ArrayBuffer is detached or invalid")) }
+    if heap.array_buffers[bidx].detached { return .Err(.TypeError("ArrayBuffer is detached")) }
     let src = heap.array_buffers[bidx].bytes
     let byte_len = opt_len ?? src.len()
-    if byte_offset > src.len() || byte_len > src.len() - byte_offset { return [] }
+    if byte_offset > src.len() || byte_len > src.len() - byte_offset { return .Err(.RangeError("ArrayBuffer view is out of bounds")) }
     let out = Vec.zeroed_u8(byte_len)
     if byte_len > 0 { out.copy_from_slice(0, src, byte_offset, byte_len) }
-    out
+    .Ok(move out)
 }
 
 priv fn wasm_extract_buffer_source(mut vm: Vm, val: Value) -> Vec<u8> fails { ExecError } {
-    if val is .ArrayBuffer(bid) { return wasm_slice_array_buffer(vm.heap, bid, 0u64, .None) }
+    if val is .ArrayBuffer(bid) {
+        return match wasm_slice_array_buffer(vm.heap, bid, 0u64, .None) {
+            .Ok(b) => b, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e),
+        }
+    }
     if val is .Uint8Array(uid) {
         let uidx = uid.raw.to_u64()
         if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].alive {
             let ta = vm.heap.uint8_arrays[uidx]
-            return wasm_slice_array_buffer(vm.heap, ta.buffer, ta.byte_offset, .Some((typed_array_effective_len(vm.heap, uid) ?? 0u64) * ta.kind.byte_size()))
+            return match wasm_slice_array_buffer(vm.heap, ta.buffer, ta.byte_offset, .Some((typed_array_effective_len(vm.heap, uid) ?? 0u64) * ta.kind.byte_size())) {
+                .Ok(b) => b, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e),
+            }
         }
     }
     if receiver_data_view(vm, val) is .Some(dvid) {
         let didx = dvid.raw.to_u64()
         if didx < vm.heap.data_views.len() && vm.heap.data_views[didx].alive {
             let dv = vm.heap.data_views[didx]
-            return wasm_slice_array_buffer(vm.heap, dv.buffer, dv.byte_offset, .Some(dataview_effective_len(vm.heap, dvid) ?? 0u64))
+            return match wasm_slice_array_buffer(vm.heap, dv.buffer, dv.byte_offset, .Some(dataview_effective_len(vm.heap, dvid) ?? 0u64)) {
+                .Ok(b) => b, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e),
+            }
         }
     }
     fail pm_type_err(mut vm.heap, "Argument must be a BufferSource (ArrayBuffer or ArrayBufferView)")
@@ -551,9 +613,9 @@ priv fn wasm_call_exported_func(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Valu
     let call_res = try WasmBridge.wasm_call_export(mut vm, inst_handle, export_idx, wasm_args)
     let results = match move call_res { .Ok(r) => r, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
     if results.is_empty() { return .Undefined }
-    if results.len() == 1 { return wasm_val_to_js(mut vm, results[0]) }
+    if results.len() == 1 { return wasm_val_to_js(mut vm, results[0])? }
     let out_arr = vm.heap.alloc_array()
-    for rv in results { let _ = vm.heap.array_push(out_arr, wasm_val_to_js(mut vm, rv)) }
+    for rv in results { let _ = vm.heap.array_push(out_arr, wasm_val_to_js(mut vm, rv)?) }
     .Array(out_arr)
 }
 
@@ -688,8 +750,8 @@ priv fn dispatch_wasm_table_op(mut vm: Vm, native_id: u32, receiver: Value, args
             let index = wasm_to_u32_limit(mut vm, args.get_cloned(0) ?? .Undefined, WASM_MAX_TABLE_ENTRIES, "index")?
             let gr = try WasmBridge.wasm_table_get(handle, index)
             let wv = match move gr { .Ok(v) => v, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
-            if wv is .FuncRef(.Some(_)) && vm.heap.wasm_table_get_js_slot(oid, index) is .Some(cached) && !(cached is .Null) { return cached }
-            wasm_val_to_js(mut vm, wv)
+            if (wv is .FuncRef(.Some(_)) || wv is .FuncRefOwned(.Some(_))) && vm.heap.wasm_table_get_js_slot(oid, index) is .Some(cached) && !(cached is .Null) { return cached }
+            wasm_val_to_js(mut vm, wv)?
         }
         NAT_WASM_TABLE_SET => {
             let (oid, handle, elem_type) = wasm_require_table(mut vm, receiver, "set")?
@@ -739,7 +801,7 @@ priv fn dispatch_wasm_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Va
         NAT_WASM_GLOBAL_VALUE_GET | NAT_WASM_GLOBAL_VALUE_OF => {
             let (handle, _, _) = wasm_require_global(mut vm, receiver)?
             let gr = try WasmBridge.wasm_global_get(handle)
-            match move gr { .Ok(v) => wasm_val_to_js(mut vm, v), .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
+            match move gr { .Ok(v) => wasm_val_to_js(mut vm, v)?, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
         }
         NAT_WASM_GLOBAL_VALUE_SET => {
             let (handle, val_type, is_mut) = wasm_require_global(mut vm, receiver)?

@@ -191,3 +191,119 @@ test "pbt wasm_js value conversion and memory ops match direct pkg/wasm oracle" 
         true
     }
 }
+priv fn pbt_wj_hdr() -> Vec<u8> { [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8] }
+
+priv fn pbt_wj_v128_module(lane: u32) -> Vec<u8> {
+    let o = pbt_wj_hdr()
+    pbt_wj_sec(mut o, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Bu8])
+    pbt_wj_sec(mut o, 3u8, [1u8, 0u8])
+    pbt_wj_exps(mut o, [("get_v128", 0u8, 0u8)])
+    let body: Vec<u8> = [0u8, 0xFDu8, 0x0Cu8]
+    for i in 0u64..4u64 {
+        let v = if i == 0u64 { lane } else { lane ^ i.to_u32() }
+        for j in 0u64..4u64 { body.push(((v >> (j.to_u32() * 8u32)) & 0xFFu32).to_u8()) }
+    }
+    body.push(0x0Bu8)
+    pbt_wj_codes(mut o, [body])
+    o
+}
+
+priv fn pbt_wj_caller_module() -> Vec<u8> {
+    let o = pbt_wj_hdr()
+    pbt_wj_sec(mut o, 1u8, [1u8, 0x60u8,1u8,0x7Fu8,1u8,0x7Fu8])
+    pbt_wj_imps(mut o, [("env", "f", [0u8,0u8])])
+    pbt_wj_sec(mut o, 3u8, [1u8, 0u8])
+    pbt_wj_exps(mut o, [("apply", 0u8, 1u8)])
+    pbt_wj_codes(mut o, [[0u8, 0x20u8,0u8,0x10u8,0u8,0x41u8,5u8,0x6Au8,0x0Bu8]])
+    o
+}
+
+priv fn pbt_wj_v128_rejected(lane: u32, mutant_maps_to_i32: bool) -> bool {
+    let mod_js = pbt_wj_bytes_to_js(pbt_wj_v128_module(lane))
+    let out = match try eval_wasm_str(
+        "const inst = new WebAssembly.Instance(new WebAssembly.Module($mod_js)); let ok = false; try { inst.exports.get_v128(); } catch (e) { ok = e instanceof TypeError; } ok;"
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let rejected_ok = out == "true"
+    if mutant_maps_to_i32 { !rejected_ok } else { rejected_ok }
+}
+
+priv fn pbt_wj_throw_identity(marker: u32, mutant_collapses: bool) -> bool {
+    let call_js = pbt_wj_bytes_to_js(pbt_wj_caller_module())
+    let out = match try eval_wasm_str(
+        "const token = { m: $marker }; const inst = new WebAssembly.Instance(new WebAssembly.Module($call_js), { env: { f: () => { throw token; } } }); let ok = false; try { inst.exports.apply(3); } catch (e) { ok = e === token && e.m === $marker; } ok;"
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let identity_ok = out == "true"
+    if mutant_collapses { !identity_ok } else { identity_ok }
+}
+
+priv fn pbt_wj_detached_buffer_rejected(size: u64, mutant_empty_slice: bool) -> bool {
+    let out = match try eval_wasm_str(
+        "const ab = new ArrayBuffer($size); const u8 = new Uint8Array(ab); ab.transfer(); let ok = false; try { WebAssembly.validate(u8); } catch (e) { ok = e instanceof TypeError; } ok;"
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let rejected_ok = out == "true"
+    if mutant_empty_slice { !rejected_ok } else { rejected_ok }
+}
+
+@tag("pbt")
+test "pbt wasm_js V128 boundary rejection holds across lane patterns (ReachTracker)" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "pbt_wasm_js_v128_reject", seed: seed ^ 0x5631_3238_0001u64, trials: 8u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "v128_js_boundary_rejects_type_error")
+        let lane = t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32()
+        t.show("lane", lane)
+        let ok = pbt_wj_v128_rejected(lane, false)
+        let _ = rt.always("v128_js_boundary_rejects_type_error", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+@tag("pbt")
+test "pbt wasm_js thrown identity and detached buffer rejection properties (ReachTracker)" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "pbt_wasm_js_throw_identity_detached", seed: seed ^ 0x5448_524F_0002u64, trials: 10u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "thrown_value_identity_preserved")
+        rt.expect(.Always, "detached_buffer_throws_type_error")
+        let marker = t.uint_span(0u64, 1_000_000u64).to_u32()
+        let size = 1u64 + t.uint_span(0u64, 64u64)
+        t.show("marker", marker); t.show("size", size)
+        let ok1 = pbt_wj_throw_identity(marker, false)
+        let ok2 = pbt_wj_detached_buffer_rejected(size, false)
+        let _ = rt.always("thrown_value_identity_preserved", ok1)
+        let _ = rt.always("detached_buffer_throws_type_error", ok2)
+        if !ok1 || !ok2 { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "pbt wasm_js mutation gates: verify.breaks catches V128 mapping, throw-value collapse, and empty detached slice" {
+    let sound_v128 = verify.check(verify.TrialOptions { name: "wasm_js_v128_sound", seed: 0x5631_3238_0003u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_wj_v128_rejected(t.uint_span(0u64, 1000u64).to_u32(), false)
+    }
+    assert verify.breaks("wasm_js_v128_sound", sound_v128, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mut_v128 = verify.check(verify.TrialOptions { name: "wasm_js_v128_mutant", seed: 0x5631_3238_0004u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_wj_v128_rejected(t.uint_span(0u64, 1000u64).to_u32(), true)
+    }
+    let mut_throw = verify.check(verify.TrialOptions { name: "wasm_js_throw_mutant", seed: 0x5448_524F_0005u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_wj_throw_identity(t.uint_span(0u64, 1000u64).to_u32(), true)
+    }
+    let mut_detached = verify.check(verify.TrialOptions { name: "wasm_js_detached_mutant", seed: 0x4445_5441_0006u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_wj_detached_buffer_rejected(8u64 + t.uint_span(0u64, 32u64), true)
+    }
+    verify.assert_all_break([
+        verify.breaks("v128_mapped_to_i32_0", mut_v128, .{}),
+        verify.breaks("thrown_value_identity_collapsed", mut_throw, .{}),
+        verify.breaks("detached_buffer_returns_empty_slice", mut_detached, .{}),
+    ])
+}

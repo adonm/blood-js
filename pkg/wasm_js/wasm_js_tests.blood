@@ -577,3 +577,128 @@ test "wasm_js linear guards restore lent memory and store across throwing host c
     )?
     assert out == "true:host cb boom|true|true"
 }
+
+priv fn build_v128_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,0u8,1u8,0x7Bu8, 0x60u8,1u8,0x7Bu8,1u8,0x7Fu8])
+    push_sec(mut o, 3u8, [2u8, 0u8, 1u8])
+    push_exps(mut o, [("get_v128", 0u8, 0u8), ("take_v128", 0u8, 1u8)])
+    push_codes(mut o, [
+        [0u8, 0xFDu8, 0x0Cu8, 1u8,0u8,0u8,0u8, 2u8,0u8,0u8,0u8, 3u8,0u8,0u8,0u8, 4u8,0u8,0u8,0u8, 0x0Bu8],
+        [0u8, 0x41u8, 7u8, 0x0Bu8],
+    ])
+    o
+}
+
+priv fn build_funcref_ret_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [2u8, 0x60u8,0u8,1u8,0x7Fu8, 0x60u8,0u8,1u8,0x70u8])
+    push_sec(mut o, 3u8, [2u8, 0u8, 1u8])
+    push_exps(mut o, [("seven", 0u8, 0u8), ("get_ref", 0u8, 1u8)])
+    push_codes(mut o, [[0u8, 0x41u8, 7u8, 0x0Bu8], [0u8, 0xD2u8, 0u8, 0x0Bu8]])
+    o
+}
+
+test "wasm_js rejects V128 at the JS boundary with typed TypeError" {
+    let v128_js = bytes_to_js_u8(build_v128_module())
+    let out = eval_wasm_str(
+        """
+        const inst = new WebAssembly.Instance(new WebAssembly.Module($v128_js));
+        let retErr = false;
+        try { inst.exports.get_v128(); } catch (e) { retErr = e instanceof TypeError; }
+        let argErr = false;
+        try { inst.exports.take_v128(1); } catch (e) { argErr = e instanceof TypeError; }
+        let globalErr = false;
+        try { new WebAssembly.Global({ value: "v128" }, 0); } catch (e) { globalErr = e instanceof TypeError; }
+        retErr + "|" + argErr + "|" + globalErr;
+        """
+    )?
+    assert out == "true|true|true"
+}
+
+test "wasm_js preserves JS thrown value identity across wasm host callbacks" {
+    let call_js = bytes_to_js_u8(build_caller_module())
+    let out = eval_wasm_str(
+        """
+        const token = { marker: 41 };
+        const inst = new WebAssembly.Instance(new WebAssembly.Module($call_js), {
+            env: { f: () => { throw token; } }
+        });
+        let exactObj = false;
+        try { inst.exports.apply(9); } catch (e) { exactObj = e === token && e.marker === 41; }
+        const text = "host-string-boom";
+        const inst2 = new WebAssembly.Instance(new WebAssembly.Module($call_js), {
+            env: { f: () => { throw text; } }
+        });
+        let exactStr = false;
+        try { inst2.exports.apply(4); } catch (e) { exactStr = e === text; }
+        exactObj + "|" + exactStr;
+        """
+    )?
+    assert out == "true|true"
+}
+
+test "wasm_js rejects detached or invalid buffer views with typed error" {
+    let math_js = bytes_to_js_u8(build_math_module())
+    let out = eval_wasm_str(
+        """
+        const ok = new Uint8Array($math_js);
+        const ab = new ArrayBuffer(16);
+        const u8 = new Uint8Array(ab);
+        const dv = new DataView(ab);
+        ab.transfer();
+        let abErr = false; let u8Err = false; let dvErr = false; let modErr = false;
+        try { WebAssembly.validate(ab); } catch (e) { abErr = e instanceof TypeError; }
+        try { WebAssembly.validate(u8); } catch (e) { u8Err = e instanceof TypeError; }
+        try { WebAssembly.validate(dv); } catch (e) { dvErr = e instanceof TypeError; }
+        try { new WebAssembly.Module(ab); } catch (e) { modErr = e instanceof TypeError; }
+        const stillOk = WebAssembly.validate(ok);
+        abErr + "|" + u8Err + "|" + dvErr + "|" + modErr + "|" + stillOk;
+        """
+    )?
+    assert out == "true|true|true|true|true"
+}
+
+test "wasm_js preserves funcref owner instance identity through tables and returns" {
+    let ret_js = bytes_to_js_u8(build_funcref_ret_module())
+    let tbl_js = bytes_to_js_u8(build_globals_table_module())
+    let out = eval_wasm_str(
+        """
+        const retInst = new WebAssembly.Instance(new WebAssembly.Module($ret_js));
+        const seven = retInst.exports.seven;
+        const got = retInst.exports.get_ref();
+        const retOk = typeof got === "function" && got === seven && got() === 7;
+        const tblInst = new WebAssembly.Instance(new WebAssembly.Module($tbl_js), {
+            env: { g_mut: new WebAssembly.Global({ value: "i32", mutable: true }, 10), g_const: 5, tbl: new WebAssembly.Table({ element: "funcref", initial: 2, maximum: 4 }) }
+        });
+        const t0 = tblInst.exports.tbl.get(0);
+        const t1 = tblInst.exports.tbl.get(1);
+        const tblOk = typeof t0 === "function" && t0 === tblInst.exports.f10 && t1 === null && t0() === 10;
+        retOk + "|" + tblOk;
+        """
+    )?
+    assert out == "true|true"
+}
+
+test "wasm_js instantiates, queries custom sections, and re-enters without recompiling the module artifact" {
+    let reent_js = bytes_to_js_u8(build_reentrant_fact_module())
+    let rt = std.sync.Mutex.new(WasmRuntime.new())
+    defer { let _ = rt.into_inner() }
+    let vm = web_js.Vm.new()
+    let res = eval_with_wasm(
+        mut vm, rt,
+        """
+        const mod = new WebAssembly.Module($reent_js);
+        const c0 = WebAssembly.Module.customSections(mod, "missing").length;
+        const c1 = WebAssembly.Module.customSections(mod, "missing").length;
+        let rec = null;
+        rec = new WebAssembly.Instance(mod, { env: { step: (n) => n <= 1 ? 1 : n * rec.exports.fact_via_js(n - 1) } });
+        const f = rec.exports.fact_via_js(6);
+        const rec2 = new WebAssembly.Instance(mod, { env: { step: (n) => n <= 1 ? 1 : n * rec2.exports.fact_via_js(n - 1) } });
+        const f2 = rec2.exports.fact_via_js(5);
+        c0 + "|" + c1 + "|" + f + "|" + f2;
+        """
+    )?
+    assert res.to_display(vm.heap) == "0|0|720|120"
+    assert WasmRuntime.parse_count(rt) == 1u64
+}
