@@ -1,203 +1,55 @@
 namespace web_js
 
-// ============================================================================
-// Explicit-Frame 3-Address Register VM (`RegOp` / `RegChunk`) +
-// Zipp-Style `@overflow(wrap)` Lite Interpreter Loop (`exec_reg_lite`)
-// ============================================================================
-//
-// Designed for both peak pure-Blood interpreter throughput and direct
-// consumption by Sprint 19 `pkg/js-jit` (explicit register window, pre-boxed
-// 8-byte `NanVal` constants, inline `i32` immediates, dense `IcEntry` feedback,
-// and pre-interned `Chunk.name_atoms`).
+// Explicit-frame 3-address Register VM (`RegOp` / `RegChunk`) + flat tag/data encoding.
 
-/// Compact 3-address register bytecode instruction.
-/// Register indices `u16` address `regs[bp + r]`:
-///   - `0 .. num_locals`      : params, `this`, and flat local slots
-///   - `num_locals .. num_regs`: expression temporaries and contiguous call arg windows
+/// Compact 3-address register bytecode instruction addressing `regs[bp + r]`.
 @derive(Copy, Eq, Show)
 pub enum RegOp {
-    // --- Constants & Moves ---
-    LoadConst(u16, u16)               // dst, const_idx
-    LoadSmi(u16, i32)                 // dst, imm_i32
-    LoadUndef(u16)                    // dst
-    LoadNull(u16)                     // dst
-    LoadBool(u16, bool)               // dst, value
-    LoadUninit(u16)                   // dst
-    Move(u16, u16)                    // dst, src
-    CheckInit(u16)                    // src (throws ReferenceError if TDZ hole)
-    SetResult(u16)                    // result_slot = r[src]
-    GetResult(u16)                    // r[dst] = result_slot
-
-    // --- 3-Address Arithmetic & Bitwise (SMI-first + f64 fallback) ---
-    AddRR(u16, u16, u16)              // dst, a, b
-    AddRI(u16, u16, i32)              // dst, a, imm
-    AddI32RR(u16, u16, u16)           // dst, a, b  (fused (a + b) | 0)
-    AddI32RI(u16, u16, i32)           // dst, a, imm (fused (a + imm) | 0)
-    MulAddI32RI(u16, u16, i32, i32)   // dst, a, k1, k2 (fused (a * k1 + k2) | 0, exact for |k1|<=4194303)
-    SubRR(u16, u16, u16)              // dst, a, b
-    SubRI(u16, u16, i32)              // dst, a, imm
-    MulRR(u16, u16, u16)              // dst, a, b
-    MulRI(u16, u16, i32)              // dst, a, imm
-    DivRR(u16, u16, u16)              // dst, a, b
-    RemRR(u16, u16, u16)              // dst, a, b
-    BitAndRR(u16, u16, u16)           // dst, a, b
-    BitAndRI(u16, u16, i32)           // dst, a, imm
-    BitOrRR(u16, u16, u16)            // dst, a, b
-    BitOrRI(u16, u16, i32)            // dst, a, imm
-    BitXorRR(u16, u16, u16)           // dst, a, b
-    ShlRR(u16, u16, u16)              // dst, a, b
-    ShrRR(u16, u16, u16)              // dst, a, b
-    UshrRR(u16, u16, u16)             // dst, a, b
-    UshrRI(u16, u16, u8)              // dst, a, shift_0_31
-    NegR(u16, u16)                    // dst, a
-    NotR(u16, u16)                    // dst, a
-    BitNotR(u16, u16)                 // dst, a
-
-    // --- Comparisons & Fused Branches ---
-    LtRR(u16, u16, u16)               // dst, a, b
-    LeRR(u16, u16, u16)               // dst, a, b
-    GtRR(u16, u16, u16)               // dst, a, b
-    GeRR(u16, u16, u16)               // dst, a, b
-    StrictEqRR(u16, u16, u16)         // dst, a, b
-    StrictNeRR(u16, u16, u16)         // dst, a, b
-    EqRR(u16, u16, u16)               // dst, a, b
-    NeRR(u16, u16, u16)               // dst, a, b
-    Jump(u32)                         // target_pc
-    JumpIfFalse(u16, u32)             // cond, target_pc
-    JumpIfTrue(u16, u32)              // cond, target_pc
-    LtRIJumpFalse(u16, i32, u32)      // a, imm, target_pc
-    LeRIJumpFalse(u16, i32, u32)      // a, imm, target_pc
-    LtRRJumpFalse(u16, u16, u32)      // a, b, target_pc
-    StrictEqRIJumpFalse(u16, i32, u32) // a, imm, target_pc
-    IncRJump(u16, u32)                // reg, target_pc
-    IncRLtRIJump(u16, i32, u32)       // reg, lim_imm, target_pc (inc reg; if reg < lim jump target)
-    IncRLtRRJump(u16, u16, u32)       // reg, lim_reg, target_pc (inc reg; if reg < lim_reg jump target)
-    GuardLoopHoist(u16, u32)          // reg, fallback_pc (if !is_num && !is_typed_array jump fallback)
-    GuardVarMut(u16, u16, u32)        // name_idx, ic_idx, fallback_pc (verify env binding exists & mutable)
-    IncR(u16)                         // reg
-    DecR(u16)                         // reg
-
-    // --- Lexical / Global Variables (Env IC) ---
-    GetVarR(u16, u16, u16)            // dst, name_idx, ic_idx
-    SetVarR(u16, u16, u16, bool)      // name_idx, src, ic_idx, store_res
-    DefineLetR(u16, u16)              // name_idx, src
-    DefineLetUninitR(u16)             // name_idx
-    DefineConstR(u16, u16)            // name_idx, src
-    DefineVarR(u16, u16)              // name_idx, src
-    DefineVarIfAbsentR(u16)           // name_idx
-    PushEnvR
-    PopEnvR
-    TypeOfR(u16, u16)                 // dst, src
-    PosR(u16, u16)                    // dst, src
-
-    // --- Properties (4-Way Poly / Proto IC + AtomId) ---
-    GetPropR(u16, u16, u16, u16)      // dst, obj, name_idx, ic_idx
-    SetPropR(u16, u16, u16, u16)      // obj, name_idx, val, ic_idx
-    SetPropInitR(u16, u16, u16, u16)  // obj, name_idx, val, ic_idx
-
-    // --- Indexed Elements (Dense Array / Float64Array / Uint8Array) ---
-    GetElemR(u16, u16, u16)           // dst, obj, idx
-    SetElemR(u16, u16, u16)           // obj, idx, val
-
-    // --- Allocations, Closures & Classes ---
-    NewObjectR(u16)                   // dst
-    NewArrayR(u16, u16, u16)          // dst, arg_base, len
-    MakeClosureR(u16, u32)            // dst, fn_chunk_id
-    MakeRegExpR(u16, u16, u16)        // dst, pat_ni, flags_ni
-    SetupClassR(u16, u16, u16)        // dst, super_r, ctor_r
-    DefineClassMethodR(u16, u16, u16, bool) // ctor_r, method_r, name_idx, is_static
-
-    // --- Calls & Returns (contiguous arg window r[arg_base .. arg_base + argc]) ---
-    CallR(u16, u16, u16, u8)          // dst, callee, arg_base, argc
-    CallBoundR(u16, u16, u16, u16, u8) // dst, recv, callee, arg_base, argc
-    CallVarR(u16, u16, u16, u8, u16)  // dst, name_idx, arg_base, argc, ic_idx
-    CallVar1SubRI(u16, u16, i32, u16, u16) // dst, arg_reg, sub_imm, name_idx, ic_idx
-    CallMethodR(u16, u16, u16, u16, u8, u16) // dst, recv, name_idx, arg_base, argc, ic_idx
-    ConstructR(u16, u16, u16, u8)     // dst, callee, arg_base, argc
-    AddReturnR(u16, u16)              // a, b (fused return a + b)
-    ReturnR(u16)                      // src
-    ReturnUndef
-
-    // --- Cold / Synchronous Extended Ops (routed via REG_OP_SLOW -> exec_reg_slow_op) ---
-    ThrowConstAssign
-    ThrowInvalidLhs
-    DeleteSuperR
-    JumpIfNullishR(u16, u32)          // cond_r, target_pc
-    JumpIfNotNullishR(u16, u32)       // cond_r, target_pc
-    PowRR(u16, u16, u16)              // dst, a, b
-    InstanceOfRR(u16, u16, u16)       // dst, a, b
-    InRR(u16, u16, u16)               // dst, a, b
-    ToPropKeyR(u16, u16)              // dst, src
-    ToStringR(u16, u16)               // dst, src
-    CheckIndexBaseR(u16)              // base_r
-    RequireObjR(u16)                  // val_r
-    ToNumericR(u16, u16)              // dst, src
-    StepNumR(u16, u16, bool)          // dst, src, is_inc
-    UpdateVarR(u16, u16, bool, bool)  // dst, ni, is_inc, is_prefix
-    UpdateVarDiscardR(u16, bool)      // ni, is_inc
-    PostUpdatePropR(u16, u16, u16, bool)  // dst, obj_r, ni, is_inc
-    PostUpdateIndexR(u16, u16, u16, bool) // dst, obj_r, key_r, is_inc
-    PushVarEnvR
-    PushSimpleCatchEnvR
-    AnnexBHoistFnR(u16)               // ni
-    AnnexBUpdateFnR(u16)              // ni
-    LoadCallIdentR(u16, u16, u16)     // recv_dst, fn_dst, ni
-    TypeOfVarR(u16, u16)              // dst, ni
-    DeletePropR(u16, u16, u16)        // dst, obj_r, ni
-    DeleteIndexR(u16, u16, u16)       // dst, obj_r, key_r
-    DeleteVarR(u16, u16)              // dst, ni
-    ResolveWithRefR(u16, u16)         // dst, ni
-    GetWithRefR(u16, u16, u16)        // dst, ref_r, ni
-    PutWithRefR(u16, u16, u16, u16)   // dst, ref_r, val_r, ni
-    PostUpdateWithRefR(u16, u16, u16, u16, bool) // dst, ref_r, old_r, ni, is_inc
-    DefineAccessorInitR(u16, u16, u16, bool)     // obj_r, fn_r, ni, is_setter
-    DefineAccessorComputedR(u16, u16, u16, bool) // obj_r, key_r, fn_r, is_setter
-    SetIndexInitR(u16, u16, u16)      // obj_r, key_r, val_r
-    ObjectSpreadR(u16, u16)           // dst_obj_r, src_r
-    ObjectRestR(u16, u16, u16, u16)   // dst, src_r, excl_base, excl_cnt
-    ArrayPushR(u16, u16)              // arr_r, val_r
-    ArraySpreadR(u16, u16)            // arr_r, src_r
-    ArraySliceFromR(u16, u16, u16)    // dst, src_r, start_r
-    ToIterableR(u16, u16)             // dst, src_r
-    BeginArgsR
-    PushArgR(u16)                     // val_r
-    PushArgsRangeR(u16, u16)          // arg_base, argc
-    SpreadArgR(u16)                   // src_r
-    CallSpreadR(u16, u16)             // dst, callee_r
-    CallMethodSpreadR(u16, u16, u16)  // dst, recv_r, ni
-    CallBoundSpreadR(u16, u16, u16)   // dst, recv_r, callee_r
-    ConstructSpreadR(u16, u16)        // dst, callee_r
-    ApplyClassDecoratorR(u16, u16, u16, u16)     // dst, cls_r, dec_r, ni
-    SetFieldInitChunkR(u16, u32)      // ctor_r, init_cid
-    RunStaticFieldsR(u16, u32)        // ctor_r, scid
-    DefineClassAccessorR(u16, u16, u16, bool, bool) // ctor_r, fn_r, ni, is_static, is_setter
-    DefineClassComputedR(u16, u16, u16, bool, u8)   // ctor_r, key_r, fn_r, is_static, kind
-    SuperCallR(u16, u16, u16)         // dst, arg_base, argc
-    SuperCallSpreadR(u16)             // dst
-    SuperGetPropR(u16, u16)           // dst, ni
-    SuperGetIndexR(u16, u16)          // dst, key_r
-    SuperSetPropR(u16, u16, u16)      // dst, val_r, ni
-    SuperSetIndexR(u16, u16, u16)     // dst, key_r, val_r
-    SuperGetBaseR(u16)                // dst
-    SuperGetIndexWithBaseR(u16, u16, u16)      // dst, base_r, key_r
-    SuperSetIndexWithBaseR(u16, u16, u16, u16) // dst, base_r, key_r, val_r
-    SuperCheckThisR
-    SuperCallMethodR(u16, u16, u16, u16)       // dst, ni, arg_base, argc
-    SuperCallMethodSpreadR(u16, u16)  // dst, ni
-    EnumKeysR(u16, u16)               // dst, src_r
-    EnumKeyAliveR(u16, u16, u16)      // dst, src_r, key_r
-    GetIteratorR(u16, u16)            // dst, src_r
-    IterStepR(u16, u16)               // dst, w_r
-    IterNextOrJumpR(u16, u16, u32)    // dst, w_r, target_pc
-    IterRestR(u16, u16)               // dst, w_r
-    IterCloseR(u16)                   // w_r
-    IterCloseOnThrowR(u16, u16, bool) // w_r, thrown_r, has_thrown
-    NewDisposeScopeR(u16)             // dst
-    AddDisposableR(u16, u16, bool)    // res_r, scope_r, is_async
-    DisposeScopeSyncR(u16, u16, u16, bool)     // dst, scope_r, err_r, with_err
-    PushTryR(u32, u16, bool)          // catch_pc, catch_reg, is_finally
-    PopTryR
-    ThrowR(u16)                       // src_r
+    LoadConst(u16, u16), LoadSmi(u16, i32), LoadUndef(u16), LoadNull(u16), LoadBool(u16, bool), LoadUninit(u16),
+    Move(u16, u16), CheckInit(u16), SetResult(u16), GetResult(u16),
+    AddRR(u16, u16, u16), AddRI(u16, u16, i32), AddI32RR(u16, u16, u16), AddI32RI(u16, u16, i32), MulAddI32RI(u16, u16, i32, i32),
+    SubRR(u16, u16, u16), SubRI(u16, u16, i32), MulRR(u16, u16, u16), MulRI(u16, u16, i32), DivRR(u16, u16, u16), RemRR(u16, u16, u16),
+    BitAndRR(u16, u16, u16), BitAndRI(u16, u16, i32), BitOrRR(u16, u16, u16), BitOrRI(u16, u16, i32), BitXorRR(u16, u16, u16),
+    ShlRR(u16, u16, u16), ShrRR(u16, u16, u16), UshrRR(u16, u16, u16), UshrRI(u16, u16, u8),
+    NegR(u16, u16), NotR(u16, u16), BitNotR(u16, u16),
+    LtRR(u16, u16, u16), LeRR(u16, u16, u16), GtRR(u16, u16, u16), GeRR(u16, u16, u16),
+    StrictEqRR(u16, u16, u16), StrictNeRR(u16, u16, u16), EqRR(u16, u16, u16), NeRR(u16, u16, u16),
+    Jump(u32), JumpIfFalse(u16, u32), JumpIfTrue(u16, u32),
+    LtRIJumpFalse(u16, i32, u32), LeRIJumpFalse(u16, i32, u32), LtRRJumpFalse(u16, u16, u32), StrictEqRIJumpFalse(u16, i32, u32),
+    IncRJump(u16, u32), IncRLtRIJump(u16, i32, u32), IncRLtRRJump(u16, u16, u32),
+    GuardLoopHoist(u16, u32), GuardVarMut(u16, u16, u32), IncR(u16), DecR(u16),
+    GetVarR(u16, u16, u16), SetVarR(u16, u16, u16, bool), DefineLetR(u16, u16), DefineLetUninitR(u16),
+    DefineConstR(u16, u16), DefineVarR(u16, u16), DefineVarIfAbsentR(u16), PushEnvR, PopEnvR, TypeOfR(u16, u16), PosR(u16, u16),
+    GetPropR(u16, u16, u16, u16), SetPropR(u16, u16, u16, u16), SetPropInitR(u16, u16, u16, u16),
+    GetElemR(u16, u16, u16), SetElemR(u16, u16, u16),
+    NewObjectR(u16), NewArrayR(u16, u16, u16), MakeClosureR(u16, u32), MakeRegExpR(u16, u16, u16),
+    SetupClassR(u16, u16, u16), DefineClassMethodR(u16, u16, u16, bool),
+    CallR(u16, u16, u16, u8), CallBoundR(u16, u16, u16, u16, u8), CallVarR(u16, u16, u16, u8, u16),
+    CallVar1SubRI(u16, u16, i32, u16, u16), CallMethodR(u16, u16, u16, u16, u8, u16), ConstructR(u16, u16, u16, u8),
+    AddReturnR(u16, u16), ReturnR(u16), ReturnUndef,
+    // Cold / synchronous extended ops (routed via REG_OP_SLOW -> exec_reg_slow_op)
+    ThrowConstAssign, ThrowInvalidLhs, DeleteSuperR, JumpIfNullishR(u16, u32), JumpIfNotNullishR(u16, u32),
+    PowRR(u16, u16, u16), InstanceOfRR(u16, u16, u16), InRR(u16, u16, u16),
+    ToPropKeyR(u16, u16), ToStringR(u16, u16), CheckIndexBaseR(u16), RequireObjR(u16),
+    ToNumericR(u16, u16), StepNumR(u16, u16, bool), UpdateVarR(u16, u16, bool, bool), UpdateVarDiscardR(u16, bool),
+    PostUpdatePropR(u16, u16, u16, bool), PostUpdateIndexR(u16, u16, u16, bool),
+    PushVarEnvR, PushSimpleCatchEnvR, AnnexBHoistFnR(u16), AnnexBUpdateFnR(u16), LoadCallIdentR(u16, u16, u16), TypeOfVarR(u16, u16),
+    DeletePropR(u16, u16, u16), DeleteIndexR(u16, u16, u16), DeleteVarR(u16, u16),
+    ResolveWithRefR(u16, u16), GetWithRefR(u16, u16, u16), PutWithRefR(u16, u16, u16, u16), PostUpdateWithRefR(u16, u16, u16, u16, bool),
+    DefineAccessorInitR(u16, u16, u16, bool), DefineAccessorComputedR(u16, u16, u16, bool), SetIndexInitR(u16, u16, u16),
+    ObjectSpreadR(u16, u16), ObjectRestR(u16, u16, u16, u16), ArrayPushR(u16, u16), ArraySpreadR(u16, u16), ArraySliceFromR(u16, u16, u16), ToIterableR(u16, u16),
+    BeginArgsR, PushArgR(u16), PushArgsRangeR(u16, u16), SpreadArgR(u16),
+    CallSpreadR(u16, u16), CallMethodSpreadR(u16, u16, u16), CallBoundSpreadR(u16, u16, u16), ConstructSpreadR(u16, u16),
+    ApplyClassDecoratorR(u16, u16, u16, u16), SetFieldInitChunkR(u16, u32), RunStaticFieldsR(u16, u32),
+    DefineClassAccessorR(u16, u16, u16, bool, bool), DefineClassComputedR(u16, u16, u16, bool, u8),
+    SuperCallR(u16, u16, u16), SuperCallSpreadR(u16), SuperGetPropR(u16, u16), SuperGetIndexR(u16, u16),
+    SuperSetPropR(u16, u16, u16), SuperSetIndexR(u16, u16, u16), SuperGetBaseR(u16),
+    SuperGetIndexWithBaseR(u16, u16, u16), SuperSetIndexWithBaseR(u16, u16, u16, u16), SuperCheckThisR,
+    SuperCallMethodR(u16, u16, u16, u16), SuperCallMethodSpreadR(u16, u16),
+    EnumKeysR(u16, u16), EnumKeyAliveR(u16, u16, u16), GetIteratorR(u16, u16),
+    IterStepR(u16, u16), IterNextOrJumpR(u16, u16, u32), IterRestR(u16, u16), IterCloseR(u16), IterCloseOnThrowR(u16, u16, bool),
+    NewDisposeScopeR(u16), AddDisposableR(u16, u16, bool), DisposeScopeSyncR(u16, u16, u16, bool),
+    PushTryR(u32, u16, bool), PopTryR, ThrowR(u16),
 }
 
 priv const IC_KIND_ENV_FAST_FN: u8 = 6u8
@@ -208,7 +60,7 @@ pub const TIER2_INELIGIBLE: i32 = -2i32
 pub const TIER2_LOOP_ONLY: i32 = -3i32
 pub const TIER2_LOOP_ONLY_FN_INELIGIBLE: i32 = -4i32
 
-// Compact 1-byte opcode tags for exhaustive 256-arm `u8` dispatch (zero `_` wildcard).
+// Compact 1-byte opcode tags for exhaustive u8 dispatch.
 pub const REG_OP_LOAD_CONST: u8 = 0u8
 pub const REG_OP_LOAD_SMI: u8 = 1u8
 pub const REG_OP_LOAD_UNDEF: u8 = 2u8
@@ -299,114 +151,48 @@ pub const REG_OP_SLOW: u8 = 86u8
 
 /// Compact 16-byte flat instruction payload paired 1:1 with `RegChunk.op_tags`.
 @derive(Copy, Eq)
-pub struct RegOpData {
-    pub a: u16 = 0u16
-    pub b: u16 = 0u16
-    pub c: u16 = 0u16
-    pub d: u16 = 0u16
-    pub imm0: i32 = 0i32
-    pub imm1: i32 = 0i32
-}
+pub struct RegOpData { pub a: u16 = 0u16, pub b: u16 = 0u16, pub c: u16 = 0u16, pub d: u16 = 0u16, pub imm0: i32 = 0i32, pub imm1: i32 = 0i32 }
 
 /// Compiled 3-address register chunk paired 1:1 with a `Chunk` index.
 pub struct RegChunk {
-    pub ops: Vec<RegOp> = []
-    pub src_pcs: Vec<u32> = []
-    pub op_tags: Vec<u8> = []
-    pub op_data: Vec<RegOpData> = []
-    pub consts: Vec<NanVal> = []
-    pub num_locals: u16 = 0
-    pub num_params: u16 = 0
-    pub num_regs: u16 = 0
-    pub this_slot: Option<u16> = .None
-    pub is_fast_frame: bool = false
-    pub is_strict: bool = false
-    pub is_numeric_leaf: bool = false
-    pub is_inline_leaf: bool = false
-    pub leaf_kind: u8 = 0u8
-    pub rec_leaf: Option<RecProgram> = .None
-    pub cb_fast: Option<CbFastPlan> = .None
-    pub cb_fast_arms: Vec<CbFastArm> = []
-    pub num_loops: Vec<NumProgram> = []
-    pub num_loop_by_pc: Vec<u16> = []
-    pub str_loops: Vec<StrProgram> = []
-    pub str_loop_by_pc: Vec<u16> = []
-    pub hot_calls: u32 = 0u32
-    pub hot_loop_iters: u32 = 0u32
-    pub tier2_id: i32 = TIER2_NONE
-    pub ics: Vec<IcEntry> = []
-    pub chain_ics: Vec<ChainIc> = []
+    pub ops: Vec<RegOp> = [], pub src_pcs: Vec<u32> = [], pub op_tags: Vec<u8> = [], pub op_data: Vec<RegOpData> = [],
+    pub consts: Vec<NanVal> = [], pub num_locals: u16 = 0, pub num_params: u16 = 0, pub num_regs: u16 = 0,
+    pub this_slot: Option<u16> = .None, pub is_fast_frame: bool = false, pub is_strict: bool = false,
+    pub is_numeric_leaf: bool = false, pub is_inline_leaf: bool = false, pub leaf_kind: u8 = 0u8,
+    pub rec_leaf: Option<RecProgram> = .None, pub cb_fast: Option<CbFastPlan> = .None, pub cb_fast_arms: Vec<CbFastArm> = [],
+    pub num_loops: Vec<NumProgram> = [], pub num_loop_by_pc: Vec<u16> = [],
+    pub str_loops: Vec<StrProgram> = [], pub str_loop_by_pc: Vec<u16> = [],
+    pub hot_calls: u32 = 0u32, pub hot_loop_iters: u32 = 0u32, pub tier2_id: i32 = TIER2_NONE,
+    pub ics: Vec<IcEntry> = [], pub chain_ics: Vec<ChainIc> = [],
 }
 
 @derive(Copy)
 pub struct RegFrame {
-    pub cid: u32
-    pub pc: u32
-    pub bp: u32
-    pub dst_reg: u16
-    pub cur_env: EnvId
-    pub fn_env: EnvId
-    pub result_slot: NanVal
-    pub prev_realm_raw: u32
-    pub callee_fid_raw: u32 = 4294967295u32
-    pub callee_recv: NanVal = NAN_UNDEF
+    pub cid: u32, pub pc: u32, pub bp: u32, pub dst_reg: u16, pub cur_env: EnvId, pub fn_env: EnvId,
+    pub result_slot: NanVal, pub prev_realm_raw: u32, pub callee_fid_raw: u32 = 4294967295u32, pub callee_recv: NanVal = NAN_UNDEF,
 }
 
 @derive(Copy)
-priv struct RegTryHandler {
-    catch_pc: u32
-    catch_reg: u16
-    env: EnvId
-    is_finally: bool
-    frame_depth: u32
-    spread_depth: u64
-}
+priv struct RegTryHandler { catch_pc: u32, catch_reg: u16, env: EnvId, is_finally: bool, frame_depth: u32, spread_depth: u64 }
 
-
-// ============================================================================
-// Jump target helpers, flat encoder, and shared RegOp classification
-// ============================================================================
+// --- Jump targets, flat encoder, and shared RegOp classification ---
 
 priv fn stack_op_jump_target(op: Op) -> Option<u32> {
     match op {
-        .Jump(t)
-        | .JumpIfFalse(t)
-        | .JumpIfTrue(t)
-        | .JumpIfFalseKeep(t)
-        | .JumpIfTrueKeep(t)
-        | .JumpIfNullish(t)
-        | .JumpIfNullishPop2(t)
-        | .JumpIfNotNullishKeep(t)
-        | .IterNextOrJump(t)
-        | .PushTry(t)
-        | .PushFinally(t)
-        | .LtJumpIfFalse(t)
-        | .LeJumpIfFalse(t)
-        | .GtJumpIfFalse(t)
-        | .GeJumpIfFalse(t)
-        | .StrictEqJumpIfFalse(t) => .Some(t)
+        .Jump(t) | .JumpIfFalse(t) | .JumpIfTrue(t) | .JumpIfFalseKeep(t) | .JumpIfTrueKeep(t)
+        | .JumpIfNullish(t) | .JumpIfNullishPop2(t) | .JumpIfNotNullishKeep(t) | .IterNextOrJump(t)
+        | .PushTry(t) | .PushFinally(t) | .LtJumpIfFalse(t) | .LeJumpIfFalse(t) | .GtJumpIfFalse(t)
+        | .GeJumpIfFalse(t) | .StrictEqJumpIfFalse(t) => .Some(t)
         _ => .None
     }
 }
 
 pub fn reg_op_jump_target(op: RegOp) -> Option<u32> {
     match op {
-        .Jump(t) => .Some(t)
-        .JumpIfFalse(_, t) => .Some(t)
-        .JumpIfTrue(_, t) => .Some(t)
-        .JumpIfNullishR(_, t) => .Some(t)
-        .JumpIfNotNullishR(_, t) => .Some(t)
-        .IterNextOrJumpR(_, _, t) => .Some(t)
-        .PushTryR(t, _, _) => .Some(t)
-        .LtRIJumpFalse(_, _, t) => .Some(t)
-        .LeRIJumpFalse(_, _, t) => .Some(t)
-        .LtRRJumpFalse(_, _, t) => .Some(t)
-        .StrictEqRIJumpFalse(_, _, t) => .Some(t)
-        .IncRJump(_, t) => .Some(t)
-        .IncRLtRIJump(_, _, t) => .Some(t)
-        .IncRLtRRJump(_, _, t) => .Some(t)
-        .GuardLoopHoist(_, t) => .Some(t)
-        .GuardVarMut(_, _, t) => .Some(t)
+        .Jump(t) | .JumpIfFalse(_, t) | .JumpIfTrue(_, t) | .JumpIfNullishR(_, t) | .JumpIfNotNullishR(_, t)
+        | .IterNextOrJumpR(_, _, t) | .PushTryR(t, _, _) | .LtRIJumpFalse(_, _, t) | .LeRIJumpFalse(_, _, t)
+        | .LtRRJumpFalse(_, _, t) | .StrictEqRIJumpFalse(_, _, t) | .IncRJump(_, t)
+        | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) | .GuardLoopHoist(_, t) | .GuardVarMut(_, _, t) => .Some(t)
         _ => .None
     }
 }
@@ -434,163 +220,157 @@ priv fn patch_reg_jump(mut ops: Vec<RegOp>, idx: u64, target: u32) {
     }
 }
 
+priv fn b2i(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
+
+priv fn encode_hot_reg_op_a(op: RegOp) -> Option<(u8, RegOpData)> {
+    match op {
+        .LoadConst(a, b) => .Some((REG_OP_LOAD_CONST, RegOpData { a, b }))
+        .LoadSmi(a, imm0) => .Some((REG_OP_LOAD_SMI, RegOpData { a, imm0 }))
+        .LoadUndef(a) => .Some((REG_OP_LOAD_UNDEF, RegOpData { a }))
+        .LoadNull(a) => .Some((REG_OP_LOAD_NULL, RegOpData { a }))
+        .LoadBool(a, bv) => .Some((REG_OP_LOAD_BOOL, RegOpData { a, imm0: b2i(bv) }))
+        .LoadUninit(a) => .Some((REG_OP_LOAD_UNINIT, RegOpData { a }))
+        .Move(a, b) => .Some((REG_OP_MOVE, RegOpData { a, b }))
+        .CheckInit(a) => .Some((REG_OP_CHECK_INIT, RegOpData { a }))
+        .SetResult(a) => .Some((REG_OP_SET_RESULT, RegOpData { a }))
+        .GetResult(a) => .Some((REG_OP_GET_RESULT, RegOpData { a }))
+        .AddRR(a, b, c) => .Some((REG_OP_ADD_RR, RegOpData { a, b, c }))
+        .AddRI(a, b, imm0) => .Some((REG_OP_ADD_RI, RegOpData { a, b, imm0 }))
+        .AddI32RR(a, b, c) => .Some((REG_OP_ADD_I32_RR, RegOpData { a, b, c }))
+        .AddI32RI(a, b, imm0) => .Some((REG_OP_ADD_I32_RI, RegOpData { a, b, imm0 }))
+        .MulAddI32RI(a, b, imm0, imm1) => .Some((REG_OP_MUL_ADD_I32_RI, RegOpData { a, b, imm0, imm1 }))
+        .SubRR(a, b, c) => .Some((REG_OP_SUB_RR, RegOpData { a, b, c }))
+        .SubRI(a, b, imm0) => .Some((REG_OP_SUB_RI, RegOpData { a, b, imm0 }))
+        .MulRR(a, b, c) => .Some((REG_OP_MUL_RR, RegOpData { a, b, c }))
+        .MulRI(a, b, imm0) => .Some((REG_OP_MUL_RI, RegOpData { a, b, imm0 }))
+        .DivRR(a, b, c) => .Some((REG_OP_DIV_RR, RegOpData { a, b, c }))
+        .RemRR(a, b, c) => .Some((REG_OP_REM_RR, RegOpData { a, b, c }))
+        .BitAndRR(a, b, c) => .Some((REG_OP_BIT_AND_RR, RegOpData { a, b, c }))
+        .BitAndRI(a, b, imm0) => .Some((REG_OP_BIT_AND_RI, RegOpData { a, b, imm0 }))
+        .BitOrRR(a, b, c) => .Some((REG_OP_BIT_OR_RR, RegOpData { a, b, c }))
+        .BitOrRI(a, b, imm0) => .Some((REG_OP_BIT_OR_RI, RegOpData { a, b, imm0 }))
+        .BitXorRR(a, b, c) => .Some((REG_OP_BIT_XOR_RR, RegOpData { a, b, c }))
+        .ShlRR(a, b, c) => .Some((REG_OP_SHL_RR, RegOpData { a, b, c }))
+        .ShrRR(a, b, c) => .Some((REG_OP_SHR_RR, RegOpData { a, b, c }))
+        .UshrRR(a, b, c) => .Some((REG_OP_USHR_RR, RegOpData { a, b, c }))
+        .UshrRI(a, b, sh) => .Some((REG_OP_USHR_RI, RegOpData { a, b, imm0: sh.to_i32() }))
+        .NegR(a, b) => .Some((REG_OP_NEG_R, RegOpData { a, b }))
+        .NotR(a, b) => .Some((REG_OP_NOT_R, RegOpData { a, b }))
+        .BitNotR(a, b) => .Some((REG_OP_BIT_NOT_R, RegOpData { a, b }))
+        .LtRR(a, b, c) => .Some((REG_OP_LT_RR, RegOpData { a, b, c }))
+        .LeRR(a, b, c) => .Some((REG_OP_LE_RR, RegOpData { a, b, c }))
+        .GtRR(a, b, c) => .Some((REG_OP_GT_RR, RegOpData { a, b, c }))
+        .GeRR(a, b, c) => .Some((REG_OP_GE_RR, RegOpData { a, b, c }))
+        .StrictEqRR(a, b, c) => .Some((REG_OP_STRICT_EQ_RR, RegOpData { a, b, c }))
+        .StrictNeRR(a, b, c) => .Some((REG_OP_STRICT_NE_RR, RegOpData { a, b, c }))
+        .EqRR(a, b, c) => .Some((REG_OP_EQ_RR, RegOpData { a, b, c }))
+        .NeRR(a, b, c) => .Some((REG_OP_NE_RR, RegOpData { a, b, c }))
+        _ => .None
+    }
+}
+
+priv fn encode_hot_reg_op_b(op: RegOp) -> Option<(u8, RegOpData)> {
+    match op {
+        .Jump(t) => .Some((REG_OP_JUMP, RegOpData { imm0: t.to_i32() }))
+        .JumpIfFalse(a, t) => .Some((REG_OP_JUMP_IF_FALSE, RegOpData { a, imm0: t.to_i32() }))
+        .JumpIfTrue(a, t) => .Some((REG_OP_JUMP_IF_TRUE, RegOpData { a, imm0: t.to_i32() }))
+        .LtRIJumpFalse(a, imm0, t) => .Some((REG_OP_LT_RI_JUMP_FALSE, RegOpData { a, imm0, imm1: t.to_i32() }))
+        .LeRIJumpFalse(a, imm0, t) => .Some((REG_OP_LE_RI_JUMP_FALSE, RegOpData { a, imm0, imm1: t.to_i32() }))
+        .LtRRJumpFalse(a, b, t) => .Some((REG_OP_LT_RR_JUMP_FALSE, RegOpData { a, b, imm0: t.to_i32() }))
+        .StrictEqRIJumpFalse(a, imm0, t) => .Some((REG_OP_STRICT_EQ_RI_JUMP_FALSE, RegOpData { a, imm0, imm1: t.to_i32() }))
+        .IncRJump(a, t) => .Some((REG_OP_INC_R_JUMP, RegOpData { a, imm0: t.to_i32() }))
+        .IncRLtRIJump(a, imm0, t) => .Some((REG_OP_INC_R_LT_RI_JUMP, RegOpData { a, imm0, imm1: t.to_i32() }))
+        .IncRLtRRJump(a, b, t) => .Some((REG_OP_INC_R_LT_RR_JUMP, RegOpData { a, b, imm0: t.to_i32() }))
+        .GuardLoopHoist(a, fb) => .Some((REG_OP_GUARD_LOOP_HOIST, RegOpData { a, imm0: fb.to_i32() }))
+        .GuardVarMut(a, b, fb) => .Some((REG_OP_GUARD_VAR_MUT, RegOpData { a, b, imm0: fb.to_i32() }))
+        .IncR(a) => .Some((REG_OP_INC_R, RegOpData { a }))
+        .DecR(a) => .Some((REG_OP_DEC_R, RegOpData { a }))
+        .GetVarR(a, b, c) => .Some((REG_OP_GET_VAR_R, RegOpData { a, b, c }))
+        .SetVarR(a, b, c, sr) => .Some((REG_OP_SET_VAR_R, RegOpData { a, b, c, imm0: b2i(sr) }))
+        .DefineLetR(a, b) => .Some((REG_OP_DEFINE_LET_R, RegOpData { a, b }))
+        .DefineLetUninitR(a) => .Some((REG_OP_DEFINE_LET_UNINIT_R, RegOpData { a }))
+        .DefineConstR(a, b) => .Some((REG_OP_DEFINE_CONST_R, RegOpData { a, b }))
+        .DefineVarR(a, b) => .Some((REG_OP_DEFINE_VAR_R, RegOpData { a, b }))
+        .DefineVarIfAbsentR(a) => .Some((REG_OP_DEFINE_VAR_IF_ABSENT_R, RegOpData { a }))
+        .PushEnvR => .Some((REG_OP_PUSH_ENV_R, RegOpData {}))
+        .PopEnvR => .Some((REG_OP_POP_ENV_R, RegOpData {}))
+        .TypeOfR(a, b) => .Some((REG_OP_TYPE_OF_R, RegOpData { a, b }))
+        .PosR(a, b) => .Some((REG_OP_POS_R, RegOpData { a, b }))
+        .GetPropR(a, b, c, d) => .Some((REG_OP_GET_PROP_R, RegOpData { a, b, c, d }))
+        .SetPropR(a, b, c, d) => .Some((REG_OP_SET_PROP_R, RegOpData { a, b, c, d }))
+        .SetPropInitR(a, b, c, d) => .Some((REG_OP_SET_PROP_INIT_R, RegOpData { a, b, c, d }))
+        .GetElemR(a, b, c) => .Some((REG_OP_GET_ELEM_R, RegOpData { a, b, c }))
+        .SetElemR(a, b, c) => .Some((REG_OP_SET_ELEM_R, RegOpData { a, b, c }))
+        .NewObjectR(a) => .Some((REG_OP_NEW_OBJECT_R, RegOpData { a }))
+        .NewArrayR(a, b, c) => .Some((REG_OP_NEW_ARRAY_R, RegOpData { a, b, c }))
+        .MakeClosureR(a, fc) => .Some((REG_OP_MAKE_CLOSURE_R, RegOpData { a, imm0: fc.to_i32() }))
+        .MakeRegExpR(a, b, c) => .Some((REG_OP_MAKE_REGEXP_R, RegOpData { a, b, c }))
+        .SetupClassR(a, b, c) => .Some((REG_OP_SETUP_CLASS_R, RegOpData { a, b, c }))
+        .DefineClassMethodR(a, b, c, st) => .Some((REG_OP_DEFINE_CLASS_METHOD_R, RegOpData { a, b, c, imm0: b2i(st) }))
+        .CallR(a, b, c, argc) => .Some((REG_OP_CALL_R, RegOpData { a, b, c, d: argc.to_u16() }))
+        .CallBoundR(a, b, c, d, argc) => .Some((REG_OP_CALL_BOUND_R, RegOpData { a, b, c, d, imm0: argc.to_i32() }))
+        .CallVarR(a, b, c, argc, d) => .Some((REG_OP_CALL_VAR_R, RegOpData { a, b, c, d, imm0: argc.to_i32() }))
+        .CallVar1SubRI(a, b, imm0, c, d) => .Some((REG_OP_CALL_VAR1_SUB_RI, RegOpData { a, b, c, d, imm0 }))
+        .CallMethodR(a, b, ni, c, argc, d) => .Some((REG_OP_CALL_METHOD_R, RegOpData { a, b, c, d, imm0: ni.to_i32(), imm1: argc.to_i32() }))
+        .ConstructR(a, b, c, argc) => .Some((REG_OP_CONSTRUCT_R, RegOpData { a, b, c, d: argc.to_u16() }))
+        .AddReturnR(a, b) => .Some((REG_OP_ADD_RETURN_R, RegOpData { a, b }))
+        .ReturnR(a) => .Some((REG_OP_RETURN_R, RegOpData { a }))
+        .ReturnUndef => .Some((REG_OP_RETURN_UNDEF, RegOpData {}))
+        _ => .None
+    }
+}
 
 priv fn encode_reg_ops_flat(ops: [RegOp]) -> (Vec<u8>, Vec<RegOpData>) {
     let tags: Vec<u8> = Vec.with_capacity(ops.len)
     let data: Vec<RegOpData> = Vec.with_capacity(ops.len)
     for op in ops {
-        match op {
-            .LoadConst(a, b) => { tags.push(REG_OP_LOAD_CONST); data.push(RegOpData { a, b }) }
-            .LoadSmi(a, imm0) => { tags.push(REG_OP_LOAD_SMI); data.push(RegOpData { a, imm0 }) }
-            .LoadUndef(a) => { tags.push(REG_OP_LOAD_UNDEF); data.push(RegOpData { a }) }
-            .LoadNull(a) => { tags.push(REG_OP_LOAD_NULL); data.push(RegOpData { a }) }
-            .LoadBool(a, bv) => { tags.push(REG_OP_LOAD_BOOL); data.push(RegOpData { a, imm0: if bv { 1i32 } else { 0i32 } }) }
-            .LoadUninit(a) => { tags.push(REG_OP_LOAD_UNINIT); data.push(RegOpData { a }) }
-            .Move(a, b) => { tags.push(REG_OP_MOVE); data.push(RegOpData { a, b }) }
-            .CheckInit(a) => { tags.push(REG_OP_CHECK_INIT); data.push(RegOpData { a }) }
-            .SetResult(a) => { tags.push(REG_OP_SET_RESULT); data.push(RegOpData { a }) }
-            .GetResult(a) => { tags.push(REG_OP_GET_RESULT); data.push(RegOpData { a }) }
-            .AddRR(a, b, c) => { tags.push(REG_OP_ADD_RR); data.push(RegOpData { a, b, c }) }
-            .AddRI(a, b, imm0) => { tags.push(REG_OP_ADD_RI); data.push(RegOpData { a, b, imm0 }) }
-            .AddI32RR(a, b, c) => { tags.push(REG_OP_ADD_I32_RR); data.push(RegOpData { a, b, c }) }
-            .AddI32RI(a, b, imm0) => { tags.push(REG_OP_ADD_I32_RI); data.push(RegOpData { a, b, imm0 }) }
-            .MulAddI32RI(a, b, imm0, imm1) => { tags.push(REG_OP_MUL_ADD_I32_RI); data.push(RegOpData { a, b, imm0, imm1 }) }
-            .SubRR(a, b, c) => { tags.push(REG_OP_SUB_RR); data.push(RegOpData { a, b, c }) }
-            .SubRI(a, b, imm0) => { tags.push(REG_OP_SUB_RI); data.push(RegOpData { a, b, imm0 }) }
-            .MulRR(a, b, c) => { tags.push(REG_OP_MUL_RR); data.push(RegOpData { a, b, c }) }
-            .MulRI(a, b, imm0) => { tags.push(REG_OP_MUL_RI); data.push(RegOpData { a, b, imm0 }) }
-            .DivRR(a, b, c) => { tags.push(REG_OP_DIV_RR); data.push(RegOpData { a, b, c }) }
-            .RemRR(a, b, c) => { tags.push(REG_OP_REM_RR); data.push(RegOpData { a, b, c }) }
-            .BitAndRR(a, b, c) => { tags.push(REG_OP_BIT_AND_RR); data.push(RegOpData { a, b, c }) }
-            .BitAndRI(a, b, imm0) => { tags.push(REG_OP_BIT_AND_RI); data.push(RegOpData { a, b, imm0 }) }
-            .BitOrRR(a, b, c) => { tags.push(REG_OP_BIT_OR_RR); data.push(RegOpData { a, b, c }) }
-            .BitOrRI(a, b, imm0) => { tags.push(REG_OP_BIT_OR_RI); data.push(RegOpData { a, b, imm0 }) }
-            .BitXorRR(a, b, c) => { tags.push(REG_OP_BIT_XOR_RR); data.push(RegOpData { a, b, c }) }
-            .ShlRR(a, b, c) => { tags.push(REG_OP_SHL_RR); data.push(RegOpData { a, b, c }) }
-            .ShrRR(a, b, c) => { tags.push(REG_OP_SHR_RR); data.push(RegOpData { a, b, c }) }
-            .UshrRR(a, b, c) => { tags.push(REG_OP_USHR_RR); data.push(RegOpData { a, b, c }) }
-            .UshrRI(a, b, sh) => { tags.push(REG_OP_USHR_RI); data.push(RegOpData { a, b, imm0: sh.to_i32() }) }
-            .NegR(a, b) => { tags.push(REG_OP_NEG_R); data.push(RegOpData { a, b }) }
-            .NotR(a, b) => { tags.push(REG_OP_NOT_R); data.push(RegOpData { a, b }) }
-            .BitNotR(a, b) => { tags.push(REG_OP_BIT_NOT_R); data.push(RegOpData { a, b }) }
-            .LtRR(a, b, c) => { tags.push(REG_OP_LT_RR); data.push(RegOpData { a, b, c }) }
-            .LeRR(a, b, c) => { tags.push(REG_OP_LE_RR); data.push(RegOpData { a, b, c }) }
-            .GtRR(a, b, c) => { tags.push(REG_OP_GT_RR); data.push(RegOpData { a, b, c }) }
-            .GeRR(a, b, c) => { tags.push(REG_OP_GE_RR); data.push(RegOpData { a, b, c }) }
-            .StrictEqRR(a, b, c) => { tags.push(REG_OP_STRICT_EQ_RR); data.push(RegOpData { a, b, c }) }
-            .StrictNeRR(a, b, c) => { tags.push(REG_OP_STRICT_NE_RR); data.push(RegOpData { a, b, c }) }
-            .EqRR(a, b, c) => { tags.push(REG_OP_EQ_RR); data.push(RegOpData { a, b, c }) }
-            .NeRR(a, b, c) => { tags.push(REG_OP_NE_RR); data.push(RegOpData { a, b, c }) }
-            .Jump(t) => { tags.push(REG_OP_JUMP); data.push(RegOpData { imm0: t.to_i32() }) }
-            .JumpIfFalse(a, t) => { tags.push(REG_OP_JUMP_IF_FALSE); data.push(RegOpData { a, imm0: t.to_i32() }) }
-            .JumpIfTrue(a, t) => { tags.push(REG_OP_JUMP_IF_TRUE); data.push(RegOpData { a, imm0: t.to_i32() }) }
-            .LtRIJumpFalse(a, imm0, t) => { tags.push(REG_OP_LT_RI_JUMP_FALSE); data.push(RegOpData { a, imm0, imm1: t.to_i32() }) }
-            .LeRIJumpFalse(a, imm0, t) => { tags.push(REG_OP_LE_RI_JUMP_FALSE); data.push(RegOpData { a, imm0, imm1: t.to_i32() }) }
-            .LtRRJumpFalse(a, b, t) => { tags.push(REG_OP_LT_RR_JUMP_FALSE); data.push(RegOpData { a, b, imm0: t.to_i32() }) }
-            .StrictEqRIJumpFalse(a, imm0, t) => { tags.push(REG_OP_STRICT_EQ_RI_JUMP_FALSE); data.push(RegOpData { a, imm0, imm1: t.to_i32() }) }
-            .IncRJump(a, t) => { tags.push(REG_OP_INC_R_JUMP); data.push(RegOpData { a, imm0: t.to_i32() }) }
-            .IncRLtRIJump(a, imm0, t) => { tags.push(REG_OP_INC_R_LT_RI_JUMP); data.push(RegOpData { a, imm0, imm1: t.to_i32() }) }
-            .IncRLtRRJump(a, b, t) => { tags.push(REG_OP_INC_R_LT_RR_JUMP); data.push(RegOpData { a, b, imm0: t.to_i32() }) }
-            .GuardLoopHoist(a, fb) => { tags.push(REG_OP_GUARD_LOOP_HOIST); data.push(RegOpData { a, imm0: fb.to_i32() }) }
-            .GuardVarMut(a, b, fb) => { tags.push(REG_OP_GUARD_VAR_MUT); data.push(RegOpData { a, b, imm0: fb.to_i32() }) }
-            .IncR(a) => { tags.push(REG_OP_INC_R); data.push(RegOpData { a }) }
-            .DecR(a) => { tags.push(REG_OP_DEC_R); data.push(RegOpData { a }) }
-            .GetVarR(a, b, c) => { tags.push(REG_OP_GET_VAR_R); data.push(RegOpData { a, b, c }) }
-            .SetVarR(a, b, c, sr) => { tags.push(REG_OP_SET_VAR_R); data.push(RegOpData { a, b, c, imm0: if sr { 1i32 } else { 0i32 } }) }
-            .DefineLetR(a, b) => { tags.push(REG_OP_DEFINE_LET_R); data.push(RegOpData { a, b }) }
-            .DefineLetUninitR(a) => { tags.push(REG_OP_DEFINE_LET_UNINIT_R); data.push(RegOpData { a }) }
-            .DefineConstR(a, b) => { tags.push(REG_OP_DEFINE_CONST_R); data.push(RegOpData { a, b }) }
-            .DefineVarR(a, b) => { tags.push(REG_OP_DEFINE_VAR_R); data.push(RegOpData { a, b }) }
-            .DefineVarIfAbsentR(a) => { tags.push(REG_OP_DEFINE_VAR_IF_ABSENT_R); data.push(RegOpData { a }) }
-            .PushEnvR => { tags.push(REG_OP_PUSH_ENV_R); data.push(RegOpData {}) }
-            .PopEnvR => { tags.push(REG_OP_POP_ENV_R); data.push(RegOpData {}) }
-            .TypeOfR(a, b) => { tags.push(REG_OP_TYPE_OF_R); data.push(RegOpData { a, b }) }
-            .PosR(a, b) => { tags.push(REG_OP_POS_R); data.push(RegOpData { a, b }) }
-            .GetPropR(a, b, c, d) => { tags.push(REG_OP_GET_PROP_R); data.push(RegOpData { a, b, c, d }) }
-            .SetPropR(a, b, c, d) => { tags.push(REG_OP_SET_PROP_R); data.push(RegOpData { a, b, c, d }) }
-            .SetPropInitR(a, b, c, d) => { tags.push(REG_OP_SET_PROP_INIT_R); data.push(RegOpData { a, b, c, d }) }
-            .GetElemR(a, b, c) => { tags.push(REG_OP_GET_ELEM_R); data.push(RegOpData { a, b, c }) }
-            .SetElemR(a, b, c) => { tags.push(REG_OP_SET_ELEM_R); data.push(RegOpData { a, b, c }) }
-            .NewObjectR(a) => { tags.push(REG_OP_NEW_OBJECT_R); data.push(RegOpData { a }) }
-            .NewArrayR(a, b, c) => { tags.push(REG_OP_NEW_ARRAY_R); data.push(RegOpData { a, b, c }) }
-            .MakeClosureR(a, fn_cid) => { tags.push(REG_OP_MAKE_CLOSURE_R); data.push(RegOpData { a, imm0: fn_cid.to_i32() }) }
-            .MakeRegExpR(a, b, c) => { tags.push(REG_OP_MAKE_REGEXP_R); data.push(RegOpData { a, b, c }) }
-            .SetupClassR(a, b, c) => { tags.push(REG_OP_SETUP_CLASS_R); data.push(RegOpData { a, b, c }) }
-            .DefineClassMethodR(a, b, c, is_st) => { tags.push(REG_OP_DEFINE_CLASS_METHOD_R); data.push(RegOpData { a, b, c, imm0: if is_st { 1i32 } else { 0i32 } }) }
-            .CallR(a, b, c, argc) => { tags.push(REG_OP_CALL_R); data.push(RegOpData { a, b, c, d: argc.to_u16() }) }
-            .CallBoundR(a, b, c, d, argc) => { tags.push(REG_OP_CALL_BOUND_R); data.push(RegOpData { a, b, c, d, imm0: argc.to_i32() }) }
-            .CallVarR(a, b, c, argc, d) => { tags.push(REG_OP_CALL_VAR_R); data.push(RegOpData { a, b, c, d, imm0: argc.to_i32() }) }
-            .CallVar1SubRI(a, b, imm0, c, d) => { tags.push(REG_OP_CALL_VAR1_SUB_RI); data.push(RegOpData { a, b, c, d, imm0 }) }
-            .CallMethodR(a, b, ni, c, argc, d) => { tags.push(REG_OP_CALL_METHOD_R); data.push(RegOpData { a, b, c, d, imm0: ni.to_i32(), imm1: argc.to_i32() }) }
-            .ConstructR(a, b, c, argc) => { tags.push(REG_OP_CONSTRUCT_R); data.push(RegOpData { a, b, c, d: argc.to_u16() }) }
-            .AddReturnR(a, b) => { tags.push(REG_OP_ADD_RETURN_R); data.push(RegOpData { a, b }) }
-            .ReturnR(a) => { tags.push(REG_OP_RETURN_R); data.push(RegOpData { a }) }
-            .ReturnUndef => { tags.push(REG_OP_RETURN_UNDEF); data.push(RegOpData {}) }
-            _ => { tags.push(REG_OP_SLOW); data.push(encode_cold_reg_op_data(op)) }
-        }
+        let (t, d): (u8, RegOpData) = if encode_hot_reg_op_a(op) is .Some(p) { p }
+            else if encode_hot_reg_op_b(op) is .Some(p) { p }
+            else { (REG_OP_SLOW, encode_cold_reg_op_data(op)) }
+        tags.push(t); data.push(d)
     }
     (move tags, move data)
 }
 
 priv fn encode_cold_reg_op_data_a(op: RegOp) -> Option<RegOpData> {
     match op {
-        .ThrowConstAssign => .Some(RegOpData { imm1: 1i32 })
-        .ThrowInvalidLhs => .Some(RegOpData { imm1: 2i32 })
-        .DeleteSuperR => .Some(RegOpData { imm1: 3i32 })
-        .JumpIfNullishR(a, t) => .Some(RegOpData { a, imm0: t.to_i32(), imm1: 4i32 })
+        .ThrowConstAssign => .Some(RegOpData { imm1: 1i32 }), .ThrowInvalidLhs => .Some(RegOpData { imm1: 2i32 })
+        .DeleteSuperR => .Some(RegOpData { imm1: 3i32 }), .JumpIfNullishR(a, t) => .Some(RegOpData { a, imm0: t.to_i32(), imm1: 4i32 })
         .JumpIfNotNullishR(a, t) => .Some(RegOpData { a, imm0: t.to_i32(), imm1: 5i32 })
-        .PowRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 6i32 })
-        .InstanceOfRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 7i32 })
-        .InRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 8i32 })
-        .ToPropKeyR(a, b) => .Some(RegOpData { a, b, imm1: 9i32 })
-        .ToStringR(a, b) => .Some(RegOpData { a, b, imm1: 10i32 })
-        .CheckIndexBaseR(a) => .Some(RegOpData { a, imm1: 11i32 })
-        .RequireObjR(a) => .Some(RegOpData { a, imm1: 12i32 })
-        .ToNumericR(a, b) => .Some(RegOpData { a, b, imm1: 13i32 })
-        .StepNumR(a, b, f) => .Some(RegOpData { a, b, imm0: if f { 1i32 } else { 0i32 }, imm1: 14i32 })
-        .UpdateVarR(a, b, f0, f1) => .Some(RegOpData { a, b, imm0: (if f0 { 1i32 } else { 0i32 }) | (if f1 { 2i32 } else { 0i32 }), imm1: 15i32 })
-        .UpdateVarDiscardR(a, f) => .Some(RegOpData { a, imm0: if f { 1i32 } else { 0i32 }, imm1: 16i32 })
-        .PostUpdatePropR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: if f { 1i32 } else { 0i32 }, imm1: 17i32 })
-        .PostUpdateIndexR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: if f { 1i32 } else { 0i32 }, imm1: 18i32 })
-        .PushVarEnvR => .Some(RegOpData { imm1: 19i32 })
-        .PushSimpleCatchEnvR => .Some(RegOpData { imm1: 20i32 })
-        .AnnexBHoistFnR(a) => .Some(RegOpData { a, imm1: 21i32 })
-        .AnnexBUpdateFnR(a) => .Some(RegOpData { a, imm1: 22i32 })
-        .LoadCallIdentR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 23i32 })
-        .TypeOfVarR(a, b) => .Some(RegOpData { a, b, imm1: 24i32 })
-        .DeletePropR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 25i32 })
-        _ => .None
+        .PowRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 6i32 }), .InstanceOfRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 7i32 })
+        .InRR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 8i32 }), .ToPropKeyR(a, b) => .Some(RegOpData { a, b, imm1: 9i32 })
+        .ToStringR(a, b) => .Some(RegOpData { a, b, imm1: 10i32 }), .CheckIndexBaseR(a) => .Some(RegOpData { a, imm1: 11i32 })
+        .RequireObjR(a) => .Some(RegOpData { a, imm1: 12i32 }), .ToNumericR(a, b) => .Some(RegOpData { a, b, imm1: 13i32 })
+        .StepNumR(a, b, f) => .Some(RegOpData { a, b, imm0: b2i(f), imm1: 14i32 })
+        .UpdateVarR(a, b, f0, f1) => .Some(RegOpData { a, b, imm0: b2i(f0) | (b2i(f1) << 1i32), imm1: 15i32 })
+        .UpdateVarDiscardR(a, f) => .Some(RegOpData { a, imm0: b2i(f), imm1: 16i32 })
+        .PostUpdatePropR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: b2i(f), imm1: 17i32 })
+        .PostUpdateIndexR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: b2i(f), imm1: 18i32 })
+        .PushVarEnvR => .Some(RegOpData { imm1: 19i32 }), .PushSimpleCatchEnvR => .Some(RegOpData { imm1: 20i32 })
+        .AnnexBHoistFnR(a) => .Some(RegOpData { a, imm1: 21i32 }), .AnnexBUpdateFnR(a) => .Some(RegOpData { a, imm1: 22i32 })
+        .LoadCallIdentR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 23i32 }), .TypeOfVarR(a, b) => .Some(RegOpData { a, b, imm1: 24i32 })
+        .DeletePropR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 25i32 }), _ => .None
     }
 }
 
 priv fn encode_cold_reg_op_data_b(op: RegOp) -> Option<RegOpData> {
     match op {
-        .DeleteIndexR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 26i32 })
-        .DeleteVarR(a, b) => .Some(RegOpData { a, b, imm1: 27i32 })
-        .DefineAccessorInitR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: if f { 1i32 } else { 0i32 }, imm1: 28i32 })
-        .DefineAccessorComputedR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: if f { 1i32 } else { 0i32 }, imm1: 29i32 })
-        .SetIndexInitR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 30i32 })
-        .ObjectSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 31i32 })
-        .ObjectRestR(a, b, c, d) => .Some(RegOpData { a, b, c, d, imm1: 32i32 })
-        .ArrayPushR(a, b) => .Some(RegOpData { a, b, imm1: 33i32 })
-        .ArraySpreadR(a, b) => .Some(RegOpData { a, b, imm1: 34i32 })
-        .ArraySliceFromR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 35i32 })
-        .ToIterableR(a, b) => .Some(RegOpData { a, b, imm1: 36i32 })
-        .BeginArgsR => .Some(RegOpData { imm1: 37i32 })
-        .PushArgR(a) => .Some(RegOpData { a, imm1: 38i32 })
-        .PushArgsRangeR(a, b) => .Some(RegOpData { a, b, imm1: 39i32 })
-        .SpreadArgR(a) => .Some(RegOpData { a, imm1: 40i32 })
-        .CallSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 41i32 })
-        .CallMethodSpreadR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 42i32 })
-        .CallBoundSpreadR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 43i32 })
-        .ConstructSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 44i32 })
-        .ApplyClassDecoratorR(a, b, c, d) => .Some(RegOpData { a, b, c, d, imm1: 45i32 })
+        .DeleteIndexR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 26i32 }), .DeleteVarR(a, b) => .Some(RegOpData { a, b, imm1: 27i32 })
+        .DefineAccessorInitR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: b2i(f), imm1: 28i32 })
+        .DefineAccessorComputedR(a, b, c, f) => .Some(RegOpData { a, b, c, imm0: b2i(f), imm1: 29i32 })
+        .SetIndexInitR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 30i32 }), .ObjectSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 31i32 })
+        .ObjectRestR(a, b, c, d) => .Some(RegOpData { a, b, c, d, imm1: 32i32 }), .ArrayPushR(a, b) => .Some(RegOpData { a, b, imm1: 33i32 })
+        .ArraySpreadR(a, b) => .Some(RegOpData { a, b, imm1: 34i32 }), .ArraySliceFromR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 35i32 })
+        .ToIterableR(a, b) => .Some(RegOpData { a, b, imm1: 36i32 }), .BeginArgsR => .Some(RegOpData { imm1: 37i32 })
+        .PushArgR(a) => .Some(RegOpData { a, imm1: 38i32 }), .PushArgsRangeR(a, b) => .Some(RegOpData { a, b, imm1: 39i32 })
+        .SpreadArgR(a) => .Some(RegOpData { a, imm1: 40i32 }), .CallSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 41i32 })
+        .CallMethodSpreadR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 42i32 }), .CallBoundSpreadR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 43i32 })
+        .ConstructSpreadR(a, b) => .Some(RegOpData { a, b, imm1: 44i32 }), .ApplyClassDecoratorR(a, b, c, d) => .Some(RegOpData { a, b, c, d, imm1: 45i32 })
         .SetFieldInitChunkR(a, u) => .Some(RegOpData { a, imm0: u.to_i32(), imm1: 46i32 })
         .RunStaticFieldsR(a, u) => .Some(RegOpData { a, imm0: u.to_i32(), imm1: 47i32 })
-        .DefineClassAccessorR(a, b, c, s, f) => .Some(RegOpData { a, b, c, imm0: (if s { 1i32 } else { 0i32 }) | (if f { 2i32 } else { 0i32 }), imm1: 48i32 })
-        .DefineClassComputedR(a, b, c, s, k) => .Some(RegOpData { a, b, c, imm0: (if s { 1i32 } else { 0i32 }) | (k.to_i32() << 1i32), imm1: 49i32 })
-        .SuperCallR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 50i32 })
-        _ => .None
+        .DefineClassAccessorR(a, b, c, s, f) => .Some(RegOpData { a, b, c, imm0: b2i(s) | (b2i(f) << 1i32), imm1: 48i32 })
+        .DefineClassComputedR(a, b, c, s, k) => .Some(RegOpData { a, b, c, imm0: b2i(s) | (k.to_i32() << 1i32), imm1: 49i32 })
+        .SuperCallR(a, b, c) => .Some(RegOpData { a, b, c, imm1: 50i32 }), _ => .None
     }
 }
 
@@ -598,104 +378,58 @@ priv fn encode_cold_reg_op_data(op: RegOp) -> RegOpData {
     if encode_cold_reg_op_data_a(op) is .Some(d) { return d }
     if encode_cold_reg_op_data_b(op) is .Some(d) { return d }
     match op {
-        .SuperCallSpreadR(a) => RegOpData { a, imm1: 51i32 }
-        .SuperGetPropR(a, b) => RegOpData { a, b, imm1: 52i32 }
-        .SuperGetIndexR(a, b) => RegOpData { a, b, imm1: 53i32 }
-        .SuperSetPropR(a, b, c) => RegOpData { a, b, c, imm1: 54i32 }
-        .SuperSetIndexR(a, b, c) => RegOpData { a, b, c, imm1: 55i32 }
-        .SuperGetBaseR(a) => RegOpData { a, imm1: 56i32 }
-        .SuperGetIndexWithBaseR(a, b, c) => RegOpData { a, b, c, imm1: 57i32 }
-        .SuperSetIndexWithBaseR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 58i32 }
-        .SuperCheckThisR => RegOpData { imm1: 59i32 }
-        .SuperCallMethodR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 60i32 }
-        .SuperCallMethodSpreadR(a, b) => RegOpData { a, b, imm1: 61i32 }
-        .EnumKeysR(a, b) => RegOpData { a, b, imm1: 62i32 }
-        .EnumKeyAliveR(a, b, c) => RegOpData { a, b, c, imm1: 63i32 }
-        .GetIteratorR(a, b) => RegOpData { a, b, imm1: 64i32 }
-        .IterStepR(a, b) => RegOpData { a, b, imm1: 65i32 }
-        .IterNextOrJumpR(a, b, t) => RegOpData { a, b, imm0: t.to_i32(), imm1: 66i32 }
-        .IterRestR(a, b) => RegOpData { a, b, imm1: 67i32 }
-        .IterCloseR(a) => RegOpData { a, imm1: 68i32 }
-        .IterCloseOnThrowR(a, b, f) => RegOpData { a, b, imm0: if f { 1i32 } else { 0i32 }, imm1: 69i32 }
-        .NewDisposeScopeR(a) => RegOpData { a, imm1: 70i32 }
-        .AddDisposableR(a, b, f) => RegOpData { a, b, imm0: if f { 1i32 } else { 0i32 }, imm1: 71i32 }
-        .DisposeScopeSyncR(a, b, c, f) => RegOpData { a, b, c, imm0: if f { 1i32 } else { 0i32 }, imm1: 72i32 }
+        .SuperCallSpreadR(a) => RegOpData { a, imm1: 51i32 }, .SuperGetPropR(a, b) => RegOpData { a, b, imm1: 52i32 }
+        .SuperGetIndexR(a, b) => RegOpData { a, b, imm1: 53i32 }, .SuperSetPropR(a, b, c) => RegOpData { a, b, c, imm1: 54i32 }
+        .SuperSetIndexR(a, b, c) => RegOpData { a, b, c, imm1: 55i32 }, .SuperGetBaseR(a) => RegOpData { a, imm1: 56i32 }
+        .SuperGetIndexWithBaseR(a, b, c) => RegOpData { a, b, c, imm1: 57i32 }, .SuperSetIndexWithBaseR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 58i32 }
+        .SuperCheckThisR => RegOpData { imm1: 59i32 }, .SuperCallMethodR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 60i32 }
+        .SuperCallMethodSpreadR(a, b) => RegOpData { a, b, imm1: 61i32 }, .EnumKeysR(a, b) => RegOpData { a, b, imm1: 62i32 }
+        .EnumKeyAliveR(a, b, c) => RegOpData { a, b, c, imm1: 63i32 }, .GetIteratorR(a, b) => RegOpData { a, b, imm1: 64i32 }
+        .IterStepR(a, b) => RegOpData { a, b, imm1: 65i32 }, .IterNextOrJumpR(a, b, t) => RegOpData { a, b, imm0: t.to_i32(), imm1: 66i32 }
+        .IterRestR(a, b) => RegOpData { a, b, imm1: 67i32 }, .IterCloseR(a) => RegOpData { a, imm1: 68i32 }
+        .IterCloseOnThrowR(a, b, f) => RegOpData { a, b, imm0: b2i(f), imm1: 69i32 }, .NewDisposeScopeR(a) => RegOpData { a, imm1: 70i32 }
+        .AddDisposableR(a, b, f) => RegOpData { a, b, imm0: b2i(f), imm1: 71i32 }
+        .DisposeScopeSyncR(a, b, c, f) => RegOpData { a, b, c, imm0: b2i(f), imm1: 72i32 }
         .PushTryR(t, a, f) => RegOpData { a, imm0: t.to_i32(), imm1: if f { 74i32 } else { 73i32 } }
-        .PopTryR => RegOpData { imm1: 75i32 }
-        .ThrowR(a) => RegOpData { a, imm1: 76i32 }
-        .ResolveWithRefR(a, b) => RegOpData { a, b, imm1: 77i32 }
-        .GetWithRefR(a, b, c) => RegOpData { a, b, c, imm1: 78i32 }
+        .PopTryR => RegOpData { imm1: 75i32 }, .ThrowR(a) => RegOpData { a, imm1: 76i32 }
+        .ResolveWithRefR(a, b) => RegOpData { a, b, imm1: 77i32 }, .GetWithRefR(a, b, c) => RegOpData { a, b, c, imm1: 78i32 }
         .PutWithRefR(a, b, c, d) => RegOpData { a, b, c, d, imm1: 79i32 }
-        .PostUpdateWithRefR(a, b, c, d, f) => RegOpData { a, b, c, d, imm0: if f { 1i32 } else { 0i32 }, imm1: 80i32 }
-        _ => RegOpData {}
+        .PostUpdateWithRefR(a, b, c, d, f) => RegOpData { a, b, c, d, imm0: b2i(f), imm1: 80i32 }, _ => RegOpData {}
     }
 }
 
-
-/// Return the destination register for pure arithmetic 3-address ops (excluding div/rem).
 priv fn reg_op_arith_dst(op: RegOp) -> Option<u16> {
     match op {
-        .AddRR(d, _, _)
-        | .AddRI(d, _, _)
-        | .AddI32RR(d, _, _)
-        | .AddI32RI(d, _, _)
-        | .MulAddI32RI(d, _, _, _)
-        | .SubRR(d, _, _)
-        | .SubRI(d, _, _)
-        | .MulRR(d, _, _)
-        | .MulRI(d, _, _) => .Some(d)
+        .AddRR(d, _, _) | .AddRI(d, _, _) | .AddI32RR(d, _, _) | .AddI32RI(d, _, _) | .MulAddI32RI(d, _, _, _)
+        | .SubRR(d, _, _) | .SubRI(d, _, _) | .MulRR(d, _, _) | .MulRI(d, _, _) => .Some(d)
         _ => .None
     }
 }
 
-/// Return the destination register for pure binary bitwise/shift ops.
 priv fn reg_op_bitwise_dst(op: RegOp) -> Option<u16> {
     match op {
-        .BitAndRR(d, _, _)
-        | .BitAndRI(d, _, _)
-        | .BitOrRR(d, _, _)
-        | .BitOrRI(d, _, _)
-        | .BitXorRR(d, _, _)
-        | .ShlRR(d, _, _)
-        | .ShrRR(d, _, _)
-        | .UshrRR(d, _, _)
-        | .UshrRI(d, _, _) => .Some(d)
+        .BitAndRR(d, _, _) | .BitAndRI(d, _, _) | .BitOrRR(d, _, _) | .BitOrRI(d, _, _) | .BitXorRR(d, _, _)
+        | .ShlRR(d, _, _) | .ShrRR(d, _, _) | .UshrRR(d, _, _) | .UshrRI(d, _, _) => .Some(d)
         _ => .None
     }
 }
 
-/// Return the destination register for pure register-register comparison ops.
 priv fn reg_op_cmp_dst(op: RegOp) -> Option<u16> {
-    match op {
-        .LtRR(d, _, _)
-        | .LeRR(d, _, _)
-        | .GtRR(d, _, _)
-        | .GeRR(d, _, _)
-        | .StrictEqRR(d, _, _)
-        | .StrictNeRR(d, _, _) => .Some(d)
-        _ => .None
-    }
+    match op { .LtRR(d, _, _) | .LeRR(d, _, _) | .GtRR(d, _, _) | .GeRR(d, _, _) | .StrictEqRR(d, _, _) | .StrictNeRR(d, _, _) => .Some(d), _ => .None }
 }
 
-/// Return the destination register for pure arithmetic, binary bitwise, or comparison ops.
 priv fn reg_op_pure_alu_dst(op: RegOp) -> Option<u16> {
     if reg_op_arith_dst(op) is .Some(d) { return .Some(d) }
     if reg_op_bitwise_dst(op) is .Some(d) { return .Some(d) }
     reg_op_cmp_dst(op)
 }
 
-/// True when `heap.arrays[aidx]` is a live dense array with default prototype and no exotic overlays.
 @inline(always)
 priv fn heap_is_plain_dense_array(heap: Heap, aidx: u64) -> bool {
-    aidx < heap.arrays.len()
-        && heap.arrays[aidx].alive
-        && heap.arrays[aidx].extra_props.is_none()
-        && heap.arrays[aidx].custom_proto.is_none()
-        && heap.arrays[aidx].proto_proxy.is_none()
-        && heap.arrays[aidx].proto_val.is_none()
-        && !heap.arrays[aidx].proto_is_null
-        && heap.arrays[aidx].virtual_len.is_none()
-        && heap.arrays[aidx].sparse.is_none()
+    aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+        && heap.arrays[aidx].custom_proto.is_none() && heap.arrays[aidx].proto_proxy.is_none()
+        && heap.arrays[aidx].proto_val.is_none() && !heap.arrays[aidx].proto_is_null
+        && heap.arrays[aidx].virtual_len.is_none() && heap.arrays[aidx].sparse.is_none()
 }
 
 priv fn reg_op_dst(op: RegOp) -> Option<u16> {
@@ -703,90 +437,51 @@ priv fn reg_op_dst(op: RegOp) -> Option<u16> {
     if reg_op_bitwise_dst(op) is .Some(d) { return .Some(d) }
     match op {
         .LoadConst(d, _) | .LoadSmi(d, _) | .LoadUndef(d) | .LoadNull(d) | .LoadBool(d, _) | .LoadUninit(d)
-        | .Move(d, _) | .DivRR(d, _, _) | .RemRR(d, _, _)
-        | .NegR(d, _) | .NotR(d, _) | .BitNotR(d, _) | .IncR(d) | .DecR(d)
-        | .GetElemR(d, _, _) | .GetVarR(d, _, _) => .Some(d)
+        | .Move(d, _) | .DivRR(d, _, _) | .RemRR(d, _, _) | .NegR(d, _) | .NotR(d, _) | .BitNotR(d, _)
+        | .IncR(d) | .DecR(d) | .GetElemR(d, _, _) | .GetVarR(d, _, _) => .Some(d)
         _ => .None
     }
 }
 
 priv fn reg_op_is_pure_loop_body(op: RegOp, idx_r: u16) -> bool {
-    if reg_op_dst(op) is .Some(d) {
-        return d != idx_r
-    }
-    match op {
-        .SetElemR(_, _, _) | .SetResult(_) | .CheckInit(_) | .SetVarR(_, _, _, _) => true
-        _ => false
-    }
+    if reg_op_dst(op) is .Some(d) { return d != idx_r }
+    match op { .SetElemR(_, _, _) | .SetResult(_) | .CheckInit(_) | .SetVarR(_, _, _, _) => true, _ => false }
 }
 
 priv fn reg_op_with_dst(op: RegOp, nd: u16) -> Option<RegOp> {
     match op {
-        .LoadConst(_, c) => .Some(.LoadConst(nd, c))
-        .LoadSmi(_, v) => .Some(.LoadSmi(nd, v))
-        .LoadUndef(_) => .Some(.LoadUndef(nd))
-        .LoadNull(_) => .Some(.LoadNull(nd))
-        .LoadBool(_, b) => .Some(.LoadBool(nd, b))
-        .Move(_, s) => .Some(.Move(nd, s))
-        .AddRR(_, a, b) => .Some(.AddRR(nd, a, b))
-        .AddRI(_, a, i) => .Some(.AddRI(nd, a, i))
-        .AddI32RR(_, a, b) => .Some(.AddI32RR(nd, a, b))
-        .AddI32RI(_, a, i) => .Some(.AddI32RI(nd, a, i))
-        .MulAddI32RI(_, a, k1, k2) => .Some(.MulAddI32RI(nd, a, k1, k2))
-        .SubRR(_, a, b) => .Some(.SubRR(nd, a, b))
-        .SubRI(_, a, i) => .Some(.SubRI(nd, a, i))
-        .MulRR(_, a, b) => .Some(.MulRR(nd, a, b))
-        .MulRI(_, a, i) => .Some(.MulRI(nd, a, i))
-        .DivRR(_, a, b) => .Some(.DivRR(nd, a, b))
-        .RemRR(_, a, b) => .Some(.RemRR(nd, a, b))
-        .BitAndRR(_, a, b) => .Some(.BitAndRR(nd, a, b))
-        .BitAndRI(_, a, i) => .Some(.BitAndRI(nd, a, i))
-        .BitOrRR(_, a, b) => .Some(.BitOrRR(nd, a, b))
-        .BitOrRI(_, a, i) => .Some(.BitOrRI(nd, a, i))
-        .BitXorRR(_, a, b) => .Some(.BitXorRR(nd, a, b))
-        .ShlRR(_, a, b) => .Some(.ShlRR(nd, a, b))
-        .ShrRR(_, a, b) => .Some(.ShrRR(nd, a, b))
-        .UshrRR(_, a, b) => .Some(.UshrRR(nd, a, b))
-        .UshrRI(_, a, s) => .Some(.UshrRI(nd, a, s))
-        .NegR(_, a) => .Some(.NegR(nd, a))
-        .NotR(_, a) => .Some(.NotR(nd, a))
-        .BitNotR(_, a) => .Some(.BitNotR(nd, a))
-        .GetElemR(_, o, i) => .Some(.GetElemR(nd, o, i))
-        _ => .None
+        .LoadConst(_, c) => .Some(.LoadConst(nd, c)), .LoadSmi(_, v) => .Some(.LoadSmi(nd, v))
+        .LoadUndef(_) => .Some(.LoadUndef(nd)), .LoadNull(_) => .Some(.LoadNull(nd)), .LoadBool(_, b) => .Some(.LoadBool(nd, b))
+        .Move(_, s) => .Some(.Move(nd, s)), .AddRR(_, a, b) => .Some(.AddRR(nd, a, b)), .AddRI(_, a, i) => .Some(.AddRI(nd, a, i))
+        .AddI32RR(_, a, b) => .Some(.AddI32RR(nd, a, b)), .AddI32RI(_, a, i) => .Some(.AddI32RI(nd, a, i))
+        .MulAddI32RI(_, a, k1, k2) => .Some(.MulAddI32RI(nd, a, k1, k2)), .SubRR(_, a, b) => .Some(.SubRR(nd, a, b))
+        .SubRI(_, a, i) => .Some(.SubRI(nd, a, i)), .MulRR(_, a, b) => .Some(.MulRR(nd, a, b)), .MulRI(_, a, i) => .Some(.MulRI(nd, a, i))
+        .DivRR(_, a, b) => .Some(.DivRR(nd, a, b)), .RemRR(_, a, b) => .Some(.RemRR(nd, a, b))
+        .BitAndRR(_, a, b) => .Some(.BitAndRR(nd, a, b)), .BitAndRI(_, a, i) => .Some(.BitAndRI(nd, a, i))
+        .BitOrRR(_, a, b) => .Some(.BitOrRR(nd, a, b)), .BitOrRI(_, a, i) => .Some(.BitOrRI(nd, a, i))
+        .BitXorRR(_, a, b) => .Some(.BitXorRR(nd, a, b)), .ShlRR(_, a, b) => .Some(.ShlRR(nd, a, b))
+        .ShrRR(_, a, b) => .Some(.ShrRR(nd, a, b)), .UshrRR(_, a, b) => .Some(.UshrRR(nd, a, b)), .UshrRI(_, a, s) => .Some(.UshrRI(nd, a, s))
+        .NegR(_, a) => .Some(.NegR(nd, a)), .NotR(_, a) => .Some(.NotR(nd, a)), .BitNotR(_, a) => .Some(.BitNotR(nd, a))
+        .GetElemR(_, o, i) => .Some(.GetElemR(nd, o, i)), _ => .None
     }
 }
 
 priv fn reg_op_remap_srcs(op: RegOp, alias: Vec<u16>) -> RegOp {
     match op {
-        .Move(d, s) => .Move(d, alias[s.to_u64()])
-        .AddRR(d, a, b) => .AddRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .AddRI(d, a, i) => .AddRI(d, alias[a.to_u64()], i)
-        .AddI32RR(d, a, b) => .AddI32RR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .AddI32RI(d, a, i) => .AddI32RI(d, alias[a.to_u64()], i)
-        .MulAddI32RI(d, a, k1, k2) => .MulAddI32RI(d, alias[a.to_u64()], k1, k2)
-        .SubRR(d, a, b) => .SubRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .SubRI(d, a, i) => .SubRI(d, alias[a.to_u64()], i)
-        .MulRR(d, a, b) => .MulRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .MulRI(d, a, i) => .MulRI(d, alias[a.to_u64()], i)
-        .DivRR(d, a, b) => .DivRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .RemRR(d, a, b) => .RemRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .BitAndRR(d, a, b) => .BitAndRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .BitAndRI(d, a, i) => .BitAndRI(d, alias[a.to_u64()], i)
-        .BitOrRR(d, a, b) => .BitOrRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .BitOrRI(d, a, i) => .BitOrRI(d, alias[a.to_u64()], i)
-        .BitXorRR(d, a, b) => .BitXorRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .ShlRR(d, a, b) => .ShlRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .ShrRR(d, a, b) => .ShrRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .UshrRR(d, a, b) => .UshrRR(d, alias[a.to_u64()], alias[b.to_u64()])
-        .UshrRI(d, a, s) => .UshrRI(d, alias[a.to_u64()], s)
-        .NegR(d, a) => .NegR(d, alias[a.to_u64()])
-        .NotR(d, a) => .NotR(d, alias[a.to_u64()])
-        .BitNotR(d, a) => .BitNotR(d, alias[a.to_u64()])
+        .Move(d, s) => .Move(d, alias[s.to_u64()]), .AddRR(d, a, b) => .AddRR(d, alias[a.to_u64()], alias[b.to_u64()])
+        .AddRI(d, a, i) => .AddRI(d, alias[a.to_u64()], i), .AddI32RR(d, a, b) => .AddI32RR(d, alias[a.to_u64()], alias[b.to_u64()])
+        .AddI32RI(d, a, i) => .AddI32RI(d, alias[a.to_u64()], i), .MulAddI32RI(d, a, k1, k2) => .MulAddI32RI(d, alias[a.to_u64()], k1, k2)
+        .SubRR(d, a, b) => .SubRR(d, alias[a.to_u64()], alias[b.to_u64()]), .SubRI(d, a, i) => .SubRI(d, alias[a.to_u64()], i)
+        .MulRR(d, a, b) => .MulRR(d, alias[a.to_u64()], alias[b.to_u64()]), .MulRI(d, a, i) => .MulRI(d, alias[a.to_u64()], i)
+        .DivRR(d, a, b) => .DivRR(d, alias[a.to_u64()], alias[b.to_u64()]), .RemRR(d, a, b) => .RemRR(d, alias[a.to_u64()], alias[b.to_u64()])
+        .BitAndRR(d, a, b) => .BitAndRR(d, alias[a.to_u64()], alias[b.to_u64()]), .BitAndRI(d, a, i) => .BitAndRI(d, alias[a.to_u64()], i)
+        .BitOrRR(d, a, b) => .BitOrRR(d, alias[a.to_u64()], alias[b.to_u64()]), .BitOrRI(d, a, i) => .BitOrRI(d, alias[a.to_u64()], i)
+        .BitXorRR(d, a, b) => .BitXorRR(d, alias[a.to_u64()], alias[b.to_u64()]), .ShlRR(d, a, b) => .ShlRR(d, alias[a.to_u64()], alias[b.to_u64()])
+        .ShrRR(d, a, b) => .ShrRR(d, alias[a.to_u64()], alias[b.to_u64()]), .UshrRR(d, a, b) => .UshrRR(d, alias[a.to_u64()], alias[b.to_u64()])
+        .UshrRI(d, a, s) => .UshrRI(d, alias[a.to_u64()], s), .NegR(d, a) => .NegR(d, alias[a.to_u64()])
+        .NotR(d, a) => .NotR(d, alias[a.to_u64()]), .BitNotR(d, a) => .BitNotR(d, alias[a.to_u64()])
         .GetElemR(d, o, i) => .GetElemR(d, alias[o.to_u64()], alias[i.to_u64()])
         .SetElemR(o, i, v) => .SetElemR(alias[o.to_u64()], alias[i.to_u64()], alias[v.to_u64()])
-        .SetResult(r) => .SetResult(alias[r.to_u64()])
-        .CheckInit(r) => .CheckInit(alias[r.to_u64()])
-        _ => op
+        .SetResult(r) => .SetResult(alias[r.to_u64()]), .CheckInit(r) => .CheckInit(alias[r.to_u64()]), _ => op
     }
 }
-
