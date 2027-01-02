@@ -2,11 +2,30 @@ namespace web_js
 
 // --- Lexer ---
 
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u32 = 0u32, pub end: u32 = 0u32 }
+
+pub fn Span.new(start: u32, end: u32) -> Span { Span { start: start, end: end } }
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let s = if a.start <= b.start { a.start } else { b.start }
+    let e = if a.end >= b.end { a.end } else { b.end }
+    Span { start: s, end: e }
+}
+
+pub fn Span.len(s: Span) -> u32 { if s.end > s.start { s.end - s.start } else { 0u32 } }
+pub fn Span.is_empty(s: Span) -> bool { s.end <= s.start }
+
+@derive(Eq)
+pub enum TplCooked { Valid(str), InvalidEscape }
+
+priv fn tpl_cooked_invalid(c: TplCooked) -> bool { match c { .InvalidEscape => true, .Valid(_) => false } }
+
 @derive(Eq)
 priv enum Token {
     Number(f64), BigInt(str), Str(str),
-    TplNoSub { cooked: str, raw: str }, TplHead { cooked: str, raw: str },
-    TplMid { cooked: str, raw: str }, TplTail { cooked: str, raw: str },
+    TplNoSub { cooked: TplCooked, raw: str }, TplHead { cooked: TplCooked, raw: str },
+    TplMid { cooked: TplCooked, raw: str }, TplTail { cooked: TplCooked, raw: str },
     RegExp { pattern: str, flags: str }, Ident(str), PrivateIdent(str),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Dot, DotDotDot, Colon, Semi,
     Question, QuestionDot, QuestionQuestion, QuestionQuestionEq, Arrow,
@@ -18,10 +37,13 @@ priv enum Token {
     AndAnd, AndAndEq, OrOr, OrOrEq, At, Eof,
 }
 
-priv struct Tok {
+pub struct Tok {
     kind: Token, line: u32, end_line: u32 = 0, start: u32 = 0, end: u32 = 0,
     was_template: bool = false, had_escape: bool = false, has_legacy_octal: bool = false,
 }
+
+pub fn Tok.span(tok: Tok) -> Span { Span.new(tok.start, tok.end) }
+priv fn token_span(tok: Tok) -> Span { tok.span() }
 
 priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 }
 priv fn is_unicode_ws(cp: u32) -> bool { cp == 0x00A0 || cp == 0xFEFF || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000 }
@@ -94,38 +116,40 @@ priv fn is_unicode_id_continue(cp: u32) -> bool {
     is_unicode_id_start(cp)
 }
 
-priv fn is_reserved_word(s: str) -> bool {
-    match s {
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do"
-        | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "import"
-        | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true"
-        | "try" | "typeof" | "var" | "void" | "while" | "with" => true
-        _ => false
-    }
-}
-
-priv fn is_strict_reserved_word(s: str) -> bool {
-    match s { "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield" => true, _ => false }
-}
-
-priv fn validate_num_seps(s: str) -> bool {
+priv fn strip_num_seps(s: str) -> Option<str> {
     let n = s.len()
-    if n == 0 || s.byte(0) == '_' || s.byte(n - 1) == '_' { return false }
+    if n == 0 || s.byte(0) == '_' || s.byte(n - 1) == '_' { return .None }
+    let out = ""
     let prev_under = false
     for k in 0..n {
-        if s.byte(k) == '_' { if prev_under { return false }; prev_under = true } else { prev_under = false }
+        let b = s.byte(k)
+        if b == '_' {
+            if prev_under { return .None }
+            prev_under = true
+        } else {
+            prev_under = false
+            std.text.push_scalar(mut out, b.to_u32())
+        }
     }
-    true
+    .Some(out)
+}
+
+priv fn lex_span(src: str, start: u64, end: u64) -> Span {
+    let lim = src.len().to_u32()
+    let s = if start < lim.to_u64() { start.to_u32() } else { lim }
+    let e = if end < lim.to_u64() { end.to_u32() } else { lim }
+    Span.new(s, if e < s { s } else { e })
 }
 
 priv fn check_no_ident_after_num(src: str, pos: u64) -> () fails { Error } {
     if pos >= src.len() { return }
     let b = src.byte(pos)
-    if is_ident_start(b) || is_digit(b) || b == '\\' { fail Error.Syntax("Identifier directly after number") }
+    let sp = lex_span(src, pos, pos + 1u64)
+    if is_ident_start(b) || is_digit(b) || b == '\\' { fail Error.parse_syntax(sp, "Identifier directly after number") }
     if b >= 0x80 {
         let dec = std.text.decode_char(src, pos)
         if !is_unicode_ws(dec.c) && !is_unicode_line_term(dec.c) && is_unicode_id_start(dec.c) {
-            fail Error.Syntax("Identifier directly after number")
+            fail Error.parse_syntax(lex_span(src, pos, pos + dec.len), "Identifier directly after number")
         }
     }
 }
@@ -191,7 +215,7 @@ priv fn decode_octal_escape(src: str, start: u64, esc: u8, is_template: bool, mu
     let n = src.len()
     let i = start
     if esc == '0' && (i >= n || !is_digit(src.byte(i))) { std.text.push_scalar(mut out, 0); return (i, false) }
-    if is_template { fail Error.Syntax("Octal escape sequences are not allowed in template strings") }
+    if is_template { fail Error.parse_syntax(lex_span(src, start - 1u64, start + 1u64), "Octal escape sequences are not allowed in template strings") }
     if esc == '0' && src.byte(i) > '7' { std.text.push_scalar(mut out, 0); return (i, true) }
     let val: u32 = (esc - '0').to_u32()
     let max_more: u32 = if esc <= '3' { 2 } else { 1 }
@@ -207,11 +231,11 @@ priv fn decode_octal_escape(src: str, start: u64, esc: u8, is_template: bool, mu
 priv fn decode_unicode_escape(src: str, start: u64, mut out: str) -> u64 fails { Error } {
     let n = src.len()
     if start < n && src.byte(start) == '{' {
-        let .Some((code, next_i)) = parse_braced_hex(src, start + 1) else { fail Error.Syntax("Invalid Unicode escape sequence") }
+        let .Some((code, next_i)) = parse_braced_hex(src, start + 1) else { fail Error.parse_syntax(lex_span(src, start - 1u64, n), "Invalid Unicode escape sequence") }
         push_js_codepoint(mut out, code)
         return next_i
     }
-    let .Some(code) = parse_hex4(src, start) else { fail Error.Syntax("Invalid Unicode escape sequence") }
+    let .Some(code) = parse_hex4(src, start) else { fail Error.parse_syntax(lex_span(src, start - 1u64, n), "Invalid Unicode escape sequence") }
     let i = start + 4
     if code >= 0xD800 && code <= 0xDBFF && i + 2 <= n && src.byte(i) == '\\' && src.byte(i + 1) == 'u' {
         if parse_hex4(src, i + 2) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
@@ -225,7 +249,7 @@ priv fn decode_unicode_escape(src: str, start: u64, mut out: str) -> u64 fails {
 
 priv fn decode_escape_checked(src: str, start: u64, is_template: bool, mut out: str, mut line: u32) -> (u64, bool) fails { Error } {
     let n = src.len()
-    if start >= n { fail Error.Syntax("Unterminated escape sequence") }
+    if start >= n { fail Error.parse_syntax(lex_span(src, start, start), "Unterminated escape sequence") }
     let esc = src.byte(start)
     let i = start + 1
     if esc == '\n' { line += 1; return (i, false) }
@@ -243,8 +267,8 @@ priv fn decode_escape_checked(src: str, start: u64, is_template: bool, mut out: 
         'f' => { std.text.push_scalar(mut out, 12); (i, false) }
         'v' => { std.text.push_scalar(mut out, 11); (i, false) }
         '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => decode_octal_escape(src, i, esc, is_template, mut out)?
-        '8' | '9' => { if is_template { fail Error.Syntax("Invalid escape sequence in template string") }; std.text.push_scalar(mut out, esc.to_u32()); (i, true) }
-        'x' => { let .Some(code) = parse_hex2(src, i) else { fail Error.Syntax("Invalid hexadecimal escape sequence") }; std.text.push_scalar(mut out, code); (i + 2, false) }
+        '8' | '9' => { if is_template { fail Error.parse_syntax(lex_span(src, start - 1u64, start + 1u64), "Invalid escape sequence in template string") }; std.text.push_scalar(mut out, esc.to_u32()); (i, true) }
+        'x' => { let .Some(code) = parse_hex2(src, i) else { fail Error.parse_syntax(lex_span(src, start - 1u64, i + 2u64), "Invalid hexadecimal escape sequence") }; std.text.push_scalar(mut out, code); (i + 2, false) }
         'u' => (decode_unicode_escape(src, i, mut out)?, false)
         _ => { std.text.push_scalar(mut out, esc.to_u32()); (i, false) }
     }
@@ -269,6 +293,7 @@ priv fn tokenize(src: str, allow_hashbang: bool, allow_html_comments: bool) -> V
         lx.at_line_start = false
         lex_next_token(src, mut lx, allow_html_comments)?
     }
-    lx.tokens.push(Tok { kind: .Eof, line: lx.line })
+    let eof_pos = lx.i.to_u32()
+    lx.tokens.push(Tok { kind: .Eof, line: lx.line, end_line: lx.line, start: eof_pos, end: eof_pos })
     lx.tokens
 }

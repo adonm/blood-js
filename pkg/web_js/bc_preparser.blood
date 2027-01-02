@@ -22,6 +22,18 @@ priv struct PreState {
     non_arrow_depth: u32 = 0u32, uses_arguments: bool = false, scopes: Vec<PreScope> = [],
 }
 
+priv fn pp_lang_cx(st: PreState) -> LangCx {
+    LangCx {
+        strict: st.in_strict, in_async: st.in_async, in_generator: st.in_generator,
+        allow_new_target: st.allow_new_target, in_field_init: st.in_field_init,
+        disallow_await: st.disallow_await_expr, disallow_yield: st.disallow_yield_expr, no_in: st.no_in,
+    }
+}
+
+priv fn pp_guard(res: Option<ParseError>) -> () fails { PreParseAbort } {
+    if res is .Some(_) { fail PreParseAbort {} }
+}
+
 // --- Eligibility & Brace Pre-Scan ---
 
 priv fn params_have_no_exprs(ast: AstArena, params: Vec<Param>) -> bool {
@@ -120,40 +132,24 @@ priv fn pp_pop_scope(mut st: PreState) -> () fails { PreParseAbort } {
     }
 }
 
-priv fn pp_check_binding_ident(name: str, is_strict: bool, is_lex: bool, in_async: bool, in_generator: bool) -> () fails { PreParseAbort } {
-    if is_reserved_word(name) || (is_lex && name == "let")
-        || (is_strict && (is_strict_reserved_word(name) || name == "eval" || name == "arguments"))
-        || (in_async && name == "await") || (in_generator && name == "yield") { fail PreParseAbort {} }
+priv fn pp_check_binding_ident(cx: LangCx, name: str, is_lex: bool) -> () fails { PreParseAbort } {
+    pp_guard(check_binding_ident(cx, name, is_lex))?
 }
 
 priv fn pp_check_ident_ref(mut st: PreState, name: str) -> () fails { PreParseAbort } {
+    pp_guard(check_ident_ref(pp_lang_cx(st), name, false, .Ref))?
     if name == "this" { return }
-    if name == "super" || name == "import" || name == "export" || is_reserved_word(name)
-        || (st.in_strict && is_strict_reserved_word(name))
-        || ((st.in_async || st.disallow_await_expr) && name == "await")
-        || (st.in_generator && name == "yield") || (st.in_field_init && name == "arguments") { fail PreParseAbort {} }
     if st.non_arrow_depth == 0u32 && (name == "arguments" || name == "eval") { st.uses_arguments = true }
 }
 
 priv fn pp_check_lhs_valid(tokens: [Tok], st: PreState, lhs: PpLhs) -> () fails { PreParseAbort } {
     match lhs {
         .Member => {}
-        .Ident(idx) => if st.in_strict && idx < tokens.len() && tokens[idx].kind is .Ident(nm) && (nm == "eval" || nm == "arguments") { fail PreParseAbort {} }
+        .Ident(idx) => {
+            if idx < tokens.len() && tokens[idx].kind is .Ident(nm) { pp_guard(check_lhs_strict(pp_lang_cx(st), nm))? }
+        }
         .Invalid | .OptChain => fail PreParseAbort {}
     }
-}
-
-priv fn pp_is_let_decl_start(tokens: [Tok], st: PreState) -> bool {
-    if !pp_peek_kw(tokens, st, "let") || st.pos + 1u64 >= st.end_pos { return false }
-    let nidx = st.pos + 1u64
-    match tokens[nidx].kind { .LBrace | .LBracket => true, .Ident(nm) => !tokens[nidx].had_escape && !is_reserved_word(nm), _ => false }
-}
-
-priv fn pp_is_using_or_await_using(tokens: [Tok], st: PreState) -> bool {
-    let line0 = pp_peek_line(tokens, st)
-    if line0 != pp_line_at(tokens, st.pos + 1u64, st.end_pos) { return false }
-    if pp_peek_kw(tokens, st, "using") && st.pos + 1u64 < st.end_pos && tokens[st.pos + 1u64].kind is .Ident(_) { return true }
-    pp_peek_kw(tokens, st, "await") && pp_peek_at_kw(tokens, st, 1u64, "using")
 }
 
 // --- Binding Patterns & Variable Declarations ---
@@ -164,7 +160,7 @@ priv fn pp_binding_pat(tokens: [Tok], mut st: PreState, is_lex: bool, mut out_na
     match tokens[st.pos].kind {
         .Ident(nm) => {
             if tokens[st.pos].had_escape { fail PreParseAbort {} }
-            pp_check_binding_ident(nm, st.in_strict, is_lex, st.in_async, st.in_generator)?
+            pp_check_binding_ident(pp_lang_cx(st), nm, is_lex)?
             out_names.push(nm.clone()); st.pos += 1u64; false
         }
         .LBracket => { pp_array_binding_pat(tokens, mut st, is_lex, mut out_names)?; true }
@@ -194,13 +190,14 @@ priv fn pp_object_binding_entry(tokens: [Tok], mut st: PreState, is_lex: bool, m
         pp_bracket_expr(tokens, mut st)?; pp_expect(tokens, mut st, .Colon)?
         let _ = pp_binding_pat(tokens, mut st, is_lex, mut out_names)?; return
     }
-    if pp_at_end(st) || (st.in_strict && tokens[st.pos].has_legacy_octal) { fail PreParseAbort {} }
+    if pp_at_end(st) { fail PreParseAbort {} }
+    pp_guard(check_octal_strict(pp_lang_cx(st), tokens[st.pos].has_legacy_octal, .Key))?
     let key_is_ident = tokens[st.pos].kind is .Ident(_); let key_had_esc = tokens[st.pos].had_escape
     if !(match tokens[st.pos].kind { .Ident(_) | .Str(_) | .Number(_) => true, _ => false }) { fail PreParseAbort {} }
     let key_idx = st.pos; st.pos += 1u64
     if pp_is_tok(tokens, st, .Colon) { st.pos += 1u64; let _ = pp_binding_pat(tokens, mut st, is_lex, mut out_names)?; return }
     if !key_is_ident || key_had_esc { fail PreParseAbort {} }
-    if tokens[key_idx].kind is .Ident(knm) { pp_check_binding_ident(knm, st.in_strict, is_lex, st.in_async, st.in_generator)?; out_names.push(knm.clone()) }
+    if tokens[key_idx].kind is .Ident(knm) { pp_check_binding_ident(pp_lang_cx(st), knm, is_lex)?; out_names.push(knm.clone()) }
 }
 
 priv fn pp_object_binding_pat(tokens: [Tok], mut st: PreState, is_lex: bool, mut out_names: Vec<str>) -> () fails { PreParseAbort } {
@@ -249,10 +246,8 @@ priv fn pp_block(tokens: [Tok], mut st: PreState, move extra_lex: Vec<str>, extr
 }
 
 priv fn pp_non_decl_stmt(tokens: [Tok], mut st: PreState) -> () fails { PreParseAbort } {
-    if pp_at_end(st) || pp_peek_kw(tokens, st, "const") || pp_peek_kw(tokens, st, "class")
-        || pp_peek_kw(tokens, st, "function") || pp_peek_kw(tokens, st, "let") || pp_is_using_or_await_using(tokens, st)
-        || (pp_peek_kw(tokens, st, "async") && pp_peek_at_kw(tokens, st, 1u64, "function") && pp_peek_line(tokens, st) == pp_line_at(tokens, st.pos + 1u64, st.end_pos))
-    { fail PreParseAbort {} }
+    if pp_at_end(st) { fail PreParseAbort {} }
+    pp_guard(check_single_stmt_decl(tokens, st.pos, st.end_pos, pp_lang_cx(st), false, "a single-statement context"))?
     pp_stmt(tokens, mut st)?
 }
 
@@ -327,8 +322,8 @@ priv fn pp_for_stmt(tokens: [Tok], mut st: PreState) -> () fails { PreParseAbort
     st.pos += 1u64
     if pp_peek_kw(tokens, st, "await") { fail PreParseAbort {} }
     pp_expect(tokens, mut st, .LParen)?
-    if pp_is_using_or_await_using(tokens, st) { fail PreParseAbort {} }
-    let has_lex_scope = pp_is_let_decl_start(tokens, st) || pp_peek_kw(tokens, st, "const")
+    if is_using_or_await_using_start(tokens, st.pos, st.end_pos) { fail PreParseAbort {} }
+    let has_lex_scope = is_let_decl_start(tokens, st.pos, st.end_pos) || pp_peek_kw(tokens, st, "const")
     if has_lex_scope { pp_push_scope(mut st, false, [], false); pp_for_decl_head(tokens, mut st, true, pp_peek_kw(tokens, st, "const"))? }
     else if pp_peek_kw(tokens, st, "var") { pp_for_decl_head(tokens, mut st, false, false)? }
     else { pp_for_expr_head(tokens, mut st)? }
@@ -387,7 +382,7 @@ priv fn pp_jump_stmt(tokens: [Tok], mut st: PreState, is_break: bool) -> () fail
 
 priv fn pp_kw_stmt(tokens: [Tok], mut st: PreState, kw: str) -> bool fails { PreParseAbort } {
     match kw {
-        "let" => { if !pp_is_let_decl_start(tokens, st) { return false }; st.pos += 1u64; pp_var_decl(tokens, mut st, true, false, true)?; true }
+        "let" => { if !is_let_decl_start(tokens, st.pos, st.end_pos) { return false }; st.pos += 1u64; pp_var_decl(tokens, mut st, true, false, true)?; true }
         "const" => { st.pos += 1u64; pp_var_decl(tokens, mut st, true, true, true)?; true }
         "var" => { st.pos += 1u64; pp_var_decl(tokens, mut st, false, false, true)?; true }
         "function" => { st.pos += 1u64; pp_nested_fn_decl(tokens, mut st, false)?; true }
@@ -417,7 +412,7 @@ priv fn pp_kw_stmt(tokens: [Tok], mut st: PreState, kw: str) -> bool fails { Pre
 
 priv fn pp_stmt(tokens: [Tok], mut st: PreState) -> () fails { PreParseAbort } {
     pp_enter_depth(mut st)?; defer { st.depth -= 1u32 }
-    if pp_at_end(st) || pp_is_tok(tokens, st, .At) || pp_is_using_or_await_using(tokens, st) { fail PreParseAbort {} }
+    if pp_at_end(st) || pp_is_tok(tokens, st, .At) || is_using_or_await_using_start(tokens, st.pos, st.end_pos) { fail PreParseAbort {} }
     if pp_is_tok(tokens, st, .Semi) { st.pos += 1u64; return }
     if pp_is_tok(tokens, st, .LBrace) { pp_block(tokens, mut st, [], false)?; return }
     if tokens[st.pos].kind is .Ident(kw) {
@@ -443,20 +438,18 @@ priv fn pp_simple_param_list(tokens: [Tok], mut st: PreState) -> (Vec<str>, bool
     pp_expect(tokens, mut st, .RParen)?; (move names, has_rest)
 }
 
-priv fn pp_validate_fn_params(names: Vec<str>, eff_strict: bool, disallow_dups: bool, in_async: bool, in_generator: bool) -> () fails { PreParseAbort } {
-    let seen: Vec<str> = []
-    for nm in names {
-        pp_check_binding_ident(nm, eff_strict, false, in_async, in_generator)?
-        if disallow_dups { if seen.contains(nm) { fail PreParseAbort {} }; seen.push(nm.clone()) }
-    }
-}
-
 priv fn pp_nested_fn_body(tokens: [Tok], mut st: PreState, fn_name: str, names: Vec<str>, has_rest: bool, is_arrow: bool, is_method: bool, is_async: bool, is_generator: bool, body_is_expr: bool) -> () fails { PreParseAbort } {
     let body_has_strict = !body_is_expr && pp_is_tok(tokens, st, .LBrace) && tokens_block_has_use_strict(tokens, st.pos + 1u64, st.end_pos)
-    if body_has_strict && has_rest { fail PreParseAbort {} }
     let eff_strict = st.in_strict || body_has_strict
-    if !fn_name.is_empty() && !is_method { pp_check_binding_ident(fn_name, eff_strict, false, is_async, is_generator)? }
-    pp_validate_fn_params(names, eff_strict, eff_strict || is_arrow || is_method || has_rest, is_async, is_generator)?
+    let param_cx = LangCx {
+        strict: eff_strict, in_async: is_async, in_generator: is_generator,
+        body_has_strict: body_has_strict, is_simple_params: !has_rest,
+        is_arrow: is_arrow, is_method: is_method,
+    }
+    pp_guard(check_fn_params(param_cx, names))?
+    if !fn_name.is_empty() && !is_method {
+        pp_check_binding_ident(LangCx { strict: eff_strict, in_async: is_async, in_generator: is_generator }, fn_name, false)?
+    }
     let prev = (st.in_strict, st.in_async, st.in_generator, st.disallow_await_expr, st.disallow_yield_expr, st.allow_new_target, st.in_field_init, st.loop_depth, st.switch_depth, st.no_in)
     st.in_strict = eff_strict; st.in_async = is_async; st.in_generator = is_generator
     st.disallow_await_expr = false; st.disallow_yield_expr = false
@@ -481,11 +474,11 @@ priv fn pp_nested_fn_decl(tokens: [Tok], mut st: PreState, is_async: bool) -> ()
     if pp_at_end(st) || tokens[st.pos].had_escape { fail PreParseAbort {} }
     let .Ident(nm) = tokens[st.pos].kind else { fail PreParseAbort {} }
     let fn_name = nm.clone()
-    pp_check_binding_ident(fn_name, st.in_strict, false, st.in_async, st.in_generator)?
+    pp_check_binding_ident(pp_lang_cx(st), fn_name, false)?
     st.pos += 1u64; pp_add_fn_binding(mut st, fn_name, is_async, is_gen)?
     let (names, has_rest) = pp_simple_param_list(tokens, mut st)?
     if pp_is_tok(tokens, st, .LBrace) && tokens_block_has_use_strict(tokens, st.pos + 1u64, st.end_pos) {
-        pp_check_binding_ident(fn_name, true, false, st.in_async, st.in_generator)?
+        pp_check_binding_ident(LangCx { strict: true, in_async: st.in_async, in_generator: st.in_generator }, fn_name, false)?
     }
     pp_nested_fn_body(tokens, mut st, "", names, has_rest, false, false, is_async, is_gen, false)?
 }
@@ -495,29 +488,11 @@ priv fn pp_nested_fn_expr(tokens: [Tok], mut st: PreState, is_async: bool) -> ()
     let fn_name = ""
     if !pp_at_end(st) && tokens[st.pos].kind is .Ident(nm) {
         if tokens[st.pos].had_escape { fail PreParseAbort {} }
-        pp_check_binding_ident(nm, st.in_strict, false, is_async, is_gen)?
+        pp_check_binding_ident(LangCx { strict: st.in_strict, in_async: is_async, in_generator: is_gen }, nm, false)?
         fn_name = nm.clone(); st.pos += 1u64
     }
     let (names, has_rest) = pp_simple_param_list(tokens, mut st)?
     pp_nested_fn_body(tokens, mut st, fn_name, names, has_rest, false, false, is_async, is_gen, false)?
-}
-
-priv fn pp_scan_paren_arrow_end(tokens: [Tok], start: u64, end_pos: u64) -> Option<(u64, bool)> {
-    if start >= end_pos || tokens[start].kind != .LParen { return .None }
-    let depth: u32 = 1u32; let i = start + 1u64; let is_simple = true
-    while i < end_pos && depth > 0u32 {
-        match tokens[i].kind {
-            .LParen => { depth += 1u32; is_simple = false }
-            .RParen => { depth -= 1u32; if depth == 0u32 { break } }
-            .Ident(_) => if tokens[i].had_escape { is_simple = false }
-            .Comma | .DotDotDot => {}
-            _ => is_simple = false
-        }
-        i += 1u64
-    }
-    if depth != 0u32 || i + 1u64 >= end_pos { return .None }
-    let rp_line = if tokens[i].end_line != 0u32 { tokens[i].end_line } else { tokens[i].line }
-    if tokens[i + 1u64].kind == .Arrow && tokens[i + 1u64].line == rp_line { .Some((i, is_simple)) } else { .None }
 }
 
 priv fn pp_try_arrow(tokens: [Tok], mut st: PreState) -> bool fails { PreParseAbort } {
@@ -527,7 +502,7 @@ priv fn pp_try_arrow(tokens: [Tok], mut st: PreState) -> bool fails { PreParseAb
         let l0 = pp_peek_line(tokens, st)
         if l0 == pp_line_at(tokens, st.pos + 1u64, st.end_pos) {
             let nxt_is_single = tokens[st.pos + 1u64].kind is .Ident(_) && pp_is_tok_at(tokens, st, 2u64, .Arrow) && l0 == pp_line_at(tokens, st.pos + 2u64, st.end_pos)
-            let nxt_is_paren = pp_is_tok_at(tokens, st, 1u64, .LParen) && pp_scan_paren_arrow_end(tokens, st.pos + 1u64, st.end_pos).is_some()
+            let nxt_is_paren = pp_is_tok_at(tokens, st, 1u64, .LParen) && scan_paren_arrow(tokens, st.pos + 1u64, st.end_pos).is_some()
             if nxt_is_single || nxt_is_paren { is_async = true; scan_pos = st.pos + 1u64 }
         }
     }
@@ -535,21 +510,23 @@ priv fn pp_try_arrow(tokens: [Tok], mut st: PreState) -> bool fails { PreParseAb
         if scan_pos + 1u64 < st.end_pos && tokens[scan_pos + 1u64].kind == .Arrow && tokens[scan_pos].line == tokens[scan_pos + 1u64].line {
             if tokens[scan_pos].had_escape { fail PreParseAbort {} }
             let pname = nm.clone()
-            if (st.in_generator && pname == "yield") || (st.in_async && pname == "await") { fail PreParseAbort {} }
+            if is_arrow_disallowed_ident(pp_lang_cx(st), pname) { fail PreParseAbort {} }
             st.pos = scan_pos + 2u64
             pp_nested_fn_body(tokens, mut st, "", [move pname], false, true, false, is_async, false, !pp_is_tok(tokens, st, .LBrace))?
             return true
         }
         return false
     }
-    if tokens[scan_pos].kind == .LParen && pp_scan_paren_arrow_end(tokens, scan_pos, st.end_pos) is .Some((_, is_simple)) {
-        if !is_simple { fail PreParseAbort {} }
-        st.pos = scan_pos
-        let (names, has_rest) = pp_simple_param_list(tokens, mut st)?
-        if st.in_generator && names.contains("yield") { fail PreParseAbort {} }
-        pp_expect(tokens, mut st, .Arrow)?
-        pp_nested_fn_body(tokens, mut st, "", names, has_rest, true, false, is_async, false, !pp_is_tok(tokens, st, .LBrace))?
-        return true
+    if tokens[scan_pos].kind == .LParen {
+        if scan_paren_arrow(tokens, scan_pos, st.end_pos) is .Some(scan) {
+            if !scan.is_simple { fail PreParseAbort {} }
+            st.pos = scan_pos
+            let (names, has_rest) = pp_simple_param_list(tokens, mut st)?
+            if st.in_generator && names.contains("yield") { fail PreParseAbort {} }
+            pp_expect(tokens, mut st, .Arrow)?
+            pp_nested_fn_body(tokens, mut st, "", names, has_rest, true, false, is_async, false, !pp_is_tok(tokens, st, .LBrace))?
+            return true
+        }
     }
     false
 }
@@ -562,15 +539,11 @@ priv fn pp_comma_expr(tokens: [Tok], mut st: PreState) -> () fails { PreParseAbo
 }
 
 priv fn pp_is_assign_op(tokens: [Tok], st: PreState) -> bool {
-    !pp_at_end(st) && match tokens[st.pos].kind {
-        .Assign | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .StarStarEq | .AmpEq | .PipeEq | .CaretEq
-        | .LtLtEq | .GtGtEq | .GtGtGtEq | .AndAndEq | .OrOrEq | .QuestionQuestionEq => true
-        _ => false
-    }
+    !pp_at_end(st) && assign_op_of(tokens[st.pos].kind.clone()).is_some()
 }
 
 priv fn pp_is_yield_terminator(tokens: [Tok], st: PreState) -> bool {
-    pp_at_end(st) || match tokens[st.pos].kind { .Semi | .RBrace | .RParen | .RBracket | .Comma | .Colon | .Eof | .TplMid { .. } | .TplTail { .. } => true, _ => false }
+    pp_at_end(st) || is_yield_terminator_tok(tokens[st.pos].kind.clone())
 }
 
 priv fn pp_assign_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PreParseAbort } {
@@ -600,9 +573,12 @@ priv fn pp_logic_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PreParse
     let lhs = pp_binary_prec(tokens, mut st, 4u8)?; let saw_nullish = false; let saw_logic = false
     loop {
         if pp_is_tok(tokens, st, .QuestionQuestion) {
-            if saw_logic { fail PreParseAbort {} }; saw_nullish = true; st.pos += 1u64; let _ = pp_binary_prec(tokens, mut st, 4u8)?; lhs = .Invalid
+            pp_guard(check_nullish_mix(.QuestionQuestion, NullishMixCx { saw_nullish: saw_nullish, saw_logic: saw_logic }))?
+            saw_nullish = true; st.pos += 1u64; let _ = pp_binary_prec(tokens, mut st, 4u8)?; lhs = .Invalid
         } else if pp_is_tok(tokens, st, .OrOr) || pp_is_tok(tokens, st, .AndAnd) {
-            if saw_nullish { fail PreParseAbort {} }; saw_logic = true; st.pos += 1u64; let _ = pp_binary_prec(tokens, mut st, 4u8)?; lhs = .Invalid
+            let tok: Token = if pp_is_tok(tokens, st, .OrOr) { .OrOr } else { .AndAnd }
+            pp_guard(check_nullish_mix(tok, NullishMixCx { saw_nullish: saw_nullish, saw_logic: saw_logic }))?
+            saw_logic = true; st.pos += 1u64; let _ = pp_binary_prec(tokens, mut st, 4u8)?; lhs = .Invalid
         } else { break }
     }
     lhs
@@ -610,11 +586,7 @@ priv fn pp_logic_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PreParse
 
 priv fn pp_bin_prec(tokens: [Tok], st: PreState) -> u8 {
     if pp_at_end(st) { return 0u8 }
-    match tokens[st.pos].kind {
-        .Pipe => 4u8, .Caret => 5u8, .Amp => 6u8, .EqEq | .BangEq | .EqEqEq | .BangEqEq => 7u8, .Lt | .Le | .Gt | .Ge => 8u8,
-        .Ident(kw) => if !tokens[st.pos].had_escape && (kw == "instanceof" || (!st.no_in && kw == "in")) { 8u8 } else { 0u8 },
-        .LtLt | .GtGt | .GtGtGt => 9u8, .Plus | .Minus => 10u8, .Star | .Slash | .Percent => 11u8, _ => 0u8
-    }
+    check_bin_prec(tokens[st.pos].kind.clone(), BinPrecCx { had_escape: tokens[st.pos].had_escape, no_in: st.no_in })
 }
 
 priv fn pp_binary_prec(tokens: [Tok], mut st: PreState, min_prec: u8) -> PpLhs fails { PreParseAbort } {
@@ -624,11 +596,7 @@ priv fn pp_binary_prec(tokens: [Tok], mut st: PreState, min_prec: u8) -> PpLhs f
 }
 
 priv fn pp_is_unary_start(tokens: [Tok], st: PreState) -> bool {
-    !pp_at_end(st) && match tokens[st.pos].kind {
-        .Minus | .Plus | .Bang | .Tilde => true
-        .Ident(kw) => !tokens[st.pos].had_escape && (kw == "typeof" || kw == "void" || kw == "delete" || (st.in_async && kw == "await"))
-        _ => false
-    }
+    !pp_at_end(st) && is_unary_start_tok(tokens[st.pos].kind.clone(), tokens[st.pos].had_escape, pp_lang_cx(st))
 }
 
 priv fn pp_exp_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PreParseAbort } {
@@ -642,7 +610,9 @@ priv fn pp_unary_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PreParse
     pp_enter_depth(mut st)?; defer { st.depth -= 1u32 }
     if pp_peek_kw(tokens, st, "delete") {
         st.pos += 1u64; let rhs = pp_unary_expr(tokens, mut st)?
-        if st.in_strict && rhs is .Ident(idx) && tokens[idx].kind is .Ident(nm) && nm != "this" { fail PreParseAbort {} }
+        if rhs is .Ident(idx) && idx < tokens.len() && tokens[idx].kind is .Ident(nm) {
+            pp_guard(check_delete_strict(pp_lang_cx(st), nm))?
+        }
         return .Invalid
     }
     if st.in_async && pp_peek_kw(tokens, st, "await") {
@@ -674,8 +644,8 @@ priv fn pp_template_tail(tokens: [Tok], mut st: PreState, is_tagged: bool) -> ()
         let prev_no_in = st.no_in; st.no_in = false; pp_comma_expr(tokens, mut st)?; st.no_in = prev_no_in
         if pp_at_end(st) { fail PreParseAbort {} }
         match tokens[st.pos].kind {
-            .TplMid { cooked, .. } => { if !is_tagged && cooked == "\0invalid_tpl" { fail PreParseAbort {} }; st.pos += 1u64 }
-            .TplTail { cooked, .. } => { if !is_tagged && cooked == "\0invalid_tpl" { fail PreParseAbort {} }; st.pos += 1u64; break }
+            .TplMid { cooked, .. } => { if !is_tagged && tpl_cooked_invalid(cooked) { fail PreParseAbort {} }; st.pos += 1u64 }
+            .TplTail { cooked, .. } => { if !is_tagged && tpl_cooked_invalid(cooked) { fail PreParseAbort {} }; st.pos += 1u64; break }
             _ => fail PreParseAbort {}
         }
     }
@@ -746,7 +716,7 @@ priv fn pp_obj_accessor(tokens: [Tok], mut st: PreState, is_setter: bool) -> () 
     st.pos += 1u64
     if pp_is_tok(tokens, st, .LBracket) { pp_bracket_expr(tokens, mut st)? }
     else if !pp_at_end(st) {
-        if st.in_strict && tokens[st.pos].has_legacy_octal { fail PreParseAbort {} }
+        pp_guard(check_octal_strict(pp_lang_cx(st), tokens[st.pos].has_legacy_octal, .Key))?
         match tokens[st.pos].kind { .Ident(_) | .Str(_) | .Number(_) => st.pos += 1u64, _ => fail PreParseAbort {} }
     } else { fail PreParseAbort {} }
     let (names, has_rest) = pp_simple_param_list(tokens, mut st)?
@@ -755,7 +725,8 @@ priv fn pp_obj_accessor(tokens: [Tok], mut st: PreState, is_setter: bool) -> () 
 }
 
 priv fn pp_obj_named_entry(tokens: [Tok], mut st: PreState, method_async: bool, method_gen: bool) -> () fails { PreParseAbort } {
-    if pp_at_end(st) || (st.in_strict && tokens[st.pos].has_legacy_octal) { fail PreParseAbort {} }
+    if pp_at_end(st) { fail PreParseAbort {} }
+    pp_guard(check_octal_strict(pp_lang_cx(st), tokens[st.pos].has_legacy_octal, .Key))?
     let key_is_ident = tokens[st.pos].kind is .Ident(_); let key_had_esc = tokens[st.pos].had_escape
     if match tokens[st.pos].kind { .Ident(k) | .Str(k) => k == "__proto__", _ => false } { fail PreParseAbort {} }
     if !(match tokens[st.pos].kind { .Ident(_) | .Str(_) | .Number(_) => true, _ => false }) { fail PreParseAbort {} }
@@ -817,10 +788,10 @@ priv fn pp_primary_expr(tokens: [Tok], mut st: PreState) -> PpLhs fails { PrePar
     if pp_at_end(st) { fail PreParseAbort {} }
     let idx = st.pos; let has_oct = tokens[idx].has_legacy_octal
     match tokens[idx].kind {
-        .Number(_) | .Str(_) => { if st.in_strict && has_oct { fail PreParseAbort {} }; st.pos += 1u64; .Invalid }
+        .Number(_) | .Str(_) => { pp_guard(check_octal_strict(pp_lang_cx(st), has_oct, .Key))?; st.pos += 1u64; .Invalid }
         .RegExp { .. } => { st.pos += 1u64; .Invalid }
-        .TplNoSub { cooked, .. } => { if cooked == "\0invalid_tpl" { fail PreParseAbort {} }; st.pos += 1u64; .Invalid }
-        .TplHead { cooked, .. } => { if cooked == "\0invalid_tpl" { fail PreParseAbort {} }; st.pos += 1u64; pp_template_tail(tokens, mut st, false)?; .Invalid }
+        .TplNoSub { cooked, .. } => { if tpl_cooked_invalid(cooked) { fail PreParseAbort {} }; st.pos += 1u64; .Invalid }
+        .TplHead { cooked, .. } => { if tpl_cooked_invalid(cooked) { fail PreParseAbort {} }; st.pos += 1u64; pp_template_tail(tokens, mut st, false)?; .Invalid }
         .Ident(nm) => { if tokens[idx].had_escape { fail PreParseAbort {} }; st.pos += 1u64; pp_primary_ident(tokens, mut st, idx, nm)? }
         .LParen => {
             st.pos += 1u64; let prev_no_in = st.no_in; st.no_in = false

@@ -363,3 +363,152 @@ test "verify bc_preparser mutation gate: verify.breaks catches a lazy preparse t
     }
     verify.breaks("preparser_accepts_early_syntax_error", mutant, .{}).assert_caught()
 }
+
+test "bc_lexer tokens all carry complete byte spans and typed template segments" {
+    let src = "let t = `a$${x + 1}b`; // comment\nlet n = 0x1_0;"
+    let toks = tokenize(src, false, true)?
+    let first_sp = toks[0].span()
+    assert first_sp.start == 0u32 && first_sp.end == 3u32
+    for i in 0..toks.len() {
+        let t = toks[i]
+        assert t.end >= t.start
+        assert t.end.to_u64() <= src.len()
+        assert t.end_line >= t.line
+        if i + 1u64 < toks.len() { assert t.end > t.start }
+    }
+    let eof = toks[toks.len() - 1u64]
+    assert eof.kind == .Eof && eof.start.to_u64() == src.len() && eof.end.to_u64() == src.len()
+
+    let tsrc = "let s = `a$${x}b`;"
+    let ttoks = tokenize(tsrc, false, true)?
+    let head_start = 0u32; let head_end = 0u32; let tail_start = 0u32; let tail_end = 0u32
+    let x_start = 0u32; let x_end = 0u32
+    for i in 0..ttoks.len() {
+        let tk = ttoks[i]; let ts = tk.start; let te = tk.end
+        match tk.kind {
+            .TplHead { .. } => { head_start = ts; head_end = te }
+            .TplTail { .. } => { tail_start = ts; tail_end = te }
+            .Ident(nm) => if nm == "x" { x_start = ts; x_end = te }
+            _ => {}
+        }
+    }
+    assert head_start == 8u32 && head_end == 12u32
+    assert x_start == 12u32 && x_end == 13u32
+    assert tail_start == 13u32 && tail_end == 16u32
+
+    let bad_toks = tokenize("`\\x`", false, true)?
+    let saw_invalid = false
+    for i in 0..bad_toks.len() {
+        let tk = bad_toks[i]
+        match tk.kind {
+            .TplNoSub { cooked, .. } => match cooked { .InvalidEscape => saw_invalid = true, .Valid(_) => {} },
+            _ => {}
+        }
+    }
+    assert saw_invalid
+}
+
+test "lexer ParseErrors carry accurate source spans" {
+    let src = "let s = \"unterminated"
+    let err = match try tokenize(src, false, true) {
+        .Ok(_) => { assert false; return }
+        .Err(e) => e
+    }
+    match err {
+        .Parse(pe) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 8u32 && sp.end == src.len().to_u32()
+            assert sp.len() == src.len().to_u32() - 8u32
+        }
+        _ => assert false
+    }
+}
+
+test "parser ParseErrors carry spans for invalid template escapes and strict-mode early errors" {
+    let untagged = "let t = `\\x`;"
+    let ast1 = AstArena {}; let ch1: Vec<Chunk> = []; let hp1 = Heap.new()
+    let res = try compile_source(untagged, mut ast1, mut ch1, mut hp1)
+    match move res {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 8u32 && sp.end == 12u32 && sp.len() == 4u32
+            assert pe.message == "Invalid escape sequence in template string"
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_bind = "\"use strict\"; let implements = 1;"
+    let ast2 = AstArena {}; let ch2: Vec<Chunk> = []; let hp2 = Heap.new()
+    let res2 = try compile_source(strict_bind, mut ast2, mut ch2, mut hp2)
+    match move res2 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 18u32 && sp.end == 28u32
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_delete = "\"use strict\"; delete z;"
+    let ast3 = AstArena {}; let ch3: Vec<Chunk> = []; let hp3 = Heap.new()
+    let res3 = try compile_source(strict_delete, mut ast3, mut ch3, mut hp3)
+    match move res3 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 21u32 && sp.end == 22u32
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_assign = "\"use strict\"; eval = 1;"
+    let ast4 = AstArena {}; let ch4: Vec<Chunk> = []; let hp4 = Heap.new()
+    let res4 = try compile_source(strict_assign, mut ast4, mut ch4, mut hp4)
+    match move res4 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 14u32 && sp.end == 18u32
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "tagged templates accept invalid escape sequences while untagged templates reject them" {
+    let vm = Vm.new()
+    let src = "function tag(s, v) { return (s[0] === undefined ? 'U' : 'X') + ':' + v; } tag`\\x$${7}`;"
+    let v = vm.eval_standalone(src) catch { _ => { assert false; return } }
+    assert v.to_display(vm.heap) == "U:7"
+    let bad = try compile_source("tag`\\x`;", mut vm.ast, mut vm.chunks, mut vm.heap)
+    assert bad.is_ok()
+}
+
+test "bc_early checks agree in eager parser and lazy preparser" {
+    let acceptable = "function f(p) ${make_padded_body("return tag`\\x$${7}`;")}"
+    let rejected_nullish = "function f(p) ${make_padded_body("let v = p ?? 1 || 2; return v;")}"
+    let rejected_strict = "function f(p) ${make_padded_strict_body("let implements = 1; return implements;")}"
+    let rejected_dup = "function f(p) ${make_padded_body("const g = (a, a) => a; return g(1, 2);")}"
+    let rejected_tpl = "function f(p) ${make_padded_body("return `\\x`;")}"
+    for src in [acceptable.clone(), rejected_nullish.clone(), rejected_strict.clone(), rejected_dup.clone(), rejected_tpl.clone()] {
+        assert compile_mode_ok(src, "parity.js", true) == compile_mode_ok(src, "parity.js", false)
+    }
+    assert compile_mode_ok(acceptable, "parity.js", true)
+    assert !compile_mode_ok(rejected_nullish, "parity.js", true)
+    assert !compile_mode_ok(rejected_strict, "parity.js", true)
+    assert !compile_mode_ok(rejected_dup, "parity.js", true)
+    assert !compile_mode_ok(rejected_tpl, "parity.js", true)
+
+    let cx = LangCx { strict: true, in_async: true, in_generator: true }
+    assert check_binding_ident(cx, "await", false).is_some()
+    assert check_binding_ident(LangCx {}, "x", false).is_none()
+    assert check_ident_ref(cx, "yield", false, .Ref).is_some()
+    assert check_lhs_strict(LangCx { strict: true }, "eval").is_some()
+    assert check_fn_params(LangCx { strict: true, body_has_strict: true, is_simple_params: false }, ["a"]).is_some()
+    assert check_nullish_mix(.QuestionQuestion, NullishMixCx { saw_logic: true }).is_some()
+    assert check_octal_strict(LangCx { strict: true }, true, .Number).is_some()
+    assert check_delete_strict(LangCx { strict: true }, "x").is_some()
+}
