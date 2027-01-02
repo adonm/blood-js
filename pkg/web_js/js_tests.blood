@@ -1238,6 +1238,62 @@ test "ObjSlot minor and full GC tracing, write barriers, reclamation, and freeli
     assert !h.wasm_objs[inst_wid.raw.to_u64()].alive
 }
 
+test "Wasm externref table and global shadows survive incremental mutation and reclaim slots on sweep" {
+    let h = Heap.new(); h.building_builtins = false
+    let a = h.alloc_object(); h.set_prop(a, "id", .Number(1.0))
+    let b = h.alloc_object(); h.set_prop(b, "id", .Number(2.0))
+    let idx_a = h.wasm_intern_externref(.Object(a)) ?? 0u32
+    let idx_b = h.wasm_intern_externref(.Object(b)) ?? 0u32
+    let tbl_wid = h.alloc_wasm_obj(.Table { handle: WasmTableHandle { raw: 7u32 }, elem_type: .ExternRef })
+    let tbl_obj = h.alloc_object()
+    h.set_obj_slot(tbl_obj, .Wasm(tbl_wid))
+    h.wasm_table_set_externref_slot(tbl_obj, 0u32, .Some(idx_a))
+    let glob_wid = h.alloc_wasm_obj(.Global { handle: WasmGlobalHandle { raw: 9u32 }, val_type: .ExternRef, mutable: true })
+    let glob_obj = h.alloc_object()
+    h.set_obj_slot(glob_obj, .Wasm(glob_wid))
+    h.wasm_global_set_ref_slot(glob_obj, .Some(idx_a))
+    let base_len = h.wasm_externrefs.len()
+    h.gc_start_incremental([.Object(tbl_obj), .Object(glob_obj)], [])
+    let _ = h.gc_step(1u64)
+    h.wasm_table_set_externref_slot(tbl_obj, 0u32, .Some(idx_b))
+    let _ = h.gc_finish_incremental()
+    assert h.objects[a.raw.to_u64()].alive
+    assert h.objects[b.raw.to_u64()].alive
+    h.wasm_global_set_ref_slot(glob_obj, .None)
+    let _ = h.collect_garbage([.Object(tbl_obj), .Object(glob_obj)])
+    assert !h.objects[a.raw.to_u64()].alive
+    assert h.objects[b.raw.to_u64()].alive
+    assert h.wasm_externrefs[idx_a.to_u64()] is .None
+    let has_a = false; for f in h.wasm_externref_free { if f == idx_a { has_a = true } }; assert has_a
+    let _ = h.collect_garbage([])
+    assert !h.objects[b.raw.to_u64()].alive
+    assert h.wasm_externrefs[idx_b.to_u64()] is .None
+    let has_b = false; for f in h.wasm_externref_free { if f == idx_b { has_b = true } }; assert has_b
+    let c = h.alloc_object(); h.set_prop(c, "id", .Number(3.0))
+    let idx_c = h.wasm_intern_externref(.Object(c)) ?? 0u32
+    assert h.wasm_externrefs.len() == base_len
+    assert h.wasm_lookup_externref(idx_c) == .Object(c)
+    assert idx_c == idx_b || idx_c == idx_a
+}
+
+test "Wasm active externref roots survive minor and full GC and reclaim when cleared" {
+    let h = Heap.new(); h.building_builtins = false
+    let a = h.alloc_object(); h.set_prop(a, "id", .Number(9.0))
+    let idx = h.wasm_intern_externref(.Object(a)) ?? 0u32
+    h.wasm_set_active_refs([idx])
+    let _ = h.collect_minor_nursery([], [])
+    assert h.objects[a.raw.to_u64()].alive
+    let _ = h.collect_garbage([])
+    assert h.objects[a.raw.to_u64()].alive
+    assert h.wasm_lookup_externref(idx) == .Object(a)
+    assert h.wasm_externrefs[idx.to_u64()] is .Some(_)
+    h.wasm_set_active_refs([])
+    let _ = h.collect_garbage([])
+    assert !h.objects[a.raw.to_u64()].alive
+    assert h.wasm_externrefs[idx.to_u64()] is .None
+    let has_idx = false; for f in h.wasm_externref_free { if f == idx { has_idx = true } }; assert has_idx
+}
+
 test "ObjSlot end-to-end JS Date, DataView, Temporal, and Annex B RegExp survive minor and full GC" {
     let vm = Vm.new()
     let setup = "globalThis.__d = new Date(1700000000000); var ab = new ArrayBuffer(8); globalThis.__dv = new DataView(ab); globalThis.__dv.setInt32(0, 0x12345678, false); globalThis.__ti = Temporal.Instant.fromEpochNanoseconds(1700000000123456789n); globalThis.__tz = Temporal.ZonedDateTime.from(\"2025-03-15T10:20:30+00:00[UTC]\"); /(foo)(bar)/.exec(\"xxfoobarzz\");"

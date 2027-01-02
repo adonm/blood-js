@@ -95,8 +95,18 @@ priv fn inc_barrier_obj_slot(mut h: Heap, oidx: u64, slot: ObjSlot) {
     let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
     if oidx >= st.mark.objs.len() || st.mark.objs[oidx] {
         let dummy: Vec<NanVal> = []
-        gc_trace_obj_slot(h, slot, mut st.mark.val_work, mut dummy, false)
+        gc_trace_obj_slot(h, slot, mut st.mark.val_work, mut dummy, false, mut st.mark.externrefs)
     }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+pub fn Heap.note_wasm_externref_live(mut h: Heap, idx: u32, val: Value) {
+    if !h.inc_gc_active { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    let u = idx.to_u64()
+    if u < st.mark.externrefs.len() { st.mark.externrefs[u] = true }
+    if h.inc_gc_marking && !inc_is_value_marked(val, h, st.mark) { st.mark.val_work.push(val) }
     h.inc_gc = .Some(move st)
 }
 
@@ -148,7 +158,13 @@ priv fn inc_shade_alloc_children(h: Heap, val: Value, mut st: IncGcState) {
     match val {
         .Object(oid) => {
             let idx = oid.raw.to_u64()
-            if idx < h.objects.len() { push_opt_obj_val(h.objects[idx].proto, mut st.mark.val_work); gc_mark_obj_props(h, idx, oid.raw, mut st.mark.val_work) }
+            if idx < h.objects.len() {
+                push_opt_obj_val(h.objects[idx].proto, mut st.mark.val_work); gc_mark_obj_props(h, idx, oid.raw, mut st.mark.val_work)
+                if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT) != 0u16 {
+                    let dummy: Vec<NanVal> = []
+                    gc_trace_obj_slot(h, h.objects[idx].slot, mut st.mark.val_work, mut dummy, false, mut st.mark.externrefs)
+                }
+            }
         }
         .Array(aid) => {
             let idx = aid.raw.to_u64()
@@ -220,14 +236,15 @@ priv fn Heap.inc_ephemeron_step(h: Heap, mut st: IncGcState, budget: u64) -> u64
     done
 }
 
-priv const INC_SWEEP_STAGES: u8 = 16u8
+priv const INC_SWEEP_STAGES: u8 = 17u8
 
 priv fn Heap.inc_sweep_stage_len(h: Heap, st: IncGcState, stage: u8) -> u64 {
     match stage {
         0u8 => h.objects.len(), 1u8 => h.arrays.len(), 2u8 => h.envs.len(), 3u8 => h.functions.len(),
         4u8 => h.promises.len(), 5u8 => h.regexps.len(), 6u8 => st.marked_re_matchers.len(), 7u8 => h.maps.len(),
         8u8 => h.sets.len(), 9u8 => h.array_buffers.len(), 10u8 => h.uint8_arrays.len(), 11u8 => h.weak_maps.len(),
-        12u8 => h.weak_sets.len(), 13u8 => h.generators.len(), 14u8 => h.bigints.len(), _ => h.proxies.len(),
+        12u8 => h.weak_sets.len(), 13u8 => h.generators.len(), 14u8 => h.bigints.len(), 15u8 => h.proxies.len(),
+        _ => h.wasm_externrefs.len(),
     }
 }
 
@@ -236,7 +253,8 @@ priv fn Heap.inc_sweep_clear_free(mut h: Heap, stage: u8) {
         0u8 => h.free_objects.clear(), 1u8 => h.free_arrays.clear(), 2u8 => h.free_envs.clear(), 3u8 => h.free_functions.clear(),
         4u8 => h.free_promises.clear(), 5u8 => h.free_regexps.clear(), 6u8 => h.free_re_matchers.clear(), 7u8 => h.free_maps.clear(),
         8u8 => h.free_sets.clear(), 9u8 => h.free_array_buffers.clear(), 10u8 => h.free_uint8_arrays.clear(), 11u8 => h.free_weak_maps.clear(),
-        12u8 => h.free_weak_sets.clear(), 13u8 => h.free_generators.clear(), 14u8 => h.free_bigints.clear(), _ => h.free_proxies.clear(),
+        12u8 => h.free_weak_sets.clear(), 13u8 => h.free_generators.clear(), 14u8 => h.free_bigints.clear(), 15u8 => h.free_proxies.clear(),
+        _ => h.wasm_externref_free.clear(),
     }
 }
 
@@ -389,6 +407,21 @@ priv fn Heap.inc_sweep_tail_arenas(mut h: Heap, mut st: IncGcState, stage: u8, s
     }
 }
 
+priv fn Heap.inc_sweep_externrefs(mut h: Heap, mut st: IncGcState, start: u64, limit: u64) {
+    let snap = st.mark.externrefs.len()
+    for i in start..limit {
+        match h.wasm_externrefs[i] {
+            .Some(_) => {
+                if i < snap && !st.mark.externrefs[i] {
+                    h.wasm_externrefs[i] = .None
+                    h.wasm_externref_free.push(i.to_u32())
+                }
+            }
+            .None => h.wasm_externref_free.push(i.to_u32()),
+        }
+    }
+}
+
 priv fn Heap.inc_sweep_finish_stage(mut h: Heap, mut st: IncGcState, stage: u8) {
     if stage == 2u8 {
         h.env_epoch = h.env_epoch.wrapping_add(1u32)
@@ -417,7 +450,8 @@ priv fn inc_sweep_step(mut h: Heap, mut st: IncGcState, budget: u64) -> (u64, bo
         else if stage <= 10u8 { h.inc_sweep_bufs_u8s(mut st, stage == 9u8, start, limit) }
         else if stage == 11u8 { h.inc_sweep_wmaps(mut st, start, limit) }
         else if stage == 12u8 { h.inc_sweep_wsets(mut st, start, limit) }
-        else { h.inc_sweep_tail_arenas(mut st, stage, start, limit) }
+        else if stage <= 15u8 { h.inc_sweep_tail_arenas(mut st, stage, start, limit) }
+        else { h.inc_sweep_externrefs(mut st, start, limit) }
         st.sweep_cursor = limit
         done += take
         if st.sweep_cursor >= total { h.inc_sweep_finish_stage(mut st, stage) }

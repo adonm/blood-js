@@ -50,7 +50,13 @@ priv fn Heap.write_barrier_obj_slot(mut h: Heap, oidx: u64, slot: ObjSlot) {
                     h.write_barrier_obj(oidx, .Object(exports_obj))
                     for i in 0u64..h.wasm_objs[w].imported_objs.len() { let iv = h.wasm_objs[w].imported_objs[i]; h.write_barrier_obj(oidx, iv) }
                 }
-                .Table { .. } => for i in 0u64..h.wasm_objs[w].table_funcs.len() { let fv = h.wasm_objs[w].table_funcs[i]; h.write_barrier_obj(oidx, fv) }
+                .Table { .. } => {
+                    for i in 0u64..h.wasm_objs[w].table_funcs.len() { let fv = h.wasm_objs[w].table_funcs[i]; h.write_barrier_obj(oidx, fv) }
+                    for i in 0u64..h.wasm_objs[w].table_externrefs.len() {
+                        if h.wasm_objs[w].table_externrefs[i] is .Some(x) { let xv = h.wasm_lookup_externref(x); h.write_barrier_obj(oidx, xv) }
+                    }
+                }
+                .Global { .. } => if h.wasm_objs[w].global_ref is .Some(x) { let xv = h.wasm_lookup_externref(x); h.write_barrier_obj(oidx, xv) }
                 .ExportFunc { inst_obj, .. } => h.write_barrier_obj(oidx, .Object(inst_obj))
                 _ => ()
             }
@@ -64,7 +70,20 @@ priv fn Heap.gc_push_slot_ref(h: Heap, val: Value, mut val_work: Vec<Value>, mut
     if minor_only { h.push_young_nan(val.to_nan(), mut minor_work) } else { val_work.push(val) }
 }
 
-priv fn Heap.gc_trace_wasm_slot(h: Heap, wid: WasmObjId, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool) {
+priv fn Heap.gc_trace_wasm_externref_mode(h: Heap, idx: u32, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, mode: u8, mut ext_marks: Vec<bool>) {
+    let u = idx.to_u64()
+    if u >= h.wasm_externrefs.len() { return }
+    let minor_only = mode == 0u8
+    match h.wasm_externrefs[u] {
+        .Some(v) => {
+            if !minor_only && u < ext_marks.len() { ext_marks[u] = true }
+            h.gc_push_slot_ref(v, mut val_work, mut minor_work, minor_only)
+        }
+        .None => ()
+    }
+}
+
+priv fn Heap.gc_trace_wasm_slot(h: Heap, wid: WasmObjId, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool, mut ext_marks: Vec<bool>) {
     let w = wid.raw.to_u64()
     if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
     match h.wasm_objs[w].data {
@@ -77,9 +96,19 @@ priv fn Heap.gc_trace_wasm_slot(h: Heap, wid: WasmObjId, mut val_work: Vec<Value
         .ExportFunc { inst_obj, .. } => h.gc_push_slot_ref(.Object(inst_obj), mut val_work, mut minor_work, minor_only)
         _ => ()
     }
+    let mode: u8 = if minor_only { 0u8 } else { 1u8 }
+    let n = h.wasm_objs[w].table_externrefs.len()
+    for i in 0u64..n {
+        if h.wasm_objs[w].table_externrefs[i] is .Some(idx) {
+            h.gc_trace_wasm_externref_mode(idx, mut val_work, mut minor_work, mode, mut ext_marks)
+        }
+    }
+    if h.wasm_objs[w].global_ref is .Some(idx) {
+        h.gc_trace_wasm_externref_mode(idx, mut val_work, mut minor_work, mode, mut ext_marks)
+    }
 }
 
-priv fn gc_trace_obj_slot(h: Heap, slot: ObjSlot, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool) {
+priv fn gc_trace_obj_slot(h: Heap, slot: ObjSlot, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool, mut ext_marks: Vec<bool>) {
     match slot {
         .Plain | .Date(_) | .Headers(_) => ()
         .UrlParams(upid) => {
@@ -111,7 +140,7 @@ priv fn gc_trace_obj_slot(h: Heap, slot: ObjSlot, mut val_work: Vec<Value>, mut 
                 }
             }
         }
-        .Wasm(wid) => h.gc_trace_wasm_slot(wid, mut val_work, mut minor_work, minor_only)
+        .Wasm(wid) => h.gc_trace_wasm_slot(wid, mut val_work, mut minor_work, minor_only, mut ext_marks)
     }
 }
 
@@ -124,6 +153,25 @@ priv fn Heap.unregister_wasm_memory_obj(mut h: Heap, oid: ObjId) {
             h.wasm_mem_objs.truncate(last)
         } else { i += 1u64 }
     }
+}
+
+priv fn Heap.release_wasm_obj_slot(mut h: Heap, raw_oid: u32, wid: WasmObjId) {
+    let i = wid.raw.to_u64()
+    if i >= h.wasm_objs.len() || !h.wasm_objs[i].alive { return }
+    let is_mem = h.wasm_objs[i].data is .Memory { .. }
+    match h.wasm_objs[i].data {
+        .Instance { .. } => h.wasm_freed_handles.push(.Instance(h.wasm_objs[i].inst_handle.raw)),
+        .Table { handle, .. } => h.wasm_freed_handles.push(.Table(handle.raw)),
+        .Global { handle, .. } => h.wasm_freed_handles.push(.Global(handle.raw)),
+        .Memory { handle, .. } => h.wasm_freed_handles.push(.Memory(handle.raw)),
+        .Module { handle, .. } => h.wasm_freed_handles.push(.Module(handle.raw)),
+        _ => (),
+    }
+    h.wasm_objs[i].alive = false; h.wasm_objs[i].data = .Empty
+    h.wasm_objs[i].table_funcs = []; h.wasm_objs[i].imported_objs = []
+    h.wasm_objs[i].table_externrefs = []; h.wasm_objs[i].global_ref = .None
+    h.free_wasm_objs.push(wid.raw)
+    if is_mem { h.unregister_wasm_memory_obj(ObjId { raw: raw_oid }) }
 }
 
 priv fn Heap.gc_release_obj_slot(mut h: Heap, raw_oid: u32, slot: ObjSlot) {
@@ -156,16 +204,7 @@ priv fn Heap.gc_release_obj_slot(mut h: Heap, raw_oid: u32, slot: ObjSlot) {
             let i = tid.raw.to_u64()
             if i < h.temporals.len() && h.temporals[i].alive { h.temporals[i].alive = false; h.free_temporals.push(tid.raw) }
         }
-        .Wasm(wid) => {
-            let i = wid.raw.to_u64()
-            if i < h.wasm_objs.len() && h.wasm_objs[i].alive {
-                let is_mem = h.wasm_objs[i].data is .Memory { .. }
-                h.wasm_objs[i].alive = false; h.wasm_objs[i].data = .Empty
-                h.wasm_objs[i].table_funcs = []; h.wasm_objs[i].imported_objs = []
-                h.free_wasm_objs.push(wid.raw)
-                if is_mem { h.unregister_wasm_memory_obj(ObjId { raw: raw_oid }) }
-            }
-        }
+        .Wasm(wid) => h.release_wasm_obj_slot(raw_oid, wid),
     }
 }
 
@@ -347,6 +386,7 @@ priv struct GcMarkState {
     objs: Vec<bool>, arrs: Vec<bool>, envs: Vec<bool>, fns: Vec<bool>, promises: Vec<bool>,
     regexps: Vec<bool>, maps: Vec<bool>, sets: Vec<bool>, bufs: Vec<bool>, u8s: Vec<bool>,
     wmaps: Vec<bool>, wsets: Vec<bool>, gens: Vec<bool>, bigints: Vec<bool>, proxies: Vec<bool>,
+    externrefs: Vec<bool>,
     val_work: Vec<Value> = [], env_work: Vec<EnvId> = [],
     eph_vals: Vec<Value> = [], eph_next: Vec<u32> = [], eph_head: Map<u64, u32> = Map.new(),
 }
@@ -360,7 +400,7 @@ priv fn gc_mark_state_new(h: Heap) -> GcMarkState {
         bufs: Vec.filled<bool>(h.array_buffers.len(), false), u8s: Vec.filled<bool>(h.uint8_arrays.len(), false),
         wmaps: Vec.filled<bool>(h.weak_maps.len(), false), wsets: Vec.filled<bool>(h.weak_sets.len(), false),
         gens: Vec.filled<bool>(h.generators.len(), false), bigints: Vec.filled<bool>(h.bigints.len(), false),
-        proxies: Vec.filled<bool>(h.proxies.len(), false),
+        proxies: Vec.filled<bool>(h.proxies.len(), false), externrefs: Vec.filled<bool>(h.wasm_externrefs.len(), false),
     }
 }
 
@@ -399,7 +439,13 @@ priv fn gc_seed_roots(h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>, mut m: 
         wp.compile_err, wp.link_err, wp.runtime_err, wp.module, wp.instance, wp.memory, wp.table, wp.global,
     ]
     for o in opt_objs { push_opt_obj_val(o, mut m.val_work) }
-    for er in h.wasm_externrefs { m.val_work.push(er) }
+    for idx in h.wasm_active_refs {
+        let u = idx.to_u64()
+        if u < h.wasm_externrefs.len() {
+            m.externrefs[u] = true
+            if h.wasm_externrefs[u] is .Some(v) { m.val_work.push(v) }
+        }
+    }
     for e in env_roots { m.env_work.push(e) }
 }
 
@@ -430,7 +476,7 @@ priv fn Heap.gc_mark_object(h: Heap, oid: ObjId, mut m: GcMarkState, mut dummy_m
     if h.objects[idx].proto_arr is .Some(pa) { m.val_work.push(.Array(pa)) }
     if h.objects[idx].proto_val is .Some(pv) { m.val_work.push(pv) }
     if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT) != 0u16 {
-        gc_trace_obj_slot(h, h.objects[idx].slot, mut m.val_work, mut dummy_minor, false)
+        gc_trace_obj_slot(h, h.objects[idx].slot, mut m.val_work, mut dummy_minor, false, mut m.externrefs)
     }
     if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16 {
         if h.obj_prop_meta.get_view(oid.raw) is .Some(pm) {
@@ -734,7 +780,8 @@ priv fn Heap.minor_trace_obj_props(h: Heap, idx: u64, raw_o: u32, mut work: Vec<
 @inline(always)
 priv fn Heap.minor_trace_obj_children(h: Heap, idx: u64, raw_o: u32, mut dummy_vals: Vec<Value>, mut work: Vec<NanVal>) {
     let flags = h.objects[idx].obj_flags
-    if (flags & OBJ_FLAG_HAS_SLOT) != 0u16 { gc_trace_obj_slot(h, h.objects[idx].slot, mut dummy_vals, mut work, true) }
+    let dummy_ext: Vec<bool> = []
+    if (flags & OBJ_FLAG_HAS_SLOT) != 0u16 { gc_trace_obj_slot(h, h.objects[idx].slot, mut dummy_vals, mut work, true, mut dummy_ext) }
     if h.objects[idx].proto is .Some(pid) { h.push_young_nan(NanVal.from_obj(pid), mut work) }
     if h.objects[idx].proto_arr is .Some(pa) { h.push_young_nan(NanVal.from_arr(pa), mut work) }
     if h.objects[idx].proto_val is .Some(pv) { h.push_young_nan(pv.to_nan(), mut work) }
@@ -844,6 +891,10 @@ priv fn Heap.drain_minor_work(mut h: Heap, mut work: Vec<NanVal>, bases: MinorBa
 
 priv fn Heap.minor_seed_roots_and_envs(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>, mut work: Vec<NanVal>) {
     for r in roots { h.push_young_nan(r.to_nan(), mut work) }
+    for idx in h.wasm_active_refs {
+        let u = idx.to_u64()
+        if u < h.wasm_externrefs.len() { if h.wasm_externrefs[u] is .Some(v) { h.push_young_nan(v.to_nan(), mut work) } }
+    }
     if h.legacy_re_pending is .Some((lrid, _)) { h.push_young_nan(NanVal.from_regexp(lrid), mut work) }
     for g in h.generators {
         if g.alive && !g.queue.is_empty() {

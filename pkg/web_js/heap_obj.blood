@@ -55,6 +55,11 @@ pub fn Heap.alloc_wasm_instance_obj(mut h: Heap, exports_obj: ObjId, move import
     WasmObjId { raw: arena_alloc(mut h.wasm_objs, mut h.free_wasm_objs, WasmObjEntry { alive: true, data: .Instance { exports_obj }, imported_objs: move imported_objs }) }
 }
 
+pub fn Heap.set_wasm_instance_handle(mut h: Heap, wid: WasmObjId, handle: WasmInstanceHandle) {
+    let w = wid.raw.to_u64()
+    if w < h.wasm_objs.len() && h.wasm_objs[w].alive { h.wasm_objs[w].inst_handle = handle }
+}
+
 pub fn Heap.set_wasm_memory_buffer_slot(mut h: Heap, oid: ObjId, bid: BufferId) {
     let .Some(wid) = h.obj_wasm(oid) else { return }
     let w = wid.raw.to_u64()
@@ -64,10 +69,84 @@ pub fn Heap.set_wasm_memory_buffer_slot(mut h: Heap, oid: ObjId, bid: BufferId) 
     }
 }
 
+priv fn Heap.wasm_shade_shadow_idx(mut h: Heap, oid_raw: u32, idx: u32) {
+    let v = h.wasm_lookup_externref(idx)
+    h.write_barrier_obj(oid_raw.to_u64(), v)
+    h.note_wasm_externref_live(idx, v)
+}
+
+pub fn Heap.wasm_table_set_externref_slot(mut h: Heap, oid: ObjId, index: u32, opt_idx: Option<u32>) {
+    let .Some(wid) = h.obj_wasm(oid) else { return }
+    let w = wid.raw.to_u64()
+    if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    let slot = index.to_u64()
+    while h.wasm_objs[w].table_externrefs.len() <= slot { h.wasm_objs[w].table_externrefs.push(.None) }
+    h.wasm_objs[w].table_externrefs[slot] = opt_idx
+    if opt_idx is .Some(i) { h.wasm_shade_shadow_idx(oid.raw, i) }
+}
+
+pub fn Heap.wasm_global_set_ref_slot(mut h: Heap, oid: ObjId, opt_idx: Option<u32>) {
+    let .Some(wid) = h.obj_wasm(oid) else { return }
+    let w = wid.raw.to_u64()
+    if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    h.wasm_objs[w].global_ref = opt_idx
+    if opt_idx is .Some(i) { h.wasm_shade_shadow_idx(oid.raw, i) }
+}
+
+priv fn Heap.wasm_shade_shadow_idx_root(mut h: Heap, idx: u32) {
+    let v = h.wasm_lookup_externref(idx)
+    h.write_barrier_root(v)
+    h.note_wasm_externref_live(idx, v)
+}
+
+pub fn Heap.wasm_set_wid_ref_shadow(mut h: Heap, wid: WasmObjId, move table_refs: Vec<Option<u32>>, global_ref: Option<u32>) {
+    let w = wid.raw.to_u64()
+    if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    h.wasm_objs[w].table_externrefs = move table_refs
+    h.wasm_objs[w].global_ref = global_ref
+    let n = h.wasm_objs[w].table_externrefs.len()
+    for i in 0u64..n {
+        if h.wasm_objs[w].table_externrefs[i] is .Some(idx) { h.wasm_shade_shadow_idx_root(idx) }
+    }
+    if global_ref is .Some(idx) { h.wasm_shade_shadow_idx_root(idx) }
+}
+
+pub fn Heap.wasm_set_obj_ref_shadow(mut h: Heap, oid: ObjId, move table_refs: Vec<Option<u32>>, global_ref: Option<u32>) {
+    let .Some(wid) = h.obj_wasm(oid) else { return }
+    let w = wid.raw.to_u64()
+    if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    h.wasm_objs[w].table_externrefs = move table_refs
+    h.wasm_objs[w].global_ref = global_ref
+    let n = h.wasm_objs[w].table_externrefs.len()
+    for i in 0u64..n {
+        if h.wasm_objs[w].table_externrefs[i] is .Some(idx) { h.wasm_shade_shadow_idx(oid.raw, idx) }
+    }
+    if global_ref is .Some(idx) { h.wasm_shade_shadow_idx(oid.raw, idx) }
+}
+
+pub fn Heap.wasm_set_active_refs(mut h: Heap, move refs: Vec<u32>) {
+    h.wasm_active_refs = move refs
+    for idx in h.wasm_active_refs {
+        let v = h.wasm_lookup_externref(idx)
+        h.write_barrier_root(v)
+        h.note_wasm_externref_live(idx, v)
+    }
+}
+
 pub fn Heap.wasm_table_set_js_slot(mut h: Heap, oid: ObjId, index: u32, val: Value) {
     let .Some(wid) = h.obj_wasm(oid) else { return }
     let w = wid.raw.to_u64()
     if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    let is_extern = match h.wasm_objs[w].data { .Table { elem_type, .. } => elem_type is .ExternRef, _ => false }
+    if is_extern {
+        let idx0 = index.to_u64()
+        while h.wasm_objs[w].table_funcs.len() <= idx0 { h.wasm_objs[w].table_funcs.push(.Null) }
+        h.wasm_objs[w].table_funcs[idx0] = val
+        h.write_barrier_obj(oid.raw.to_u64(), val)
+        let opt = h.wasm_intern_externref(val)
+        h.wasm_table_set_externref_slot(oid, index, opt)
+        return
+    }
     let idx = index.to_u64()
     while h.wasm_objs[w].table_funcs.len() <= idx { h.wasm_objs[w].table_funcs.push(.Null) }
     h.wasm_objs[w].table_funcs[idx] = val
@@ -82,15 +161,25 @@ pub fn Heap.wasm_table_get_js_slot(h: Heap, oid: ObjId, index: u32) -> Option<Va
 
 pub fn Heap.wasm_intern_externref(mut h: Heap, val: Value) -> Option<u32> {
     if val is .Null || val is .Undefined { return .None }
+    if (try h.wasm_externref_free.pop()) is .Ok(idx) {
+        let u = idx.to_u64()
+        h.wasm_externrefs[u] = .Some(val)
+        h.write_barrier_root(val)
+        h.note_wasm_externref_live(idx, val)
+        return .Some(idx)
+    }
     let idx = h.wasm_externrefs.len().to_u32()
-    h.wasm_externrefs.push(val)
+    h.wasm_externrefs.push(.Some(val))
     h.write_barrier_root(val)
+    h.note_wasm_externref_live(idx, val)
     .Some(idx)
 }
 
 pub fn Heap.wasm_lookup_externref(h: Heap, idx: u32) -> Value {
     let u = idx.to_u64()
-    if u < h.wasm_externrefs.len() { h.wasm_externrefs[u] } else { .Null }
+    if u < h.wasm_externrefs.len() {
+        match h.wasm_externrefs[u] { .Some(v) => v, .None => .Null }
+    } else { .Null }
 }
 
 pub fn Heap.set_obj_prop_meta_map(mut h: Heap, obj: ObjId, move pm: std.SecureMap<str, PropMeta>) {
