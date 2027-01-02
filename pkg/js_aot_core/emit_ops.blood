@@ -48,7 +48,13 @@ priv fn emit_deopt_reg_spills(ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32
         if dm.pc == pc {
             for sp in dm.spills {
                 let assign = match sp.kind { .Tagged => "regs[${sp.dst_reg}] = r${sp.src_reg}", .Int32 => "regs[${sp.dst_reg}] = box_i32(i${sp.src_reg})", .Float64 => "regs[${sp.dst_reg}] = box_f64(f${sp.src_reg})" }
-                emit_line(mut out, depth, if bounds_check { "if ${sp.dst_reg}u64 < regs.len { $assign }" } else { assign })
+                let mark = "mark_t2_written(mut reg_written_mask, ${sp.dst_reg}u64)"
+                if bounds_check {
+                    emit_line(mut out, depth, "if ${sp.dst_reg}u64 < regs.len { $assign; $mark }")
+                } else {
+                    emit_line(mut out, depth, assign)
+                    emit_line(mut out, depth, mark)
+                }
             }
             return
         }
@@ -56,7 +62,15 @@ priv fn emit_deopt_reg_spills(ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32
     for k in 0u32..ctx.spec.reg_count {
         if ctx.live_lane.get_cloned(k) is .Some(lane) {
             let assign = if lane == 1u8 { "regs[$k] = r$k" } else if lane == 2u8 { "regs[$k] = box_i32(i$k)" } else if lane == 3u8 { "regs[$k] = box_f64(f$k)" } else { "" }
-            if !assign.is_empty() { emit_line(mut out, depth, if bounds_check { "if ${k}u64 < regs.len { $assign }" } else { assign }) }
+            if !assign.is_empty() {
+                let mark = "mark_t2_written(mut reg_written_mask, ${k}u64)"
+                if bounds_check {
+                    emit_line(mut out, depth, "if ${k}u64 < regs.len { $assign; $mark }")
+                } else {
+                    emit_line(mut out, depth, assign)
+                    emit_line(mut out, depth, mark)
+                }
+            }
         }
     }
 }
@@ -142,6 +156,7 @@ priv fn emit_obj_slot_access(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: 
         "si_$tid"
     }
     emit_line(mut out, depth, if is_store { "slots[$idx_expr] = r$val_reg" } else { "r$val_reg = slots[$idx_expr]" })
+    if is_store { emit_line(mut out, depth, "mark_t2_written(mut slot_written_mask, $idx_expr)") }
 }
 
 priv fn emit_indexed_buf_access(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, idx_reg: u32, base_offset: u32, idx_prefix: str, len_expr: str, deopt_pc: u32) -> str {
@@ -162,6 +177,8 @@ priv fn emit_extra_buf_args(mut out: std.bytes.Bytes, mut first: bool, regs_w: b
     if slots_w { push_comma_item(mut out, mut first, "mut slots") } else if slots_r { push_comma_item(mut out, mut first, "slots") }
     if f64_w { push_comma_item(mut out, mut first, "mut f64_buf") } else if f64_r { push_comma_item(mut out, mut first, "f64_buf") }
     if bytes_r { push_comma_item(mut out, mut first, "bytes") }
+    push_comma_item(mut out, mut first, "mut reg_written_mask")
+    push_comma_item(mut out, mut first, "mut slot_written_mask")
 }
 
 priv fn emit_call_self_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, arg_regs: [u32], i32_fast: bool) {
@@ -170,6 +187,10 @@ priv fn emit_call_self_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32
     let first = true
     for a in arg_regs { push_comma_item(mut out, mut first, if i32_fast { "i$a" } else { "r$a" }) }
     if !i32_fast { emit_extra_buf_args(mut out, mut first, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut out, mut first, "mut reg_written_mask")
+        push_comma_item(mut out, mut first, "mut slot_written_mask")
+    }
     out.push_str(")\n")
     if i32_fast { emit_lines(mut out, depth, ["if cr_$tid < 0i64 { return cr_$tid }", "i$dst = cr_$tid.cast_unsigned().to_u32().cast_signed()"]) }
     else { emit_lines(mut out, depth, ["if cr_$tid.0 != 0i64 { return (cr_$tid.0, 0u64) }", "r$dst = cr_$tid.1"]) }
@@ -378,7 +399,7 @@ priv fn emit_op_body(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op:
         .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "fi", "f64_buf.len", deopt_pc); emit_line(mut out, depth, "f$dst = f64_buf[$v]") }
         .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "fi", "f64_buf.len", deopt_pc); emit_line(mut out, depth, "f64_buf[$v] = f$src") }
         .LoadSlotIndexed { dst, idx_reg, base_offset, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "lsi", "slots.len", deopt_pc); emit_line(mut out, depth, "r$dst = slots[$v]") }
-        .StoreSlotIndexed { idx_reg, base_offset, src, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "ssi", "slots.len", deopt_pc); emit_line(mut out, depth, "slots[$v] = r$src") }
+        .StoreSlotIndexed { idx_reg, base_offset, src, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "ssi", "slots.len", deopt_pc); emit_line(mut out, depth, "slots[$v] = r$src"); emit_line(mut out, depth, "mark_t2_written(mut slot_written_mask, $v)") }
         .CallSelf { dst, arg_regs, i32_fast, .. } => emit_call_self_op(mut ctx, mut out, depth, dst, arg_regs, i32_fast)
         .CallFn { dst, fn_idx, arg_regs, i32_fast, deopt_pc } => emit_call_fn_op(mut ctx, mut out, depth, dst, fn_idx, arg_regs, i32_fast, deopt_pc)
         .CallHostDirect { dst, receiver_reg, brand_min, brand_max, inline_slot, deopt_pc, .. } => emit_call_host_direct_op(mut ctx, mut out, depth, dst, receiver_reg, brand_min, brand_max, inline_slot, deopt_pc)
@@ -395,7 +416,7 @@ priv fn emit_op_body(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op:
         .VecI32Sum { dst, len_reg, base_offset, deopt_pc } => emit_op_vec_i32_sum(mut ctx, mut out, depth, dst, len_reg, base_offset, deopt_pc)
         .WriteBackReg { reg, kind } => {
             let expr = match kind { .Tagged => "r$reg", .Int32 => "box_i32(i$reg)", .Float64 => "box_f64(f$reg)" }
-            emit_line(mut out, depth, "if ${reg}u64 < regs.len { regs[$reg] = $expr }")
+            emit_line(mut out, depth, "if ${reg}u64 < regs.len { regs[$reg] = $expr; mark_t2_written(mut reg_written_mask, ${reg}u64) }")
         }
         .FloorF64ToI32 { dst, src, deopt_pc } => {
             let tid = next_tid(mut ctx)

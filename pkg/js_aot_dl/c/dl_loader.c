@@ -13,17 +13,23 @@ typedef int64_t (*js_entry_fn)(
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     uint64_t *out_val_ptr, size_t out_val_len);
 typedef int64_t (*js_mod_call_fn)(
     uint32_t fn_idx,
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     uint64_t *out_val_ptr, size_t out_val_len);
 typedef int64_t (*js_entry_bytes_fn)(
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     const uint8_t *bytes_ptr, size_t bytes_len,
     uint64_t *out_val_ptr, size_t out_val_len);
 typedef int32_t (*blood_trap_fn)(void);
@@ -41,6 +47,17 @@ static _Thread_local char g_last_err[256];
 static void set_err(const char *msg) {
     if (!msg) msg = "unknown dynamic loader error";
     snprintf(g_last_err, sizeof(g_last_err), "%s", msg);
+}
+
+static size_t mask_words(size_t count) { return (count + 63u) / 64u; }
+
+static int validate_written_masks(
+    size_t regs_len, const uint64_t *reg_written_ptr, size_t reg_written_len,
+    size_t slots_len, const uint64_t *slot_written_ptr, size_t slot_written_len) {
+    if ((reg_written_len > 0 && !reg_written_ptr) || (slot_written_len > 0 && !slot_written_ptr)) return 0;
+    if (reg_written_len != mask_words(regs_len)) return 0;
+    if (slot_written_len != mask_words(slots_len)) return 0;
+    return 1;
 }
 
 uint64_t js_t2_dl_open(const char *so_path, const char *symbol) {
@@ -72,10 +89,16 @@ int64_t js_t2_dl_call(
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     uint64_t *out_val_ptr, size_t out_val_len) {
     if (mod_handle == 0 || !out_val_ptr || out_val_len < 2) {
         set_err("invalid handle or out_val buffer");
         return -1;
+    }
+    if (!validate_written_masks(regs_len, reg_written_ptr, reg_written_len, slots_len, slot_written_ptr, slot_written_len)) {
+        set_err("invalid written-mask length");
+        return 1;
     }
     js_t2_module_t *m = (js_t2_module_t *)(uintptr_t)mod_handle;
     out_val_ptr[0] = 0;
@@ -83,7 +106,9 @@ int64_t js_t2_dl_call(
     uint64_t *rp = regs_len > 0 ? regs_ptr : NULL;
     uint64_t *sp = slots_len > 0 ? slots_ptr : NULL;
     double *fp = f64_buf_len > 0 ? f64_buf_ptr : NULL;
-    int64_t rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+    uint64_t *rw = reg_written_len > 0 ? reg_written_ptr : NULL;
+    uint64_t *sw = slot_written_len > 0 ? slot_written_ptr : NULL;
+    int64_t rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, rw, reg_written_len, sw, slot_written_len, out_val_ptr, 1);
     if (m->last_trap) {
         int32_t trap = m->last_trap();
         if (trap != 0) out_val_ptr[1] = (uint64_t)(uint32_t)trap;
@@ -97,10 +122,16 @@ int64_t js_t2_dl_call_fn(
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     uint64_t *out_val_ptr, size_t out_val_len) {
     if (mod_handle == 0 || !out_val_ptr || out_val_len < 2) {
         set_err("invalid handle or out_val buffer");
         return -1;
+    }
+    if (!validate_written_masks(regs_len, reg_written_ptr, reg_written_len, slots_len, slot_written_ptr, slot_written_len)) {
+        set_err("invalid written-mask length");
+        return 1;
     }
     js_t2_module_t *m = (js_t2_module_t *)(uintptr_t)mod_handle;
     out_val_ptr[0] = 0;
@@ -108,11 +139,13 @@ int64_t js_t2_dl_call_fn(
     uint64_t *rp = regs_len > 0 ? regs_ptr : NULL;
     uint64_t *sp = slots_len > 0 ? slots_ptr : NULL;
     double *fp = f64_buf_len > 0 ? f64_buf_ptr : NULL;
+    uint64_t *rw = reg_written_len > 0 ? reg_written_ptr : NULL;
+    uint64_t *sw = slot_written_len > 0 ? slot_written_ptr : NULL;
     int64_t rc;
     if (m->mod_call) {
-        rc = m->mod_call(fn_idx, rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+        rc = m->mod_call(fn_idx, rp, regs_len, sp, slots_len, fp, f64_buf_len, rw, reg_written_len, sw, slot_written_len, out_val_ptr, 1);
     } else if (fn_idx == 0) {
-        rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+        rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, rw, reg_written_len, sw, slot_written_len, out_val_ptr, 1);
     } else {
         set_err("module does not export js_mod_call");
         return -1;
@@ -137,11 +170,17 @@ int64_t js_t2_dl_call_bytes(
     uint64_t *regs_ptr, size_t regs_len,
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *reg_written_ptr, size_t reg_written_len,
+    uint64_t *slot_written_ptr, size_t slot_written_len,
     const uint8_t *bytes_ptr, size_t bytes_len,
     uint64_t *out_val_ptr, size_t out_val_len) {
     if (mod_handle == 0 || !out_val_ptr || out_val_len < 2) {
         set_err("invalid handle or out_val buffer");
         return -1;
+    }
+    if (!validate_written_masks(regs_len, reg_written_ptr, reg_written_len, slots_len, slot_written_ptr, slot_written_len)) {
+        set_err("invalid written-mask length");
+        return 1;
     }
     js_t2_module_t *m = (js_t2_module_t *)(uintptr_t)mod_handle;
     out_val_ptr[0] = 0;
@@ -149,12 +188,14 @@ int64_t js_t2_dl_call_bytes(
     uint64_t *rp = regs_len > 0 ? regs_ptr : NULL;
     uint64_t *sp = slots_len > 0 ? slots_ptr : NULL;
     double *fp = f64_buf_len > 0 ? f64_buf_ptr : NULL;
+    uint64_t *rw = reg_written_len > 0 ? reg_written_ptr : NULL;
+    uint64_t *sw = slot_written_len > 0 ? slot_written_ptr : NULL;
     const uint8_t *bp = bytes_len > 0 ? bytes_ptr : NULL;
     int64_t rc;
     if (m->entry_bytes) {
-        rc = m->entry_bytes(rp, regs_len, sp, slots_len, fp, f64_buf_len, bp, bytes_len, out_val_ptr, 1);
+        rc = m->entry_bytes(rp, regs_len, sp, slots_len, fp, f64_buf_len, rw, reg_written_len, sw, slot_written_len, bp, bytes_len, out_val_ptr, 1);
     } else {
-        rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+        rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, rw, reg_written_len, sw, slot_written_len, out_val_ptr, 1);
     }
     if (m->last_trap) {
         int32_t trap = m->last_trap();

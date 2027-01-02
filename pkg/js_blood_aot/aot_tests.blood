@@ -146,6 +146,16 @@ priv fn spec_guard_preserve() -> js_aot_core.FnSpec {
     ])
 }
 
+priv fn spec_mask_deopt_preserve() -> js_aot_core.FnSpec {
+    mk_spec("mask_deopt_preserve", 6u32, 2u32, [], 0x60A9_0002u64, 0x1C03_0002u64, [
+        mk_blk(0u32, [
+            .GuardInt32 { reg: 0u32, deopt_pc: 70u32 }, .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 71u32 },
+            .ConstI32 { dst: 4u32, val: 10i32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 4u32, deopt_pc: 72u32 },
+            .BoxInt32 { dst: 0u32, src: 0u32 }, .GuardInt32 { reg: 1u32, deopt_pc: 77u32 },
+        ], .Return { reg: 0u32, kind: .Tagged }),
+    ])
+}
+
 priv fn spec_shape_slot_loop(expected_shape: u64) -> js_aot_core.FnSpec {
     mk_spec("shape_slot_loop", 7u32, 2u32, [
         js_aot_core.IcGuard { kind: .Shape { expected_shape }, reg: 0u32, deopt_pc: 88u32 }, g_i32(1u32, 89u32),
@@ -1263,5 +1273,62 @@ test "Structured CFG break/continue and labeled outer break/continue Tier-0 == L
             ("", "let total=0;for(let i=0;i<16;i++){let sub=0;for(let j=0;j<18;j++){if((j%3)===0)continue;if(i>4&&j>=9)break;sub=(sub+i*5+j*3)|0;}total=(total+sub)|0;} total;", true, false),
             ("", "function labeledLoops(n,m,brkI,brkJ){let acc=0;outer:for(let i=0;i<n;i++){for(let j=0;j<m;j++){if(j===2&&(i&1)===0)continue outer;if(i===brkI&&j===brkJ)break outer;acc=(acc+i*7+j)|0;}acc=(acc+100)|0;}return acc;}let sum=0;for(let k=0;k<24;k++)sum=(sum+labeledLoops(10,8,6,4+(k&1)))|0; sum;", true, false),
         ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: T2 written-mask ABI preserves arbitrary untouched regs and reports deopt/StoreSlot writebacks" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("t2-mask-abi")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Fast, true, true)
+        let art = compile_or_load_cached(spec_mask_deopt_preserve(), cfg) catch { e => { fail_msg("compile mask deopt: $e"); return } }
+        let m = js_aot_dl.load_module(art.so_path) catch { e => { fail_msg("load mask deopt: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let sentinel_like = 0xFFFF_0000_0000_0001u64
+        let nan_payload = 0x7FF8_0000_0000_0001u64
+        let neg_zero = 0x8000_0000_0000_0000u64
+        let regs = regs_pad([js_aot_core.box_int32(21i32), sentinel_like, nan_payload], 6u64, js_aot_core.VAL_UNDEFINED)
+        regs[3] = neg_zero
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let masks = js_aot_core.T2ArgSlots.new(6u64, 0u64)
+        let out = js_aot_dl.call_module_masked(m, mut regs, mut slots, mut f64_buf, mut masks.reg_written_mask, mut masks.slot_written_mask)
+        assert out == .Deopt { pc: 77u32 }
+        assert regs[0] == js_aot_core.box_int32(31i32)
+        assert regs[1] == sentinel_like && regs[2] == nan_payload && regs[3] == neg_zero && regs[5] == js_aot_core.VAL_UNDEFINED
+        assert js_aot_core.is_reg_written(masks, 0u64) && js_aot_core.is_reg_written(masks, 4u64)
+        assert !js_aot_core.is_reg_written(masks, 1u64) && !js_aot_core.is_reg_written(masks, 2u64)
+        assert !js_aot_core.is_reg_written(masks, 3u64) && !js_aot_core.is_reg_written(masks, 5u64)
+        let bad_reg_mask: Vec<u64> = []
+        let no_slot_mask: Vec<u64> = []
+        assert js_aot_dl.call_module_masked(m, mut regs, mut slots, mut f64_buf, mut bad_reg_mask, mut no_slot_mask) == .InvalidStatus(1i32)
+
+        let expected_shape = 0x54A9_E009u64
+        let art_s = compile_or_load_cached(spec_shape_slot_loop(expected_shape), cfg) catch { e => { fail_msg("compile shape mask: $e"); return } }
+        let m_s = js_aot_dl.load_module(art_s.so_path) catch { e => { fail_msg("load shape mask: $e"); return } }
+        defer js_aot_dl.close_module(move m_s)
+        let s_slots: Vec<u64> = [expected_shape, js_aot_core.box_int32(7i32)]
+        let s_regs = regs_pad([js_aot_core.box_object(0u64), js_aot_core.box_int32(1_000_000i32)], 7u64, nan_payload)
+        let s_f64: Vec<f64> = []
+        let s_masks = js_aot_core.T2ArgSlots.new(7u64, 2u64)
+        let s_out = js_aot_dl.call_module_masked(m_s, mut s_regs, mut s_slots, mut s_f64, mut s_masks.reg_written_mask, mut s_masks.slot_written_mask)
+        assert s_out == .Returned { value: js_aot_core.box_int32(1_000_007i32) } && s_slots[1] == js_aot_core.box_int32(1_000_007i32)
+        assert js_aot_core.is_slot_written(s_masks, 1u64) && !js_aot_core.is_slot_written(s_masks, 0u64)
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: mid-loop OSR and deopt preserve untouched NaN-payload, -0, and undefined register bits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("t2-mask-osr")?
+        defer cleanup_cache_dir(move td)
+        let eng = Tier2Engine.with_thresholds(std.r#test.TempDir.path(td), .Peak, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm masks: $e"); return } }
+        let osr_src = "const mbuf=new ArrayBuffer(8);const mf=new Float64Array(mbuf);const mu=new Uint32Array(mbuf);mu[1]=0x7FF80000;const weird=mf[0];const nz=-0;const und=undefined;let acc=0;for(let i=0;i<200;i++){acc=(acc+i)|0;}mf[0]=weird;(acc===19900)&&(mu[1]===0x7FF80000)&&(1/nz===-Infinity)&&(und===undefined);"
+        let _ = check_parity(mut eng, "[W3B MASKS OSR]", osr_src, true, true, false)
+        let deopt_src = "const dbuf=new ArrayBuffer(8);const df=new Float64Array(dbuf);const du=new Uint32Array(dbuf);du[1]=0x7FF80000;const weird=df[0];const nz=-0;let acc=2147483600;for(let i=0;i<100;i++){acc=acc+1;}df[0]=weird;(acc===2147483700)&&(du[1]===0x7FF80000)&&(1/nz===-Infinity);"
+        let _ = check_parity(mut eng, "[W3B MASKS DEOPT]", deopt_src, false, false, true)
     }
 }
