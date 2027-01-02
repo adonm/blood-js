@@ -89,7 +89,7 @@ priv fn re_match_with_last_index(mut heap: Heap, idx: u64, input: str) -> Option
     found
 }
 
-pub fn regexp_exec_into_array(mut vm: Vm, rid: RegExpId, input: str) -> Value {
+priv fn regexp_exec_into_array(mut vm: Vm, rid: RegExpId, input: str) -> Value {
     let idx = rid.raw.to_u64()
     if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Null }
     let is_gs = vm.heap.regexps[idx].options.global || vm.heap.regexps[idx].options.sticky
@@ -362,8 +362,6 @@ priv fn populate_collection_from_iterable(mut vm: Vm, target: Value, args: Vec<V
 priv fn construct_map(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     populate_collection_from_iterable(mut vm, .Map(vm.heap.alloc_map()), args, "Map", true)?
 }
-pub fn map_set_entry(mut vm: Vm, mid: MapId, key: Value, val: Value) { vm.heap.map_set(mid, key, val) }
-
 priv fn call_map_method(mut vm: Vm, mid: MapId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let idx = mid.raw.to_u64()
     if idx >= vm.heap.maps.len() || !vm.heap.maps[idx].alive { return .Undefined }
@@ -392,7 +390,7 @@ priv fn call_map_method(mut vm: Vm, mid: MapId, method: str, args: Vec<Value>) -
     }
 }
 
-pub fn set_add_item(mut vm: Vm, sid: SetId, val: Value) { vm.heap.set_add(sid, val) }
+priv fn set_add_item(mut vm: Vm, sid: SetId, val: Value) { vm.heap.set_add(sid, val) }
 priv fn construct_set(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     populate_collection_from_iterable(mut vm, .Set(vm.heap.alloc_set()), args, "Set", false)?
 }
@@ -484,21 +482,6 @@ priv fn receiver_date_ms(vm: Vm, receiver: Value) -> Option<f64> {
     if receiver is .Object(oid) { vm.heap.obj_date_ms(oid) } else { .None }
 }
 
-pub fn call_array_buffer_method(mut vm: Vm, bid: BufferId, method: str, args: Vec<Value>) -> Value fails { ExecError } {
-    if method == "slice" {
-        let len = vm.heap.buffer_len(bid); let ilen = len.to_i64()
-        let start = if args.is_empty() || args[0] is .Undefined { 0u64 } else { clamp_slice_index(args[0].to_number(vm.heap), ilen) }
-        let end = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_slice_index(args[1].to_number(vm.heap), ilen) }
-        let out: Vec<u8> = []; let bidx = bid.raw.to_u64()
-        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
-            let i = start
-            while i < end && i < len { out.push(vm.heap.array_buffers[bidx].bytes[i]); i += 1 }
-        }
-        return .ArrayBuffer(vm.heap.alloc_array_buffer_with(move out))
-    }
-    if method == "toString" { return .Str(vm.heap.alloc_str("[object ArrayBuffer]")) }
-    fail pm_type_err(mut vm.heap, "ArrayBuffer.$method is not a function")
-}
 
 pub fn construct_intl_dtf(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let locale = "en-US"
@@ -527,7 +510,7 @@ pub fn construct_intl_dtf(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBri
     .Object(oid)
 }
 
-pub fn intl_dtf_resolved_options(mut vm: Vm, receiver: Value) -> Value fails { ExecError } {
+priv fn intl_dtf_resolved_options(mut vm: Vm, receiver: Value) -> Value fails { ExecError } {
     let .Object(oid) = receiver else { fail pm_type_err(mut vm.heap, "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver") }
     let .Some(tz_v) = vm.heap.get_own_prop(oid, "\0dtf_tz") else { fail pm_type_err(mut vm.heap, "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver") }
     let out = vm.heap.alloc_object()
@@ -538,7 +521,7 @@ pub fn intl_dtf_resolved_options(mut vm: Vm, receiver: Value) -> Value fails { E
     .Object(out)
 }
 
-pub fn intl_dtf_format(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+priv fn intl_dtf_format(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let tz_off = vm.tz_offset_minutes; let show_time = false
     if receiver is .Object(oid) {
         if vm.heap.get_own_prop(oid, "\0dtf_tz_off") is .Some(.Number(n)) { tz_off = n.to_i32() }
@@ -582,7 +565,7 @@ priv fn ensure_abstract_module_source(mut vm: Vm) -> (FnId, ObjId) {
     let ctor = vm.heap.alloc_native_fn_meta_typed(.Module(.AbstractSourceCtor), "AbstractModuleSource", 0, true)
     let _ = wire_ctor_proto(mut vm.heap, ctor, proto)
     let tag_get = vm.heap.alloc_native_fn_meta_typed(.Module(.AbstractSourceTagGet), "get [Symbol.toStringTag]", 0, false)
-    heap_define_accessor(mut vm.heap, proto, "\0sym:${vm.sym_to_string_tag.raw}", .Getter, .Function(tag_get), false)
+    vm.heap.define_sym_accessor(proto, vm.sym_to_string_tag, .Getter, .Function(tag_get), 0u8)
     vm.abstract_module_source_ctor = .Some(ctor); vm.abstract_module_source_proto = .Some(proto)
     (ctor, proto)
 }
@@ -1092,13 +1075,12 @@ priv fn read_live_export_value(mut vm: Vm, mod_id: u32, key: str) -> Option<Valu
 priv fn build_module_namespace_proxy(mut vm: Vm, mod_id: u32, is_defer: bool) -> ProxyId {
     let names = ensure_exported_names(mut vm, mod_id)
     let target_oid = if !is_defer { vm.module_records[mod_id.to_u64()].ns_oid } else { vm.heap.alloc_object_with_proto(.None) }
-    let tag_key = "\0sym:${vm.sym_to_string_tag.raw}"
     for nm in names {
         vm.heap.set_prop(target_oid, nm, .Undefined)
         vm.heap.set_prop_meta(target_oid, nm, PropMeta { writable: true, enumerable: true, configurable: false })
     }
-    vm.heap.set_prop(target_oid, tag_key, .Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" })))
-    vm.heap.set_prop_meta(target_oid, tag_key, PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_sym_prop(target_oid, vm.sym_to_string_tag, .Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" })))
+    vm.heap.set_sym_prop_meta(target_oid, vm.sym_to_string_tag, PropMeta { writable: false, enumerable: false, configurable: false })
     vm.heap.objects[target_oid.raw.to_u64()].extensible = false
     let bd = Value.Number((if is_defer { mod_id | MOD_DEFER_BIT } else { mod_id }).to_f64())
     let handler = vm.heap.alloc_object()

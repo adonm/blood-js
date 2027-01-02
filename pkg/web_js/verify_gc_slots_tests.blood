@@ -560,6 +560,234 @@ test "verify ObjSlot GC: end-to-end JS Date, DataView, Temporal, and Annex B Reg
     assert got == "1700000000123|305419896|123456789|keep_me"
 }
 
+
+
+test "verify heap side tables: host/vm slots, symbols, priv fields, env meta survive STW and minor GC" {
+    let h = Heap.new(); h.building_builtins = false
+    let root = h.alloc_object(); let arr = h.alloc_array()
+    let child = h.alloc_object(); h.set_prop(child, "tag", .Number(11.0))
+    let extra_child = h.alloc_object(); h.set_prop(extra_child, "tag", .Number(12.0))
+    let host_slot = HostSlotId { raw: 3u32 }
+    let s_dup1 = h.alloc_symbol(.Some("collision")); let s_dup2 = h.alloc_symbol(.Some("collision"))
+    let dotted = h.alloc_symbol(.Some("a.b"))
+    h.set_prop(root, "a.b", .Number(21.0)); h.set_prop(root, "a", .Number(22.0))
+    h.set_sym_prop(root, dotted, .Number(23.0))
+    assert h.get_prop(root, "a.b").to_number(h) == 21.0 && h.get_prop(root, "a").to_number(h) == 22.0
+    assert (h.get_sym_prop(root, dotted) ?? .Undefined).to_number(h) == 23.0
+    assert s_dup1 != s_dup2
+    h.set_host_slot(root, host_slot, .Object(child))
+    h.set_host_keyed_slot(root, host_slot, "alpha", .Object(child))
+    h.set_host_keyed_slot(root, host_slot, "beta", .Number(7.0))
+    assert h.host_keyed_slot_keys(root, host_slot).len() == 2u64
+    h.set_array_host_slot(arr, host_slot, .Object(child))
+    h.set_array_observable(arr, 1u8)
+    assert h.is_array_observable(arr)
+    h.set_vm_slot(root, VmSlot { raw: 5u32 }, .Object(child))
+    h.set_vm_keyed_slot(root, VmSlot { raw: 5u32 }, "nested", .Object(child))
+    assert h.vm_keyed_slot_keys(root, VmSlot { raw: 5u32 }).len() == 1u64
+    h.set_sym_prop(root, s_dup1, .Object(child))
+    h.set_sym_prop(root, s_dup2, .Object(extra_child))
+    h.set_sym_prop_meta(root, s_dup1, PropMeta { writable: true, enumerable: false, configurable: true, is_accessor: false, getter: .None, setter: .None })
+    h.set_priv_field(root, 9u32, "#x", .Object(child))
+    h.set_priv_field_meta(root, 9u32, "#x", PropMeta { writable: true, enumerable: false, configurable: false, is_accessor: false, getter: .None, setter: .None })
+    h.add_priv_brand(root, 9u32)
+    assert h.has_priv_brand(root, 9u32) && h.has_priv_field(root, 9u32, "#x")
+    assert h.object_own_prop_symbols(root).len() == 3u64
+
+    let env = h.alloc_env(.None)
+    let priv_fn = h.alloc_fn([], [])
+    h.set_env_meta_new_target(env, .Some(.Object(child)))
+    h.set_env_meta_home_obj(env, .Some(.Object(extra_child)))
+    h.set_env_meta_super_val(env, .Some(.Object(child)))
+    h.set_env_meta_derived_inst(env, .Some(.Object(root)))
+    h.set_env_meta_ctor(env, .Some(.Object(child)))
+    h.set_env_meta_module(env, .Some(4u32), .Some(root))
+    h.env_meta_ab_skip_add(env, "skipme")
+    h.set_env_meta_priv_ctor(env, 9u32, priv_fn)
+    h.set_env_meta_priv_proto(env, 9u32, child)
+    h.set_env_meta_in_field_init(env, 1u8)
+    let .Some(mid) = h.get_env_meta_id(env) else { assert false; return }
+    assert h.env_metas[mid.raw.to_u64()].in_field_init && h.env_meta_ab_skip_has(env, "skipme")
+    assert h.get_env_meta_priv_ctor(env, 9u32) == .Some(priv_fn) && h.get_env_meta_priv_proto(env, 9u32) == .Some(child)
+
+    // Collection/generator extra-prop object support in full GC.
+    let old_map = h.alloc_map(); let old_set = h.alloc_set(); let old_wm = h.alloc_weak_map(); let old_ws = h.alloc_weak_set()
+    let old_gen = h.alloc_generator(0u32, env, env)
+    let map_extra = h.alloc_object(); let set_extra = h.alloc_object(); let wm_extra = h.alloc_object(); let ws_extra = h.alloc_object(); let gen_extra = h.alloc_object()
+    h.maps[old_map.raw.to_u64()].extra_props = .Some(map_extra); h.sets[old_set.raw.to_u64()].extra_props = .Some(set_extra)
+    h.weak_maps[old_wm.raw.to_u64()].extra_props = .Some(wm_extra); h.weak_sets[old_ws.raw.to_u64()].extra_props = .Some(ws_extra)
+    h.generators[old_gen.raw.to_u64()].extra_props = .Some(gen_extra)
+    let s_extra = h.alloc_symbol(.Some("expando"))
+    h.set_sym_prop(map_extra, s_extra, .Object(child)); h.set_sym_prop(set_extra, s_extra, .Object(child))
+    h.set_sym_prop(wm_extra, s_extra, .Object(child)); h.set_sym_prop(ws_extra, s_extra, .Object(child)); h.set_sym_prop(gen_extra, s_extra, .Object(child))
+
+    let roots_full: Vec<Value> = [.Object(root), .Array(arr), .Map(old_map), .Set(old_set), .WeakMap(old_wm), .WeakSet(old_ws), .Generator(old_gen)]
+    let _ = h.collect_garbage_with_envs(roots_full, [env])
+    assert h.objects[child.raw.to_u64()].alive && h.objects[extra_child.raw.to_u64()].alive
+    assert h.objects[map_extra.raw.to_u64()].alive && h.objects[set_extra.raw.to_u64()].alive
+    assert h.objects[wm_extra.raw.to_u64()].alive && h.objects[ws_extra.raw.to_u64()].alive && h.objects[gen_extra.raw.to_u64()].alive
+    assert h.is_array_observable(arr)
+    assert h.get_host_slot(root, host_slot) == .Some(.Object(child))
+    assert h.get_host_keyed_slot(root, host_slot, "alpha") == .Some(.Object(child))
+    assert h.get_array_host_slot(arr, host_slot) == .Some(.Object(child))
+    assert h.get_vm_slot(root, VmSlot { raw: 5u32 }) == .Some(.Object(child))
+    assert h.get_vm_keyed_slot(root, VmSlot { raw: 5u32 }, "nested") == .Some(.Object(child))
+    assert h.get_own_sym_prop(root, s_dup1) == .Some(.Object(child))
+    assert h.get_own_sym_prop(root, s_dup2) == .Some(.Object(extra_child))
+    assert h.get_priv_field(root, 9u32, "#x") == .Some(.Object(child))
+    assert h.get_sym_prop(map_extra, s_extra) == .Some(.Object(child))
+    assert h.env_metas[mid.raw.to_u64()].new_target == .Some(.Object(child))
+    let temp = h.alloc_object(); let temp_arr = h.alloc_array()
+    let temp_slot = HostSlotId { raw: 11u32 }
+    h.set_host_slot(temp, temp_slot, .Number(1.0)); h.set_host_keyed_slot(temp, temp_slot, "k", .Number(2.0))
+    h.set_array_host_slot(temp_arr, temp_slot, .Number(3.0)); h.set_vm_slot(temp, VmSlot { raw: 2u32 }, .Number(4.0)); h.set_vm_keyed_slot(temp, VmSlot { raw: 2u32 }, "k", .Number(5.0))
+    assert h.has_host_slot(temp, temp_slot) && h.has_vm_slot(temp, VmSlot { raw: 2u32 })
+    assert h.delete_host_keyed_slot(temp, temp_slot, "k") && h.delete_vm_keyed_slot(temp, VmSlot { raw: 2u32 }, "k")
+    assert h.delete_host_slot(temp, temp_slot) && h.delete_array_host_slot(temp_arr, temp_slot) && h.delete_vm_slot(temp, VmSlot { raw: 2u32 })
+    assert !h.has_host_slot(temp, temp_slot) && !h.has_vm_slot(temp, VmSlot { raw: 2u32 })
+
+    // Old->young write barriers on every side table must survive a minor collection.
+    let child2 = h.alloc_object(); h.set_prop(child2, "tag", .Number(33.0))
+    let map_extra2 = h.alloc_object(); let set_extra2 = h.alloc_object(); let wm_extra2 = h.alloc_object(); let ws_extra2 = h.alloc_object(); let gen_extra2 = h.alloc_object()
+    h.set_sym_prop(map_extra2, s_extra, .Object(child2)); h.set_sym_prop(set_extra2, s_extra, .Object(child2)); h.set_sym_prop(wm_extra2, s_extra, .Object(child2)); h.set_sym_prop(ws_extra2, s_extra, .Object(child2)); h.set_sym_prop(gen_extra2, s_extra, .Object(child2))
+    h.set_host_slot(root, host_slot, .Object(child2))
+    h.set_host_keyed_slot(root, host_slot, "young", .Object(child2))
+    h.set_array_host_slot(arr, host_slot, .Object(child2))
+    h.set_vm_slot(root, VmSlot { raw: 5u32 }, .Object(child2))
+    h.set_vm_keyed_slot(root, VmSlot { raw: 5u32 }, "young", .Object(child2))
+    h.set_sym_prop(root, s_dup1, .Object(child2))
+    h.set_priv_field(root, 9u32, "#x", .Object(child2))
+    h.set_env_meta_new_target(env, .Some(.Object(child2)))
+    h.set_env_meta_home_obj(env, .Some(.Object(child2)))
+    h.set_env_meta_super_val(env, .Some(.Object(child2)))
+    h.set_env_meta_derived_inst(env, .Some(.Object(child2)))
+    h.set_env_meta_ctor(env, .Some(.Object(child2)))
+    let m_i = old_map.raw.to_u64(); h.maps[m_i].extra_props = .Some(map_extra2); h.write_barrier_map(m_i, .Object(map_extra2))
+    let s_i = old_set.raw.to_u64(); h.sets[s_i].extra_props = .Some(set_extra2); h.write_barrier_set(s_i, .Object(set_extra2))
+    let wm_i = old_wm.raw.to_u64(); h.weak_maps[wm_i].extra_props = .Some(wm_extra2); h.write_barrier_weak_map(wm_i, .Null, .Object(wm_extra2))
+    let ws_i = old_ws.raw.to_u64(); h.weak_sets[ws_i].extra_props = .Some(ws_extra2); h.write_barrier_weak_set(ws_i, .Object(ws_extra2))
+    let g_i = old_gen.raw.to_u64(); h.generators[g_i].extra_props = .Some(gen_extra2); h.write_barrier_root(.Object(gen_extra2))
+    let _ = h.collect_minor_nursery(roots_full, [env])
+    assert h.objects[child2.raw.to_u64()].alive && h.objects[map_extra2.raw.to_u64()].alive && h.objects[set_extra2.raw.to_u64()].alive && h.objects[wm_extra2.raw.to_u64()].alive && h.objects[ws_extra2.raw.to_u64()].alive && h.objects[gen_extra2.raw.to_u64()].alive
+    assert h.get_host_slot(root, host_slot) == .Some(.Object(child2))
+    assert h.get_host_keyed_slot(root, host_slot, "young") == .Some(.Object(child2))
+    assert h.get_array_host_slot(arr, host_slot) == .Some(.Object(child2))
+    assert h.get_vm_slot(root, VmSlot { raw: 5u32 }) == .Some(.Object(child2))
+    assert h.get_vm_keyed_slot(root, VmSlot { raw: 5u32 }, "young") == .Some(.Object(child2))
+    assert h.get_own_sym_prop(root, s_dup1) == .Some(.Object(child2))
+    assert h.get_priv_field(root, 9u32, "#x") == .Some(.Object(child2))
+    assert h.get_sym_prop(map_extra2, s_extra) == .Some(.Object(child2)) && h.get_sym_prop(set_extra2, s_extra) == .Some(.Object(child2)) && h.get_sym_prop(wm_extra2, s_extra) == .Some(.Object(child2)) && h.get_sym_prop(ws_extra2, s_extra) == .Some(.Object(child2)) && h.get_sym_prop(gen_extra2, s_extra) == .Some(.Object(child2))
+    assert h.env_metas[mid.raw.to_u64()].home_obj == .Some(.Object(child2))
+    assert h.maps[m_i].extra_props == .Some(map_extra2) && h.sets[s_i].extra_props == .Some(set_extra2)
+    assert h.weak_maps[wm_i].extra_props == .Some(wm_extra2) && h.weak_sets[ws_i].extra_props == .Some(ws_extra2) && h.generators[g_i].extra_props == .Some(gen_extra2)
+
+    // Owner death reclaims every side table O(1) and reuses the arena slots.
+    let dead_o = h.alloc_object(); let dead_a = h.alloc_array(); let dead_e = h.alloc_env(.None)
+    h.set_host_slot(dead_o, host_slot, .Object(child)); h.set_host_keyed_slot(dead_o, host_slot, "k", .Object(child))
+    h.set_vm_slot(dead_o, VmSlot { raw: 1u32 }, .Object(child)); h.set_vm_keyed_slot(dead_o, VmSlot { raw: 1u32 }, "k", .Object(child))
+    h.set_array_host_slot(dead_a, host_slot, .Object(child))
+    h.set_sym_prop(dead_o, s_dup1, .Object(child)); h.set_priv_field(dead_o, 9u32, "#x", .Object(child)); h.add_priv_brand(dead_o, 9u32)
+    h.set_env_meta_new_target(dead_e, .Some(.Object(child)))
+    let free_host_before = h.free_host_slots.len(); let free_vm_before = h.free_vm_slots.len(); let free_meta_before = h.free_env_metas.len()
+    let _ = h.collect_garbage_with_envs(roots_full, [env])
+    assert !h.objects[dead_o.raw.to_u64()].alive && !h.arrays[dead_a.raw.to_u64()].alive && !h.envs[dead_e.raw.to_u64()].alive
+    assert h.obj_host_slots.lookup(dead_o.raw).is_none() && h.obj_vm_slots.lookup(dead_o.raw).is_none()
+    assert h.arr_host_slots.lookup(dead_a.raw).is_none()
+    assert h.obj_sym_props.get_view(dead_o.raw).is_none() && h.obj_priv_fields.get_view(dead_o.raw).is_none() && h.obj_priv_brands.get_view(dead_o.raw).is_none()
+    assert h.get_env_meta_id(dead_e).is_none()
+    assert h.free_host_slots.len() >= free_host_before + 2u64 && h.free_vm_slots.len() == free_vm_before + 1u64
+    assert h.free_env_metas.len() == free_meta_before + 1u64
+    let reused_o = h.alloc_object(); h.set_host_slot(reused_o, host_slot, .Number(1.0))
+    assert (h.get_host_slot(reused_o, host_slot) ?? .Undefined).to_number(h) == 1.0
+}
+
+
+test "verify heap side tables: symbol properties across objects, proxies, classes, and collections" {
+    let vm = Vm.new()
+    let setup = """
+        const nul = String.fromCharCode(0);
+        const key = "sym:0"; const legacyKey = nul + "sym:0";
+        const s1 = Symbol("dup"), s2 = Symbol("dup");
+        const o = { [key]: 1, [s1]: 10, [s2]: 20, a: 2 };
+        o[s1] = 11;
+        const desc = Object.getOwnPropertyDescriptor(o, s1);
+        const ndesc = Object.getOwnPropertyDescriptor(o, key);
+        const ownKeys = Reflect.ownKeys(o);
+        const legacyObj = { [legacyKey]: 42 }; legacyObj[s1] = 7;
+        const collisionOk = o[key] === 1 && o[s1] === 11 && o[s2] === 20 && Object.keys(o).join(",") === key + ",a" && ownKeys.length === 4 && s1 !== s2 && legacyObj[legacyKey] === 42 && legacyObj[s1] === 7;
+        const descOk = desc.value === 11 && desc.writable === true && desc.enumerable === true && desc.configurable === true && ndesc.value === 1;
+        const defineOk = (() => {
+            let getterCalls = 0;
+            Object.defineProperty(o, s1, { get() { getterCalls++; return this.a * 100; }, set(v) { this.a = v; }, enumerable: false, configurable: true });
+            const v = o[s1]; o[s1] = 7; const v2 = o[s1];
+            const d = Object.getOwnPropertyDescriptor(o, s1);
+            return v === 200 && v2 === 700 && getterCalls === 2 && typeof d.get === "function" && typeof d.set === "function" && d.enumerable === false;
+        })();
+        const deleteOk = (() => {
+            const t = { [s1]: 5 }; const had = s1 in t; const d1 = delete t[s1]; return had && d1 && !(s1 in t) && t[s1] === undefined;
+        })();
+        const spreadSrc = { [s1]: 3, x: 1 };
+        const spreadDst = { ...spreadSrc }; const assignDst = {}; Object.assign(assignDst, spreadSrc);
+        const spreadOk = spreadDst[s1] === 3 && assignDst[s1] === 3 && spreadDst.x === 1 && Object.keys(spreadDst).join(",") === "x";
+        const freezeObj = { [s1]: 9 }; Object.freeze(freezeObj);
+        const freezeOk = Object.isFrozen(freezeObj) && Object.getOwnPropertyDescriptor(freezeObj, s1).writable === false && Object.getOwnPropertyDescriptor(freezeObj, s1).configurable === false;
+        const proxyLog = [];
+        const target = { [s2]: 41 };
+        const proxy = new Proxy(target, {
+            get(t, k, r) { proxyLog.push(typeof k === "symbol" ? "g:" + k.description : "g:" + k); return Reflect.get(t, k, r); },
+            set(t, k, v, r) { proxyLog.push(typeof k === "symbol" ? "s:" + k.description : "s:" + k); return Reflect.set(t, k, v, r); },
+            has(t, k) { proxyLog.push("h"); return Reflect.has(t, k); },
+            deleteProperty(t, k) { proxyLog.push("d"); return Reflect.deleteProperty(t, k); },
+            ownKeys(t) { proxyLog.push("o"); return Reflect.ownKeys(t); },
+            getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); },
+            defineProperty(t, k, d) { return Reflect.defineProperty(t, k, d); }
+        });
+        const pv = proxy[s2]; proxy[s2] = 55; const ph = s2 in proxy;
+        const pd = Object.getOwnPropertyDescriptor(proxy, s2); const po = Reflect.ownKeys(proxy); const targetVal = target[s2]; const pdel = delete proxy[s2];
+        const proxyOk = pv === 41 && targetVal === 55 && ph && pd.value === 55 && po.length === 1 && pdel
+            && proxyLog.includes("g:dup") && proxyLog.includes("s:dup") && proxyLog.includes("h") && proxyLog.includes("d") && proxyLog.includes("o");
+        const symM = Symbol("m"), symAcc = Symbol("acc"), symSuper = Symbol("sup");
+        class Base {
+            [symM]() { return "base"; }
+            get [symAcc]() { return this._v * 2; }
+            set [symAcc](v) { this._v = v; }
+            [symSuper]() { return 5; }
+        }
+        class Sub extends Base {
+            [symM]() { return super[symM]() + ":sub"; }
+            [symSuper]() { return super[symSuper]() + 2; }
+        }
+        const sub = new Sub(); sub[symAcc] = 21;
+        const classOk = sub[symM]() === "base:sub" && sub[symAcc] === 42 && sub[symSuper]() === 7 && Object.getOwnPropertySymbols(Sub.prototype).includes(symM);
+        const map = new Map(), set = new Set(), wm = new WeakMap(), ws = new WeakSet();
+        map[s1] = 1; set[s1] = 2; wm[s1] = 3; ws[s1] = 4;
+        function* genFn() { yield 1; }
+        const gen = genFn(); gen[s1] = 5;
+        const wp = Object.defineProperty(set, s2, { value: 9, writable: false, configurable: false });
+        const wpDesc = Object.getOwnPropertyDescriptor(set, s2);
+        const sa = [1, 2, 3]; sa[s1] = "arr"; const sr = /x/; sr[s1] = "re"; const su = new Uint8Array(2); su[s1] = "u8"; const sp = Promise.resolve(1); sp[s1] = "prom";
+        const extraOk = sa[s1] === "arr" && sr[s1] === "re" && su[s1] === "u8" && sp[s1] === "prom"
+            && Object.getOwnPropertySymbols(sa)[0] === s1 && Object.getOwnPropertySymbols(sr)[0] === s1
+            && Object.getOwnPropertySymbols(su)[0] === s1 && Object.getOwnPropertySymbols(sp)[0] === s1;
+        const collectionOk = map[s1] === 1 && set[s1] === 2 && wm[s1] === 3 && ws[s1] === 4 && gen[s1] === 5
+            && Object.getOwnPropertySymbols(map)[0] === s1 && Object.getOwnPropertySymbols(set)[0] === s1
+            && Object.getOwnPropertySymbols(wm)[0] === s1 && Object.getOwnPropertySymbols(ws)[0] === s1
+            && Object.getOwnPropertySymbols(gen)[0] === s1 && delete map[s1] && map[s1] === undefined
+            && (s1 in set) && wpDesc.value === 9 && wpDesc.writable === false && wpDesc.configurable === false && extraOk;
+        globalThis.symState = { keep: { [s1]: { tag: 77 } }, map, set, wm, ws, gen, s1, s2, mapChild: { tag: 88 } };
+        map[s2] = globalThis.symState.mapChild;
+        [collisionOk, descOk, defineOk, deleteOk, spreadOk, freezeOk, proxyOk, classOk, collectionOk].join("|");
+    """
+    let got = match try vm.eval_standalone(setup) { .Ok(v) => v.to_display(vm.heap), .Err(e) => "ERR:${e.message()}" }
+    assert got == "true|true|true|true|true|true|true|true|true"
+    let _ = vm.collect_garbage()
+    let check = """
+        const st = globalThis.symState;
+        [st.keep[st.s1].tag, st.map[st.s2].tag, st.set[st.s1], st.wm[st.s1], st.ws[st.s1], st.gen[st.s1], st.set[st.s2], Reflect.ownKeys(st.set).length].join("|");
+    """
+    let after = match try vm.eval_standalone(check) { .Ok(v) => v.to_display(vm.heap), .Err(e) => "ERR:${e.message()}" }
+    assert after == "77|88|2|3|4|5|9|2"
+}
 test "verify ObjSlot GC: bt1 replay and regress tokens reproduce missing barrier divergence" (seed: u64) {
     let proof = verify.check(verify.TrialOptions { name: "gc_slot_replay_seed", seed: seed ^ 0x4743_5245_0001u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
         rand_gc_run_trial(mut t, .SkipWriteBarrierOnMutate, 24u64)

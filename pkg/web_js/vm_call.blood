@@ -126,7 +126,7 @@ priv fn pop_spread_args(mut vm: Vm) -> Vec<Value> { vm.spread_buf.try_pop() ?? [
 
 priv fn eval_instanceof_vm(mut vm: Vm, lhs: Value, rhs: Value) -> bool needs { HostBridge } fails { ExecError } {
     if !is_js_object_like(rhs) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Right-hand side of 'instanceof' is not an object")) }
-    let has_inst = get_member(mut vm, rhs, "\0sym:${vm.sym_has_instance.raw}")?
+    let has_inst = { let sym_id = vm.sym_has_instance; get_member_sym(mut vm, rhs, sym_id)? }
     if !(has_inst is .Undefined) && !(has_inst is .Null) {
         if !(has_inst is .Function(_)) && !is_callable_proxy(vm, has_inst) {
             fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Symbol.hasInstance is not a function"))
@@ -222,7 +222,7 @@ priv fn construct_fn_ctor(mut vm: Vm, fid: FnId, nat: u32, args: Vec<Value>, new
 
 priv fn construct_regexp_ctor(mut vm: Vm, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
     let pat_is_re = if !args.is_empty() && is_js_object_like(args[0]) {
-        let m_v = get_member(mut vm, args[0], "\0sym:${vm.sym_match.raw}")?
+        let m_v = { let sym_id = vm.sym_match; get_member_sym(mut vm, args[0], sym_id)? }
         if m_v is .Undefined { args[0] is .RegExp(_) } else { m_v.is_truthy(vm.heap) }
     } else { false }
     let flags_undef = args.len() < 2 || args[1] is .Undefined
@@ -527,24 +527,28 @@ priv fn do_super_base(mut vm: Vm, cur_env: EnvId, this_val: Value) -> Value need
     if this_val is .Function(_) { .Function(super_fid) } else { .Object(vm.heap.ensure_fn_prototype(super_fid)) }
 }
 
-priv fn do_super_get_prop(mut vm: Vm, cur_env: EnvId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+priv fn do_super_get_prop(mut vm: Vm, cur_env: EnvId, key: PropKey) -> Value needs { HostBridge } fails { ExecError } {
     let this_val = do_super_check_this(mut vm, cur_env)?
     let base = do_super_base(mut vm, cur_env, this_val)?
-    if base is .Null || base is .Undefined { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot read properties of null (reading '$prop')")) }
-    get_member_with_receiver(mut vm, base, prop, this_val)?
-}
-
-priv fn do_super_set_prop(mut vm: Vm, cid: u64, cur_env: EnvId, prop: str, val: Value) -> Value needs { HostBridge } fails { ExecError } {
-    let this_val = do_super_check_this(mut vm, cur_env)?
-    do_super_set_prop_with_base(mut vm, cid, do_super_base(mut vm, cur_env, this_val)?, this_val, prop, val)?
-}
-
-priv fn do_super_set_prop_with_base(mut vm: Vm, cid: u64, base: Value, this_val: Value, prop: str, val: Value) -> Value needs { HostBridge } fails { ExecError } {
     if base is .Null || base is .Undefined {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot set properties of ${base.to_display(vm.heap)} (setting '$prop')"))
+        let label = prop_key_label(vm.heap, key)
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot read properties of null (reading '$label')"))
     }
-    if !set_member_with_receiver(mut vm, base, prop, val, this_val)? && vm.chunks[cid].is_strict {
-        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to property '$prop' on super"))
+    get_member_with_receiver_key(mut vm, base, key, this_val)?
+}
+
+priv fn do_super_set_prop(mut vm: Vm, cid: u64, cur_env: EnvId, key: PropKey, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let this_val = do_super_check_this(mut vm, cur_env)?
+    do_super_set_prop_with_base(mut vm, cid, do_super_base(mut vm, cur_env, this_val)?, this_val, key, val)?
+}
+
+priv fn do_super_set_prop_with_base(mut vm: Vm, cid: u64, base: Value, this_val: Value, key: PropKey, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if base is .Null || base is .Undefined {
+        let label = prop_key_label(vm.heap, key)
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot set properties of ${base.to_display(vm.heap)} (setting '$label')"))
+    }
+    if !set_member_with_receiver_key(mut vm, base, key, val, this_val)? && vm.chunks[cid].is_strict {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to property on super"))
     }
     val
 }
@@ -598,8 +602,8 @@ priv fn build_arguments_object(mut vm: Vm, fid: FnId, cid: u64, call_env: EnvId,
     for i in 0..args.len() { vm.heap.set_prop(args_oid, "$i", args[i]) }
     vm.heap.set_prop(args_oid, "length", .Number(args.len().to_f64())); vm.heap.set_prop_meta(args_oid, "length", ne)
     vm.heap.set_prop(args_oid, "\0is_arguments", .Bool(true))
-    let iter_key = "\0sym:${vm.sym_iterator.raw}"
-    vm.heap.set_prop(args_oid, iter_key, vm.heap.get_prop(vm.array_proto, iter_key)); vm.heap.set_prop_meta(args_oid, iter_key, ne)
+    vm.heap.set_sym_prop(args_oid, vm.sym_iterator, vm.heap.get_own_sym_prop(vm.array_proto, vm.sym_iterator) ?? .Undefined)
+    vm.heap.set_sym_prop_meta(args_oid, vm.sym_iterator, ne)
     if vm.chunks[cid].is_strict || vm.chunks[cid].has_param_exprs || !vm.chunks[cid].rest_param.is_empty() {
         let tte_fn: FnId = if fn_realm_global(vm, fid) is .Some(goid) && vm.heap.get_own_prop(goid, "\0ThrowTypeError") is .Some(.Function(rfid)) { rfid } else { vm.throw_type_error_fn }
         heap_define_accessor(mut vm.heap, args_oid, "callee", .Getter, .Function(tte_fn), false)

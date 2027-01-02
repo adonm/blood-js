@@ -538,8 +538,9 @@ priv fn try_call_object_has_own_override(mut vm: Vm, native_id: u32, receiver: V
     let (target_v, key_arg): (Value, Value) = if native_id == NAT_OBJECT_HAS_OWN {
         (if args.is_empty() { Value.Undefined } else { args[0] }, if args.len() < 2 { Value.Undefined } else { args[1] })
     } else { (receiver, if args.is_empty() { Value.Undefined } else { args[0] }) }
+    let key_pk = to_prop_key(mut vm, key_arg)?
+    let .Str(k) = key_pk else { return .None }
     if target_v is .Object(oid) && oid == vm.global_obj {
-        let k = to_prop_key_vm(mut vm, key_arg)?
         let gidx = vm.global_env.raw.to_u64()
         if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].lexical_bindings.contains(k) && !vm.heap.has_prop(vm.global_obj, k) {
             return .Some(.Bool(false))
@@ -547,7 +548,7 @@ priv fn try_call_object_has_own_override(mut vm: Vm, native_id: u32, receiver: V
         return .None
     }
     let .Function(tfid) = target_v else { return .None }
-    if to_prop_key_vm(mut vm, key_arg)? != "prototype" { return .None }
+    if k != "prototype" { return .None }
     let fidx = tfid.raw.to_u64()
     if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return .None }
     if vm.heap.functions[fidx].props is .Some(pid) && vm.heap.has_prop(pid, "prototype") { return .Some(.Bool(true)) }
@@ -641,9 +642,9 @@ priv fn collect_proxy_values_or_entries(mut vm: Vm, pid: ProxyId, target: Value,
     for i in 0..vm.heap.array_len(kaid) {
         let kv = vm.heap.array_get(kaid, i)
         let .Str(ksid) = kv else { continue }
-        let desc = proxy_get_own_prop_desc(mut vm, pid, kv)?
+        let desc = proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(kv, vm.heap))?
         if !(desc is .Object(_) && get_member(mut vm, desc, "enumerable")?.is_truthy(vm.heap)) { continue }
-        let val = proxy_get_prop(mut vm, pid, vm.heap.get_str(ksid), target)?
+        let val = proxy_get_prop(mut vm, pid, value_to_prop_key_of(kv, vm.heap), target)?
         items.push(if want_entries { .Array(vm.heap.alloc_array_with([kv, val])) } else { val })
     }
 }
@@ -701,20 +702,23 @@ priv fn object_assign_from_proxy(mut vm: Vm, target: Value, src: Value, pid: Pro
     let .Array(kaid) = proxy_own_keys(mut vm, pid)? else { return }
     for ki in 0..vm.heap.array_len(kaid) {
         let kv = vm.heap.array_get(kaid, ki)
-        let desc = proxy_get_own_prop_desc(mut vm, pid, kv)?
+        let pk = to_prop_key(mut vm, kv)?
+        let desc = proxy_get_own_prop_desc(mut vm, pid, pk)?
         if !(desc is .Object(doid) && (vm.heap.get_own_prop(doid, "enumerable") ?? .Bool(false)).is_truthy(vm.heap)) { continue }
-        let pk = to_prop_key_vm(mut vm, kv)?
-        object_assign_set_or_throw(mut vm, target, pk, get_member(mut vm, src, pk)?)?
+        let pv = get_member_key(mut vm, src, pk)?
+        if !set_member_key(mut vm, target, pk, pv)? { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property")) }
     }
 }
 
 priv fn object_assign_from_object(mut vm: Vm, target: Value, src: Value, soid: ObjId) -> () needs { HostBridge } fails { ExecError } {
-    if target is .Object(toid) && vm.heap.try_bulk_spread_plain(toid, soid, true) { return }
-    for k in vm.heap.object_keys(soid) { object_assign_set_or_throw(mut vm, target, k, lookup_object_prop_with_accessors(mut vm, soid, src, k)?)? }
+    let did_bulk = target is .Object(toid) && vm.heap.try_bulk_spread_plain(toid, soid, true)
+    if !did_bulk {
+        for k in vm.heap.object_keys(soid) { object_assign_set_or_throw(mut vm, target, k, lookup_object_prop_with_accessors(mut vm, soid, src, k)?)? }
+    }
     for sid in vm.heap.object_own_prop_symbols(soid) {
-        let sk = "\0sym:${sid.raw}"
-        if vm.heap.get_prop_meta(soid, sk) is .Some(m) && !m.enumerable { continue }
-        object_assign_set_or_throw(mut vm, target, sk, lookup_object_prop_with_accessors(mut vm, soid, src, sk)?)?
+        if vm.heap.get_sym_prop_meta(soid, sid) is .Some(m) && !m.enumerable { continue }
+        let v = get_member_sym(mut vm, .Object(soid), sid)?
+        if !set_member_sym(mut vm, target, sid, v)? { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property")) }
     }
 }
 
@@ -937,7 +941,7 @@ priv fn call_native_promise_finally_step(mut vm: Vm, fid: FnId, args: Vec<Value>
 priv fn call_native_regexp_ctor(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let flags_undef = args.len() < 2 || args[1] is .Undefined
     if !args.is_empty() && is_js_object_like(args[0]) {
-        let m_v = get_member(mut vm, args[0], "\0sym:${vm.sym_match.raw}")?
+        let m_v = { let sym_id = vm.sym_match; get_member_sym(mut vm, args[0], sym_id)? }
         if if m_v is .Undefined { args[0] is .RegExp(_) } else { m_v.is_truthy(vm.heap) } {
             if flags_undef && get_member(mut vm, args[0], "constructor")?.strict_eq(.Function(fid), vm.heap) { return args[0] }
             if args[0] is .RegExp(rid) {
