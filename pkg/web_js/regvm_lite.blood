@@ -178,7 +178,7 @@ priv fn has_clean_default_obj_proto(heap: Heap, oidx: u64, atom_opt: Option<Atom
         && match atom_opt { .Some(a) => heap.get_own_prop_atom_nan(dop, a).is_none(), .None => true }
 }
 
-@inline(never)
+@cold
 priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Option<NanVal> {
     if !obj.is_obj() { return .None }
     let oid = obj.as_obj(); let oidx = oid.raw.to_u64()
@@ -195,7 +195,7 @@ priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Op
     .None
 }
 
-@inline(never)
+@cold
 priv fn try_set_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal, val: NanVal) -> bool {
     if !obj.is_obj() { return false }
     let oid = obj.as_obj(); let oidx = oid.raw.to_u64()
@@ -224,7 +224,7 @@ priv fn try_set_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal, val: 
     true
 }
 
-@inline(never)
+@cold
 priv fn try_exec_arr_join_nan(mut heap: Heap, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
     let aidx = recv.raw.to_u32().to_u64()
     if !heap_is_plain_dense_array(heap, aidx) || heap.array_proto_has_indices { return .None }
@@ -1157,15 +1157,143 @@ priv fn lite_add_return_r(reg_chunks: Vec<RegChunk>, mut regs: [NanVal], mut fra
 }
 
 @inline(always) @overflow(wrap)
+priv fn lite_call_method_mono(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) -> bool fails { LiteExit } {
+    if cfg.has_realms || call_depth >= MAX_CALL_DEPTH { return false }
+    let recv = regs[st.bp + d.b.to_u64()]
+    if !recv.is_obj() { return false }
+    let oidx = recv.raw.to_u32().to_u64()
+    if !is_plain_lite_obj(heap, oidx) { return false }
+    let ic_u = d.d.to_u64()
+    let rc = reg_chunks[st.cid]
+    if ic_u >= rc.ics.len() { return false }
+    let ic = rc.ics[ic_u]
+    let obj_shape = heap.objects[oidx].shape.raw
+    let hit = false
+    let cidx: u64 = 0u64
+    let cslot: u32 = 0u32
+    if ic.kind == IC_KIND_OWN_PROP && ic.shape0 == obj_shape {
+        cidx = recv.raw.to_u32().to_u64(); cslot = ic.slot0; hit = true
+    } else if ic.kind == IC_KIND_PROTO_PROP && ic.epoch == heap.proto_epoch && ic.shape0 == obj_shape {
+        match heap.objects[oidx].proto {
+            .Some(poid) => if ic.proto0 == poid.raw { cidx = ic.target0.to_u64(); cslot = ic.slot0; hit = true }
+            .None => {}
+        }
+    }
+    if !hit || cidx >= heap.objects.len() || !heap.objects[cidx].alive || cslot.to_u64() >= heap.obj_slot_len(cidx) { return false }
+    let callee = heap.obj_slot_nan(cidx, cslot.to_u64())
+    if !callee.is_fn() { return false }
+    let fidx = callee.raw.to_u32().to_u64()
+    if fidx >= heap.functions.len() || !heap.functions[fidx].alive || heap.functions[fidx].legacy_native_id() != 0u32 { return false }
+    let fn_cid = heap.functions[fidx].chunk_id.to_u64()
+    if fn_cid >= reg_chunks.len() || !reg_chunks[fn_cid].is_fast_frame || reg_chunks[fn_cid].op_tags.is_empty() { return false }
+    st.ic_hits += 1u64
+    lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.c, d.imm1.to_u8(), .Some(recv), false, false)?
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_hot(rc: RegChunk, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], d: RegOpData, cfg: LiteConfig, mut st: LiteState) fails { LiteSlow } {
+    let bp = st.bp
+    let obj = regs[bp + d.b.to_u64()]
+    let dst = bp + d.a.to_u64()
+    let ic_u = d.d.to_u64()
+    if obj.is_obj() && ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == IC_KIND_OWN_PROP {
+            let oidx = obj.raw.to_u32().to_u64()
+            if oidx < heap.objects.len() && heap.objects[oidx].alive && !heap.objects[oidx].is_exotic && !heap.objects[oidx].has_meta
+                && heap.objects[oidx].shape.raw == ic.shape0
+            {
+                let su = ic.slot0.to_u64()
+                if su < heap.obj_slot_len(oidx) {
+                    regs[dst] = heap.obj_slot_nan(oidx, su); st.ic_hits += 1u64; return
+                }
+            }
+        }
+    }
+    regs[dst] = lite_get_prop(rc, chunks, st.cid, mut heap, obj, d.c, ic_u, cfg, mut st.ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_prop_hot(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], d: RegOpData, mut st: LiteState) fails { LiteSlow } {
+    let bp = st.bp
+    let obj = regs[bp + d.a.to_u64()]
+    let val = regs[bp + d.c.to_u64()]
+    let ic_u = d.d.to_u64()
+    if obj.is_obj() && ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == IC_KIND_OWN_PROP {
+            let oidx = obj.raw.to_u32().to_u64()
+            if oidx < heap.objects.len() && heap.objects[oidx].alive && !heap.objects[oidx].is_exotic && !heap.objects[oidx].has_meta
+                && heap.objects[oidx].shape.raw == ic.shape0
+            {
+                let su = ic.slot0.to_u64()
+                if su < heap.obj_slot_len(oidx) {
+                    heap.write_barrier_obj_nan(oidx, val); heap.obj_set_slot_nan(oidx, su, val)
+                    if heap.obj_is_proto(oidx) { heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32) }
+                    st.ic_hits += 1u64; return
+                }
+            }
+        }
+    }
+    lite_set_prop(rc, mut heap, obj, val, ic_u, mut st.ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_elem_hot(mut heap: Heap, mut regs: [NanVal], bp: u64, d: RegOpData, regexp_result_shape: ShapeId) fails { LiteSlow } {
+    let obj = regs[bp + d.b.to_u64()]
+    let iv = regs[bp + d.c.to_u64()]
+    let dst = bp + d.a.to_u64()
+    if obj.is_arr() && iv.is_smi() {
+        let ii = iv.as_smi()
+        let aidx = obj.raw.to_u32().to_u64()
+        if ii >= 0i32 && aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+            && ii.to_u64() < heap.arrays[aidx].items.len()
+        {
+            let ev = heap.arrays[aidx].items[ii.to_u64()]
+            if !ev.is_uninit() { regs[dst] = ev; return }
+        }
+    }
+    regs[dst] = lite_get_elem(mut heap, obj, iv, regexp_result_shape)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_elem_hot(mut heap: Heap, mut regs: [NanVal], bp: u64, d: RegOpData) fails { LiteSlow } {
+    let obj = regs[bp + d.a.to_u64()]
+    let iv = regs[bp + d.b.to_u64()]
+    let val = regs[bp + d.c.to_u64()]
+    if obj.is_arr() && iv.is_smi() {
+        let ii = iv.as_smi()
+        let aidx = obj.raw.to_u32().to_u64()
+        if ii >= 0i32 && aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+            && heap.arrays[aidx].proto_proxy.is_none() && heap.arrays[aidx].proto_val.is_none()
+            && !heap.array_proto_has_indices && ii.to_u64() < heap.arrays[aidx].items.len()
+        {
+            heap.write_barrier_arr_nan(aidx, val); heap.arrays[aidx].items[ii.to_u64()] = val; return
+        }
+    }
+    lite_set_elem(mut heap, obj, iv, val)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_hot(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if lite_call_method_mono(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)? { return }
+    lite_call_method_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+}
+
+@inline(always) @overflow(wrap)
 priv fn exec_reg_lite_loop(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig) fails { LiteSlow, LiteExit } {
+    let cur_cid = st.cid
+    let cur_rc = reg_chunks[cur_cid]
     while st.pc < st.ops_len {
+        if st.cid != cur_cid { cur_cid = st.cid; cur_rc = reg_chunks[cur_cid] }
         st.ins += 1u64
         let op_pc = st.pc; st.op_pc = op_pc
-        let tag = reg_chunks[st.cid].op_tags[op_pc]
-        let d = reg_chunks[st.cid].op_data[op_pc]
+        let tag = cur_rc.op_tags[op_pc]
+        let d = cur_rc.op_data[op_pc]
         st.pc = op_pc + 1u64
         match tag {
-            0u8 => regs[st.bp + d.a.to_u64()] = reg_chunks[st.cid].consts[d.b.to_u64()]
+            0u8 => regs[st.bp + d.a.to_u64()] = cur_rc.consts[d.b.to_u64()]
             1u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_smi(d.imm0)
             2u8 => regs[st.bp + d.a.to_u64()] = NAN_UNDEF
             3u8 => regs[st.bp + d.a.to_u64()] = NAN_NULL
@@ -1211,29 +1339,29 @@ priv fn exec_reg_lite_loop(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut he
             45u8 => lite_le_ri_jump_false(mut st, regs[st.bp + d.a.to_u64()], d.imm0, d.imm1.to_u64())?
             46u8 => lite_lt_rr_jump_false(mut st, regs[st.bp + d.a.to_u64()], regs[st.bp + d.b.to_u64()], d.imm0.to_u64())?
             47u8 => lite_strict_eq_ri_jump_false(mut st, regs[st.bp + d.a.to_u64()], d.imm0, d.imm1.to_u64())
-            48u8 => lite_inc_r_jump(reg_chunks[st.cid], chunks, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
-            49u8 => lite_inc_r_lt_ri_jump(reg_chunks[st.cid], mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
-            50u8 => lite_inc_r_lt_rr_jump(reg_chunks[st.cid], mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            48u8 => lite_inc_r_jump(cur_rc, chunks, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            49u8 => lite_inc_r_lt_ri_jump(cur_rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            50u8 => lite_inc_r_lt_rr_jump(cur_rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
             51u8 => lite_guard_loop_hoist(mut st, regs[st.bp + d.a.to_u64()], d.imm0.to_u64())
-            52u8 => lite_guard_var_mut(reg_chunks[st.cid], d.b.to_u64(), heap, st.cur_env)?
+            52u8 => lite_guard_var_mut(cur_rc, d.b.to_u64(), heap, st.cur_env)?
             53u8 => regs[st.bp + d.a.to_u64()] = lite_inc_r(regs[st.bp + d.a.to_u64()])?
             54u8 => regs[st.bp + d.a.to_u64()] = lite_dec_r(regs[st.bp + d.a.to_u64()])?
-            55u8 => regs[st.bp + d.a.to_u64()] = lite_get_var(reg_chunks[st.cid], chunks, st.cid, heap, st.cur_env, cfg.global_env, d.b, d.c.to_u64())?
-            56u8 => lite_set_var(reg_chunks[st.cid], mut heap, mut st, regs[st.bp + d.b.to_u64()], d.c.to_u64(), d.imm0 != 0i32)?
+            55u8 => regs[st.bp + d.a.to_u64()] = lite_get_var(cur_rc, chunks, st.cid, heap, st.cur_env, cfg.global_env, d.b, d.c.to_u64())?
+            56u8 => lite_set_var(cur_rc, mut heap, mut st, regs[st.bp + d.b.to_u64()], d.c.to_u64(), d.imm0 != 0i32)?
             62u8 => lite_push_env(mut heap, mut st, cfg.has_realms)?
             63u8 => lite_pop_env(heap, mut st, cfg.has_realms)?
-            66u8 => regs[st.bp + d.a.to_u64()] = lite_get_prop(reg_chunks[st.cid], chunks, st.cid, mut heap, regs[st.bp + d.b.to_u64()], d.c, d.d.to_u64(), cfg, mut st.ic_hits)?
-            67u8 => lite_set_prop(reg_chunks[st.cid], mut heap, regs[st.bp + d.a.to_u64()], regs[st.bp + d.c.to_u64()], d.d.to_u64(), mut st.ic_hits)?
-            68u8 => lite_set_prop_init(reg_chunks[st.cid], mut heap, regs[st.bp + d.a.to_u64()], regs[st.bp + d.c.to_u64()], d.d.to_u64(), mut st.ic_hits)?
-            69u8 => regs[st.bp + d.a.to_u64()] = lite_get_elem(mut heap, regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()], cfg.regexp_result_shape)?
-            70u8 => lite_set_elem(mut heap, regs[st.bp + d.a.to_u64()], regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            66u8 => lite_get_prop_hot(cur_rc, chunks, mut heap, mut regs, d, cfg, mut st)?
+            67u8 => lite_set_prop_hot(cur_rc, mut heap, mut regs, d, mut st)?
+            68u8 => lite_set_prop_init(cur_rc, mut heap, regs[st.bp + d.a.to_u64()], regs[st.bp + d.c.to_u64()], d.d.to_u64(), mut st.ic_hits)?
+            69u8 => lite_get_elem_hot(mut heap, mut regs, st.bp, d, cfg.regexp_result_shape)?
+            70u8 => lite_set_elem_hot(mut heap, mut regs, st.bp, d)?
             71u8 => regs[st.bp + d.a.to_u64()] = lite_new_object(mut heap, cfg.has_realms)?
             72u8 => regs[st.bp + d.a.to_u64()] = lite_new_array(mut heap, regs, st.bp, d, cfg.has_realms)?
             77u8 => lite_call_r(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
             78u8 => lite_call_bound_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
             79u8 => lite_call_var_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
             80u8 => lite_call_var1_sub_ri(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
-            81u8 => lite_call_method_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            81u8 => lite_call_method_hot(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
             83u8 => lite_add_return_r(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, d)?
             84u8 => lite_return(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, regs[st.bp + d.a.to_u64()])?
             85u8 => lite_return(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, NAN_UNDEF)?
