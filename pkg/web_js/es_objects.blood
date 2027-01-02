@@ -10,10 +10,9 @@ pub fn js_to_uint32(n: f64) -> u32 {
 pub fn js_to_int32(n: f64) -> i32 { std.u32.cast_signed(js_to_uint32(n)) }
 pub fn js_pow(base: f64, exp: f64) -> f64 { fdlibm_pow(base, exp) }
 
-pub fn set_to_string_tag(mut heap: Heap, obj: ObjId, sym_tag: SymId, tag: str) {
-    let key = "\0sym:${sym_tag.raw}"
-    heap.set_prop(obj, key, .Str(heap.alloc_str(tag)))
-    heap.set_prop_meta(obj, key, PropMeta { writable: false, enumerable: false, configurable: true, is_accessor: false })
+priv fn set_to_string_tag(mut heap: Heap, obj: ObjId, sym_tag: SymId, tag: str) {
+    heap.set_sym_prop(obj, sym_tag, .Str(heap.alloc_str(tag)))
+    heap.set_sym_prop_meta(obj, sym_tag, PropMeta { writable: false, enumerable: false, configurable: true, is_accessor: false })
 }
 
 priv fn obj_extra_props_opt(heap: Heap, val: Value) -> Option<ObjId> {
@@ -37,7 +36,7 @@ priv fn walk_proto_has_prop(vm: Vm, start_proto: ObjId, key: str) -> bool {
     false
 }
 
-pub fn lookup_object_prop_with_accessors(mut vm: Vm, oid: ObjId, receiver: Value, key: str) -> Value needs { HostBridge } fails { ExecError } {
+priv fn lookup_object_prop_with_accessors(mut vm: Vm, oid: ObjId, receiver: Value, key: str) -> Value needs { HostBridge } fails { ExecError } {
     let cur: Option<ObjId> = .Some(oid)
     let steps: u32 = 0
     while cur is .Some(cid) && steps < 64 {
@@ -48,14 +47,14 @@ pub fn lookup_object_prop_with_accessors(mut vm: Vm, oid: ObjId, receiver: Value
         }
         if vm.heap.get_own_prop(cid, key) is .Some(v) { return v }
         if vm.has_host && vm.heap.obj_is_exotic(cid) && HostBridge.host_get_member(mut vm, .Object(cid), receiver, key, 2u8)? is .Some(hv) { return hv }
-        if vm.heap.objects[idx].proto_proxy is .Some(ppid) { return proxy_get_prop(mut vm, ppid, key, receiver)? }
+        if vm.heap.objects[idx].proto_proxy is .Some(ppid) { return proxy_get_prop(mut vm, ppid, .Str(key.clone()), receiver)? }
         if vm.heap.objects[idx].proto_arr is .Some(paid) { return get_member(mut vm, .Array(paid), key)? }
         cur = vm.heap.objects[idx].proto; steps += 1
     }
     .Undefined
 }
 
-pub fn set_object_prop_with_accessors(mut vm: Vm, oid: ObjId, receiver: Value, key: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+priv fn set_object_prop_with_accessors(mut vm: Vm, oid: ObjId, receiver: Value, key: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
     if vm.has_host && (vm.heap.obj_is_exotic(oid) || receiver is .Host(_, _)) {
         if HostBridge.host_set_member(mut vm, .Object(oid), receiver, key, val, 1u8)? is .Some(handled) { return handled }
     }
@@ -118,52 +117,8 @@ priv fn delete_prop_on_value(mut vm: Vm, obj: Value, key: str) -> bool {
     }
 }
 
-priv fn resolve_desc_accessor(mut heap: Heap, desc_oid: ObjId, is_setter: bool, base_meta: PropMeta) -> Option<Value> fails { ExecError } {
-    let prop_name = if is_setter { "set" } else { "get" }
-    if !heap.has_prop(desc_oid, prop_name) {
-        return if !base_meta.is_accessor { .None } else if is_setter { base_meta.setter } else { base_meta.getter }
-    }
-    let v = heap.get_prop(desc_oid, prop_name)
-    if v is .Undefined { return .None }
-    if v is .Function(_) { return .Some(v) }
-    fail pm_type_err(mut heap, if is_setter { "Setter must be a function" } else { "Getter must be a function" })
-}
 
-priv fn object_define_property(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
-    if args.len() < 3 { fail pm_type_err(mut vm.heap, "Object.defineProperty requires 3 arguments") }
-    let target_oid: ObjId = match args[0] {
-        .Object(oid) => oid, .Function(fid) => vm.heap.ensure_fn_props(fid)
-        _ => fail pm_type_err(mut vm.heap, "Object.defineProperty called on non-object")
-    }
-    let .Object(desc_oid) = args[2] else { fail pm_type_err(mut vm.heap, "Property description must be an object") }
-    let key = value_to_prop_key(args[1], vm.heap)
-    let is_acc = vm.heap.has_prop(desc_oid, "get") || vm.heap.has_prop(desc_oid, "set")
-    let has_value = vm.heap.has_prop(desc_oid, "value")
-    let has_writable = vm.heap.has_prop(desc_oid, "writable")
-    if is_acc && (has_value || has_writable) {
-        fail pm_type_err(mut vm.heap, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
-    }
-    let existed = vm.heap.has_prop(target_oid, key)
-    let prev_meta = vm.heap.get_prop_meta(target_oid, key)
-    if !existed && !vm.heap.objects[target_oid.raw.to_u64()].extensible {
-        fail pm_type_err(mut vm.heap, "Cannot define property $key, object is not extensible")
-    }
-    if existed && prev_meta is .Some(pm) && !pm.configurable { fail pm_type_err(mut vm.heap, "Cannot redefine property: $key") }
-    let base: PropMeta = if existed { prev_meta ?? PropMeta {} } else { PropMeta { writable: false, enumerable: false, configurable: false, is_accessor: false } }
-    let enumerable = if vm.heap.has_prop(desc_oid, "enumerable") { vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap) } else { base.enumerable }
-    let configurable = if vm.heap.has_prop(desc_oid, "configurable") { vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap) } else { base.configurable }
-    if is_acc {
-        let getter = resolve_desc_accessor(mut vm.heap, desc_oid, false, base)?
-        let setter = resolve_desc_accessor(mut vm.heap, desc_oid, true, base)?
-        if !existed { vm.heap.set_prop(target_oid, key, .Undefined) }
-        vm.heap.set_prop_meta(target_oid, key, PropMeta { getter, setter, writable: false, enumerable, configurable, is_accessor: true })
-    } else {
-        let writable = if has_writable { vm.heap.get_prop(desc_oid, "writable").is_truthy(vm.heap) } else { base.writable }
-        if has_value { vm.heap.set_prop(target_oid, key, vm.heap.get_prop(desc_oid, "value")) } else if !existed { vm.heap.set_prop(target_oid, key, .Undefined) }
-        vm.heap.set_prop_meta(target_oid, key, PropMeta { getter: .None, setter: .None, writable, enumerable, configurable, is_accessor: false })
-    }
-    args[0]
-}
+
 
 priv fn alloc_str_array(mut heap: Heap, keys: Vec<str>) -> Value {
     let items: Vec<Value> = Vec.with_capacity(keys.len())
@@ -231,8 +186,7 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value nee
     }
 }
 
-priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
-    let key = value_to_prop_key(key_val, vm.heap)
+priv fn object_has_own_str(mut vm: Vm, target: Value, key_val: Value, key: str) -> bool needs { HostBridge } {
     match target {
         .Object(oid) => (oid == vm.global_obj && vm.heap.env_get(vm.global_env, key).is_some()) || vm.heap.has_prop(oid, key)
         .Array(aid) => {
@@ -256,6 +210,8 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
         }
         .RegExp(_) => key == "lastIndex" || (obj_extra_props_opt(vm.heap, target) is .Some(ep) && vm.heap.has_prop(ep, key))
         .Promise(_) | .ArrayBuffer(_) => obj_extra_props_opt(vm.heap, target) is .Some(ep) && vm.heap.has_prop(ep, key)
+        .Host(kind, hid) => if vm.has_host && HostBridge.host_has_prop(mut vm, target, target, key, 2u8) is .Some(b) { b }
+            else { vm.host_extra_props.lookup(HostKey { kind, id: hid }) is .Some(ep) && vm.heap.has_prop(ep, key) }
         _ => false
     }
 }
@@ -267,9 +223,12 @@ priv fn object_from_entries(mut vm: Vm, args: Vec<Value>) -> Value needs { HostB
     let items = iterable_to_values(mut vm, args[0])?
     let out_oid = vm.heap.alloc_object()
     for entry in items {
-        let pk = to_prop_key_vm(mut vm, get_index(mut vm, entry, .Number(0.0))?)?
+        let pk = to_prop_key(mut vm, get_index(mut vm, entry, .Number(0.0))?)?
         let v = get_index(mut vm, entry, .Number(1.0))?
-        vm.heap.set_prop(out_oid, pk, v)
+        match pk {
+            .Str(ks) => vm.heap.set_prop(out_oid, ks, v)
+            .Sym(sym) => vm.heap.set_sym_prop(out_oid, sym, v)
+        }
     }
     .Object(out_oid)
 }
@@ -596,11 +555,17 @@ priv fn object_get_own_prop_names_native(mut vm: Vm, args: Vec<Value>) -> Value 
     object_get_own_property_names(mut vm, args)
 }
 
-priv fn check_has_own_prop(mut vm: Vm, target: Value, k: str) -> Value needs { HostBridge } fails { ExecError } {
-    if vm.has_host && HostBridge.host_enum_keys(mut vm, target, k, 3u8) is .Some(hv) { return hv }
-    let k_val = prop_key_to_value(mut vm.heap, k)
-    if target is .Proxy(pid) { return .Bool(!(proxy_get_own_prop_desc(mut vm, pid, k_val)? is .Undefined)) }
-    .Bool(object_has_own(mut vm, target, k_val))
+priv fn check_has_own_prop(mut vm: Vm, target: Value, key: PropKey) -> Value needs { HostBridge } fails { ExecError } {
+    match key {
+        .Str(ks_view) => {
+            let ks = ks_view.clone()
+            if vm.has_host && HostBridge.host_enum_keys(mut vm, target, ks, 3u8) is .Some(hv) { return hv }
+            if target is .Proxy(pid) { return .Bool(!(proxy_get_own_prop_desc(mut vm, pid, .Str(ks))? is .Undefined)) }
+            let k_val = Value.Str(vm.heap.alloc_str(ks))
+            .Bool(object_has_own_str(mut vm, target, k_val, ks))
+        }
+        .Sym(sym) => .Bool(!(get_own_prop_desc_sym(mut vm, target, sym)? is .Undefined))
+    }
 }
 
 priv fn call_es_ext_native(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
@@ -610,7 +575,7 @@ priv fn call_es_ext_native(mut vm: Vm, native_id: u32, receiver: Value, args: Ve
         NAT_OBJECT_HAS_OWN => {
             let target = if args.is_empty() { Value.Undefined } else { args[0] }
             require_object_coercible(mut vm, target, "Object.hasOwn")?
-            let k = to_prop_key_vm(mut vm, if args.len() < 2 { Value.Undefined } else { args[1] })?
+            let k = to_prop_key(mut vm, if args.len() < 2 { Value.Undefined } else { args[1] })?
             .Some(check_has_own_prop(mut vm, target, k)?)
         }
         NAT_OBJECT_FROM_ENTRIES => .Some(object_from_entries(mut vm, args)?)
@@ -621,7 +586,7 @@ priv fn call_es_ext_native(mut vm: Vm, native_id: u32, receiver: Value, args: Ve
         }
         NAT_OBJECT_PROTO_TO_STRING => .Some(.Str(vm.heap.alloc_str(object_proto_to_string_vm(mut vm, receiver)?)))
         NAT_OBJECT_PROTO_HAS_OWN => {
-            let k = to_prop_key_vm(mut vm, if args.is_empty() { Value.Undefined } else { args[0] })?
+            let k = to_prop_key(mut vm, if args.is_empty() { Value.Undefined } else { args[0] })?
             require_object_coercible(mut vm, receiver, "Object.prototype.hasOwnProperty")?
             .Some(check_has_own_prop(mut vm, receiver, k)?)
         }

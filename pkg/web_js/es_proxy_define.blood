@@ -123,18 +123,28 @@ priv fn get_own_prop_desc_regexp(mut vm: Vm, rid: RegExpId, key: str) -> Value {
 
 pub fn object_get_own_prop_descriptor(mut vm: Vm, target: Value, key_val: Value) -> Value needs { HostBridge } fails { ExecError } {
     require_object_coercible(mut vm, target, "Object.getOwnPropertyDescriptor")?
-    let key = to_prop_key_vm(mut vm, key_val)?
-    match target {
-        .Proxy(pid) => proxy_get_own_prop_desc(mut vm, pid, key_val)?
-        .Object(oid) => get_own_prop_desc_object(mut vm, oid, key)?
-        .Function(fid) => get_own_prop_desc_function(mut vm, fid, key)
-        .Array(aid) => get_own_prop_desc_array(mut vm, aid, key)
-        .Str(sid) => get_own_prop_desc_str(mut vm, sid, key)
-        .Uint8Array(uid) => get_own_prop_desc_typed_array(mut vm, uid, key)
-        .RegExp(rid) => get_own_prop_desc_regexp(mut vm, rid, key)
-        .Promise(_) | .ArrayBuffer(_) => get_extra_props_desc(mut vm.heap, obj_extra_props_opt(vm.heap, target), key)
-        .Host(kind, hid) => get_extra_props_desc(mut vm.heap, vm.host_extra_props.lookup(HostKey { kind, id: hid }), key)
-        _ => .Undefined
+    let key = to_prop_key(mut vm, key_val)?
+    object_get_own_prop_descriptor_key(mut vm, target, key)?
+}
+
+pub fn object_get_own_prop_descriptor_key(mut vm: Vm, target: Value, key: PropKey) -> Value needs { HostBridge } fails { ExecError } {
+    match key {
+        .Str(s_view) => {
+            let s = s_view.clone()
+            match target {
+                .Proxy(pid) => proxy_get_own_prop_desc(mut vm, pid, .Str(s))?
+                .Object(oid) => get_own_prop_desc_object(mut vm, oid, s)?
+                .Function(fid) => get_own_prop_desc_function(mut vm, fid, s)
+                .Array(aid) => get_own_prop_desc_array(mut vm, aid, s)
+                .Str(sid) => get_own_prop_desc_str(mut vm, sid, s)
+                .Uint8Array(uid) => get_own_prop_desc_typed_array(mut vm, uid, s)
+                .RegExp(rid) => get_own_prop_desc_regexp(mut vm, rid, s)
+                .Promise(_) | .ArrayBuffer(_) => get_extra_props_desc(mut vm.heap, obj_extra_props_opt(vm.heap, target), s)
+                .Host(kind, hid) => get_extra_props_desc(mut vm.heap, vm.host_extra_props.lookup(HostKey { kind, id: hid }), s)
+                _ => .Undefined
+            }
+        }
+        .Sym(sym) => get_own_prop_desc_sym(mut vm, target, sym)?
     }
 }
 
@@ -144,7 +154,8 @@ priv fn same_opt_val(heap: Heap, a: Option<Value>, b: Option<Value>) -> bool {
 
 priv fn maybe_mark_proto_array_index(mut vm: Vm, oid: ObjId, key_val: Value) needs { HostBridge } fails { ExecError } {
     if oid != vm.array_proto && oid != vm.object_proto { return }
-    let .Some(idx_u) = parse_canonical_array_index(to_prop_key_vm(mut vm, key_val)?) else { return }
+    let .Str(ks) = to_prop_key(mut vm, key_val)? else { return }
+    let .Some(idx_u) = parse_canonical_array_index(ks) else { return }
     vm.heap.array_proto_has_indices = true
     if oid != vm.array_proto { return }
     let cur_len: u64 = match vm.heap.get_own_prop(oid, "length") { .Some(.Number(n)) if n >= 0.0 => n.to_u64(), _ => 0u64 }
@@ -265,21 +276,25 @@ priv fn define_array_index_prop(mut vm: Vm, aid: ArrId, ep_oid: ObjId, key: str,
     vm.heap.set_prop_meta(ep_oid, key, PropMeta { writable, enumerable, configurable, is_accessor: false })
 }
 
-priv fn define_array_property_full(mut vm: Vm, target_val: Value, aid: ArrId, key_val: Value, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+priv fn define_array_property_full(mut vm: Vm, target_val: Value, aid: ArrId, key: PropKey, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
     let .Object(desc_oid) = desc_val else { fail pm_type_err(mut vm.heap, "Property description must be an object") }
-    let key = to_prop_key_vm(mut vm, key_val)?
-    let ep_oid = array_ensure_extra_props(mut vm.heap, aid)
-    let is_acc = vm.heap.has_prop(desc_oid, "get") || vm.heap.has_prop(desc_oid, "set")
-    if is_acc && (vm.heap.has_prop(desc_oid, "value") || vm.heap.has_prop(desc_oid, "writable")) {
-        fail pm_type_err(mut vm.heap, "Invalid property descriptor")
+    match key {
+        .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target_val, sym, desc_val)?; return target_val }
+        .Str(k) => {
+            let ep_oid = array_ensure_extra_props(mut vm.heap, aid)
+            let is_acc = vm.heap.has_prop(desc_oid, "get") || vm.heap.has_prop(desc_oid, "set")
+            if is_acc && (vm.heap.has_prop(desc_oid, "value") || vm.heap.has_prop(desc_oid, "writable")) {
+                fail pm_type_err(mut vm.heap, "Invalid property descriptor")
+            }
+            if k == "length" { define_array_length_prop(mut vm, aid, ep_oid, desc_oid, is_acc)?; return target_val }
+            if parse_canonical_array_index(k) is .Some(idx_u32) {
+                define_array_index_prop(mut vm, aid, ep_oid, k, idx_u32.to_u64(), desc_oid)?
+                return target_val
+            }
+            ordinary_define_own_property(mut vm, ep_oid, k, desc_val)?
+            target_val
+        }
     }
-    if key == "length" { define_array_length_prop(mut vm, aid, ep_oid, desc_oid, is_acc)?; return target_val }
-    if parse_canonical_array_index(key) is .Some(idx_u32) {
-        define_array_index_prop(mut vm, aid, ep_oid, key, idx_u32.to_u64(), desc_oid)?
-        return target_val
-    }
-    let _ = object_define_property_full(mut vm, [.Object(ep_oid), key_val, desc_val])?
-    target_val
 }
 
 priv fn define_regexp_last_index_prop(mut vm: Vm, ridx: u64, ep: ObjId, desc_oid: ObjId) fails { ExecError } {
@@ -302,32 +317,40 @@ priv fn define_regexp_last_index_prop(mut vm: Vm, ridx: u64, ep: ObjId, desc_oid
     vm.heap.set_prop_meta(ep, "lastIndex", PropMeta { writable: nw, enumerable: false, configurable: false })
 }
 
-priv fn define_regexp_property_full(mut vm: Vm, target_val: Value, rid: RegExpId, key_val: Value, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+priv fn define_regexp_property_full(mut vm: Vm, target_val: Value, rid: RegExpId, key: PropKey, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
     let .Object(desc_oid) = desc_val else { fail pm_type_err(mut vm.heap, "Property description must be an object") }
-    let key = to_prop_key_vm(mut vm, key_val)?
-    let ridx = rid.raw.to_u64()
-    let ep = pd_ensure_regexp_extra(mut vm.heap, ridx)
-    if key == "lastIndex" { define_regexp_last_index_prop(mut vm, ridx, ep, desc_oid)?; return target_val }
-    ordinary_define_own_property(mut vm, ep, key, desc_val)?
-    target_val
-}
-
-priv fn define_host_property_full(mut vm: Vm, target_val: Value, kind: HostKind, hid: HostId, key_val: Value, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
-    let key = to_prop_key_vm(mut vm, key_val)?
-    if vm.has_host { HostBridge.host_define_prop(mut vm, target_val, key, desc_val, 0u8)? }
-    let host_key = HostKey { kind, id: hid }
-    let ep = match vm.host_extra_props.lookup(host_key) {
-        .Some(e) => e
-        .None => {
-            let fresh = vm.heap.alloc_object_with_proto(.None)
-            vm.host_extra_props.insert(host_key, fresh)
-            vm.heap.write_barrier_root(.Object(fresh))
-            fresh
+    match key {
+        .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target_val, sym, desc_val)?; return target_val }
+        .Str(k) => {
+            let ridx = rid.raw.to_u64()
+            let ep = pd_ensure_regexp_extra(mut vm.heap, ridx)
+            if k == "lastIndex" { define_regexp_last_index_prop(mut vm, ridx, ep, desc_oid)?; return target_val }
+            ordinary_define_own_property(mut vm, ep, k, desc_val)?
+            target_val
         }
     }
-    ordinary_define_own_property(mut vm, ep, key, desc_val)?
-    if vm.has_host { HostBridge.host_define_prop(mut vm, target_val, key, desc_val, 1u8)? }
-    target_val
+}
+
+priv fn define_host_property_full(mut vm: Vm, target_val: Value, kind: HostKind, hid: HostId, key: PropKey, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    match key {
+        .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target_val, sym, desc_val)?; return target_val }
+        .Str(k) => {
+            if vm.has_host { HostBridge.host_define_prop(mut vm, target_val, k, desc_val, 0u8)? }
+            let host_key = HostKey { kind, id: hid }
+            let ep = match vm.host_extra_props.lookup(host_key) {
+                .Some(e) => e
+                .None => {
+                    let fresh = vm.heap.alloc_object_with_proto(.None)
+                    vm.host_extra_props.insert(host_key, fresh)
+                    vm.heap.write_barrier_root(.Object(fresh))
+                    fresh
+                }
+            }
+            ordinary_define_own_property(mut vm, ep, k, desc_val)?
+            if vm.has_host { HostBridge.host_define_prop(mut vm, target_val, k, desc_val, 1u8)? }
+            target_val
+        }
+    }
 }
 
 priv fn prepare_function_define_target(mut vm: Vm, fid: FnId, key: str) -> ObjId {
@@ -349,36 +372,62 @@ priv fn object_define_property_full(mut vm: Vm, args: Vec<Value>) -> Value needs
         if !proxy_define_property(mut vm, pid, key_val, desc_val)? { fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: trap returned falsish") }
         return target
     }
+    let key = to_prop_key(mut vm, key_val)?
     if target is .Object(oid) {
         maybe_mark_proto_array_index(mut vm, oid, key_val)?
-        if vm.has_host && vm.heap.obj_is_exotic(oid) { HostBridge.host_define_prop(mut vm, target, "", key_val, 0u8)? }
+        if vm.has_host && vm.heap.obj_is_exotic(oid) && key is .Str(k) { HostBridge.host_define_prop(mut vm, target, k, desc_val, 0u8)? }
     }
     match target {
-        .Uint8Array(uid) => typed_array_define_property(mut vm, uid, key_val, desc_val)?
-        .Array(aid) => define_array_property_full(mut vm, target, aid, key_val, desc_val)?
-        .RegExp(rid) => define_regexp_property_full(mut vm, target, rid, key_val, desc_val)?
-        .Promise(pid) => {
-            let pidx = pid.raw.to_u64()
-            let ep = match vm.heap.promises[pidx].extra_props {
-                .Some(e) => e
-                .None => { let f = vm.heap.alloc_object_with_proto(.None); vm.heap.write_barrier_root(.Object(f)); vm.heap.promises[pidx].extra_props = .Some(f); f }
+        .Uint8Array(uid) => {
+            match key {
+                .Str(_) => typed_array_define_property(mut vm, uid, key_val, desc_val)?
+                .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target, sym, desc_val)?; target }
             }
-            ordinary_define_own_property(mut vm, ep, to_prop_key_vm(mut vm, key_val)?, desc_val)?; target
+        }
+        .Array(aid) => define_array_property_full(mut vm, target, aid, key, desc_val)?
+        .RegExp(rid) => define_regexp_property_full(mut vm, target, rid, key, desc_val)?
+        .Promise(pid) => {
+            match key {
+                .Str(k) => {
+                    let pidx = pid.raw.to_u64()
+                    let ep = match vm.heap.promises[pidx].extra_props {
+                        .Some(e) => e
+                        .None => { let f = vm.heap.alloc_object_with_proto(.None); vm.heap.write_barrier_root(.Object(f)); vm.heap.promises[pidx].extra_props = .Some(f); f }
+                    }
+                    ordinary_define_own_property(mut vm, ep, k, desc_val)?; target
+                }
+                .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target, sym, desc_val)?; target }
+            }
         }
         .ArrayBuffer(bid) => {
-            let bidx = bid.raw.to_u64()
-            let ep = match vm.heap.array_buffers[bidx].extra_props {
-                .Some(e) => e
-                .None => { let f = vm.heap.alloc_object_with_proto(.None); vm.heap.write_barrier_root(.Object(f)); vm.heap.array_buffers[bidx].extra_props = .Some(f); f }
+            match key {
+                .Str(k) => {
+                    let bidx = bid.raw.to_u64()
+                    let ep = match vm.heap.array_buffers[bidx].extra_props {
+                        .Some(e) => e
+                        .None => { let f = vm.heap.alloc_object_with_proto(.None); vm.heap.write_barrier_root(.Object(f)); vm.heap.array_buffers[bidx].extra_props = .Some(f); f }
+                    }
+                    ordinary_define_own_property(mut vm, ep, k, desc_val)?; target
+                }
+                .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target, sym, desc_val)?; target }
             }
-            ordinary_define_own_property(mut vm, ep, to_prop_key_vm(mut vm, key_val)?, desc_val)?; target
         }
-        .Host(kind, hid) => define_host_property_full(mut vm, target, kind, hid, key_val, desc_val)?
-        .Object(oid) => { ordinary_define_own_property(mut vm, oid, to_prop_key_vm(mut vm, key_val)?, desc_val)?; target }
+        .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) | .Generator(_) => {
+            match key {
+                .Str(k) => { fail pd_redef_err(mut vm.heap, k) }
+                .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target, sym, desc_val)?; target }
+            }
+        }
+        .Host(kind, hid) => define_host_property_full(mut vm, target, kind, hid, key, desc_val)?
+        .Object(oid) => { ordinary_define_own_property_key(mut vm, oid, key, desc_val)?; target }
         .Function(fid) => {
-            let key = to_prop_key_vm(mut vm, key_val)?
-            let target_oid = prepare_function_define_target(mut vm, fid, key)
-            ordinary_define_own_property(mut vm, target_oid, key, desc_val)?; target
+            match key {
+                .Str(k) => {
+                    let target_oid = prepare_function_define_target(mut vm, fid, k)
+                    ordinary_define_own_property(mut vm, target_oid, k, desc_val)?; target
+                }
+                .Sym(sym) => { let _ = define_sym_prop_descriptor(mut vm, target, sym, desc_val)?; target }
+            }
         }
         _ => fail pm_type_err(mut vm.heap, "Object.defineProperty called on non-object")
     }

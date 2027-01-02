@@ -655,6 +655,93 @@ test "verify nursery JS VM: promise, map/set, and regexp churn trigger minor GC 
         && vm.heap.sets.len() < base_sets + 950u64 && vm.heap.regexps.len() < base_regexps + 950u64
 }
 
+
+test "verify inc GC side tables: symbols, host/vm slots, priv fields, env meta, collections trace and reclaim" {
+    let h = Heap.new(); h.building_builtins = false
+    let root = h.alloc_object(); let arr = h.alloc_array(); let env = h.alloc_env(.None)
+    let map = h.alloc_map(); let set = h.alloc_set(); let wm = h.alloc_weak_map(); let ws = h.alloc_weak_set(); let gen = h.alloc_generator(0u32, env, env)
+    let child = h.alloc_object(); h.set_prop(child, "tag", .Number(101.0))
+    let map_extra = h.alloc_object(); let set_extra = h.alloc_object(); let wm_extra = h.alloc_object(); let ws_extra = h.alloc_object(); let gen_extra = h.alloc_object()
+    let s1 = h.alloc_symbol(.Some("inc")); let s2 = h.alloc_symbol(.Some("inc"))
+    let slot = HostSlotId { raw: 2u32 }
+    h.set_host_slot(root, slot, .Object(child)); h.set_host_keyed_slot(root, slot, "k", .Object(child))
+    h.set_array_host_slot(arr, slot, .Object(child)); h.set_vm_slot(root, VmSlot { raw: 1u32 }, .Object(child)); h.set_vm_keyed_slot(root, VmSlot { raw: 1u32 }, "k", .Object(child))
+    h.set_sym_prop(root, s1, .Object(child)); h.set_priv_field(root, 7u32, "#p", .Object(child)); h.add_priv_brand(root, 7u32)
+    h.set_env_meta_new_target(env, .Some(.Object(child))); h.set_env_meta_home_obj(env, .Some(.Object(child)))
+    h.maps[map.raw.to_u64()].extra_props = .Some(map_extra); h.sets[set.raw.to_u64()].extra_props = .Some(set_extra)
+    h.weak_maps[wm.raw.to_u64()].extra_props = .Some(wm_extra); h.weak_sets[ws.raw.to_u64()].extra_props = .Some(ws_extra)
+    h.generators[gen.raw.to_u64()].extra_props = .Some(gen_extra)
+    h.set_sym_prop(map_extra, s2, .Object(child)); h.set_sym_prop(set_extra, s2, .Object(child))
+    h.set_sym_prop(wm_extra, s2, .Object(child)); h.set_sym_prop(ws_extra, s2, .Object(child)); h.set_sym_prop(gen_extra, s2, .Object(child))
+
+    // Unrooted objects added only through write barriers during the incremental cycle.
+    let mid_root = h.alloc_object(); let mid_arr = h.alloc_array(); let mid_env = h.alloc_env(.None)
+    let mid_map = h.alloc_map(); let mid_set = h.alloc_set(); let mid_wm = h.alloc_weak_map(); let mid_ws = h.alloc_weak_set(); let mid_gen = h.alloc_generator(0u32, mid_env, mid_env)
+    let child2 = h.alloc_object(); h.set_prop(child2, "tag", .Number(202.0))
+    let mx2 = h.alloc_object(); let sx2 = h.alloc_object(); let wx2 = h.alloc_object(); let wsx2 = h.alloc_object(); let gx2 = h.alloc_object()
+    h.set_sym_prop(mx2, s1, .Object(child2)); h.set_sym_prop(sx2, s1, .Object(child2)); h.set_sym_prop(wx2, s1, .Object(child2)); h.set_sym_prop(wsx2, s1, .Object(child2)); h.set_sym_prop(gx2, s1, .Object(child2))
+
+    // Dead owner with side tables; must be reclaimed O(1) during this incremental cycle.
+    let dead = h.alloc_object(); let dead_arr = h.alloc_array(); let dead_env = h.alloc_env(.None)
+    h.set_host_slot(dead, slot, .Object(child)); h.set_vm_slot(dead, VmSlot { raw: 3u32 }, .Object(child)); h.set_sym_prop(dead, s1, .Object(child)); h.set_priv_field(dead, 7u32, "#d", .Object(child))
+    h.set_array_host_slot(dead_arr, slot, .Object(child)); h.set_env_meta_new_target(dead_env, .Some(.Object(child)))
+    let free_host_before = h.free_host_slots.len(); let free_vm_before = h.free_vm_slots.len(); let free_meta_before = h.free_env_metas.len()
+
+    let roots: Vec<Value> = []
+    for _ in 0u64..48u64 { roots.push(.Object(h.alloc_object())) }
+    roots.push(.Object(root)); roots.push(.Array(arr)); roots.push(.Map(map)); roots.push(.Set(set)); roots.push(.WeakMap(wm)); roots.push(.WeakSet(ws)); roots.push(.Generator(gen))
+    roots.push(.Object(mid_root)); roots.push(.Array(mid_arr)); roots.push(.Map(mid_map)); roots.push(.Set(mid_set)); roots.push(.WeakMap(mid_wm)); roots.push(.WeakSet(mid_ws)); roots.push(.Generator(mid_gen))
+    let env_roots: Vec<EnvId> = [env, mid_env]
+    h.gc_start_incremental(roots, env_roots)
+    let steps = 0u64
+    let mid_marked = false
+    while steps < 4096u64 {
+        let .Some(st) = h.inc_gc else { break }
+        if st.mark.objs[mid_root.raw.to_u64()] && st.mark.arrs[mid_arr.raw.to_u64()] && st.mark.envs[mid_env.raw.to_u64()]
+            && st.mark.maps[mid_map.raw.to_u64()] && st.mark.sets[mid_set.raw.to_u64()]
+            && st.mark.wmaps[mid_wm.raw.to_u64()] && st.mark.wsets[mid_ws.raw.to_u64()] && st.mark.gens[mid_gen.raw.to_u64()] {
+            mid_marked = true; break
+        }
+        let _ = h.gc_step(1u64); steps += 1u64
+    }
+    assert mid_marked && h.inc_gc_phase() == .Marking
+
+    h.set_host_slot(mid_root, slot, .Object(child2)); h.set_host_keyed_slot(mid_root, slot, "k2", .Object(child2))
+    h.set_array_host_slot(mid_arr, slot, .Object(child2)); h.set_vm_slot(mid_root, VmSlot { raw: 1u32 }, .Object(child2)); h.set_vm_keyed_slot(mid_root, VmSlot { raw: 1u32 }, "k2", .Object(child2))
+    h.set_sym_prop(mid_root, s1, .Object(child2)); h.set_priv_field(mid_root, 7u32, "#p", .Object(child2))
+    h.set_env_meta_new_target(mid_env, .Some(.Object(child2))); h.set_env_meta_home_obj(mid_env, .Some(.Object(child2)))
+    let mm = mid_map.raw.to_u64(); h.maps[mm].extra_props = .Some(mx2); h.write_barrier_map(mm, .Object(mx2))
+    let ms = mid_set.raw.to_u64(); h.sets[ms].extra_props = .Some(sx2); h.write_barrier_set(ms, .Object(sx2))
+    let mw = mid_wm.raw.to_u64(); h.weak_maps[mw].extra_props = .Some(wx2); h.write_barrier_weak_map(mw, .Null, .Object(wx2)); h.write_barrier_root(.Object(wx2))
+    let mws = mid_ws.raw.to_u64(); h.weak_sets[mws].extra_props = .Some(wsx2); h.write_barrier_weak_set(mws, .Object(wsx2)); h.write_barrier_root(.Object(wsx2))
+    let mg = mid_gen.raw.to_u64(); h.generators[mg].extra_props = .Some(gx2); h.write_barrier_root(.Object(gx2))
+    let _ = h.gc_finish_incremental()
+    assert h.inc_gc_phase() == .Idle
+
+    assert h.objects[child.raw.to_u64()].alive && h.objects[map_extra.raw.to_u64()].alive && h.objects[set_extra.raw.to_u64()].alive
+    assert h.objects[wm_extra.raw.to_u64()].alive && h.objects[ws_extra.raw.to_u64()].alive && h.objects[gen_extra.raw.to_u64()].alive
+    assert h.get_host_slot(root, slot) == .Some(.Object(child)) && h.get_vm_slot(root, VmSlot { raw: 1u32 }) == .Some(.Object(child))
+    assert h.get_own_sym_prop(root, s1) == .Some(.Object(child)) && h.get_priv_field(root, 7u32, "#p") == .Some(.Object(child))
+    assert h.env_metas[(h.get_env_meta_id(env) ?? EnvMetaId { raw: 0u32 }).raw.to_u64()].new_target == .Some(.Object(child))
+    assert h.objects[child2.raw.to_u64()].alive
+    assert h.objects[mx2.raw.to_u64()].alive
+    assert h.objects[sx2.raw.to_u64()].alive
+    assert h.objects[wx2.raw.to_u64()].alive
+    assert h.objects[wsx2.raw.to_u64()].alive
+    assert h.objects[gx2.raw.to_u64()].alive
+    assert h.get_host_slot(mid_root, slot) == .Some(.Object(child2)) && h.get_host_keyed_slot(mid_root, slot, "k2") == .Some(.Object(child2))
+    assert h.get_array_host_slot(mid_arr, slot) == .Some(.Object(child2)) && h.get_vm_slot(mid_root, VmSlot { raw: 1u32 }) == .Some(.Object(child2))
+    assert h.get_vm_keyed_slot(mid_root, VmSlot { raw: 1u32 }, "k2") == .Some(.Object(child2)) && h.get_own_sym_prop(mid_root, s1) == .Some(.Object(child2))
+    assert h.get_priv_field(mid_root, 7u32, "#p") == .Some(.Object(child2)) && h.env_metas[(h.get_env_meta_id(mid_env) ?? EnvMetaId { raw: 0u32 }).raw.to_u64()].home_obj == .Some(.Object(child2))
+    assert h.get_sym_prop(mx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(sx2, s1) == .Some(.Object(child2))
+    assert h.get_sym_prop(wx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(wsx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(gx2, s1) == .Some(.Object(child2))
+
+    assert !h.objects[dead.raw.to_u64()].alive && !h.arrays[dead_arr.raw.to_u64()].alive && !h.envs[dead_env.raw.to_u64()].alive
+    assert h.obj_host_slots.lookup(dead.raw).is_none() && h.obj_vm_slots.lookup(dead.raw).is_none() && h.arr_host_slots.lookup(dead_arr.raw).is_none()
+    assert h.obj_sym_props.get_view(dead.raw).is_none() && h.obj_priv_fields.get_view(dead.raw).is_none()
+    assert h.free_host_slots.len() >= free_host_before + 2u64 && h.free_vm_slots.len() == free_vm_before + 1u64
+    assert h.free_env_metas.len() == free_meta_before + 1u64
+}
 test "verify inc GC differential: bt1 replay and regress tokens reproduce omitted write barrier divergence" (seed: u64) {
     let proof = verify.check(verify.TrialOptions { name: "inc_gc_replay_seed", seed: seed ^ 0x5741_5245_0001u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
         rand_diff_inc_trial(mut t, .OmitWriteBarrier)

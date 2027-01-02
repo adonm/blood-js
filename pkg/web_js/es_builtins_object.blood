@@ -1,6 +1,6 @@
 namespace web_js
 
-priv fn create_list_from_array_like(mut vm: Vm, arg_list: Value, err_realm: Option<ObjId>, err_msg: str) -> Vec<Value> needs { HostBridge } fails { ExecError } {
+priv fn create_list_from_array_like(mut vm: Vm, arg_list: Value, err_realm: Option<ObjId>, err_msg: view str) -> Vec<Value> needs { HostBridge } fails { ExecError } {
     let call_args: Vec<Value> = []
     if arg_list is .Array(aid) {
         for i in 0..vm.heap.array_len(aid) { call_args.push(vm.heap.array_get(aid, i)) }
@@ -11,8 +11,8 @@ priv fn create_list_from_array_like(mut vm: Vm, arg_list: Value, err_realm: Opti
         for i in 0..n { call_args.push(get_index(mut vm, arg_list, .Number(i.to_f64()))?) }
         return call_args
     }
-    if err_realm is .Some(_) { fail es_realm_type_err(mut vm, err_realm, err_msg) }
-    fail es_type_err(mut vm.heap, err_msg)
+    if err_realm is .Some(_) { fail es_realm_type_err(mut vm, err_realm, err_msg.to_owned()) }
+    fail es_type_err(mut vm.heap, err_msg.to_owned())
 }
 
 priv fn compute_bound_fn_length(mut vm: Vm, receiver: Value, pre_len: u64) -> f64 needs { HostBridge } fails { ExecError } {
@@ -84,17 +84,30 @@ priv fn call_fn_proto_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Va
     }
 }
 
-priv fn lock_prop_meta(mut heap: Heap, oid: ObjId, key: str, is_freeze: bool, default_meta: PropMeta) {
-    let m = heap.get_prop_meta(oid, key) ?? default_meta
-    heap.set_prop_meta(oid, key, PropMeta {
+priv fn lock_prop_meta(mut heap: Heap, oid: ObjId, key: view str, is_freeze: bool, default_meta: PropMeta) {
+    let m = heap.get_prop_meta(oid, key.to_owned()) ?? default_meta
+    heap.set_prop_meta(oid, key.to_owned(), PropMeta {
         getter: m.getter, setter: m.setter, writable: if is_freeze && !m.is_accessor { false } else { m.writable },
         enumerable: m.enumerable, configurable: false, is_accessor: m.is_accessor
     })
 }
 
-priv fn prop_meta_is_locked(heap: Heap, oid: ObjId, key: str, check_freeze: bool, default_meta: PropMeta) -> bool {
-    let m = heap.get_prop_meta(oid, key) ?? default_meta
+priv fn prop_meta_is_locked(heap: Heap, oid: ObjId, key: view str, check_freeze: bool, default_meta: PropMeta) -> bool {
+    let m = heap.get_prop_meta(oid, key.to_owned()) ?? default_meta
     !m.configurable && !(check_freeze && !m.is_accessor && m.writable)
+}
+
+priv fn lock_sym_prop_meta(mut heap: Heap, oid: ObjId, sym: SymId, freeze_flag: u8, default_meta: PropMeta) {
+    let m = heap.get_sym_prop_meta(oid, sym) ?? default_meta
+    heap.set_sym_prop_meta(oid, sym, PropMeta {
+        getter: m.getter, setter: m.setter, writable: if freeze_flag != 0u8 && !m.is_accessor { false } else { m.writable },
+        enumerable: m.enumerable, configurable: false, is_accessor: m.is_accessor
+    })
+}
+
+priv fn sym_meta_is_locked(heap: Heap, oid: ObjId, sym: SymId, freeze_flag: u8, default_meta: PropMeta) -> bool {
+    let m = heap.get_sym_prop_meta(oid, sym) ?? default_meta
+    !m.configurable && !(freeze_flag != 0u8 && !m.is_accessor && m.writable)
 }
 
 priv fn freeze_seal_proxy(mut vm: Vm, pid: ProxyId, target_val: Value, is_freeze: bool) -> Value needs { HostBridge } fails { ExecError } {
@@ -104,7 +117,7 @@ priv fn freeze_seal_proxy(mut vm: Vm, pid: ProxyId, target_val: Value, is_freeze
             let kv = vm.heap.array_get(kaid, i); let d_oid = vm.heap.alloc_object()
             vm.heap.set_prop(d_oid, "configurable", .Bool(false))
             if is_freeze {
-                if proxy_get_own_prop_desc(mut vm, pid, kv)? is .Object(cd_oid) && !vm.heap.has_prop(cd_oid, "get") && !vm.heap.has_prop(cd_oid, "set") {
+                if proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(kv, vm.heap))? is .Object(cd_oid) && !vm.heap.has_prop(cd_oid, "get") && !vm.heap.has_prop(cd_oid, "set") {
                     vm.heap.set_prop(d_oid, "writable", .Bool(false))
                 }
             }
@@ -122,6 +135,7 @@ priv fn freeze_seal_array(mut heap: Heap, aid: ArrId, is_freeze: bool) {
     let elem_def = PropMeta { writable: true, enumerable: true, configurable: true }
     for i in 0..heap.array_len(aid) { if heap.array_has_index(aid, i) { lock_prop_meta(mut heap, ep, "$i", is_freeze, elem_def) } }
     for k in heap.object_own_prop_names(ep) { lock_prop_meta(mut heap, ep, k, is_freeze, PropMeta {}) }
+    for sid in heap.object_own_prop_symbols(ep) { lock_sym_prop_meta(mut heap, ep, sid, if is_freeze { 1u8 } else { 0u8 }, PropMeta {}) }
 }
 
 priv fn freeze_seal_regexp(mut heap: Heap, rid: RegExpId, is_freeze: bool) {
@@ -138,6 +152,7 @@ priv fn freeze_seal_regexp(mut heap: Heap, rid: RegExpId, is_freeze: bool) {
     let lm = heap.get_prop_meta(ep, "lastIndex") ?? PropMeta { writable: true, enumerable: false, configurable: false }
     heap.set_prop_meta(ep, "lastIndex", PropMeta { writable: if is_freeze { false } else { lm.writable }, enumerable: false, configurable: false })
     for k in heap.object_own_prop_names(ep) { if k != "lastIndex" { lock_prop_meta(mut heap, ep, k, is_freeze, PropMeta {}) } }
+    for sid in heap.object_own_prop_symbols(ep) { lock_sym_prop_meta(mut heap, ep, sid, if is_freeze { 1u8 } else { 0u8 }, PropMeta {}) }
 }
 
 priv fn object_freeze_or_seal_native(mut vm: Vm, args: Vec<Value>, is_freeze: bool) -> Value needs { HostBridge } fails { ExecError } {
@@ -159,7 +174,7 @@ priv fn object_freeze_or_seal_native(mut vm: Vm, args: Vec<Value>, is_freeze: bo
     if target_oid_opt is .Some(oid) {
         vm.heap.objects[oid.raw.to_u64()].extensible = false
         for k in vm.heap.object_own_prop_names(oid) { lock_prop_meta(mut vm.heap, oid, k, is_freeze, PropMeta {}) }
-        for sid in vm.heap.object_own_prop_symbols(oid) { lock_prop_meta(mut vm.heap, oid, "\0sym:${sid.raw}", is_freeze, PropMeta {}) }
+        for sid in vm.heap.object_own_prop_symbols(oid) { lock_sym_prop_meta(mut vm.heap, oid, sid, if is_freeze { 1u8 } else { 0u8 }, PropMeta {}) }
     }
     target
 }
@@ -168,7 +183,8 @@ priv fn proxy_is_locked(mut vm: Vm, pid: ProxyId, target_val: Value, check_freez
     if is_extensible_value_vm(mut vm, target_val)? { return false }
     if proxy_own_keys(mut vm, pid)? is .Array(kaid) {
         for i in 0..vm.heap.array_len(kaid) {
-            if proxy_get_own_prop_desc(mut vm, pid, vm.heap.array_get(kaid, i))? is .Object(doid) {
+            let pkv = vm.heap.array_get(kaid, i)
+            if proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(pkv, vm.heap))? is .Object(doid) {
                 if (vm.heap.get_own_prop(doid, "configurable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
                 if check_freeze && (vm.heap.has_prop(doid, "value") || vm.heap.has_prop(doid, "writable"))
                     && (vm.heap.get_own_prop(doid, "writable") ?? .Bool(false)).is_truthy(vm.heap) { return false }
@@ -186,6 +202,7 @@ priv fn array_is_locked(heap: Heap, aid: ArrId, check_freeze: bool) -> bool {
     let elem_def = PropMeta { writable: true, enumerable: true, configurable: true }
     for i in 0..heap.array_len(aid) { if heap.array_has_index(aid, i) && !prop_meta_is_locked(heap, ep, "$i", check_freeze, elem_def) { return false } }
     for k in heap.object_own_prop_names(ep) { if !prop_meta_is_locked(heap, ep, k, check_freeze, PropMeta {}) { return false } }
+    for sid in heap.object_own_prop_symbols(ep) { if !sym_meta_is_locked(heap, ep, sid, if check_freeze { 1u8 } else { 0u8 }, PropMeta {}) { return false } }
     true
 }
 
@@ -195,6 +212,7 @@ priv fn regexp_is_locked(heap: Heap, rid: RegExpId, check_freeze: bool) -> bool 
     let lm = heap.get_prop_meta(ep, "lastIndex") ?? PropMeta { writable: true, enumerable: false, configurable: false }
     if check_freeze && lm.writable { return false }
     for k in heap.object_own_prop_names(ep) { if k != "lastIndex" && !prop_meta_is_locked(heap, ep, k, check_freeze, PropMeta {}) { return false } }
+    for sid in heap.object_own_prop_symbols(ep) { if !sym_meta_is_locked(heap, ep, sid, if check_freeze { 1u8 } else { 0u8 }, PropMeta {}) { return false } }
     true
 }
 
@@ -210,6 +228,7 @@ priv fn object_is_frozen_or_sealed_native(mut vm: Vm, args: Vec<Value>, check_fr
     let .Some(oid) = target_oid_opt else { return .Bool(false) }
     if vm.heap.objects[oid.raw.to_u64()].extensible { return .Bool(false) }
     for k in vm.heap.object_own_prop_names(oid) { if !prop_meta_is_locked(vm.heap, oid, k, check_freeze, PropMeta {}) { return .Bool(false) } }
+    for sid in vm.heap.object_own_prop_symbols(oid) { if !sym_meta_is_locked(vm.heap, oid, sid, if check_freeze { 1u8 } else { 0u8 }, PropMeta {}) { return .Bool(false) } }
     .Bool(true)
 }
 
@@ -220,7 +239,13 @@ priv fn object_get_own_prop_descs_native(mut vm: Vm, args: Vec<Value>) -> Value 
     if own_keys_of_value(mut vm, target_obj)? is .Array(kaid) {
         for i in 0..vm.heap.array_len(kaid) {
             let k = vm.heap.array_get(kaid, i); let desc = object_get_own_prop_descriptor(mut vm, target_obj, k)?
-            if !(desc is .Undefined) { vm.heap.set_prop(out_oid, value_to_prop_key(k, vm.heap), desc) }
+            if !(desc is .Undefined) {
+                let key = value_to_prop_key_of(k, vm.heap)
+                match key {
+                    .Str(s) => vm.heap.set_prop(out_oid, s, desc)
+                    .Sym(sym) => vm.heap.set_sym_prop(out_oid, sym, desc)
+                }
+            }
         }
     }
     .Object(out_oid)
@@ -235,13 +260,7 @@ priv fn object_get_own_prop_syms_native(mut vm: Vm, args: Vec<Value>) -> Value n
             for i in 0..vm.heap.array_len(kaid) { let kv = vm.heap.array_get(kaid, i); if kv is .Symbol(_) { items.push(kv) } }
         }
     } else {
-        let opt_oid: Option<ObjId> = match target {
-            .Object(oid) => .Some(oid),
-            .Function(tfid) => if tfid.raw.to_u64() < vm.heap.functions.len() { vm.heap.functions[tfid.raw.to_u64()].props } else { .None },
-            .Array(aid) => if aid.raw.to_u64() < vm.heap.arrays.len() { vm.heap.arrays[aid.raw.to_u64()].extra_props } else { .None },
-            _ => .None
-        }
-        if opt_oid is .Some(oid) { for sid in vm.heap.object_own_prop_symbols(oid) { items.push(.Symbol(sid)) } }
+        for sid in own_symbols_of_value(vm, target) { items.push(.Symbol(sid)) }
     }
     .Array(vm.heap.alloc_array_with(move items))
 }
@@ -279,15 +298,15 @@ priv fn call_object_core_native(mut vm: Vm, native_id: u32, receiver: Value, arg
     }
 }
 
-priv fn require_reflect_target(mut vm: Vm, args: Vec<Value>, fn_name: str) -> Value fails { ExecError } {
+priv fn require_reflect_target(mut vm: Vm, args: Vec<Value>, fn_name: view str) -> Value fails { ExecError } {
     if args.is_empty() || !is_js_object_like(args[0]) { fail es_type_err(mut vm.heap, "$fn_name called on non-object") }
     args[0]
 }
 
-priv fn reflect_copy_bool_field(mut vm: Vm, desc_arg: Value, norm_desc_oid: ObjId, field: str) -> bool needs { HostBridge } fails { ExecError } {
-    if !eval_in_op(mut vm, .Str(vm.heap.alloc_str(field)), desc_arg)? { return false }
-    let v = get_member(mut vm, desc_arg, field)?
-    vm.heap.set_prop(norm_desc_oid, field, .Bool(v.is_truthy(vm.heap)))
+priv fn reflect_copy_bool_field(mut vm: Vm, desc_arg: Value, norm_desc_oid: ObjId, field: view str) -> bool needs { HostBridge } fails { ExecError } {
+    if !eval_in_op(mut vm, .Str(vm.heap.alloc_str(field.to_owned())), desc_arg)? { return false }
+    let v = get_member(mut vm, desc_arg, field.to_owned())?
+    vm.heap.set_prop(norm_desc_oid, field.to_owned(), .Bool(v.is_truthy(vm.heap)))
     true
 }
 
@@ -316,8 +335,8 @@ priv fn validate_observable_array_desc_accessors(mut vm: Vm, norm_desc_oid: ObjI
 
 priv fn reflect_define_property_native(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
     let target = require_reflect_target(mut vm, args, "Reflect.defineProperty")?
-    let key_s = to_prop_key_vm(mut vm, es_arg(args, 1))?
-    let key_v = prop_key_to_value(mut vm.heap, key_s)
+    let key_pk = to_prop_key(mut vm, es_arg(args, 1))?
+    let key_v = prop_key_to_value(mut vm.heap, key_pk)
     let desc_arg = es_arg(args, 2)
     if !is_js_object_like(desc_arg) { fail es_type_err(mut vm.heap, "Property description must be an object") }
     if target is .Proxy(pid) { return .Bool(proxy_define_property(mut vm, pid, key_v, desc_arg)?) }
@@ -330,7 +349,7 @@ priv fn reflect_define_property_native(mut vm: Vm, args: Vec<Value>) -> Value ne
     let has_g = reflect_copy_accessor_field(mut vm, desc_arg, norm_desc_oid, false)?
     let has_s = reflect_copy_accessor_field(mut vm, desc_arg, norm_desc_oid, true)?
     if (has_g || has_s) && (has_v || has_w) { fail es_type_err(mut vm.heap, "Invalid property descriptor") }
-    if target is .Array(oa_aid) && vm.heap.get_array_extra_prop(oa_aid, "\0adopted_target_doc") is .Object(_) {
+    if target is .Array(oa_aid) && vm.heap.is_array_observable(oa_aid) {
         validate_observable_array_desc_accessors(mut vm, norm_desc_oid)?
     }
     .Bool((try object_define_property_full(mut vm, [target, key_v, .Object(norm_desc_oid)])).is_ok())
@@ -360,18 +379,19 @@ priv fn call_reflect_native(mut vm: Vm, fid: FnId, native_id: u32, args: Vec<Val
         }
         NAT_REFLECT_GET => {
             let target = require_reflect_target(mut vm, args, "Reflect.get")?
-            let k = to_prop_key_vm(mut vm, es_arg(args, 1))?
-            get_member_with_receiver(mut vm, target, k, if args.len() >= 3 { args[2] } else { target })?
+            let k = to_prop_key(mut vm, es_arg(args, 1))?
+            get_member_with_receiver_key(mut vm, target, k, if args.len() >= 3 { args[2] } else { target })?
         }
         NAT_REFLECT_SET => {
             let target = require_reflect_target(mut vm, args, "Reflect.set")?
-            let k = to_prop_key_vm(mut vm, es_arg(args, 1))?
-            .Bool(set_member_with_receiver(mut vm, target, k, es_arg(args, 2), if args.len() >= 4 { args[3] } else { target })?)
+            let k = to_prop_key(mut vm, es_arg(args, 1))?
+            .Bool(set_member_with_receiver_key(mut vm, target, k, es_arg(args, 2), if args.len() >= 4 { args[3] } else { target })?)
         }
         NAT_REFLECT_HAS => .Bool(eval_in_op(mut vm, es_arg(args, 1), require_reflect_target(mut vm, args, "Reflect.has")?)?),
         NAT_REFLECT_DELETE => {
             let target = require_reflect_target(mut vm, args, "Reflect.deleteProperty")?
-            .Bool(delete_prop_vm(mut vm, target, to_prop_key_vm(mut vm, es_arg(args, 1))?)?)
+            let k = to_prop_key(mut vm, es_arg(args, 1))?
+            .Bool(delete_prop_key_vm(mut vm, target, k)?)
         }
         NAT_REFLECT_DEFINE_PROP => reflect_define_property_native(mut vm, args)?,
         NAT_REFLECT_GET_DESC => object_get_own_prop_descriptor(mut vm, require_reflect_target(mut vm, args, "Reflect.getOwnPropertyDescriptor")?, es_arg(args, 1))?,
@@ -386,9 +406,17 @@ priv fn call_reflect_native(mut vm: Vm, fid: FnId, native_id: u32, args: Vec<Val
 priv fn group_by_insert_item(mut vm: Vm, cb: Value, item: Value, k: u64, out_obj: Option<ObjId>, out_map: Option<MapId>) needs { HostBridge } fails { ExecError } {
     let raw_k = invoke_value(mut vm, cb, .Undefined, [item, .Number(k.to_f64())])?
     if out_obj is .Some(out_oid) {
-        let pk = to_prop_key_vm(mut vm, raw_k)?
-        if vm.heap.get_own_prop(out_oid, pk) is .Some(.Array(aid)) { let _ = vm.heap.array_push(aid, item) }
-        else { vm.heap.set_prop(out_oid, pk, .Array(vm.heap.alloc_array_with([item]))) }
+        let pk = to_prop_key(mut vm, raw_k)?
+        match pk {
+            .Str(ks) => {
+                if vm.heap.get_own_prop(out_oid, ks) is .Some(.Array(aid)) { let _ = vm.heap.array_push(aid, item) }
+                else { vm.heap.set_prop(out_oid, ks, .Array(vm.heap.alloc_array_with([item]))) }
+            }
+            .Sym(sym) => {
+                if vm.heap.get_own_sym_prop(out_oid, sym) is .Some(.Array(aid)) { let _ = vm.heap.array_push(aid, item) }
+                else { vm.heap.set_sym_prop(out_oid, sym, .Array(vm.heap.alloc_array_with([item]))) }
+            }
+        }
         return
     }
     if out_map is .Some(mid) {
@@ -402,7 +430,7 @@ priv fn group_by_native(mut vm: Vm, args: Vec<Value>, is_map: bool) -> Value nee
     let items_arg = es_arg(args, 0)
     require_object_coercible(mut vm, items_arg, "groupBy")?
     let cb = es_req_cb(mut vm, args, 1, "groupBy callback is not a function")?
-    let iter_fn = get_member(mut vm, items_arg, "\0sym:${vm.sym_iterator.raw}")?
+    let iter_fn = { let sym_id = vm.sym_iterator; get_member_sym(mut vm, items_arg, sym_id)? }
     if !is_callable_value(vm, iter_fn) { fail es_type_err(mut vm.heap, "groupBy argument is not iterable") }
     let iter = invoke_value(mut vm, iter_fn, items_arg, [])?
     if !is_js_object_like(iter) { fail es_type_err(mut vm.heap, "Iterator result is not an object") }
@@ -453,7 +481,7 @@ priv fn call_object_ext_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: 
             require_object_coercible(mut vm, receiver, "Object.prototype.__defineGetter__")?
             let obj = es_to_obj(mut vm, receiver)
             let cb = es_req_cb(mut vm, args, 1, "Getter/Setter must be a function")?
-            let kv = prop_key_to_value(mut vm.heap, to_prop_key_vm(mut vm, es_arg(args, 0))?)
+            let kv = prop_key_to_value(mut vm.heap, to_prop_key(mut vm, es_arg(args, 0))?)
             let desc = vm.heap.alloc_object()
             vm.heap.set_prop(desc, if native_id == NAT_OBJ_DEFINE_GETTER { "get" } else { "set" }, cb)
             vm.heap.set_prop(desc, "enumerable", .Bool(true)); vm.heap.set_prop(desc, "configurable", .Bool(true))
@@ -462,7 +490,7 @@ priv fn call_object_ext_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: 
         }
         NAT_OBJ_LOOKUP_GETTER | NAT_OBJ_LOOKUP_SETTER => {
             require_object_coercible(mut vm, receiver, "Object.prototype.__lookupGetter__")?
-            let key_val = prop_key_to_value(mut vm.heap, to_prop_key_vm(mut vm, es_arg(args, 0))?)
+            let key_val = prop_key_to_value(mut vm.heap, to_prop_key(mut vm, es_arg(args, 0))?)
             let cur = es_to_obj(mut vm, receiver)
             let field = if native_id == NAT_OBJ_LOOKUP_GETTER { "get" } else { "set" }
             let steps: u32 = 0

@@ -588,6 +588,73 @@ test "verify BJSS property fuzz: arbitrary bytes and mutated snapshots never pan
         true
     }
 }
+
+test "BJSS preserves heap side tables, symbols, private fields, env meta, and observable arrays" {
+    let vm = Vm.new()
+    let setup = """
+        const s1 = Symbol("snap-sym"), s2 = Symbol("snap-sym");
+        const child = { tag: 99 };
+        const obj = { [s1]: { tag: 11 }, [s2]: 42, plain: 7 };
+        const arr = [1, 2, 3]; arr[s1] = { tag: 31 };
+        const map = new Map(); map.set("k", 5);
+        const set = new Set([1, 2]); const wm = new WeakMap(); const ws = new WeakSet(); const key = {};
+        const gen = (function*() { yield 1; })();
+        map[s1] = { tag: 21 }; set[s1] = { tag: 22 }; wm[s1] = { tag: 23 }; ws[s1] = { tag: 24 }; gen[s1] = { tag: 25 };
+        const snapKit = { s1, s2, obj, arr, map, set, wm, ws, key, gen, child };
+        snapKit;
+    """
+    let kit_v = match try vm.eval_standalone(setup) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let kit = match kit_v { .Object(oid) => oid, _ => { assert false; return } }
+    let s1 = match vm.heap.get_prop(kit, "s1") { .Symbol(sid) => sid, _ => { assert false; return } }
+    let child = match vm.heap.get_prop(kit, "child") { .Object(oid) => oid, _ => { assert false; return } }
+    let obj = match vm.heap.get_prop(kit, "obj") { .Object(oid) => oid, _ => { assert false; return } }
+    let arr = match vm.heap.get_prop(kit, "arr") { .Array(aid) => aid, _ => { assert false; return } }
+    let kit_key = match vm.heap.get_prop(kit, "key") { .Object(oid) => oid, _ => { assert false; return } }
+    let slot = HostSlotId { raw: 5u32 }
+    vm.heap.set_host_slot(obj, slot, .Object(child))
+    vm.heap.set_host_keyed_slot(obj, slot, "alpha", .Number(3.5))
+    vm.heap.set_host_keyed_slot(obj, slot, "beta", .Object(child))
+    vm.heap.set_array_host_slot(arr, slot, .Object(child)); vm.heap.set_array_observable(arr, 1u8)
+    vm.heap.set_vm_slot(obj, VmSlot { raw: 4u32 }, .Object(child)); vm.heap.set_vm_keyed_slot(obj, VmSlot { raw: 4u32 }, "x", .Number(8.0))
+    vm.heap.set_priv_field(obj, 12u32, "#snap", .Object(child))
+    vm.heap.set_priv_field_meta(obj, 12u32, "#snap", PropMeta { writable: false, enumerable: false, configurable: false, is_accessor: false, getter: .None, setter: .None })
+    vm.heap.add_priv_brand(obj, 12u32)
+    let env = vm.heap.alloc_env(.None)
+    let fid = vm.error_ctor
+    vm.heap.set_env_meta_new_target(env, .Some(.Object(child)))
+    vm.heap.set_env_meta_home_obj(env, .Some(.Object(kit_key)))
+    vm.heap.set_env_meta_super_val(env, .Some(.Object(obj)))
+    vm.heap.set_env_meta_derived_inst(env, .Some(.Object(child)))
+    vm.heap.set_env_meta_ctor(env, .Some(.Object(kit_key)))
+    vm.heap.set_env_meta_module(env, .Some(7u32), .Some(child))
+    vm.heap.env_meta_ab_skip_add(env, "skipme")
+    vm.heap.set_env_meta_priv_ctor(env, 12u32, fid)
+    vm.heap.set_env_meta_priv_proto(env, 12u32, child)
+    vm.heap.set_env_meta_in_field_init(env, 1u8)
+
+    let snap = match try vm.to_snapshot() { .Ok(b) => move b, .Err(_) => { assert false; return } }
+    let vm2 = match try Vm.from_snapshot(snap) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert (vm2.heap.get_host_slot(obj, slot) ?? .Undefined) == .Object(child)
+    assert (vm2.heap.get_host_keyed_slot(obj, slot, "alpha") ?? .Undefined).to_number(vm2.heap) == 3.5
+    assert (vm2.heap.get_host_keyed_slot(obj, slot, "beta") ?? .Undefined) == .Object(child)
+    assert vm2.heap.host_keyed_slot_keys(obj, slot).len() == 2u64
+    assert (vm2.heap.get_array_host_slot(arr, slot) ?? .Undefined) == .Object(child) && vm2.heap.is_array_observable(arr)
+    assert (vm2.heap.get_vm_slot(obj, VmSlot { raw: 4u32 }) ?? .Undefined) == .Object(child)
+    assert (vm2.heap.get_vm_keyed_slot(obj, VmSlot { raw: 4u32 }, "x") ?? .Undefined).to_number(vm2.heap) == 8.0
+    assert (vm2.heap.get_priv_field(obj, 12u32, "#snap") ?? .Undefined) == .Object(child)
+    let pmeta = match vm2.heap.get_priv_field_meta(obj, 12u32, "#snap") { .Some(m) => m, .None => PropMeta {} }
+    assert !pmeta.configurable && vm2.heap.has_priv_brand(obj, 12u32)
+    assert vm2.heap.has_own_sym_prop(obj, s1)
+    let .Some(mid) = vm2.heap.get_env_meta_id(env) else { assert false; return }
+    let em = vm2.heap.env_metas[mid.raw.to_u64()]
+    assert em.new_target == .Some(.Object(child)) && em.home_obj == .Some(.Object(kit_key)) && em.super_val == .Some(.Object(obj))
+    assert em.derived_inst == .Some(.Object(child)) && em.ctor == .Some(.Object(kit_key))
+    assert em.module_id == .Some(7u32) && em.module_exports == .Some(child) && em.in_field_init && vm2.heap.env_meta_ab_skip_has(env, "skipme")
+    assert vm2.heap.get_env_meta_priv_ctor(env, 12u32) == .Some(fid) && vm2.heap.get_env_meta_priv_proto(env, 12u32) == .Some(child)
+
+    let verify = snap_eval_str(mut vm2, "const k = snapKit; [k.obj[k.s1].tag, k.obj[k.s2], k.arr.join(\",\"), k.arr[k.s1].tag, k.map.get(\"k\"), k.map[k.s1].tag, k.set[k.s1].tag, k.wm[k.s1].tag, k.ws[k.s1].tag, k.gen[k.s1].tag, Object.getOwnPropertySymbols(k.map).length, Object.getOwnPropertySymbols(k.gen).length, k.s1 !== k.s2].join(\"|\");")
+    assert verify == "11|42|1,2,3|31|5|21|22|23|24|25|1|1|true"
+}
 test "BJSS preserves lazy PreParser chunks and restored nursery arenas across minor GC" {
     let vm = Vm.new()
     let _ = snap_eval_str(mut vm, "function deferredCompute(base) { let acc = base; for (let i = 1; i <= 10; i++) { const delta = (i * 3) - 1; acc += delta; } const tag = \"sum:\" + acc; return tag + \":\" + (acc * 2); } const savedMap = new Map([[\"k\", 42]]); const savedSet = new Set([\"a\", \"b\"]); const savedRe = /foo(\\d+)/g; const savedProm = Promise.resolve(99);")

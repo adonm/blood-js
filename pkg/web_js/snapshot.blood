@@ -94,13 +94,13 @@ priv fn SnapWriter.with_capacity(cap: u64) -> SnapWriter { SnapWriter { buf: std
 @inline(always) priv fn SnapWriter.f64(mut w: SnapWriter, v: f64) { w.buf.push_u64_le(std.f64.to_bits(v)) }
 @inline(always) priv fn SnapWriter.val(mut w: SnapWriter, v: Value) { w.buf.push_u64_le(v.to_nan().raw) }
 
-priv fn SnapWriter.s(mut w: SnapWriter, s: str) {
+priv fn SnapWriter.s(mut w: SnapWriter, s: view str) {
     let n = s.len()
     if n < 128u64 { w.buf.push_byte(n.to_u8()) } else { w.buf.push_byte(0xFFu8); w.buf.push_u32_le(n.to_u32()) }
     w.buf.push_str(s)
 }
 
-priv fn SnapWriter.is(mut w: SnapWriter, s: str, heap: Heap) {
+priv fn SnapWriter.is(mut w: SnapWriter, s: view str, heap: Heap) {
     if heap.lookup_atom(s) is .Some(a) && a.raw < 16384u32 {
         w.buf.push_byte((0x80u32 | (a.raw >> 8u32)).to_u8()); w.buf.push_byte((a.raw & 0xFFu32).to_u8()); return
     }
@@ -206,7 +206,7 @@ priv fn SnapReader.oe(mut r: SnapReader, b: [u8]) -> Option<EnvId> fails { Snaps
 priv fn SnapReader.ov(mut r: SnapReader, b: [u8]) -> Option<Value> fails { SnapshotError } { if r.b(b)? { .Some(r.val(b)?) } else { .None } }
 priv fn SnapReader.coo(mut r: SnapReader, b: [u8], c: bool) -> Option<ObjId> fails { SnapshotError } { if c { .Some(ObjId { raw: r.u32(b)? }) } else { .None } }
 priv fn SnapReader.cov(mut r: SnapReader, b: [u8], c: bool) -> Option<Value> fails { SnapshotError } { if c { .Some(r.val(b)?) } else { .None } }
-priv fn SnapReader.eof(r: SnapReader, label: str) fails { SnapshotError } { if r.pos != r.end { fail .InvalidData("trailing bytes in section $label") } }
+priv fn SnapReader.eof(r: SnapReader, label: view str) fails { SnapshotError } { if r.pos != r.end { fail .InvalidData("trailing bytes in section $label") } }
 
 priv fn write_env_str_set_map(mut w: SnapWriter, m: Map<u32, Set<str>>) {
     let ks = m.keys_view(); let vs = m.values_view(); w.u32(ks.len.to_u32())
@@ -322,9 +322,9 @@ priv fn heap_proto_objs(h: Heap) -> [Option<ObjId>; 30] {
     ]
 }
 
-priv fn read_fixed_str_ids(b: [u8], mut r: SnapReader, exact: u64, msg: str) -> Vec<StrId> fails { SnapshotError } {
+priv fn read_fixed_str_ids(b: [u8], mut r: SnapReader, exact: u64, msg: view str) -> Vec<StrId> fails { SnapshotError } {
     let n = r.cnt(b, exact, 4u64)?
-    if n > 0u64 && n != exact { fail .InvalidData(msg.clone()) }
+    if n > 0u64 && n != exact { fail .InvalidData(msg.to_owned()) }
     let out: Vec<StrId> = Vec.with_capacity(n)
     for _ in 0u64..n { out.push(StrId { raw: r.u32(b)? }) }; out
 }
@@ -601,8 +601,77 @@ priv fn read_sec_objects(b: [u8], mut r: SnapReader, mut h: Heap) fails { Snapsh
 }
 
 // Section 7: Object Side-Tables (PropMeta, SlotFlags, DictProps, Deletes)
+priv fn write_snap_prop_meta(mut w: SnapWriter, pm: PropMeta) {
+    w.u8(pack_bits([pm.writable, pm.enumerable, pm.configurable, pm.is_accessor, pm.getter.is_some(), pm.setter.is_some()]).to_u8())
+    if pm.getter is .Some(g) { w.val(g) }
+    if pm.setter is .Some(s) { w.val(s) }
+}
+
+priv fn read_snap_prop_meta(b: [u8], mut r: SnapReader) -> PropMeta fails { SnapshotError } {
+    let mf = r.u8(b)?; if (mf & ~63u8) != 0u8 { fail .InvalidData("unknown PropMeta flags") }
+    let getter = r.cov(b, (mf & 16u8) != 0u8)?; let setter = r.cov(b, (mf & 32u8) != 0u8)?
+    PropMeta { getter, setter, writable: (mf & 1u8) != 0u8, enumerable: (mf & 2u8) != 0u8, configurable: (mf & 4u8) != 0u8, is_accessor: (mf & 8u8) != 0u8 }
+}
+
+priv fn write_slot_arena_data(mut w: SnapWriter, arena: Vec<SlotTable>, free: Vec<u32>) {
+    w.u32(arena.len().to_u32())
+    for t in arena {
+        w.b(t.alive); if !t.alive { continue }
+        w.u32(t.slots.len().to_u32())
+        for e in t.slots { w.u32(e.0); w.u64(e.1.raw) }
+        match t.keyed {
+            .Some(km) => {
+                w.u8(1u8)
+                let kk = km.keys_view(); let vv = km.values_view(); w.u32(kk.len.to_u32())
+                for j in 0u64..kk.len {
+                    w.u32(kk[j]); let inner = vv[j]; let ik = inner.keys_view(); let iv = inner.values_view(); w.u32(ik.len.to_u32())
+                    for m in 0u64..ik.len { w.s(ik[m]); w.u64(iv[m].raw) }
+                }
+            }
+            .None => w.u8(0u8)
+        }
+    }
+    w.uv(free)
+}
+
+priv fn read_slot_arena_data(b: [u8], mut r: SnapReader) -> (Vec<SlotTable>, Vec<u32>) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let arena: Vec<SlotTable> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        if !r.b(b)? { arena.push(SlotTable { alive: false }); continue }
+        let np = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let slots: Vec<(u32, NanVal)> = Vec.with_capacity(np)
+        for _ in 0u64..np { let sl = r.u32(b)?; let nv = NanVal.from_raw(r.u64(b)?); slots.push((sl, nv)) }
+        let keyed_flag = r.u8(b)?; if keyed_flag > 1u8 { fail .InvalidData("invalid SlotTable keyed flag") }
+        let keyed: Option<Map<u32, Map<str, NanVal>>> = if keyed_flag == 1u8 {
+            let nk = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let km: Map<u32, Map<str, NanVal>> = Map.with_capacity(nk)
+            for _ in 0u64..nk {
+                let slot = r.u32(b)?; let ni = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let inner: Map<str, NanVal> = Map.with_capacity(ni)
+                for _ in 0u64..ni { let k = r.s(b)?; inner.insert(move k, NanVal.from_raw(r.u64(b)?)) }
+                km.insert(slot, move inner)
+            }
+            .Some(move km)
+        } else { .None }
+        arena.push(SlotTable { alive: true, slots: move slots, keyed: move keyed })
+    }
+    let nf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let frees: Vec<u32> = Vec.with_capacity(nf)
+    for _ in 0u64..nf { frees.push(r.u32(b)?) }
+    (move arena, move frees)
+}
+
+priv fn write_u32_u32_map_snap(mut w: SnapWriter, m: Map<u32, u32>) {
+    let mk = m.keys_view(); let mv = m.values_view(); w.u32(mk.len.to_u32())
+    for j in 0u64..mk.len { w.u32(mk[j]); w.u32(mv[j]) }
+}
+
+priv fn read_u32_u32_map_snap(b: [u8], mut r: SnapReader, limit: u64, label: view str) -> Map<u32, u32> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let m: Map<u32, u32> = Map.with_capacity(n)
+    for _ in 0u64..n { let k = r.u32(b)?; let v = r.u32(b)?; if k.to_u64() >= limit { fail .InvalidData("$label key out of bounds") }; m.insert(k, v) }
+    m
+}
+
 priv fn has_obj_side_data(h: Heap) -> bool {
     !h.obj_prop_meta.is_empty() || !h.obj_slot_flags.is_empty() || !h.dict_arena.is_empty() || !h.obj_dict_id.is_empty() || !h.obj_delete_counts.is_empty()
+        || !h.obj_sym_props.is_empty() || !h.obj_priv_fields.is_empty() || !h.obj_priv_brands.is_empty()
+        || !h.host_slot_arena.is_empty() || !h.vm_slot_arena.is_empty()
 }
 
 priv fn write_sec_obj_side(mut w: SnapWriter, h: Heap) {
@@ -623,6 +692,26 @@ priv fn write_sec_obj_side(mut w: SnapWriter, h: Heap) {
     for i in 0u64..dk.len { w.u32(dk[i]); w.u32(dv[i]) }
     let dck = h.obj_delete_counts.keys_view(); let dcv = h.obj_delete_counts.values_view(); w.u32(dck.len.to_u32())
     for i in 0u64..dck.len { w.u32(dck[i]); w.u8(dcv[i]) }
+    let sk = h.obj_sym_props.keys_view(); let sv = h.obj_sym_props.values_view(); w.u32(sk.len.to_u32())
+    for i in 0u64..sk.len {
+        w.u32(sk[i]); let list = sv[i]; w.u32(list.len().to_u32())
+        for e in list { w.u32(e.sym.raw); w.u64(e.val.raw); write_snap_prop_meta(mut w, e.meta) }
+    }
+    let pfk = h.obj_priv_fields.keys_view(); let pfv = h.obj_priv_fields.values_view(); w.u32(pfk.len.to_u32())
+    for i in 0u64..pfk.len {
+        w.u32(pfk[i]); let list = pfv[i]; w.u32(list.len().to_u32())
+        for e in list { w.u32(e.class_id); w.s(e.name); w.u64(e.val.raw); write_snap_prop_meta(mut w, e.meta) }
+    }
+    let pbk = h.obj_priv_brands.keys_view(); let pbv = h.obj_priv_brands.values_view(); w.u32(pbk.len.to_u32())
+    for i in 0u64..pbk.len {
+        w.u32(pbk[i]); let list = pbv[i]; w.u32(list.len().to_u32())
+        for cid in list { w.u32(cid) }
+    }
+    write_slot_arena_data(mut w, h.host_slot_arena, h.free_host_slots)
+    write_u32_u32_map_snap(mut w, h.obj_host_slots)
+    write_u32_u32_map_snap(mut w, h.arr_host_slots)
+    write_slot_arena_data(mut w, h.vm_slot_arena, h.free_vm_slots)
+    write_u32_u32_map_snap(mut w, h.obj_vm_slots)
 }
 
 priv fn read_dict_arena(b: [u8], mut r: SnapReader, key: std.crypto.SipKey, atom_count: u64) -> Vec<DictProps> fails { SnapshotError } {
@@ -645,7 +734,7 @@ priv fn read_dict_arena(b: [u8], mut r: SnapReader, key: std.crypto.SipKey, atom
     out
 }
 
-priv fn read_sec_obj_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+priv fn read_obj_prop_meta_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
     let olen = h.objects.len()
     let npm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let pmm: Map<u32, std.SecureMap<str, PropMeta>> = Map.with_capacity(npm)
     for _ in 0u64..npm {
@@ -665,6 +754,10 @@ priv fn read_sec_obj_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { Snaps
         sfm.insert(oid, r.blob(b, MAX_SNAPSHOT_ITEMS)?); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_SLOT_FLAGS
     }
     h.obj_slot_flags = move sfm
+}
+
+priv fn read_obj_dict_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
     h.dict_arena = read_dict_arena(b, mut r, h.hash_key, h.atom_to_str.len())?
     let ndi = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let dim: Map<u32, u32> = Map.with_capacity(ndi)
     let used: Vec<bool> = Vec.filled<bool>(h.dict_arena.len(), false)
@@ -679,7 +772,61 @@ priv fn read_sec_obj_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { Snaps
         let oid = r.u32(b)?; let cnt = r.u8(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_delete_counts oid out of bounds") }
         dcm.insert(oid, cnt)
     }
-    h.obj_delete_counts = move dcm; r.eof("obj_side")?
+    h.obj_delete_counts = move dcm
+}
+
+priv fn read_obj_sym_priv_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    let nsym = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let symm: Map<u32, Vec<SymPropEntry>> = Map.with_capacity(nsym)
+    for _ in 0u64..nsym {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_sym_props oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 13u64)?; let list: Vec<SymPropEntry> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { let sym = SymId { raw: r.u32(b)? }; let val = NanVal.from_raw(r.u64(b)?); let meta = read_snap_prop_meta(b, mut r)?; list.push(SymPropEntry { sym, val, meta }) }
+        if !list.is_empty() { symm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_SYMS }
+    }
+    h.obj_sym_props = move symm
+    let npf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let pfm: Map<u32, Vec<PrivFieldEntry>> = Map.with_capacity(npf)
+    for _ in 0u64..npf {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_priv_fields oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 14u64)?; let list: Vec<PrivFieldEntry> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { let class_id = r.u32(b)?; let name = r.s(b)?; let val = NanVal.from_raw(r.u64(b)?); let meta = read_snap_prop_meta(b, mut r)?; list.push(PrivFieldEntry { class_id, name: move name, val, meta }) }
+        if !list.is_empty() { pfm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_PRIV }
+    }
+    h.obj_priv_fields = move pfm
+    let npb = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let pbm: Map<u32, Vec<u32>> = Map.with_capacity(npb)
+    for _ in 0u64..npb {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_priv_brands oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let list: Vec<u32> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { list.push(r.u32(b)?) }
+        if !list.is_empty() { pbm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_PRIV }
+    }
+    h.obj_priv_brands = move pbm
+}
+
+priv fn read_obj_slot_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    let (host_arena, free_host) = read_slot_arena_data(b, mut r)?
+    h.host_slot_arena = move host_arena
+    h.free_host_slots = move free_host
+    let nhost_lim = h.host_slot_arena.len()
+    h.obj_host_slots = read_u32_u32_map_snap(b, mut r, olen, "obj_host_slots")?
+    for oid in h.obj_host_slots.keys_view() { if h.obj_host_slots.get_view(oid) is .Some(tid) { if tid.to_u64() >= nhost_lim { fail .InvalidData("obj_host_slots table out of bounds") }; h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_HOST_SLOTS } }
+    h.arr_host_slots = read_u32_u32_map_snap(b, mut r, MAX_SNAPSHOT_ITEMS, "arr_host_slots")?
+    for tid in h.arr_host_slots.values_view() { if tid.to_u64() >= nhost_lim { fail .InvalidData("arr_host_slots table out of bounds") } }
+    let (vm_arena, free_vm) = read_slot_arena_data(b, mut r)?
+    h.vm_slot_arena = move vm_arena
+    h.free_vm_slots = move free_vm
+    let nvm_lim = h.vm_slot_arena.len()
+    h.obj_vm_slots = read_u32_u32_map_snap(b, mut r, olen, "obj_vm_slots")?
+    for oid in h.obj_vm_slots.keys_view() { if h.obj_vm_slots.get_view(oid) is .Some(tid) { if tid.to_u64() >= nvm_lim { fail .InvalidData("obj_vm_slots table out of bounds") }; h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_VM_SLOTS } }
+}
+
+priv fn read_sec_obj_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    read_obj_prop_meta_side(b, mut r, mut h)?
+    read_obj_dict_side(b, mut r, mut h)?
+    read_obj_sym_priv_side(b, mut r, mut h)?
+    read_obj_slot_side(b, mut r, mut h)?
+    r.eof("obj_side")?
 }
 
 // Section 8: Functions & NativeFn Encoding
@@ -812,27 +959,41 @@ priv fn write_sec_envs(mut w: SnapWriter, h: Heap) {
     w.u32(h.envs.len().to_u32())
     for e in h.envs {
         if !e.alive { w.u8(0u8); continue }
-        w.u8(pack_bits([true, e.is_param_scope, e.is_simple_catch, e.parent.is_some(), !e.lexical_bindings.is_empty()]).to_u8())
+        w.u8(pack_bits([true, e.is_param_scope, e.is_simple_catch, e.parent.is_some(), !e.lexical_bindings.is_empty(), e.meta.is_some()]).to_u8())
         w.u8(e.env_flags & ~ENV_FLAG_REMEMBERED)
         if e.parent is .Some(p) { w.u32(p.raw) }
         let ks = e.bindings.keys_view(); let vs = e.bindings.values_view(); w.u32(ks.len.to_u32())
         for i in 0u64..ks.len { w.is(ks[i], h); w.u64(vs[i].raw) }
         if !e.lexical_bindings.is_empty() { w.ss(e.lexical_bindings) }
+        if e.meta is .Some(mid) { w.u32(mid.raw) }
     }
     write_env_str_set_map(mut w, h.env_const_bindings); write_env_str_set_map(mut w, h.env_sloppy_immut); write_env_str_set_map(mut w, h.env_configurable)
     let wk = h.env_with_vals.keys_view(); let wv = h.env_with_vals.values_view(); w.u32(wk.len.to_u32())
     for i in 0u64..wk.len { w.u32(wk[i]); w.val(wv[i]) }
+    w.u32(h.env_metas.len().to_u32())
+    for m in h.env_metas {
+        w.b(m.alive); if !m.alive { continue }
+        w.ov(m.new_target); w.ov(m.home_obj); w.ov(m.super_val); w.ov(m.derived_inst); w.ov(m.ctor)
+        w.b(m.in_field_init); w.ou32(m.module_id.is_some(), m.module_id ?? 0u32); w.oo(m.module_exports)
+        w.ss(m.ab_skip)
+        let ck = m.priv_ctors.keys_view(); let cv = m.priv_ctors.values_view(); w.u32(ck.len.to_u32())
+        for j in 0u64..ck.len { w.u32(ck[j]); w.u32(cv[j].raw) }
+        let pk = m.priv_protos.keys_view(); let pv = m.priv_protos.values_view(); w.u32(pk.len.to_u32())
+        for j in 0u64..pk.len { w.u32(pk[j]); w.u32(pv[j].raw) }
+    }
+    w.uv(h.free_env_metas)
 }
 
 priv fn read_one_env(b: [u8], mut r: SnapReader, atoms: [str]) -> Env fails { SnapshotError } {
     let f = r.u8(b)?; if f == 0u8 { return Env { alive: false } }
-    if (f & 1u8) == 0u8 || (f & ~31u8) != 0u8 { fail .InvalidData("invalid Env flags") }
+    if (f & 1u8) == 0u8 || (f & ~63u8) != 0u8 { fail .InvalidData("invalid Env flags") }
     let env_flags = r.u8(b)? & (ENV_FLAG_IS_VAR | ENV_FLAG_HAS_INDIRECT)
     let parent: Option<EnvId> = if (f & 8u8) != 0u8 { .Some(EnvId { raw: r.u32(b)? }) } else { .None }
     let nb = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let bindings: Map<str, NanVal> = Map.with_capacity(nb)
     for _ in 0u64..nb { let k = r.is(b, atoms)?; bindings.insert(move k, NanVal.from_raw(r.u64(b)?)) }
     let lexical_bindings = if (f & 16u8) != 0u8 { r.ss(b)? } else { Set.new() }
-    Env { alive: true, is_param_scope: (f & 2u8) != 0u8, is_simple_catch: (f & 4u8) != 0u8, env_flags, parent, bindings: move bindings, lexical_bindings: move lexical_bindings }
+    let meta: Option<EnvMetaId> = if (f & 32u8) != 0u8 { .Some(EnvMetaId { raw: r.u32(b)? }) } else { .None }
+    Env { alive: true, is_param_scope: (f & 2u8) != 0u8, is_simple_catch: (f & 4u8) != 0u8, env_flags, parent, bindings: move bindings, lexical_bindings: move lexical_bindings, meta }
 }
 
 priv fn read_sec_envs(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
@@ -847,7 +1008,24 @@ priv fn read_sec_envs(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotE
         let eid = r.u32(b)?; if eid.to_u64() >= elen { fail .InvalidData("env_with_vals eid out of bounds") }
         wm.insert(eid, r.val(b)?); h.envs[eid.to_u64()].env_flags |= ENV_FLAG_HAS_WITH
     }
-    h.env_with_vals = move wm; r.eof("envs")?
+    h.env_with_vals = move wm
+    let nmetas = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let metas: Vec<EnvMeta> = Vec.with_capacity(nmetas)
+    for _ in 0u64..nmetas {
+        if !r.b(b)? { metas.push(EnvMeta { alive: false }); continue }
+        let new_target = r.ov(b)?; let home_obj = r.ov(b)?; let super_val = r.ov(b)?; let derived_inst = r.ov(b)?; let ctor = r.ov(b)?
+        let in_field_init = r.b(b)?; let module_id: Option<u32> = if r.b(b)? { .Some(r.u32(b)?) } else { .None }; let module_exports = r.coo(b, r.b(b)?)?
+        let ab_skip = r.ss(b)?
+        let nck = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let priv_ctors: Map<u32, FnId> = Map.with_capacity(nck)
+        for _ in 0u64..nck { priv_ctors.insert(r.u32(b)?, FnId { raw: r.u32(b)? }) }
+        let npk = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let priv_protos: Map<u32, ObjId> = Map.with_capacity(npk)
+        for _ in 0u64..npk { priv_protos.insert(r.u32(b)?, ObjId { raw: r.u32(b)? }) }
+        metas.push(EnvMeta { alive: true, new_target, home_obj, super_val, derived_inst, ctor, in_field_init, module_id, module_exports, ab_skip: move ab_skip, priv_ctors: move priv_ctors, priv_protos: move priv_protos })
+    }
+    h.env_metas = move metas
+    let nfree = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let frees: Vec<u32> = Vec.with_capacity(nfree)
+    for _ in 0u64..nfree { let raw = r.u32(b)?; frees.push(raw) }
+    h.free_env_metas = move frees
+    r.eof("envs")?
 }
 
 // Section 10: Symbols & Global Symbol Registry
@@ -876,7 +1054,7 @@ priv fn write_sec_arrays(mut w: SnapWriter, h: Heap) {
     for a in h.arrays {
         if !a.alive { w.u16(0u16); continue }
         let has_mm = (a.arr_flags & ARR_FLAG_HAS_MATCH_META) != 0u8
-        w.u16(pack_bits([true, a.proto_is_null, a.virtual_len.is_some(), a.sparse.is_some(), a.extra_props.is_some(), a.custom_proto.is_some(), a.proto_proxy.is_some(), a.proto_val.is_some(), has_mm]).to_u16())
+        w.u16(pack_bits([true, a.proto_is_null, a.virtual_len.is_some(), a.sparse.is_some(), a.extra_props.is_some(), a.custom_proto.is_some(), a.proto_proxy.is_some(), a.proto_val.is_some(), has_mm, a.is_observable_array]).to_u16())
         w.u32(a.items.len().to_u32()); for nv in a.items { w.u64(nv.raw) }
         if a.virtual_len is .Some(vl) { w.u64(vl) }
         if a.sparse is .Some(sp) {
@@ -891,7 +1069,7 @@ priv fn write_sec_arrays(mut w: SnapWriter, h: Heap) {
 
 priv fn read_one_array(b: [u8], mut r: SnapReader) -> Array fails { SnapshotError } {
     let f = r.u16(b)?; if f == 0u16 { return Array { alive: false, arr_flags: ARR_FLAG_OLD_MARK } }
-    if (f & 1u16) == 0u16 || (f & ~511u16) != 0u16 { fail .InvalidData("invalid Array flags") }
+    if (f & 1u16) == 0u16 || (f & ~1023u16) != 0u16 { fail .InvalidData("invalid Array flags") }
     let ni = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let items: Vec<NanVal> = Vec.with_capacity(ni)
     for _ in 0u64..ni { items.push(NanVal.from_raw(r.u64(b)?)) }
     let virtual_len: Option<u64> = if (f & 4u16) != 0u16 { .Some(r.u64(b)?) } else { .None }
@@ -905,7 +1083,8 @@ priv fn read_one_array(b: [u8], mut r: SnapReader) -> Array fails { SnapshotErro
     let match_index = if has_mm { r.u32(b)? } else { 0u32 }; let match_input = if has_mm { r.u32(b)? } else { 0u32 }
     Array {
         alive: true, items: move items, virtual_len, sparse: move sparse, extra_props, custom_proto, proto_proxy, proto_val
-        proto_is_null: (f & 2u16) != 0u16, arr_flags: ARR_FLAG_OLD_MARK | (if has_mm { ARR_FLAG_HAS_MATCH_META } else { 0u8 }), match_index, match_input
+        proto_is_null: (f & 2u16) != 0u16, is_observable_array: (f & 512u16) != 0u16,
+        arr_flags: ARR_FLAG_OLD_MARK | (if has_mm { ARR_FLAG_HAS_MATCH_META } else { 0u8 }), match_index, match_input
     }
 }
 
@@ -926,35 +1105,35 @@ priv fn has_collections_data(h: Heap) -> bool { !h.maps.is_empty() || !h.sets.is
 
 priv fn write_sec_collections(mut w: SnapWriter, h: Heap) {
     w.u32(h.maps.len().to_u32())
-    for m in h.maps { w.b(m.alive); if m.alive { w.u64(m.live_count); w.oo(m.custom_proto); write_map_entries(mut w, m.entries) } }
+    for m in h.maps { w.b(m.alive); if m.alive { w.u64(m.live_count); w.oo(m.custom_proto); w.oo(m.extra_props); write_map_entries(mut w, m.entries) } }
     w.u32(h.sets.len().to_u32())
-    for s in h.sets { w.b(s.alive); if s.alive { w.u64(s.live_count); w.oo(s.custom_proto); w.vv(s.items) } }
+    for s in h.sets { w.b(s.alive); if s.alive { w.u64(s.live_count); w.oo(s.custom_proto); w.oo(s.extra_props); w.vv(s.items) } }
     w.u32(h.weak_maps.len().to_u32())
-    for wm in h.weak_maps { w.b(wm.alive); if wm.alive { w.oo(wm.custom_proto); write_map_entries(mut w, wm.entries) } }
+    for wm in h.weak_maps { w.b(wm.alive); if wm.alive { w.oo(wm.custom_proto); w.oo(wm.extra_props); write_map_entries(mut w, wm.entries) } }
     w.u32(h.weak_sets.len().to_u32())
-    for ws in h.weak_sets { w.b(ws.alive); if ws.alive { w.oo(ws.custom_proto); w.vv(ws.items) } }
+    for ws in h.weak_sets { w.b(ws.alive); if ws.alive { w.oo(ws.custom_proto); w.oo(ws.extra_props); w.vv(ws.items) } }
 }
 
 priv fn read_sec_collections(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
     let nm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let maps: Vec<ValueMap> = Vec.with_capacity(nm)
     for _ in 0u64..nm {
         if !r.b(b)? { maps.push(ValueMap { alive: false, key_index: std.SecureMap.with_key(h.hash_key) }) }
-        else { let lc = r.u64(b)?; let cp = r.oo(b)?; maps.push(ValueMap { alive: true, entries: read_map_entries(b, mut r)?, live_count: lc, custom_proto: cp, key_index: std.SecureMap.with_key(h.hash_key), map_flags: MAP_FLAG_OLD_MARK }) }
+        else { let lc = r.u64(b)?; let cp = r.oo(b)?; let ep = r.oo(b)?; maps.push(ValueMap { alive: true, entries: read_map_entries(b, mut r)?, live_count: lc, custom_proto: cp, extra_props: ep, key_index: std.SecureMap.with_key(h.hash_key), map_flags: MAP_FLAG_OLD_MARK }) }
     }
     let ns = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let sets: Vec<ValueSet> = Vec.with_capacity(ns)
     for _ in 0u64..ns {
         if !r.b(b)? { sets.push(ValueSet { alive: false, key_index: std.SecureMap.with_key(h.hash_key) }) }
-        else { let lc = r.u64(b)?; let cp = r.oo(b)?; sets.push(ValueSet { alive: true, items: r.vv(b)?, live_count: lc, custom_proto: cp, key_index: std.SecureMap.with_key(h.hash_key), set_flags: SET_FLAG_OLD_MARK }) }
+        else { let lc = r.u64(b)?; let cp = r.oo(b)?; let ep = r.oo(b)?; sets.push(ValueSet { alive: true, items: r.vv(b)?, live_count: lc, custom_proto: cp, extra_props: ep, key_index: std.SecureMap.with_key(h.hash_key), set_flags: SET_FLAG_OLD_MARK }) }
     }
     let nwm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wms: Vec<WeakMapData> = Vec.with_capacity(nwm)
     for _ in 0u64..nwm {
         if !r.b(b)? { wms.push(WeakMapData { alive: false }) }
-        else { let cp = r.oo(b)?; wms.push(WeakMapData { alive: true, entries: read_map_entries(b, mut r)?, custom_proto: cp }) }
+        else { let cp = r.oo(b)?; let ep = r.oo(b)?; wms.push(WeakMapData { alive: true, entries: read_map_entries(b, mut r)?, custom_proto: cp, extra_props: ep }) }
     }
     let nws = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wss: Vec<WeakSetData> = Vec.with_capacity(nws)
     for _ in 0u64..nws {
         if !r.b(b)? { wss.push(WeakSetData { alive: false }) }
-        else { let cp = r.oo(b)?; wss.push(WeakSetData { alive: true, items: r.vv(b)?, custom_proto: cp }) }
+        else { let cp = r.oo(b)?; let ep = r.oo(b)?; wss.push(WeakSetData { alive: true, items: r.vv(b)?, custom_proto: cp, extra_props: ep }) }
     }
     r.eof("collections")?; h.maps = move maps; h.sets = move sets; h.weak_maps = move wms; h.weak_sets = move wss
 }
@@ -1067,7 +1246,7 @@ priv fn write_sec_async_gen(mut w: SnapWriter, vm: Vm) {
         w.b(g.alive); if !g.alive { continue }
         w.u8(match g.state { .SuspendedStart => 0u8, .SuspendedYield => 1u8, .Executing => 2u8, .AwaitingReturn => 3u8, .Completed => 4u8 })
         w.b(g.is_async); w.u32(g.chunk_id); w.u64(g.pc); w.vv(g.stack); write_try_handlers(mut w, g.handlers)
-        w.u32(g.cur_env.raw); w.u32(g.fn_env.raw); w.oo(g.proto_override); w.u32(g.queue.len().to_u32())
+        w.u32(g.cur_env.raw); w.u32(g.fn_env.raw); w.oo(g.proto_override); w.oo(g.extra_props); w.u32(g.queue.len().to_u32())
         for q in g.queue { w.u8(match q.kind { .Next => 0u8, .Return => 1u8, .Throw => 2u8 }); w.val(q.value); w.u32(q.promise.raw) }
         w.u8(g.await_mode)
     }
@@ -1093,13 +1272,13 @@ priv fn read_one_generator(b: [u8], mut r: SnapReader) -> GeneratorData fails { 
     if !r.b(b)? { return GeneratorData { alive: false } }
     let state: GeneratorState = match r.u8(b)? { 0u8 => .SuspendedStart, 1u8 => .SuspendedYield, 2u8 => .Executing, 3u8 => .AwaitingReturn, 4u8 => .Completed, _ => fail .InvalidData("invalid GeneratorState") }
     let is_async = r.b(b)?; let chunk_id = r.u32(b)?; let pc = r.u64(b)?; let stack = r.vv(b)?; let handlers = read_try_handlers(b, mut r)?
-    let cur_env = EnvId { raw: r.u32(b)? }; let fn_env = EnvId { raw: r.u32(b)? }; let proto_override = r.oo(b)?
+    let cur_env = EnvId { raw: r.u32(b)? }; let fn_env = EnvId { raw: r.u32(b)? }; let proto_override = r.oo(b)?; let extra_props = r.oo(b)?
     let nq = r.cnt(b, MAX_SNAPSHOT_ITEMS, 13u64)?; let queue: Vec<AsyncGenReq> = Vec.with_capacity(nq)
     for _ in 0u64..nq {
         let kind: AsyncGenReqKind = match r.u8(b)? { 0u8 => .Next, 1u8 => .Return, 2u8 => .Throw, _ => fail .InvalidData("invalid AsyncGenReqKind") }
         let value = r.val(b)?; queue.push(AsyncGenReq { kind, value, promise: PromiseId { raw: r.u32(b)? } })
     }
-    GeneratorData { alive: true, state, is_async, chunk_id, pc, stack: move stack, handlers: move handlers, cur_env, fn_env, proto_override, queue: move queue, await_mode: r.u8(b)? }
+    GeneratorData { alive: true, extra_props, state, is_async, chunk_id, pc, stack: move stack, handlers: move handlers, cur_env, fn_env, proto_override, queue: move queue, await_mode: r.u8(b)? }
 }
 
 priv fn read_sec_async_gen(b: [u8], mut r: SnapReader, mut h: Heap, mut async_frames: Vec<AsyncFrame>) fails { SnapshotError } {
@@ -1773,10 +1952,10 @@ priv fn read_sec_traces_host(b: [u8], mut r: SnapReader) -> TracesHostSnap fails
 }
 
 // Post-Restore Handle Validation & Free-List Reconstruction
-@inline(always) priv fn check_handle(raw: u32, limit: u64, what: str) fails { SnapshotError } { if raw.to_u64() >= limit { fail .InvalidData("$what handle out of bounds") } }
-@inline(always) priv fn check_opt_obj(v: Option<ObjId>, limit: u64, what: str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
-@inline(always) priv fn check_opt_fn(v: Option<FnId>, limit: u64, what: str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
-@inline(always) priv fn check_opt_env(v: Option<EnvId>, limit: u64, what: str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+@inline(always) priv fn check_handle(raw: u32, limit: u64, what: view str) fails { SnapshotError } { if raw.to_u64() >= limit { fail .InvalidData("$what handle out of bounds") } }
+@inline(always) priv fn check_opt_obj(v: Option<ObjId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+@inline(always) priv fn check_opt_fn(v: Option<FnId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+@inline(always) priv fn check_opt_env(v: Option<EnvId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
 
 priv fn validate_nanval(nv: NanVal, h: Heap, allow_empty: bool) fails { SnapshotError } {
     if nv.raw < NAN_TAG_BASE { return }
@@ -1819,7 +1998,7 @@ priv fn validate_vm_and_heap_meta(vm: Vm) fails { SnapshotError } {
     for f in h.wasm_externref_free { check_handle(f, h.wasm_externrefs.len(), "wasm_externref_free")? }
 }
 
-priv fn validate_objects_and_side_handles(h: Heap) fails { SnapshotError } {
+priv fn validate_object_arena_handles(h: Heap) fails { SnapshotError } {
     let olen = h.objects.len(); let shlen = h.shapes.len()
     for i in 0u64..olen {
         let o = h.objects[i]; if !o.alive { continue }
@@ -1845,11 +2024,42 @@ priv fn validate_objects_and_side_handles(h: Heap) fails { SnapshotError } {
         for j in 0u64..inl { validate_nanval(h.inline_slots[ibase + j], h, true)? }
         for nv in o.overflow_slots { validate_nanval(nv, h, true)? }
     }
-    for pm in h.obj_prop_meta.values_view() { for m in pm.values_view() { validate_opt_val(m.getter, h)?; validate_opt_val(m.setter, h)? } }
-    for d in h.dict_arena { for nv in d.vals { validate_nanval(nv, h, true)? } }
 }
 
-priv fn validate_fns_envs_arrs_handles(vm: Vm) fails { SnapshotError } {
+priv fn validate_obj_side_props(h: Heap) fails { SnapshotError } {
+    for pm in h.obj_prop_meta.values_view() { for m in pm.values_view() { validate_opt_val(m.getter, h)?; validate_opt_val(m.setter, h)? } }
+    for d in h.dict_arena { for nv in d.vals { validate_nanval(nv, h, true)? } }
+    for list in h.obj_sym_props.values_view() {
+        for e in list {
+            check_handle(e.sym.raw, h.symbols.len(), "sym_prop.sym")?
+            validate_nanval(e.val, h, true)?; validate_opt_val(e.meta.getter, h)?; validate_opt_val(e.meta.setter, h)?
+        }
+    }
+    for list in h.obj_priv_fields.values_view() {
+        for e in list { validate_nanval(e.val, h, true)?; validate_opt_val(e.meta.getter, h)?; validate_opt_val(e.meta.setter, h)? }
+    }
+}
+
+priv fn validate_slot_arena_side(h: Heap) fails { SnapshotError } {
+    for t in h.host_slot_arena {
+        if !t.alive { continue }
+        for e in t.slots { validate_nanval(e.1, h, true)? }
+        if t.keyed is .Some(km) { for inner in km.values_view() { for nv in inner.values_view() { validate_nanval(nv, h, true)? } } }
+    }
+    for t in h.vm_slot_arena {
+        if !t.alive { continue }
+        for e in t.slots { validate_nanval(e.1, h, true)? }
+        if t.keyed is .Some(km) { for inner in km.values_view() { for nv in inner.values_view() { validate_nanval(nv, h, true)? } } }
+    }
+}
+
+priv fn validate_objects_and_side_handles(h: Heap) fails { SnapshotError } {
+    validate_object_arena_handles(h)?
+    validate_obj_side_props(h)?
+    validate_slot_arena_side(h)?
+}
+
+priv fn validate_fn_arena_handles(vm: Vm) fails { SnapshotError } {
     let h = vm.heap; let olen = h.objects.len(); let flen = h.functions.len(); let elen = h.envs.len(); let clen = vm.chunks.len()
     for f in h.functions {
         if !f.alive { continue }
@@ -1858,8 +2068,33 @@ priv fn validate_fns_envs_arrs_handles(vm: Vm) fails { SnapshotError } {
         validate_opt_val(f.bound_data, h)?; validate_opt_val(f.fn_proto_override, h)?
         if f.field_init_chunk is .Some(fc) { check_handle(fc, clen, "fn.field_init_chunk")? }
     }
-    for e in h.envs { if e.alive { check_opt_env(e.parent, elen, "env.parent")?; for nv in e.bindings.values_view() { validate_nanval(nv, h, true)? } } }
+}
+
+priv fn validate_env_arena_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let flen = h.functions.len(); let elen = h.envs.len()
+    for e in h.envs {
+        if e.alive {
+            check_opt_env(e.parent, elen, "env.parent")?
+            for nv in e.bindings.values_view() { validate_nanval(nv, h, true)? }
+            if e.meta is .Some(mid) { check_handle(mid.raw, h.env_metas.len(), "env.meta")? }
+        }
+    }
+    for m in h.env_metas {
+        if !m.alive { continue }
+        validate_opt_val(m.new_target, h)?; validate_opt_val(m.home_obj, h)?; validate_opt_val(m.super_val, h)?
+        validate_opt_val(m.derived_inst, h)?; validate_opt_val(m.ctor, h)?
+        if m.module_exports is .Some(oid) { check_handle(oid.raw, olen, "env_meta.module_exports")? }
+        for fid in m.priv_ctors.values_view() { check_handle(fid.raw, flen, "env_meta.priv_ctors")? }
+        for oid in m.priv_protos.values_view() { check_handle(oid.raw, olen, "env_meta.priv_protos")? }
+    }
     for wv in h.env_with_vals.values_view() { validate_val(wv, h)? }
+    for aid in h.arr_host_slots.keys_view() { check_handle(aid, h.arrays.len(), "arr_host_slots")? }
+    for oid in h.obj_host_slots.keys_view() { check_handle(oid, olen, "obj_host_slots")? }
+    for oid in h.obj_vm_slots.keys_view() { check_handle(oid, olen, "obj_vm_slots")? }
+}
+
+priv fn validate_array_arena_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len()
     for a in h.arrays {
         if !a.alive { continue }
         for nv in a.items { validate_nanval(nv, h, true)? }
@@ -1871,12 +2106,18 @@ priv fn validate_fns_envs_arrs_handles(vm: Vm) fails { SnapshotError } {
     }
 }
 
+priv fn validate_fns_envs_arrs_handles(vm: Vm) fails { SnapshotError } {
+    validate_fn_arena_handles(vm)?
+    validate_env_arena_handles(vm)?
+    validate_array_arena_handles(vm)?
+}
+
 priv fn validate_collections_buffers_handles(vm: Vm) fails { SnapshotError } {
     let h = vm.heap; let olen = h.objects.len(); let blen = h.array_buffers.len()
-    for m in h.maps { if m.alive { check_opt_obj(m.custom_proto, olen, "map.custom_proto")?; for e in m.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
-    for s in h.sets { if s.alive { check_opt_obj(s.custom_proto, olen, "set.custom_proto")?; for v in s.items { validate_val(v, h)? } } }
-    for wm in h.weak_maps { if wm.alive { check_opt_obj(wm.custom_proto, olen, "weak_map.custom_proto")?; for e in wm.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
-    for ws in h.weak_sets { if ws.alive { check_opt_obj(ws.custom_proto, olen, "weak_set.custom_proto")?; for v in ws.items { validate_val(v, h)? } } }
+    for m in h.maps { if m.alive { check_opt_obj(m.extra_props, olen, "map.extra_props")?; check_opt_obj(m.custom_proto, olen, "map.custom_proto")?; for e in m.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
+    for s in h.sets { if s.alive { check_opt_obj(s.extra_props, olen, "set.extra_props")?; check_opt_obj(s.custom_proto, olen, "set.custom_proto")?; for v in s.items { validate_val(v, h)? } } }
+    for wm in h.weak_maps { if wm.alive { check_opt_obj(wm.extra_props, olen, "weak_map.extra_props")?; check_opt_obj(wm.custom_proto, olen, "weak_map.custom_proto")?; for e in wm.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
+    for ws in h.weak_sets { if ws.alive { check_opt_obj(ws.extra_props, olen, "weak_set.extra_props")?; check_opt_obj(ws.custom_proto, olen, "weak_set.custom_proto")?; for v in ws.items { validate_val(v, h)? } } }
     for ab in h.array_buffers { if ab.alive { check_opt_obj(ab.extra_props, olen, "ab.extra_props")?; check_opt_obj(ab.custom_proto, olen, "ab.custom_proto")? } }
     for ta in h.uint8_arrays { if ta.alive { check_handle(ta.buffer.raw, blen, "ta.buffer")?; check_opt_obj(ta.extra_props, olen, "ta.extra_props")?; check_opt_obj(ta.custom_proto, olen, "ta.custom_proto")? } }
     for dv in h.data_views { if dv.alive { check_handle(dv.buffer.raw, blen, "dv.buffer")? } }
@@ -1898,7 +2139,7 @@ priv fn validate_async_re_extra_handles(vm: Vm) fails { SnapshotError } {
     }
     for g in h.generators {
         if !g.alive { continue }
-        check_handle(g.chunk_id, clen, "gen.chunk_id")?; check_handle(g.cur_env.raw, elen, "gen.cur_env")?; check_handle(g.fn_env.raw, elen, "gen.fn_env")?; check_opt_obj(g.proto_override, olen, "gen.proto_override")?
+        check_handle(g.chunk_id, clen, "gen.chunk_id")?; check_handle(g.cur_env.raw, elen, "gen.cur_env")?; check_handle(g.fn_env.raw, elen, "gen.fn_env")?; check_opt_obj(g.proto_override, olen, "gen.proto_override")?; check_opt_obj(g.extra_props, olen, "gen.extra_props")?
         for v in g.stack { validate_val(v, h)? }; for th in g.handlers { check_handle(th.env.raw, elen, "gen.handler.env")? }
         for q in g.queue { validate_val(q.value, h)?; check_handle(q.promise.raw, h.promises.len(), "gen.queue.promise")? }
     }
