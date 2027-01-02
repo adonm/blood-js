@@ -162,6 +162,58 @@ priv fn own_symbols_of_extra(vm: Vm, ep: Option<ObjId>) -> Vec<SymId> {
     if ep is .Some(e) { vm.heap.object_own_prop_symbols(e) } else { [] }
 }
 
+priv fn get_host_member_sym(mut vm: Vm, obj: Value, kind: HostKind, hid: HostId, sym: SymId) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.host_extra_props.lookup(HostKey { kind, id: hid }) is .Some(ep) {
+        if sym_own_get(mut vm, ep, obj, sym)? is .Some(v) { return v }
+    }
+    if vm.has_host {
+        match HostBridge.host_get_proto(mut vm, obj) {
+            .Some(.Object(proto_oid)) => return lookup_sym_chain(mut vm, .Some(proto_oid), obj, sym)?
+            .Some(.Proxy(ppid)) => return proxy_get_prop(mut vm, ppid, .Sym(sym), obj)?
+            _ => {}
+        }
+    }
+    .Undefined
+}
+
+priv fn set_host_member_sym(mut vm: Vm, obj: Value, kind: HostKind, hid: HostId, sym: SymId, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let host_key = HostKey { kind, id: hid }
+    let existing_ep = vm.host_extra_props.lookup(host_key)
+    let has_own = match existing_ep {
+        .Some(e) => vm.heap.has_own_sym_prop(e, sym) || vm.heap.get_sym_prop_meta(e, sym).is_some()
+        .None => false
+    }
+    if !has_own && vm.has_host {
+        match HostBridge.host_get_proto(mut vm, obj) {
+            .Some(.Object(proto_oid)) => {
+                if proto_sym_set_block(mut vm, .Some(proto_oid), obj, sym, val)? is .Some(done) { return done }
+            }
+            .Some(.Proxy(ppid)) => return proxy_set_prop(mut vm, ppid, .Sym(sym), val, obj)?
+            _ => {}
+        }
+    }
+    let ep = match existing_ep {
+        .Some(e) => e
+        .None => {
+            let fresh = vm.heap.alloc_object_with_proto(.None)
+            vm.host_extra_props.insert(host_key, fresh); vm.heap.write_barrier_root(.Object(fresh)); fresh
+        }
+    }
+    set_obj_sym_with_accessors(mut vm, ep, obj, sym, val)?
+}
+
+priv fn has_host_member_sym(mut vm: Vm, obj: Value, kind: HostKind, hid: HostId, sym: SymId) -> bool needs { HostBridge } fails { ExecError } {
+    if has_extra_sym_member(mut vm, vm.host_extra_props.lookup(HostKey { kind, id: hid }), .None, sym)? { return true }
+    if vm.has_host {
+        match HostBridge.host_get_proto(mut vm, obj) {
+            .Some(.Object(proto_oid)) => return has_sym_in_oid_chain(mut vm, proto_oid, sym)?
+            .Some(.Proxy(ppid)) => return proxy_has_prop(mut vm, ppid, .Sym(sym))?
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn get_member_sym(mut vm: Vm, obj: Value, sym: SymId) -> Value needs { HostBridge } fails { ExecError } {
     match obj {
         .Object(id) => lookup_sym_chain(mut vm, .Some(id), obj, sym)?
@@ -177,12 +229,7 @@ pub fn get_member_sym(mut vm: Vm, obj: Value, sym: SymId) -> Value needs { HostB
         .WeakMap(id) => { let (ep, proto) = sym_extra_slots(vm, 7u8, id.raw); get_extra_sym_member(mut vm, obj, ep, proto, sym)? }
         .WeakSet(id) => { let (ep, proto) = sym_extra_slots(vm, 8u8, id.raw); get_extra_sym_member(mut vm, obj, ep, proto, sym)? }
         .Generator(gid) => { let (ep, proto) = sym_extra_slots(vm, 9u8, gid.raw); get_extra_sym_member(mut vm, obj, ep, proto, sym)? }
-        .Host(kind, hid) => {
-            if vm.host_extra_props.lookup(HostKey { kind, id: hid }) is .Some(ep) {
-                if sym_own_get(mut vm, ep, obj, sym)? is .Some(v) { return v }
-            }
-            .Undefined
-        }
+        .Host(kind, hid) => get_host_member_sym(mut vm, obj, kind, hid, sym)?,
         .Str(_) => lookup_sym_chain(mut vm, .Some(realm_primitive_proto(vm, "String", vm.string_proto)), obj, sym)?
         .Number(_) => lookup_sym_chain(mut vm, .Some(realm_primitive_proto(vm, "Number", vm.number_proto)), obj, sym)?
         .Bool(_) => lookup_sym_chain(mut vm, .Some(realm_primitive_proto(vm, "Boolean", vm.boolean_proto)), obj, sym)?
@@ -384,17 +431,7 @@ pub fn set_member_sym(mut vm: Vm, obj: Value, sym: SymId, val: Value) -> bool ne
             let i = bid.raw.to_u64()
             if i < vm.heap.array_buffers.len() && vm.heap.array_buffers[i].alive { set_obj_sym_with_accessors(mut vm, ensure_ab_sym_extra(mut vm, i), obj, sym, val)? } else { true }
         }
-        .Host(kind, hid) => {
-            let host_key = HostKey { kind, id: hid }
-            let ep = match vm.host_extra_props.lookup(host_key) {
-                .Some(e) => e
-                .None => {
-                    let fresh = vm.heap.alloc_object_with_proto(.None)
-                    vm.host_extra_props.insert(host_key, fresh); vm.heap.write_barrier_root(.Object(fresh)); fresh
-                }
-            }
-            set_obj_sym_with_accessors(mut vm, ep, obj, sym, val)?
-        }
+        .Host(kind, hid) => set_host_member_sym(mut vm, obj, kind, hid, sym, val)?,
         .Map(id) => { let i = id.raw.to_u64(); if i < vm.heap.maps.len() && vm.heap.maps[i].alive { set_obj_sym_with_accessors(mut vm, ensure_map_sym_extra(mut vm, i), obj, sym, val)? } else { true } }
         .Set(id) => { let i = id.raw.to_u64(); if i < vm.heap.sets.len() && vm.heap.sets[i].alive { set_obj_sym_with_accessors(mut vm, ensure_set_sym_extra(mut vm, i), obj, sym, val)? } else { true } }
         .WeakMap(id) => { let i = id.raw.to_u64(); if i < vm.heap.weak_maps.len() && vm.heap.weak_maps[i].alive { set_obj_sym_with_accessors(mut vm, ensure_weak_map_sym_extra(mut vm, i), obj, sym, val)? } else { true } }
@@ -450,7 +487,7 @@ priv fn has_member_sym(mut vm: Vm, obj: Value, sym: SymId) -> bool needs { HostB
         .WeakMap(id) => { let (ep, proto) = sym_extra_slots(vm, 7u8, id.raw); has_extra_sym_member(mut vm, ep, proto, sym)? }
         .WeakSet(id) => { let (ep, proto) = sym_extra_slots(vm, 8u8, id.raw); has_extra_sym_member(mut vm, ep, proto, sym)? }
         .Generator(gid) => { let (ep, proto) = sym_extra_slots(vm, 9u8, gid.raw); has_extra_sym_member(mut vm, ep, proto, sym)? }
-        .Host(kind, hid) => has_extra_sym_member(mut vm, vm.host_extra_props.lookup(HostKey { kind, id: hid }), .None, sym)?,
+        .Host(kind, hid) => has_host_member_sym(mut vm, obj, kind, hid, sym)?,
         _ => false
     }
 }
