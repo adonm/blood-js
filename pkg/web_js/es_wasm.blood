@@ -87,6 +87,7 @@ pub service WasmBridge default WasmBridge.None {
     fn wasm_global_set(handle: WasmGlobalHandle, val: WasmVal) fails { WasmBridgeError }
     fn wasm_func_binding(inst_handle: WasmInstanceHandle, func_idx: u32) -> WasmExportBinding fails { WasmBridgeError }
     fn wasm_collect_gc_roots(mut roots: Vec<Value>)
+    fn wasm_sync_gc(mut vm: Vm)
 }
 
 pub layer WasmBridge.None: WasmBridge {
@@ -109,6 +110,7 @@ pub layer WasmBridge.None: WasmBridge {
     fn wasm_global_set(handle: WasmGlobalHandle, val: WasmVal) fails { WasmBridgeError } { let _ = handle; let _ = val; fail .RuntimeError("WebAssembly runtime bridge is not attached") }
     fn wasm_func_binding(inst_handle: WasmInstanceHandle, func_idx: u32) -> WasmExportBinding fails { WasmBridgeError } { let _ = inst_handle; let _ = func_idx; fail .LinkError("WebAssembly runtime bridge is not attached") }
     fn wasm_collect_gc_roots(mut roots: Vec<Value>) { let _ = roots }
+    fn wasm_sync_gc(mut vm: Vm) { let _ = vm }
 }
 
 pub layer WasmHostBridge: HostBridge needs { HostBridge, WasmBridge } {
@@ -597,7 +599,9 @@ priv fn wasm_instantiate_module_obj(mut vm: Vm, mod_val: Value, import_obj: Valu
     }
     vm.heap.objects[exports_oid.raw.to_u64()].extensible = false
     let inst_wid = vm.heap.alloc_wasm_instance_obj(exports_oid, move imported_objs)
+    vm.heap.set_wasm_instance_handle(inst_wid, inst.handle)
     vm.heap.set_obj_slot(inst_oid, .Wasm(inst_wid))
+    WasmBridge.wasm_sync_gc(mut vm)
     .Object(inst_oid)
 }
 
@@ -610,6 +614,7 @@ priv fn wasm_call_exported_func(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Valu
     }
     let wasm_args: Vec<WasmVal> = Vec.with_capacity(ptypes.len())
     for i in 0..ptypes.len() { wasm_args.push(wasm_js_to_val(mut vm, args.get_cloned(i) ?? .Undefined, ptypes[i])?) }
+    WasmBridge.wasm_sync_gc(mut vm)
     let call_res = try WasmBridge.wasm_call_export(mut vm, inst_handle, export_idx, wasm_args)
     let results = match move call_res { .Ok(r) => r, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
     if results.is_empty() { return .Undefined }
@@ -672,8 +677,9 @@ priv fn wasm_construct_table(mut vm: Vm, args: Vec<Value>, proto: ObjId) -> Valu
         let wv = wasm_js_to_val(mut vm, args[1], elem_type)?
         for i in 0..initial {
             if (try WasmBridge.wasm_table_set(handle, i, wv)) is .Err(e) { fail wasm_bridge_err_to_exec(mut vm, e) }
-            if tbl_val is .Object(toid) { vm.heap.wasm_table_set_js_slot(toid, i, args[1]) }
+            if elem_type is .FuncRef { if tbl_val is .Object(toid) { vm.heap.wasm_table_set_js_slot(toid, i, args[1]) } }
         }
+        WasmBridge.wasm_sync_gc(mut vm)
     }
     tbl_val
 }
@@ -687,11 +693,13 @@ priv fn wasm_construct_global(mut vm: Vm, args: Vec<Value>, proto: ObjId) -> Val
     let init_wv = if args.len() < 2 || args[1] is .Undefined { wasm_default_val(val_type) } else { wasm_js_to_val(mut vm, args[1], val_type)? }
     let gr = try WasmBridge.wasm_global_new(val_type, mutable, init_wv)
     let handle = match move gr { .Ok(h) => h, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
-    wasm_wrap_obj(mut vm.heap, proto, .Global { handle, val_type, mutable })
+    let gm = wasm_wrap_obj(mut vm.heap, proto, .Global { handle, val_type, mutable })
+    WasmBridge.wasm_sync_gc(mut vm)
+    gm
 }
 
-priv fn wasm_require_global(mut vm: Vm, receiver: Value) -> (WasmGlobalHandle, WasmValType, bool) fails { ExecError } {
-    if wasm_val_widx(vm.heap, receiver) is .Some((_, widx)) && vm.heap.wasm_objs[widx].data is .Global { handle, val_type, mutable } { return (handle, val_type, mutable) }
+priv fn wasm_require_global(mut vm: Vm, receiver: Value) -> (ObjId, WasmGlobalHandle, WasmValType, bool) fails { ExecError } {
+    if wasm_val_widx(vm.heap, receiver) is .Some((oid, widx)) && vm.heap.wasm_objs[widx].data is .Global { handle, val_type, mutable } { return (oid, handle, val_type, mutable) }
     fail pm_type_err(mut vm.heap, "WebAssembly.Global.prototype.value called on incompatible receiver")
 }
 
@@ -759,7 +767,8 @@ priv fn dispatch_wasm_table_op(mut vm: Vm, native_id: u32, receiver: Value, args
             let val = args.get_cloned(1) ?? .Null
             let wv = wasm_js_to_val(mut vm, val, elem_type)?
             if (try WasmBridge.wasm_table_set(handle, index, wv)) is .Err(e) { fail wasm_bridge_err_to_exec(mut vm, e) }
-            vm.heap.wasm_table_set_js_slot(oid, index, if val is .Undefined { .Null } else { val })
+            if elem_type is .FuncRef { vm.heap.wasm_table_set_js_slot(oid, index, if val is .Undefined { .Null } else { val }) }
+            WasmBridge.wasm_sync_gc(mut vm)
             .Undefined
         }
         _ => {
@@ -769,7 +778,8 @@ priv fn dispatch_wasm_table_op(mut vm: Vm, native_id: u32, receiver: Value, args
             let init_wv = if init_js is .Undefined { wasm_default_val(elem_type) } else { wasm_js_to_val(mut vm, init_js, elem_type)? }
             let gr = try WasmBridge.wasm_table_grow(handle, delta, init_wv)
             let prev = match move gr { .Ok(p) => p, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
-            if !(init_js is .Undefined) { for i in 0..delta { vm.heap.wasm_table_set_js_slot(oid, prev + i, init_js) } }
+            if !(init_js is .Undefined) && elem_type is .FuncRef { for i in 0..delta { vm.heap.wasm_table_set_js_slot(oid, prev + i, init_js) } }
+            if !(init_js is .Undefined) { WasmBridge.wasm_sync_gc(mut vm) }
             .Number(prev.to_f64())
         }
     }
@@ -799,15 +809,16 @@ priv fn dispatch_wasm_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Va
         }
         NAT_WASM_TABLE_LENGTH_GET | NAT_WASM_TABLE_GET | NAT_WASM_TABLE_SET | NAT_WASM_TABLE_GROW => dispatch_wasm_table_op(mut vm, native_id, receiver, args)?
         NAT_WASM_GLOBAL_VALUE_GET | NAT_WASM_GLOBAL_VALUE_OF => {
-            let (handle, _, _) = wasm_require_global(mut vm, receiver)?
+            let (_, handle, _, _) = wasm_require_global(mut vm, receiver)?
             let gr = try WasmBridge.wasm_global_get(handle)
             match move gr { .Ok(v) => wasm_val_to_js(mut vm, v)?, .Err(e) => fail wasm_bridge_err_to_exec(mut vm, e) }
         }
         NAT_WASM_GLOBAL_VALUE_SET => {
-            let (handle, val_type, is_mut) = wasm_require_global(mut vm, receiver)?
+            let (_, handle, val_type, is_mut) = wasm_require_global(mut vm, receiver)?
             if !is_mut { fail pm_type_err(mut vm.heap, "Cannot modify immutable WebAssembly.Global") }
             let wv = wasm_js_to_val(mut vm, args.get_cloned(0) ?? .Undefined, val_type)?
             if (try WasmBridge.wasm_global_set(handle, wv)) is .Err(e) { fail wasm_bridge_err_to_exec(mut vm, e) }
+            WasmBridge.wasm_sync_gc(mut vm)
             .Undefined
         }
         NAT_WASM_EXPORTED_FUNC => wasm_call_exported_func(mut vm, fid, args)?

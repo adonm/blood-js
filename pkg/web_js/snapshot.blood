@@ -341,7 +341,14 @@ priv fn write_sec_heap_meta(mut w: SnapWriter, h: Heap) {
     w.u8(h.json_shape_cache_len); for i in 0u64..8u64 { w.u32(h.json_shape_cache[i]) }
     w.u32(h.nursery_limit); w.u32(h.next_full_gc_allocs); w.u64(h.minor_gc_count); w.u64(h.safepoint_gc_count)
     w.u32(h.wasm_mem_objs.len().to_u32()); for oid in h.wasm_mem_objs { w.u32(oid.raw) }
-    w.vv(h.wasm_externrefs)
+    w.u32(h.wasm_externrefs.len().to_u32())
+    for slot in h.wasm_externrefs {
+        match slot {
+            .Some(v) => { w.u8(1u8); w.val(v) }
+            .None => w.u8(0u8),
+        }
+    }
+    w.uv(h.wasm_externref_free)
 }
 
 priv fn read_sec_heap_meta(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
@@ -367,7 +374,13 @@ priv fn read_sec_heap_meta(b: [u8], mut r: SnapReader, mut h: Heap) fails { Snap
     h.nursery_limit = r.u32(b)?; h.next_full_gc_allocs = r.u32(b)?; h.minor_gc_count = r.u64(b)?; h.safepoint_gc_count = r.u64(b)?
     let n_wm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let wms: Vec<ObjId> = Vec.with_capacity(n_wm)
     for _ in 0u64..n_wm { wms.push(ObjId { raw: r.u32(b)? }) }; h.wasm_mem_objs = move wms
-    h.wasm_externrefs = r.vv(b)?
+    let n_er = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let ers: Vec<Option<Value>> = Vec.with_capacity(n_er)
+    for _ in 0u64..n_er {
+        let tag = r.u8(b)?
+        match tag { 0u8 => ers.push(.None), 1u8 => ers.push(.Some(r.val(b)?)), _ => fail .InvalidData("invalid wasm_externrefs slot tag") }
+    }
+    h.wasm_externrefs = move ers
+    h.wasm_externref_free = r.uv(b)?
     r.eof("heap_meta")?
 }
 
@@ -1257,8 +1270,20 @@ priv fn write_sec_extra_arenas(mut w: SnapWriter, h: Heap) {
     }
     w.u32(h.temporals.len().to_u32())
     for te in h.temporals { w.b(te.alive); if te.alive { write_temporal_data(mut w, te.data) } }
+    write_wasm_entries(mut w, h)
+}
+
+priv fn write_wasm_entries(mut w: SnapWriter, h: Heap) {
     w.u32(h.wasm_objs.len().to_u32())
-    for wo in h.wasm_objs { w.b(wo.alive); if wo.alive { write_wasm_obj_data(mut w, wo.data); w.vv(wo.table_funcs); w.vv(wo.imported_objs) } }
+    for wo in h.wasm_objs {
+        w.b(wo.alive); if wo.alive {
+            write_wasm_obj_data(mut w, wo.data); w.vv(wo.table_funcs); w.vv(wo.imported_objs)
+            w.u32(wo.inst_handle.raw)
+            w.u32(wo.table_externrefs.len().to_u32())
+            for er in wo.table_externrefs { match er { .Some(x) => w.u32(x), .None => w.u32(SENTINEL_U32) } }
+            match wo.global_ref { .Some(x) => { w.u8(1u8); w.u32(x) }, .None => w.u8(0u8) }
+        }
+    }
 }
 
 priv fn read_one_bigint_val(b: [u8], mut r: SnapReader) -> std.bigint.BigInt fails { SnapshotError } {
@@ -1322,8 +1347,15 @@ priv fn read_sec_extra_arenas(b: [u8], mut r: SnapReader, mut h: Heap) fails { S
     let nwo = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wos: Vec<WasmObjEntry> = Vec.with_capacity(nwo)
     for _ in 0u64..nwo {
         if !r.b(b)? { wos.push(WasmObjEntry { alive: false }) } else {
-            let data = read_wasm_obj_data(b, mut r)?; let tf = r.vv(b)?
-            wos.push(WasmObjEntry { alive: true, data: move data, table_funcs: move tf, imported_objs: r.vv(b)? })
+            let data = read_wasm_obj_data(b, mut r)?; let tf = r.vv(b)?; let io = r.vv(b)?
+            let ih = WasmInstanceHandle { raw: r.u32(b)? }
+            let n_er = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let ers: Vec<Option<u32>> = Vec.with_capacity(n_er)
+            for _ in 0u64..n_er {
+                let x = r.u32(b)?
+                if x == SENTINEL_U32 { ers.push(.None) } else { ers.push(.Some(x)) }
+            }
+            let gr: Option<u32> = if r.b(b)? { .Some(r.u32(b)?) } else { .None }
+            wos.push(WasmObjEntry { alive: true, data: move data, table_funcs: move tf, imported_objs: move io, table_externrefs: move ers, global_ref: gr, inst_handle: ih })
         }
     }
     r.eof("extra_arenas")?; h.annex_b_re_states = move abs; h.temporals = move tes; h.wasm_objs = move wos
@@ -1783,7 +1815,8 @@ priv fn validate_vm_and_heap_meta(vm: Vm) fails { SnapshotError } {
     for sid in h.ascii_char_ids { check_handle(sid.raw, slen, "ascii_char_ids")? }
     for i in 0u64..h.json_shape_cache_len.to_u64() { check_handle(h.json_shape_cache[i], shlen, "json_shape_cache")? }
     for oid in h.wasm_mem_objs { check_handle(oid.raw, olen, "wasm_mem_objs")? }
-    for v in h.wasm_externrefs { validate_val(v, h)? }
+    for slot in h.wasm_externrefs { if slot is .Some(v) { validate_val(v, h)? } }
+    for f in h.wasm_externref_free { check_handle(f, h.wasm_externrefs.len(), "wasm_externref_free")? }
 }
 
 priv fn validate_objects_and_side_handles(h: Heap) fails { SnapshotError } {
@@ -1896,6 +1929,11 @@ priv fn validate_re_extra_handles(h: Heap) fails { SnapshotError } {
             .ZonedDateTime { ns, tz, cal } => { check_handle(ns.raw, bilen, "temporal.zdt.ns")?; check_handle(tz.raw, slen, "temporal.zdt.tz")?; check_handle(cal.raw, slen, "temporal.zdt.cal")? }
         }
     }
+    validate_wasm_obj_handles(h)?
+}
+
+priv fn validate_wasm_obj_handles(h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
     for wo in h.wasm_objs {
         if !wo.alive { continue }
         match wo.data {
@@ -1904,6 +1942,8 @@ priv fn validate_re_extra_handles(h: Heap) fails { SnapshotError } {
             .ExportFunc { inst_obj, .. } => check_handle(inst_obj.raw, olen, "wasm.export_func.inst_obj")?, _ => {}
         }
         for v in wo.table_funcs { validate_val(v, h)? }; for v in wo.imported_objs { validate_val(v, h)? }
+        for er in wo.table_externrefs { if er is .Some(x) { check_handle(x, h.wasm_externrefs.len(), "wasm.table_externrefs")? } }
+        if wo.global_ref is .Some(x) { check_handle(x, h.wasm_externrefs.len(), "wasm.global_ref")? }
     }
 }
 
@@ -1951,6 +1991,12 @@ priv fn rebuild_core_free_lists(mut h: Heap) {
     for i in 0u64..h.array_buffers.len() { if !h.array_buffers[i].alive { h.free_array_buffers.push(i.to_u32()) } }
 }
 
+priv fn rebuild_wasm_free_lists(mut h: Heap) {
+    for i in 0u64..h.wasm_objs.len() { if !h.wasm_objs[i].alive { h.free_wasm_objs.push(i.to_u32()) } }
+    h.wasm_externref_free.clear()
+    for i in 0u64..h.wasm_externrefs.len() { if h.wasm_externrefs[i] is .None { h.wasm_externref_free.push(i.to_u32()) } }
+}
+
 priv fn rebuild_heap_free_lists(mut h: Heap) {
     rebuild_core_free_lists(mut h)
     for i in 0u64..h.uint8_arrays.len() { if !h.uint8_arrays[i].alive { h.free_uint8_arrays.push(i.to_u32()) } }
@@ -1963,7 +2009,7 @@ priv fn rebuild_heap_free_lists(mut h: Heap) {
     for i in 0u64..h.proxies.len() { if !h.proxies[i].alive { h.free_proxies.push(i.to_u32()) } }
     for i in 0u64..h.annex_b_re_states.len() { if !h.annex_b_re_states[i].alive { h.free_annex_b_re_states.push(i.to_u32()) } }
     for i in 0u64..h.temporals.len() { if !h.temporals[i].alive { h.free_temporals.push(i.to_u32()) } }
-    for i in 0u64..h.wasm_objs.len() { if !h.wasm_objs[i].alive { h.free_wasm_objs.push(i.to_u32()) } }
+    rebuild_wasm_free_lists(mut h)
     h.nursery_base_objects = h.objects.len().to_u32(); h.nursery_base_arrays = h.arrays.len().to_u32(); h.nursery_base_promises = h.promises.len().to_u32()
     h.nursery_base_maps = h.maps.len().to_u32(); h.nursery_base_sets = h.sets.len().to_u32(); h.nursery_base_regexps = h.regexps.len().to_u32()
 }

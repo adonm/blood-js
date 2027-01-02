@@ -133,6 +133,33 @@ priv fn build_zero_copy_lend_module() -> Vec<u8> {
         [1u8,1u8,0x7Fu8,0x20u8,0u8,0x20u8,0u8,0x28u8,2u8,0u8,0x41u8,1u8,0x6Au8,0x22u8,1u8,0x36u8,2u8,0u8,0x20u8,1u8,0x0Bu8],
     ]); o
 }
+priv fn build_externref_module() -> Vec<u8> {
+    let o = wasm_hdr()
+    push_sec(mut o, 1u8, [
+        6u8,
+        0x60u8,2u8,0x7Fu8,0x6Fu8,0u8,
+        0x60u8,1u8,0x7Fu8,1u8,0x6Fu8,
+        0x60u8,1u8,0x6Fu8,0u8,
+        0x60u8,0u8,1u8,0x6Fu8,
+        0x60u8,2u8,0x7Fu8,0x6Fu8,1u8,0x6Fu8,
+        0x60u8,1u8,0x6Fu8,1u8,0x6Fu8,
+    ])
+    let d_tbl: Vec<u8> = [1u8, 0x6Fu8, 0x01u8, 2u8, 4u8]
+    let d_glob: Vec<u8> = [3u8, 0x6Fu8, 0x01u8]
+    let d_cb: Vec<u8> = [0u8, 5u8]
+    push_imps(mut o, [("env","tbl",move d_tbl), ("env","g",move d_glob), ("env","cb",move d_cb)])
+    push_sec(mut o, 3u8, [5u8, 0u8, 1u8, 2u8, 3u8, 4u8])
+    push_exps(mut o, [("tset",0u8,1u8), ("tget",0u8,2u8), ("gset",0u8,3u8), ("gget",0u8,4u8), ("call",0u8,5u8)])
+    push_codes(mut o, [
+        [0u8, 0x20u8,0u8, 0x20u8,1u8, 0x26u8,0u8, 0x0Bu8],
+        [0u8, 0x20u8,0u8, 0x25u8,0u8, 0x0Bu8],
+        [0u8, 0x20u8,0u8, 0x24u8,0u8, 0x0Bu8],
+        [0u8, 0x23u8,0u8, 0x0Bu8],
+        [0u8, 0x20u8,1u8, 0x10u8,0u8, 0x0Bu8],
+    ])
+    o
+}
+
 test "wasm_js e2e validate compile introspection arithmetic bigint multi-value and traps" {
     let math_js = bytes_to_js_u8(build_math_module())
     let out = eval_wasm_str(
@@ -701,4 +728,217 @@ test "wasm_js instantiates, queries custom sections, and re-enters without recom
     )?
     assert res.to_display(vm.heap) == "0|0|720|120"
     assert WasmRuntime.parse_count(rt) == 1u64
+}
+
+test "wasm_js externref table and global survive minor full GC and reclaim slots after drop" {
+    let mod_js = bytes_to_js_u8(build_externref_module())
+    let rt = std.sync.Mutex.new(WasmRuntime.new())
+    defer { let _ = rt.into_inner() }
+    let vm = web_js.Vm.new()
+    let res = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const mod = new WebAssembly.Module($mod_js);
+            const tbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+            const g = new WebAssembly.Global({ value: "externref", mutable: true }, null);
+            const inst = new WebAssembly.Instance(mod, { env: { tbl, g, cb: (x) => x } });
+            globalThis.__refTbl = tbl; globalThis.__refG = g; globalThis.__refInst = inst;
+            const a = { tag: 101 };
+            const b = { tag: 102 };
+            inst.exports.tset(0, a);
+            inst.exports.gset(b);
+            return [a, b];
+        })();
+        """
+    )?
+    let .Array(aid) = res else { assert false; return }
+    let .Object(a_oid) = vm.heap.array_get(aid, 0u64) else { assert false; return }
+    let .Object(b_oid) = vm.heap.array_get(aid, 1u64) else { assert false; return }
+    assert vm.heap.wasm_externrefs.len() >= 2u64
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } {
+                let _ = vm.collect_minor_with_host()
+                let _ = vm.collect_garbage_with_host()
+            }
+        }
+    }
+    assert vm.heap.objects[a_oid.raw.to_u64()].alive
+    assert vm.heap.objects[b_oid.raw.to_u64()].alive
+    let check = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const a = globalThis.__refTbl.get(0);
+            const b = globalThis.__refG.value;
+            const wa = globalThis.__refInst.exports.tget(0);
+            const wb = globalThis.__refInst.exports.gget();
+            return (a === wa && b === wb && a && a.tag === 101 && b && b.tag === 102) + "|" + (a === b);
+        })();
+        """
+    )?
+    assert check.to_display(vm.heap) == "true|false"
+    let over = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const c = { tag: 103 };
+            globalThis.__refInst.exports.tset(1, c);
+            globalThis.__overInst = globalThis.__refInst;
+            return c;
+        })();
+        """
+    )?
+    let .Object(c_oid) = over else { assert false; return }
+    let _ = eval_with_wasm(mut vm, rt, "globalThis.__refInst.exports.tset(1, null); 'ok';")?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    assert !vm.heap.objects[c_oid.raw.to_u64()].alive
+    assert vm.heap.objects[a_oid.raw.to_u64()].alive
+    let _ = eval_with_wasm(
+        mut vm, rt,
+        "globalThis.__overInst = null; globalThis.__refTbl = null; globalThis.__refG = null; globalThis.__refInst = null; 'ok';"
+    )?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    assert !vm.heap.objects[a_oid.raw.to_u64()].alive
+    assert !vm.heap.objects[b_oid.raw.to_u64()].alive
+    assert vm.heap.wasm_externref_free.len() >= 1u64
+    let _ = eval_with_wasm(mut vm, rt, "1 + 1")?
+    assert WasmRuntime.live_instance_count(rt) == 0u64
+    assert WasmRuntime.host_callback_count(rt) == 0u64
+}
+
+test "wasm_js host callback closure survives live instance and releases after instance collection" {
+    let host_js = bytes_to_js_u8(build_host_import_module())
+    let rt = std.sync.Mutex.new(WasmRuntime.new())
+    defer { let _ = rt.into_inner() }
+    let vm = web_js.Vm.new()
+    let res = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const mod = new WebAssembly.Module($host_js);
+            const captured = { tag: 303 };
+            globalThis.__cbCap = captured;
+            globalThis.__cbInst = new WebAssembly.Instance(mod, {
+                env: { cb: (a, b) => a * b + captured.tag, on_start: () => {} }
+            });
+            return captured;
+        })();
+        """
+    )?
+    let .Object(cap_oid) = res else { assert false; return }
+    let _ = eval_with_wasm(mut vm, rt, "globalThis.__cbCap = null; 'ok';")?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    assert vm.heap.objects[cap_oid.raw.to_u64()].alive
+    let out = eval_with_wasm(mut vm, rt, "globalThis.__cbInst.exports.run(2, 4);")?
+    assert out.to_display(vm.heap) == "312"
+    assert WasmRuntime.host_callback_count(rt) == 2u64
+    let _ = eval_with_wasm(mut vm, rt, "globalThis.__cbInst = null; 'ok';")?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    assert !vm.heap.objects[cap_oid.raw.to_u64()].alive
+    let _ = eval_with_wasm(mut vm, rt, "1 + 1")?
+    assert WasmRuntime.live_instance_count(rt) == 0u64
+    assert WasmRuntime.host_callback_count(rt) == 0u64
+}
+
+test "wasm_js shared imported table and global survive owner drop in both directions" {
+    let mod_js = bytes_to_js_u8(build_externref_module())
+    let rt = std.sync.Mutex.new(WasmRuntime.new())
+    defer { let _ = rt.into_inner() }
+    let vm = web_js.Vm.new()
+    let res = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const mod = new WebAssembly.Module($mod_js);
+            const tbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+            const g = new WebAssembly.Global({ value: "externref", mutable: true }, null);
+            const inst = new WebAssembly.Instance(mod, { env: { tbl, g, cb: (x) => x } });
+            const cell = { tag: 404 };
+            inst.exports.tset(0, cell);
+            inst.exports.gset(cell);
+            tbl.set(1, cell);
+            globalThis.__shTbl = tbl; globalThis.__shG = g; globalThis.__shInst = inst;
+            return cell;
+        })();
+        """
+    )?
+    let .Object(cell_oid) = res else { assert false; return }
+    let _ = eval_with_wasm(mut vm, rt, "globalThis.__shInst = null; 'ok';")?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    let out1 = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const a = globalThis.__shTbl.get(0);
+            const b = globalThis.__shTbl.get(1);
+            const g = globalThis.__shG.value;
+            return (a && a.tag === 404 && a === b && a === g);
+        })();
+        """
+    )?
+    assert out1.to_display(vm.heap) == "true"
+    assert vm.heap.objects[cell_oid.raw.to_u64()].alive
+    assert WasmRuntime.live_instance_count(rt) == 0u64
+    let _ = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const mod2 = new WebAssembly.Module($mod_js);
+            globalThis.__shInst2 = new WebAssembly.Instance(mod2, {
+                env: { tbl: globalThis.__shTbl, g: globalThis.__shG, cb: (x) => x }
+            });
+            globalThis.__shTbl = null; globalThis.__shG = null;
+            return "ok";
+        })();
+        """
+    )?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    let out2 = eval_with_wasm(
+        mut vm, rt,
+        """
+        (() => {
+            const a = globalThis.__shInst2.exports.tget(0);
+            const b = globalThis.__shInst2.exports.gget();
+            return (a && a.tag === 404 && a === b);
+        })();
+        """
+    )?
+    assert out2.to_display(vm.heap) == "true"
+    assert vm.heap.objects[cell_oid.raw.to_u64()].alive
+    let _ = eval_with_wasm(mut vm, rt, "globalThis.__shInst2 = null; 'ok';")?
+    provide { LiveWasmBridge(rt) } {
+        provide { web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } { let _ = vm.collect_garbage_with_host() }
+        }
+    }
+    assert !vm.heap.objects[cell_oid.raw.to_u64()].alive
+    let _ = eval_with_wasm(mut vm, rt, "1 + 1")?
+    assert WasmRuntime.live_instance_count(rt) == 0u64
+    assert WasmRuntime.host_callback_count(rt) == 0u64
 }
