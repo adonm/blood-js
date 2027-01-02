@@ -6,7 +6,7 @@ namespace web_js
 
 priv fn detect_leaf_kind(ops: [RegOp], consts: [NanVal], allow_read_ic: bool) -> bool {
     let n = ops.len
-    if n == 0u64 || n > (if allow_read_ic { 10u64 } else { 16u64 }) { return false }
+    if n == 0u64 || n > (if allow_read_ic { 32u64 } else { 48u64 }) { return false }
     for i in 0u64..(n - 1u64) {
         let op = ops[i]
         let ok = if reg_op_pure_alu_dst(op).is_some() {
@@ -17,9 +17,9 @@ priv fn detect_leaf_kind(ops: [RegOp], consts: [NanVal], allow_read_ic: bool) ->
                     let cidx = ci.to_u64()
                     cidx < consts.len && (allow_read_ic || consts[cidx].is_number() || consts[cidx].is_bool() || consts[cidx].is_null() || consts[cidx].is_undef())
                 }
-                .LoadSmi(_, _) | .LoadUndef(_) | .LoadNull(_) | .LoadBool(_, _) | .Move(_, _)
+                .LoadSmi(_, _) | .LoadUndef(_) | .LoadNull(_) | .LoadBool(_, _) | .LoadUninit(_) | .Move(_, _) | .CheckInit(_)
                 | .DivRR(_, _, _) | .RemRR(_, _, _) | .NegR(_, _) | .BitNotR(_, _) | .IncR(_) | .DecR(_) => true
-                .NotR(_, _) | .GetPropR(_, _, _, _) | .GetVarR(_, _, _) => allow_read_ic
+                .NotR(_, _) | .GetPropR(_, _, _, _) | .GetVarR(_, _, _) | .GetElemR(_, _, _) => allow_read_ic
                 _ => false
             }
         }
@@ -111,7 +111,9 @@ priv fn leaf_step_common_op(tag: u8, d: RegOpData, consts: [NanVal], mut r: [u64
         REG_OP_LOAD_UNDEF => { r[d.a.to_u64() & 7u64] = NAN_UNDEF.raw; .Cont }
         REG_OP_LOAD_NULL => { r[d.a.to_u64() & 7u64] = NAN_NULL.raw; .Cont }
         REG_OP_LOAD_BOOL => { r[d.a.to_u64() & 7u64] = NanVal.from_bool(d.imm0 != 0i32).raw; .Cont }
+        REG_OP_LOAD_UNINIT => { r[d.a.to_u64() & 7u64] = NAN_UNINIT.raw; .Cont }
         REG_OP_MOVE => { r[d.a.to_u64() & 7u64] = r[d.b.to_u64() & 7u64]; .Cont }
+        REG_OP_CHECK_INIT => if r[d.a.to_u64() & 7u64] == NAN_UNINIT.raw { .Bail } else { .Cont }
         REG_OP_INC_R | REG_OP_DEC_R => {
             let va = NanVal.from_raw(r[d.a.to_u64() & 7u64])
             let is_inc = tag == REG_OP_INC_R
@@ -201,6 +203,20 @@ pub fn try_exec_inline_leaf(rc: RegChunk, chunk: Chunk, heap: Heap, fn_env: EnvI
         } else if tag == REG_OP_GET_PROP_R {
             let .Some(v) = inline_leaf_get_prop(rc, heap, NanVal.from_raw(r[d.b.to_u64() & 7u64]), d.d.to_u64(), mut local_ic_hits) else { return .None }
             r[d.a.to_u64() & 7u64] = v
+        } else if tag == REG_OP_GET_ELEM_R {
+            let ov = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+            let iv = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+            if !ov.is_arr() || !iv.is_smi() { return .None }
+            let ii = iv.as_smi()
+            let aidx = ov.raw.to_u32().to_u64()
+            if ii < 0i32 || aidx >= heap.arrays.len() || !heap.arrays[aidx].alive || heap.arrays[aidx].extra_props.is_some() || heap.arrays[aidx].virtual_len.is_some() {
+                return .None
+            }
+            let iu = ii.to_u64()
+            if iu >= heap.arrays[aidx].items.len() { return .None }
+            let ev = heap.arrays[aidx].items[iu]
+            if ev.is_uninit() { return .None }
+            r[d.a.to_u64() & 7u64] = ev.raw
         } else {
             match leaf_step_common_op(tag, d, rc.consts, mut r) {
                 .Cont => {}
