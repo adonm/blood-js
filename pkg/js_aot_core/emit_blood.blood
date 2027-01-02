@@ -270,8 +270,8 @@ priv fn emit_container_local_decls(mut out: std.bytes.Bytes, body_str: str) {
 priv struct CdylibSig { regs_param: str, regs_arg: str, slots_param: str, slots_arg: str, f64_param: str, f64_arg: str, out_param: str, out_arg: str, uses_bytes: bool }
 
 priv fn emit_single_cdylib_entries(mut fn_code: std.bytes.Bytes, body_str: str, c: CdylibSig) {
-    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n"
-    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}"
+    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n"
+    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}, mut reg_written_mask, mut slot_written_mask"
     if c.uses_bytes {
         fn_code.push_str("@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    bytes: [u8],\n    ${c.out_param},\n) -> i64 {\n${body_str}}\n\n@export(\"js_entry\")\npub fn js_entry(\n$sig    ${c.out_param},\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_entry_bytes($args, empty_b, ${c.out_arg})\n}\n\n@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    ${c.out_param},\n) -> i64 {\n    if fn_idx != 0u32 { return -1i64 }\n    js_entry($args, ${c.out_arg})\n}\n")
     } else {
@@ -284,6 +284,8 @@ priv fn emit_extra_buf_params(mut fn_code: std.bytes.Bytes, mut first_p: bool, r
     if slots_w { push_comma_item(mut fn_code, mut first_p, "mut slots: [u64]") } else if slots_r { push_comma_item(mut fn_code, mut first_p, "slots: [u64]") }
     if f64_w { push_comma_item(mut fn_code, mut first_p, "mut f64_buf: [f64]") } else if f64_r { push_comma_item(mut fn_code, mut first_p, "f64_buf: [f64]") }
     if bytes_r { push_comma_item(mut fn_code, mut first_p, "bytes: [u8]") }
+    push_comma_item(mut fn_code, mut first_p, "mut reg_written_mask: [u64]")
+    push_comma_item(mut fn_code, mut first_p, "mut slot_written_mask: [u64]")
 }
 
 priv fn emit_arg_based_scalar_decls(mut out: std.bytes.Bytes, body_str: str, reg_count: u32, arg_count: u32, i32_fast: bool) {
@@ -307,6 +309,10 @@ priv fn emit_module_self_recursive(move spec: FnSpec, move cfg: CfgInfo, move us
     let first_p = true
     for a in 0u32..ctx.spec.arg_count { push_comma_item(mut fn_code, mut first_p, if i32_fast { "arg_$a: i32" } else { "arg_$a: u64" }) }
     if !i32_fast { emit_extra_buf_params(mut fn_code, mut first_p, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut fn_code, mut first_p, "mut reg_written_mask: [u64]")
+        push_comma_item(mut fn_code, mut first_p, "mut slot_written_mask: [u64]")
+    }
     fn_code.push_str(if i32_fast { ") -> i64 {\n" } else { ") -> (i64, u64) {\n" })
     emit_arg_based_scalar_decls(mut fn_code, self_body, ctx.spec.reg_count, ctx.spec.arg_count, i32_fast)
     fn_code.push_str("${self_body}}\n\n")
@@ -320,6 +326,10 @@ priv fn emit_module_self_recursive(move spec: FnSpec, move cfg: CfgInfo, move us
     let first_a = true
     for a in 0u32..ctx.spec.arg_count { push_comma_item(mut wb, mut first_a, if i32_fast { "unbox_i32(regs[$a])" } else { "regs[$a]" }) }
     if !i32_fast { emit_extra_buf_args(mut wb, mut first_a, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut wb, mut first_a, "mut reg_written_mask")
+        push_comma_item(mut wb, mut first_a, "mut slot_written_mask")
+    }
     let ret_val = if i32_fast { "box_i32(res.cast_unsigned().to_u32().cast_signed())" } else { "res.1" }
     wb.push_str(")\n    ${if i32_fast { "if res < 0i64 { return res }" } else { "if res.0 != 0i64 { return res.0 }" }}\n    ${if is_cdylib { "out_val[0]" } else { "regs[0]" }} = $ret_val\n    0i64\n")
     let wb_str = wb.into_str_lossy()
@@ -327,7 +337,7 @@ priv fn emit_module_self_recursive(move spec: FnSpec, move cfg: CfgInfo, move us
     let (slots_param, slots_arg) = buf_param_and_arg("slots", "[u64]", ctx.usage.uses_slots_write, ctx.usage.uses_slots_read, wb_str)
     let (f64_param, f64_arg) = buf_param_and_arg("f64_buf", "[f64]", ctx.usage.uses_f64_write, ctx.usage.uses_f64_read, wb_str)
     if is_cdylib { emit_single_cdylib_entries(mut fn_code, wb_str, CdylibSig { regs_param, regs_arg: "regs", slots_param, slots_arg, f64_param, f64_arg, out_param: "mut out_val: [u64]", out_arg: "mut out_val", uses_bytes: false }) }
-    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n", wb_str) }
+    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", wb_str) }
     (used_structured, structured_loops)
 }
 
@@ -352,7 +362,7 @@ priv fn emit_module_flat(move spec: FnSpec, move cfg: CfgInfo, move usage: Usage
     let (f64_param, f64_arg) = buf_param_and_arg("f64_buf", "[f64]", ctx.usage.uses_f64_write, ctx.usage.uses_f64_read, fb_str)
     let (out_param, out_arg) = if fb_str.contains("out_val[0] =") { ("mut out_val: [u64]", "mut out_val") } else { ("out_val: [u64]", "out_val") }
     if is_cdylib { emit_single_cdylib_entries(mut fn_code, fb_str, CdylibSig { regs_param, regs_arg, slots_param, slots_arg, f64_param, f64_arg, out_param, out_arg, uses_bytes: ctx.usage.uses_bytes_read || source_uses_ident(fb_str, "bytes") }) }
-    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n", fb_str) }
+    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", fb_str) }
     (used_structured, structured_loops)
 }
 
@@ -514,8 +524,8 @@ priv fn emit_batch_dispatch_arm(i: u64, opt: OptResult, usage: UsageInfo, sig: M
 }
 
 priv fn emit_batch_cdylib_entries(mut fn_code: std.bytes.Bytes, entry_fn: u32, disp_str: str, c: CdylibSig) {
-    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n"
-    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}"
+    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n"
+    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}, mut reg_written_mask, mut slot_written_mask"
     if c.uses_bytes {
         fn_code.push_str("priv fn js_mod_dispatch(\n    fn_idx: u32,\n$sig    bytes: [u8],\n    mut out_val: [u64],\n) -> i64 {\n${disp_str}}\n\n@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    bytes: [u8],\n    mut out_val: [u64],\n) -> i64 {\n    js_mod_dispatch(${entry_fn}u32, $args, bytes, mut out_val)\n}\n\n@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    mut out_val: [u64],\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_mod_dispatch(fn_idx, $args, empty_b, mut out_val)\n}\n\n@export(\"js_entry\")\npub fn js_entry(\n$sig    mut out_val: [u64],\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_mod_dispatch(${entry_fn}u32, $args, empty_b, mut out_val)\n}\n")
     } else {
@@ -557,8 +567,8 @@ priv fn emit_module_batch_core(mspec: ModuleSpec, ns: str, is_cdylib: bool) -> (
     if is_cdylib {
         emit_batch_cdylib_entries(mut fn_code, mspec.entry_fn, disp_str, CdylibSig { regs_param, regs_arg, slots_param, slots_arg, f64_param, f64_arg, out_param: "mut out_val: [u64]", out_arg: "mut out_val", uses_bytes: br })
     } else {
-        fn_code.push_str("pub fn js_mod_${mspec.name}(\n    fn_idx: u32,\n    $regs_param,\n    $slots_param,\n    $f64_param,\n) -> i64 {\n${disp_str}}\n\n")
-        emit_aot_fn_wrapper(mut fn_code, mspec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n", "    js_mod_${mspec.name}(${mspec.entry_fn}u32, $regs_arg, $slots_arg, $f64_arg)\n")
+        fn_code.push_str("pub fn js_mod_${mspec.name}(\n    fn_idx: u32,\n    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n) -> i64 {\n${disp_str}}\n\n")
+        emit_aot_fn_wrapper(mut fn_code, mspec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", "    js_mod_${mspec.name}(${mspec.entry_fn}u32, $regs_arg, $slots_arg, $f64_arg, mut reg_written_mask, mut slot_written_mask)\n")
     }
     (finalize_emitted_ns(ns, fn_code.into_str_lossy()), st)
 }

@@ -214,8 +214,11 @@ pub fn detect_rec_leaf(chunk: Chunk, ops: [RegOp], consts: [NanVal], num_locals:
     .Some(move prog)
 }
 
+@derive(Copy, Eq, Show)
+priv struct RecSelfBindingProof { priv env_raw: u32, priv slot: u64 }
+
 @inline(always)
-priv fn verify_rec_self_binding(heap: Heap, rc: RegChunk, chunk: Chunk, prog: RecProgram, fn_id: FnId, fn_parent_env: EnvId) -> bool {
+priv fn verify_rec_self_binding(heap: Heap, rc: RegChunk, chunk: Chunk, prog: RecProgram, fn_id: FnId, fn_parent_env: EnvId) -> Option<RecSelfBindingProof> {
     let want_raw = NanVal.from_fn(fn_id).raw
     let ic_u = prog.self_ic_idx.to_u64()
     if ic_u < rc.ics.len() {
@@ -224,21 +227,27 @@ priv fn verify_rec_self_binding(heap: Heap, rc: RegChunk, chunk: Chunk, prog: Re
             let owner_idx = ic.shape0.to_u64(); let slot_u = ic.slot0.to_u64()
             if owner_idx < heap.envs.len() && heap.envs[owner_idx].alive {
                 let vals = heap.envs[owner_idx].bindings.values_view()
-                if slot_u < vals.len { return vals[slot_u].raw == want_raw }
+                if slot_u < vals.len {
+                    if vals[slot_u].raw == want_raw { return .Some(RecSelfBindingProof { env_raw: ic.shape0, slot: slot_u }) }
+                    return .None
+                }
             }
         }
     }
     let ni = prog.self_name_idx.to_u64()
-    if ni >= chunk.names.len() { return false }
+    if ni >= chunk.names.len() { return .None }
     let name: view str = chunk.names[ni]
     let walk: Option<EnvId> = .Some(fn_parent_env)
     while walk is .Some(eid) {
         let eidx = eid.raw.to_u64()
-        if eidx >= heap.envs.len() || !heap.envs[eidx].alive || heap.env_has_with(eidx) { return false }
-        if heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(slot) { return heap.envs[eidx].bindings.values_view()[slot].raw == want_raw }
+        if eidx >= heap.envs.len() || !heap.envs[eidx].alive || heap.env_has_with(eidx) { return .None }
+        if heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(slot) {
+            if heap.envs[eidx].bindings.values_view()[slot].raw == want_raw { return .Some(RecSelfBindingProof { env_raw: eid.raw, slot }) }
+            return .None
+        }
         walk = heap.envs[eidx].parent
     }
-    false
+    .None
 }
 
 @inline(always) @overflow(wrap) priv fn rec_store_checked(mut r: [i64; 8], dst: u8, v: i64) -> bool {
@@ -335,7 +344,7 @@ pub fn try_exec_rec_leaf(heap: Heap, rc: RegChunk, chunk: Chunk, fn_id: FnId, fn
     if argc < prog.num_params || !a0.is_smi() || (prog.num_params == 2u8 && !a1.is_smi()) || call_depth + 1u32 >= MAX_CALL_DEPTH || ins >= max_ins { return .None }
     let rem_depth = MAX_CALL_DEPTH - call_depth - 1u32
     let depth_limit = if rem_depth < REC_MAX_DEPTH { rem_depth } else { REC_MAX_DEPTH }
-    if !verify_rec_self_binding(heap, rc, chunk, prog, fn_id, fn_parent_env) { return .None }
+    if verify_rec_self_binding(heap, rc, chunk, prog, fn_id, fn_parent_env) is .None { return .None }
     let budget = max_ins - ins; let steps: u64 = 0u64; let i0 = a0.as_smi().to_i64()
     let rv = if prog.fast_kind == 1u8 {
         rec_eval_bin_add(i0, prog.fk_thresh.to_i64(), prog.fk_le, prog.fk_base_const, prog.fk_base_val.to_i64(), prog.fk_d1.to_i64(), prog.fk_d2.to_i64(), prog.fk_base_steps.to_u64(), prog.fk_rec_steps.to_u64(), depth_limit, mut steps, budget)?
